@@ -91,8 +91,6 @@ Each user's Up next drives this, so one kid's show does not pull a whole series.
   and audio language, default quality, device list with sign-out.
 - Import on first run: Jellyfin users and their watched/resume state, Seerr
   users and request history.
-- Later option: sign in with the screentime server, so kid accounts and
-  the admin password are the same ones (see §12).
 
 ### Family mode (kid accounts)
 
@@ -135,8 +133,8 @@ parent (what was watched, when, on which device).
  web (Leptos/WASM) ─┐    │ accounts · family · requests                            │
  desktop (cxx-qt) ──┼──► │ catalog/metadata · library scanner                      │
  hearth widget ─────┤    │ planner (schedule, follow, ready-by, disk budget)       │
- Jellyfin clients* ─┘    │ acquisition (monitor, decide, import, upgrade)          │
- (* compat API, later)   │ indexers (Torznab/Newznab, Cardigann)                   │
+ Chromecast ────────┘    │ acquisition (monitor, decide, import, upgrade)          │
+                         │ indexers (Torznab/Newznab, Cardigann)                   │
                          │ downloads: debrid clients · qBittorrent API client      │
                          │ streaming: direct play · HLS transcode · torrent stream │
                          │ subtitles · janitor · calendar/iCal · status/VPN health │
@@ -154,6 +152,11 @@ parent (what was watched, when, on which device).
   APIs and metadata providers are direct.
 - **Paths**: the same `/data` = `/mnt/stuff` mapping as today so imports
   hardlink instead of copy.
+- **Access**: `matinee` DuckDNS name pointing at the server's **private**
+  LAN address (like `benwbooth-nixos.duckdns.org` → 192.168.1.247), with a
+  Let's Encrypt DNS-01 cert from the existing DuckDNS token. Nothing is
+  port-forwarded on the router: outside the house it works only through the
+  home OpenVPN.
 - **Deploy**: Docker image from `nix build .#docker`, added to
   `home-services` and deployed by devloop, like screentime and kog. Uses
   `/dev/dri` for VAAPI on the 7900 XTX.
@@ -324,9 +327,6 @@ Deletions go through the sandboxed test setup in tests (never real mounts).
   - Optional: Matinee events as a calendar in the clock popup's month grid.
   - Tooltips, a Help entry, a Settings row (server URL, account) per Hearth
     conventions. Packaged in Hearth's `nixosModules` (`nix/apps/matinee.nix`).
-  - Optional: screentime integration later; kid accounts linked to their
-    screentime user so watching counts against their time and is blocked
-    during downtime.
 
 ## 13. Clients
 
@@ -339,7 +339,7 @@ Deletions go through the sandboxed test setup in tests (never real mounts).
   Profile), poster grids, a full-screen player. Desktop: sidebar, wide rows,
   admin pages (indexers, profiles, torrents, logs).
 - Player: `<video>` with native HLS on Safari and hls.js elsewhere (small JS
-  interop), subtitle picker with offset, quality picker, cast to TV later.
+  interop), subtitle picker with offset, quality picker, Cast button.
 - PWA install + Web Push for requests, approvals and "ready to watch".
 
 ### Desktop (cxx-qt)
@@ -354,13 +354,23 @@ Deletions go through the sandboxed test setup in tests (never real mounts).
   signals), tooltips on everything, Help menu with searchable shortcuts, a
   first-run welcome.
 
-### Jellyfin-compatible API (later)
+### Chromecast
 
-A subset of the Jellyfin REST API (auth, views, items, playback info,
-streams, progress) so the existing TV/phone Jellyfin apps and the
-autocrop desktop player keep working after Jellyfin is turned off.
-Needed before Jellyfin's container can go away, unless every screen moves to
-the web/desktop clients.
+The family watches on a Chromecast, not TV apps, so no Jellyfin-compatible
+API is needed. Casting works from the web app (Cast SDK in Chrome/Android)
+and the desktop client (Cast protocol over the LAN, e.g. `rust_cast`):
+
+- The Chromecast loads a Matinee URL with a short-lived signed token, so
+  it needs no login. It is on the LAN, so the private-IP DuckDNS name and
+  its Let's Encrypt cert work for it.
+- Start with Google's Default Media Receiver (HLS/MP4, WebVTT subtitles);
+  the server picks direct play, remux or transcode for the Chromecast's
+  model (codec list per generation: HEVC/4K only on Ultra/Google TV).
+- The sender stays the remote: play/pause/seek, subtitle and audio track,
+  and progress written back to the user's resume point. Torrent-stream
+  seeks show the same downloaded-range bar.
+- Later, a custom receiver (needs a Cast developer registration) for a
+  Matinee-styled screen with Up next and skip intro.
 
 ---
 
@@ -376,8 +386,7 @@ Matinee runs **beside** the existing containers until each part is proven:
    the differences from the Arr apps and janitor.
 3. **Cut over per subsystem**, stopping the old container each time:
    torrent UI → indexers → acquisition → requests → subtitles → janitor →
-   playback (last, after the Jellyfin-compatible API, or when the clients
-   cover every screen).
+   playback (last, once web, desktop and Chromecast cover every screen).
 
 ## 15. Build order
 
@@ -391,7 +400,8 @@ Matinee runs **beside** the existing containers until each part is proven:
 | 5 | Calendar + iCal, Hearth widget and Add to Matinee |
 | 6 | Subtitles, retention |
 | 7 | Desktop client with offline sync |
-| 8 | Transcoding ladder, Jellyfin-compatible API, retire old containers |
+| 8 | Chromecast, transcoding ladder, retire old containers |
+| Later | Usenet (Newznab indexers + SABnzbd/NZBGet frontend), low priority: debrid covers it |
 
 ## 16. Testing
 
@@ -405,11 +415,11 @@ Matinee runs **beside** the existing containers until each part is proven:
 - Web UI checked in the browser pane at desktop and mobile sizes; desktop
   client screenshots on a private Xvfb.
 
-## 17. Open questions
+## 17. Decided
 
-- Which TV/phone apps does the family use today (decides how soon the
-  Jellyfin-compatible API is needed)?
-- Usenet too, or torrents and debrid only?
-- Remote access: through the existing DuckDNS + `tls-proxy`, or LAN/VPN only?
-- Should kid accounts be linked to screentime from the start?
-- Public GitHub repo like grove/canopy, or private?
+- No TV apps; the family uses a **Chromecast** (§13), so no
+  Jellyfin-compatible API.
+- **Usenet**: maybe later, low priority; debrid is the main source.
+- **Remote access**: DuckDNS name to a private IP, home VPN required.
+- **screentime**: stays a separate app; no account link.
+- Repo: public, github.com/benwbooth/matinee.
