@@ -1,6 +1,6 @@
 # Matinee: design
 
-Matinee is a home media app that works **like Stremio**: browse a catalog, press
+Matinee is a home media app (feature parity checklist: [FEATURES.md](FEATURES.md)) that works **like Stremio**: browse a catalog, press
 play, and it streams right away. It can also **cache and pre-download on a
 schedule**, so the next episode is already on disk. It has **user accounts**,
 **requests**, and a **family mode** in which kids request titles and a parent
@@ -222,7 +222,8 @@ Delivery:
 
 - **Direct play** when the client supports the container/codecs (desktop
   with mpv nearly always does).
-- **Remux** (container only) or **transcode to HLS** with ffmpeg and VAAPI when
+- **Remux** (container only) or **transcode to HLS** with ffmpeg and VAAPI
+  (HDR tone mapping through Vulkan/libplacebo, never ROCm OpenCL) when
   it does not (browsers with HEVC/DTS/PGS, phones on cellular). Bitrate ladder
   per user/network setting. Image subtitles are burned in only when needed.
 - If Cache mode is on, what was streamed stays on disk and goes through import.
@@ -291,7 +292,7 @@ Delivery:
 ## 10. Retention (replaces media-janitor)
 
 Port of `media_stack/janitor.py` rules: per-library enable, min seeding ratio
-and age, watched-by-everyone, require-ended series, keep tag (= **Keep** mode),
+and age, watched (today: the owner only; see FEATURES.md decisions), require-ended series, keep tag (= **Keep** mode),
 emergency free-space floor with allow-unwatched, failed-import and stalled-
 download cleanup with grace periods, TBA title refresh. Adds per-mode behaviour
 (Cache items expire after N days unwatched; Keep-next-N frees watched
@@ -303,8 +304,10 @@ Deletions go through the sandboxed test setup in tests (never real mounts).
 - Reads `pia-vpn` state: tunnel up, public IP (via the proxy), region,
   forwarded port, qBittorrent listen port, kill-switch test (a direct request
   from the VPN namespace must fail).
-- Region switch and reconnect buttons (restart the container through the
-  docker-socket proxy, as the current scripts do).
+- Region switch and reconnect buttons. The current docker-socket proxy is
+  read-only (`POST=0`), so this needs a restart-only path (open decision).
+- Checks that qBittorrent is bound to `tun0`: today it isn't, and `pia-vpn`
+  has no kill switch, so a dropped tunnel leaks (found 2026-11-28).
 - Status page for every subsystem (replaces the Homepage tiles and
   `update-containers.py --check` probes for the parts Matinee owns).
 
@@ -390,18 +393,9 @@ Matinee runs **beside** the existing containers until each part is proven:
 
 ## 15. Build order
 
-| Phase | Delivers |
-|---|---|
-| 0 | Workspace, flake (kache, `/var/tmp/cargo-nix` target), server skeleton, accounts and login, Docker image in home-services |
-| 1 | qBittorrent frontend, VPN status, debrid clients, status page |
-| 2 | Catalog + metadata, Stremio add-on client, **instant streaming** (local, debrid, torrent stream), web player |
-| 3 | Family mode, requests and approvals, Web Push/ntfy |
-| 4 | Indexer engine, acquisition, import, Stream/Cache/Follow/Keep, planner and download windows |
-| 5 | Calendar + iCal, Hearth widget and Add to Matinee |
-| 6 | Subtitles, retention |
-| 7 | Desktop client with offline sync |
-| 8 | Chromecast, transcoding ladder, retire old containers |
-| Later | Usenet (Newznab indexers + SABnzbd/NZBGet frontend), low priority: debrid covers it |
+The phase plan moved to [FEATURES.md](FEATURES.md#revised-phases) after the
+feature-parity audit of every replaced app (2026-11-28). Each phase ends with
+its Must features matched and the old app switched off.
 
 ## 16. Testing
 
