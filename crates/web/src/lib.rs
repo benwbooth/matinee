@@ -1,1 +1,1093 @@
-pub fn placeholder() {}
+//! Matinee's web UI: a Leptos single-page app over the server's JSON API, with
+//! a desktop layout (sidebar) and a mobile one (bottom tabs), chosen by width
+//! or forced per device.
+
+mod api;
+
+use api::ApiError;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use matinee_core::*;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    console_error_panic_hook::set_once();
+    leptos::mount::mount_to_body(App);
+}
+
+/// Narrower than this, "Automatic" picks the mobile layout.
+const MOBILE_MAX_WIDTH: f64 = 760.0;
+const LAYOUT_KEY: &str = "matinee.layout";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Checking,
+    Setup,
+    SignedOut,
+    SignedIn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Search,
+    Calendar,
+    Downloads,
+    Account,
+    Accounts,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Page::Home => "Home",
+            Page::Search => "Search",
+            Page::Calendar => "Calendar",
+            Page::Downloads => "Downloads",
+            Page::Account => "Profile",
+            Page::Accounts => "Accounts",
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Page::Home => "Continue watching, up next and what's new",
+            Page::Search => "Find movies, shows and sports to watch or add",
+            Page::Calendar => "Upcoming episodes, movie releases and events",
+            Page::Downloads => "What's downloading and what's kept on disk",
+            Page::Account => "Your name, picture, password, PIN and devices",
+            Page::Accounts => "Add family members and set what each may do",
+        }
+    }
+
+    /// SVG path data (24x24, stroked).
+    fn icon(self) -> &'static str {
+        match self {
+            Page::Home => "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
+            Page::Search => "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5",
+            Page::Calendar => "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
+            Page::Downloads => "M12 4v11M7 10l5 5 5-5M5 20h14",
+            Page::Account => "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
+            Page::Accounts => "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2 20a7 7 0 0 1 14 0M16 4.5a3.5 3.5 0 0 1 0 6.5M18 14a6 6 0 0 1 4 6",
+        }
+    }
+
+    fn for_role(role: Role) -> Vec<Page> {
+        let mut pages = vec![Page::Home, Page::Search, Page::Calendar];
+        if role != Role::Guest {
+            pages.push(Page::Downloads);
+        }
+        pages.push(Page::Account);
+        if role == Role::Owner {
+            pages.push(Page::Accounts);
+        }
+        pages
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutPref {
+    Auto,
+    Desktop,
+    Mobile,
+}
+
+impl LayoutPref {
+    fn key(self) -> &'static str {
+        match self {
+            LayoutPref::Auto => "auto",
+            LayoutPref::Desktop => "desktop",
+            LayoutPref::Mobile => "mobile",
+        }
+    }
+
+    fn load() -> LayoutPref {
+        match storage().and_then(|s| s.get_item(LAYOUT_KEY).ok().flatten()).as_deref() {
+            Some("desktop") => LayoutPref::Desktop,
+            Some("mobile") => LayoutPref::Mobile,
+            _ => LayoutPref::Auto,
+        }
+    }
+
+    fn save(self) {
+        if let Some(s) = storage() {
+            let _ = s.set_item(LAYOUT_KEY, self.key());
+        }
+    }
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+fn window_width() -> f64 {
+    web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(1024.0)
+}
+
+/// "Firefox on Linux", for the account's device list.
+fn device_label() -> String {
+    let ua = web_sys::window().and_then(|w| w.navigator().user_agent().ok()).unwrap_or_default();
+    let browser = if ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("Chrome/") {
+        "Chrome"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        "Browser"
+    };
+    let os = if ua.contains("iPhone") {
+        "iPhone"
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Mac OS") {
+        "Mac"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        "unknown system"
+    };
+    format!("{browser} on {os}")
+}
+
+fn avatar_emoji(name: &str) -> &'static str {
+    match name {
+        "ticket" => "🎟️",
+        "reel" => "🎞️",
+        "star" => "⭐",
+        "rocket" => "🚀",
+        "cat" => "🐱",
+        "dog" => "🐶",
+        "fox" => "🦊",
+        "owl" => "🦉",
+        "whale" => "🐳",
+        "dino" => "🦖",
+        "robot" => "🤖",
+        _ => "🍿",
+    }
+}
+
+/// "2026-11-28T10:00:00+00:00" as "Nov 28, 10:00" in the browser's time zone.
+fn when(iso: &str) -> String {
+    let date = js_sys_date(iso);
+    date.unwrap_or_else(|| iso.to_owned())
+}
+
+fn js_sys_date(iso: &str) -> Option<String> {
+    let d = js_sys::Date::new(&JsValue::from_str(iso));
+    if d.get_time().is_nan() {
+        return None;
+    }
+    let opts = js_sys::Object::new();
+    for (k, v) in [("month", "short"), ("day", "numeric"), ("hour", "numeric"), ("minute", "2-digit")] {
+        let _ = js_sys::Reflect::set(&opts, &k.into(), &v.into());
+    }
+    Some(d.to_locale_string("default", &opts).as_string()?)
+}
+
+/// App-wide state, provided as context.
+#[derive(Clone, Copy)]
+struct Ctx {
+    stage: RwSignal<Stage>,
+    me: RwSignal<Option<Me>>,
+    page: RwSignal<Page>,
+    layout: RwSignal<LayoutPref>,
+    narrow: RwSignal<bool>,
+    toast: RwSignal<Option<(String, bool)>>,
+    picker: RwSignal<bool>,
+}
+
+impl Ctx {
+    fn say(self, text: impl Into<String>, ok: bool) {
+        let text = text.into();
+        self.toast.set(Some((text.clone(), ok)));
+        set_timeout(
+            move || {
+                if self.toast.get_untracked().is_some_and(|(t, _)| t == text) {
+                    self.toast.set(None);
+                }
+            },
+            std::time::Duration::from_secs(4),
+        );
+    }
+
+    fn signed_in(self, me: Me) {
+        let pages = Page::for_role(me.role);
+        if !pages.contains(&self.page.get_untracked()) {
+            self.page.set(Page::Home);
+        }
+        self.me.set(Some(me));
+        self.stage.set(Stage::SignedIn);
+    }
+
+    fn signed_out(self) {
+        self.me.set(None);
+        self.picker.set(false);
+        self.stage.set(Stage::SignedOut);
+    }
+
+    /// An API error: sign-in screen when the session ended, a toast otherwise.
+    fn fail(self, e: ApiError) {
+        match e {
+            ApiError::Unauthorized => self.signed_out(),
+            e => self.say(e.to_string(), false),
+        }
+    }
+
+    fn mobile(self) -> bool {
+        match self.layout.get() {
+            LayoutPref::Auto => self.narrow.get(),
+            LayoutPref::Desktop => false,
+            LayoutPref::Mobile => true,
+        }
+    }
+}
+
+fn ctx() -> Ctx {
+    expect_context()
+}
+
+#[component]
+fn App() -> impl IntoView {
+    let ctx = Ctx {
+        stage: RwSignal::new(Stage::Checking),
+        me: RwSignal::new(None),
+        page: RwSignal::new(Page::Home),
+        layout: RwSignal::new(LayoutPref::load()),
+        narrow: RwSignal::new(window_width() < MOBILE_MAX_WIDTH),
+        toast: RwSignal::new(None),
+        picker: RwSignal::new(false),
+    };
+    provide_context(ctx);
+    let _resize = window_event_listener(leptos::ev::resize, move |_| {
+        let narrow = window_width() < MOBILE_MAX_WIDTH;
+        if ctx.narrow.get_untracked() != narrow {
+            ctx.narrow.set(narrow);
+        }
+    });
+    spawn_local(async move {
+        match api::setup_state().await {
+            Ok(s) if s.needs_setup => ctx.stage.set(Stage::Setup),
+            Ok(_) => match api::me().await {
+                Ok(me) => ctx.signed_in(me),
+                Err(ApiError::Unauthorized) => ctx.signed_out(),
+                Err(e) => {
+                    ctx.signed_out();
+                    ctx.say(e.to_string(), false);
+                }
+            },
+            Err(e) => {
+                ctx.signed_out();
+                ctx.say(e.to_string(), false);
+            }
+        }
+    });
+    view! {
+        {move || match ctx.stage.get() {
+            Stage::Checking => view! { <div class="splash"><Logo big=true/></div> }.into_any(),
+            Stage::Setup => view! { <Setup/> }.into_any(),
+            Stage::SignedOut => view! { <Login/> }.into_any(),
+            Stage::SignedIn => view! { <Shell/> }.into_any(),
+        }}
+        {move || ctx.toast.get().map(|(text, ok)| view! {
+            <div class=if ok { "toast ok" } else { "toast bad" } role="status">{text}</div>
+        })}
+    }
+}
+
+#[component]
+fn Logo(#[prop(optional)] big: bool) -> impl IntoView {
+    view! {
+        <svg class=if big { "logo big" } else { "logo" } viewBox="0 0 48 48" aria-hidden="true">
+            <rect x="4" y="10" width="40" height="28" rx="5" fill="var(--accent)"/>
+            <g fill="var(--bg)">
+                <circle cx="8" cy="16" r="2"/><circle cx="16" cy="16" r="2"/><circle cx="24" cy="16" r="2"/><circle cx="32" cy="16" r="2"/><circle cx="40" cy="16" r="2"/><circle cx="8" cy="32" r="2"/><circle cx="16" cy="32" r="2"/><circle cx="24" cy="32" r="2"/><circle cx="32" cy="32" r="2"/><circle cx="40" cy="32" r="2"/>
+                <path d="M21.5 20.5v7l6-3.5z"/>
+            </g>
+        </svg>
+    }
+}
+
+#[component]
+fn Icon(path: &'static str) -> impl IntoView {
+    view! {
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d=path/>
+        </svg>
+    }
+}
+
+#[component]
+fn Setup() -> impl IntoView {
+    let ctx = ctx();
+    let display_name = RwSignal::new(String::new());
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let again = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if password.get_untracked() != again.get_untracked() {
+            error.set(Some("The two passwords don't match.".into()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let req = SetupRequest {
+            username: username.get_untracked(),
+            display_name: display_name.get_untracked(),
+            password: password.get_untracked(),
+        };
+        spawn_local(async move {
+            match api::setup(&req).await {
+                Ok(me) => ctx.signed_in(me),
+                Err(e) => error.set(Some(e.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+    // Suggest a user name from the display name until one is typed.
+    let typed_username = RwSignal::new(false);
+    view! {
+        <main class="center">
+            <form class="card narrow-card" on:submit=submit>
+                <Logo big=true/>
+                <h1>"Welcome to Matinee"</h1>
+                <p class="muted">
+                    "Make the owner account first. The owner adds the rest of the family, "
+                    "approves kids' requests and changes settings."
+                </p>
+                <label for="dn">"Your name"</label>
+                <input id="dn" autocomplete="name" required placeholder="Ben"
+                    prop:value=move || display_name.get()
+                    on:input=move |ev| {
+                        let v = event_target_value(&ev);
+                        if !typed_username.get_untracked() {
+                            username.set(v.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect());
+                        }
+                        display_name.set(v);
+                    }/>
+                <label for="un">"User name"</label>
+                <input id="un" autocomplete="username" required autocapitalize="none" spellcheck="false"
+                    title="Lowercase letters, digits, '.', '-' and '_'. You sign in with it."
+                    prop:value=move || username.get()
+                    on:input=move |ev| {
+                        typed_username.set(true);
+                        username.set(event_target_value(&ev));
+                    }/>
+                <label for="pw">"Password"</label>
+                <input id="pw" type="password" autocomplete="new-password" required
+                    minlength=MIN_PASSWORD_CHARS.to_string()
+                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+                <label for="pw2">"Password again"</label>
+                <input id="pw2" type="password" autocomplete="new-password" required
+                    prop:value=move || again.get() on:input=move |ev| again.set(event_target_value(&ev))/>
+                <p class="hint">{format!("At least {MIN_PASSWORD_CHARS} characters.")}</p>
+                {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                <button class="primary" disabled=move || busy.get()>
+                    {move || if busy.get() { "Creating…" } else { "Create owner account" }}
+                </button>
+            </form>
+        </main>
+    }
+}
+
+#[component]
+fn Login() -> impl IntoView {
+    let ctx = ctx();
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        busy.set(true);
+        error.set(None);
+        let req = LoginRequest {
+            username: username.get_untracked(),
+            password: password.get_untracked(),
+            device: device_label(),
+        };
+        spawn_local(async move {
+            match api::login(&req).await {
+                Ok(me) => {
+                    password.set(String::new());
+                    ctx.signed_in(me);
+                }
+                Err(e) => error.set(Some(e.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <main class="center">
+            <form class="card narrow-card" method="post" action="/api/login" on:submit=submit>
+                <Logo big=true/>
+                <h1>"Matinee"</h1>
+                <p class="muted">"Sign in once on this device. After that, everyone in the family can pick their own profile."</p>
+                <label for="un">"User name"</label>
+                <input id="un" name="username" autocomplete="username" required autocapitalize="none" spellcheck="false"
+                    prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/>
+                <label for="pw">"Password"</label>
+                <input id="pw" name="password" type="password" autocomplete="current-password" required
+                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+                {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                <button class="primary" disabled=move || busy.get()>
+                    {move || if busy.get() { "Signing in…" } else { "Sign in" }}
+                </button>
+            </form>
+        </main>
+    }
+}
+
+#[component]
+fn Shell() -> impl IntoView {
+    let ctx = ctx();
+    let pages = move || ctx.me.with(|m| m.as_ref().map(|m| Page::for_role(m.role)).unwrap_or_default());
+    let nav = move || {
+        pages()
+            .into_iter()
+            .map(|p| {
+                view! {
+                    <button class="nav-item" class:active=move || ctx.page.get() == p title=p.tip()
+                        aria-current=move || (ctx.page.get() == p).then_some("page")
+                        on:click=move |_| ctx.page.set(p)>
+                        <Icon path=p.icon()/>
+                        <span>{p.label()}</span>
+                    </button>
+                }
+            })
+            .collect_view()
+    };
+    let me_button = move || {
+        ctx.me.get().map(|me| {
+            view! {
+                <button class="me-button" title="Switch profile" on:click=move |_| ctx.picker.set(true)>
+                    <span class="avatar small">{avatar_emoji(&me.avatar)}</span>
+                    <span class="me-name">{me.display_name.clone()}</span>
+                </button>
+            }
+        })
+    };
+    view! {
+        <div class="shell" class:mobile=move || ctx.mobile() class:desktop=move || !ctx.mobile()>
+            <header class="topbar">
+                <div class="brand"><Logo/><span>"Matinee"</span></div>
+                <div class="spacer"></div>
+                {me_button}
+            </header>
+            <nav class="nav" aria-label="Sections">{nav}</nav>
+            <main class="content">
+                {move || match ctx.page.get() {
+                    Page::Home => view! { <Home/> }.into_any(),
+                    Page::Search => view! { <ComingSoon page=Page::Search phase=2
+                        text="Search the catalog and your Stremio add-ons, then play right away or add to the library."/> }.into_any(),
+                    Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=5
+                        text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
+                    Page::Downloads => view! { <ComingSoon page=Page::Downloads phase=1
+                        text="Torrents, debrid downloads, the download schedule and the VPN's status."/> }.into_any(),
+                    Page::Account => view! { <Account/> }.into_any(),
+                    Page::Accounts => view! { <Accounts/> }.into_any(),
+                }}
+            </main>
+            {move || ctx.picker.get().then(|| view! { <ProfilePicker/> })}
+        </div>
+    }
+}
+
+#[component]
+fn Home() -> impl IntoView {
+    let ctx = ctx();
+    let name = move || ctx.me.with(|m| m.as_ref().map(|m| m.display_name.clone()).unwrap_or_default());
+    view! {
+        <h1>{move || format!("Hi, {}", name())}</h1>
+        <p class="muted">"Matinee is just getting started. Here's what's coming:"</p>
+        <div class="grid">
+            <Plan title="Watch instantly" phase=2 text="Pick anything and press Play: from disk, from debrid, or streamed from a torrent."/>
+            <Plan title="Requests and approvals" phase=3 text="Kids ask for a title; a parent gets a notification and approves or declines."/>
+            <Plan title="Ready ahead of time" phase=4 text="Follow a show and new episodes download overnight, in the window you choose."/>
+            <Plan title="Calendar" phase=5 text="What's coming this week, here and in Hearth's menu bar."/>
+        </div>
+    }
+}
+
+#[component]
+fn Plan(title: &'static str, phase: u8, text: &'static str) -> impl IntoView {
+    view! {
+        <div class="card plan">
+            <span class="pill">{format!("Phase {phase}")}</span>
+            <h3>{title}</h3>
+            <p class="muted">{text}</p>
+        </div>
+    }
+}
+
+#[component]
+fn ComingSoon(page: Page, phase: u8, text: &'static str) -> impl IntoView {
+    view! {
+        <h1>{page.label()}</h1>
+        <div class="card empty-state">
+            <Icon path=page.icon()/>
+            <p>{text}</p>
+            <span class="pill">{format!("Arrives in phase {phase}")}</span>
+        </div>
+    }
+}
+
+/// Full-screen "Who's watching?" chooser.
+#[component]
+fn ProfilePicker() -> impl IntoView {
+    let ctx = ctx();
+    let profiles = RwSignal::new(None::<Vec<Profile>>);
+    let asking = RwSignal::new(None::<Profile>);
+    let secret = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    spawn_local(async move {
+        match api::profiles().await {
+            Ok(p) => profiles.set(Some(p)),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    let current = move || ctx.me.with(|m| m.as_ref().map(|m| m.id));
+    let switch_to = move |p: Profile, secret_value: String| {
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match api::switch(p.id, &secret_value).await {
+                Ok(me) => {
+                    ctx.picker.set(false);
+                    ctx.signed_in(me);
+                }
+                Err(ApiError::Unauthorized) => ctx.signed_out(),
+                Err(e) => error.set(Some(e.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+    let pick = move |p: Profile| {
+        if Some(p.id) == current() {
+            ctx.picker.set(false);
+        } else if p.locked {
+            secret.set(String::new());
+            error.set(None);
+            asking.set(Some(p));
+        } else {
+            switch_to(p, String::new());
+        }
+    };
+    let sign_out = move |_| {
+        spawn_local(async move {
+            let _ = api::logout().await;
+            ctx.signed_out();
+        });
+    };
+    view! {
+        <div class="overlay" on:keydown=move |ev| if ev.key() == "Escape" { ctx.picker.set(false) }>
+            <div class="picker">
+                {move || match asking.get() {
+                    None => view! {
+                        <h1>"Who's watching?"</h1>
+                        <div class="profiles">
+                            {move || profiles.get().map(|list| list.into_iter().map(|p| {
+                                let q = p.clone();
+                                view! {
+                                    <button class="profile" class:current=move || Some(q.id) == current()
+                                        title=if p.locked { "Asks for a PIN" } else { "" }
+                                        on:click=move |_| pick(p.clone())>
+                                        <span class="avatar">{avatar_emoji(&q.avatar)}</span>
+                                        <span>{q.display_name.clone()}</span>
+                                        {q.locked.then(|| view! { <span class="lock" aria-label="PIN">"🔒"</span> })}
+                                    </button>
+                                }
+                            }).collect_view())}
+                        </div>
+                        <div class="row center-row">
+                            <button class="ghost" on:click=move |_| ctx.picker.set(false)>"Cancel"</button>
+                            <button class="ghost" title="Sign this device out completely" on:click=sign_out>"Sign out of this device"</button>
+                        </div>
+                    }.into_any(),
+                    Some(p) => {
+                        let target = p.clone();
+                        // `autofocus` doesn't apply to inserted elements; focus it once it's in.
+                        let field = NodeRef::<leptos::html::Input>::new();
+                        Effect::new(move |_| {
+                            if let Some(el) = field.get() {
+                                let _ = el.focus();
+                            }
+                        });
+                        view! {
+                            <form class="pin-form" on:submit=move |ev| {
+                                ev.prevent_default();
+                                switch_to(target.clone(), secret.get_untracked());
+                            }>
+                                <span class="avatar">{avatar_emoji(&p.avatar)}</span>
+                                <h2>{format!("Enter {}'s PIN", p.display_name)}</h2>
+                                <p class="muted small">"Or their password, if they haven't set a PIN."</p>
+                                <input type="password" autocomplete="off" node_ref=field aria-label="PIN or password"
+                                    prop:value=move || secret.get() on:input=move |ev| secret.set(event_target_value(&ev))/>
+                                {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                                <div class="row center-row">
+                                    <button type="button" class="ghost" on:click=move |_| asking.set(None)>"Back"</button>
+                                    <button class="primary" disabled=move || busy.get()>"Switch"</button>
+                                </div>
+                            </form>
+                        }.into_any()
+                    }
+                }}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn AvatarChoice(selected: RwSignal<String>) -> impl IntoView {
+    view! {
+        <div class="avatars" role="radiogroup" aria-label="Picture">
+            {AVATARS.iter().map(|&a| view! {
+                <button type="button" class="avatar-choice" role="radio" title=a
+                    aria-checked=move || (selected.get() == a).to_string()
+                    class:selected=move || selected.get() == a
+                    on:click=move |_| selected.set(a.to_owned())>
+                    {avatar_emoji(a)}
+                </button>
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn Account() -> impl IntoView {
+    let ctx = ctx();
+    let me = ctx.me.get_untracked().expect("signed in");
+    let role = me.role;
+    let name = RwSignal::new(me.display_name.clone());
+    let avatar = RwSignal::new(me.avatar.clone());
+    let save_profile = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let update = UserUpdate {
+            display_name: Some(name.get_untracked()),
+            avatar: Some(avatar.get_untracked()),
+            ..Default::default()
+        };
+        spawn_local(async move {
+            match api::update_me(&update).await {
+                Ok(me) => {
+                    ctx.me.set(Some(me));
+                    ctx.say("Saved.", true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    let can_manage_secrets = !matches!(role, Role::Kid | Role::Guest);
+    view! {
+        <h1>"Profile"</h1>
+        <form class="card" on:submit=save_profile>
+            <h3>"Name and picture"</h3>
+            <label for="dn">"Name"</label>
+            <input id="dn" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+            <label>"Picture"</label>
+            <AvatarChoice selected=avatar/>
+            <div class="row"><button class="primary">"Save"</button></div>
+        </form>
+        <LayoutCard/>
+        {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/> })}
+        <SessionsCard/>
+        <div class="card">
+            <h3>"Sign out"</h3>
+            <p class="muted">"Signs this device out completely. To hand it to someone else in the family, use Switch profile instead."</p>
+            <div class="row">
+                <button on:click=move |_| ctx.picker.set(true)>"Switch profile"</button>
+                <button class="danger" on:click=move |_| spawn_local(async move {
+                    let _ = api::logout().await;
+                    ctx.signed_out();
+                })>"Sign out"</button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn LayoutCard() -> impl IntoView {
+    let ctx = ctx();
+    let option = move |pref: LayoutPref, label: &'static str, tip: &'static str| {
+        view! {
+            <button type="button" title=tip class:selected=move || ctx.layout.get() == pref
+                aria-pressed=move || (ctx.layout.get() == pref).to_string()
+                on:click=move |_| {
+                    pref.save();
+                    ctx.layout.set(pref);
+                }>{label}</button>
+        }
+    };
+    view! {
+        <div class="card">
+            <h3>"Layout on this device"</h3>
+            <div class="segmented">
+                {option(LayoutPref::Auto, "Automatic", "Phone layout on narrow screens, desktop layout on wide ones")}
+                {option(LayoutPref::Desktop, "Desktop", "Sidebar on the left, more on screen")}
+                {option(LayoutPref::Mobile, "Mobile", "Big touch targets and tabs at the bottom")}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn PasswordCard() -> impl IntoView {
+    let ctx = ctx();
+    let current = RwSignal::new(String::new());
+    let new = RwSignal::new(String::new());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let change = PasswordChange { current: current.get_untracked(), new: new.get_untracked() };
+        spawn_local(async move {
+            match api::change_password(&change).await {
+                Ok(()) => {
+                    current.set(String::new());
+                    new.set(String::new());
+                    ctx.say("Password changed. Your other devices need to sign in again.", true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    view! {
+        <form class="card" on:submit=submit>
+            <h3>"Password"</h3>
+            <input class="visually-hidden" autocomplete="username" readonly tabindex="-1" aria-hidden="true"
+                prop:value=move || ctx.me.with(|m| m.as_ref().map(|m| m.username.clone()).unwrap_or_default())/>
+            <label for="cur">"Current password"</label>
+            <input id="cur" type="password" autocomplete="current-password"
+                prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev))/>
+            <label for="new">"New password"</label>
+            <input id="new" type="password" autocomplete="new-password" minlength=MIN_PASSWORD_CHARS.to_string()
+                prop:value=move || new.get() on:input=move |ev| new.set(event_target_value(&ev))/>
+            <div class="row"><button class="primary">"Change password"</button></div>
+        </form>
+    }
+}
+
+#[component]
+fn PinCard(has_pin: bool) -> impl IntoView {
+    let ctx = ctx();
+    let has = RwSignal::new(has_pin);
+    let pin = RwSignal::new(String::new());
+    let set_pin = move |value: String| {
+        spawn_local(async move {
+            match api::change_pin(&value).await {
+                Ok(()) => {
+                    has.set(!value.is_empty());
+                    pin.set(String::new());
+                    ctx.say(if value.is_empty() { "PIN removed." } else { "PIN set." }, true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    view! {
+        <form class="card" on:submit=move |ev| {
+            ev.prevent_default();
+            set_pin(pin.get_untracked());
+        }>
+            <h3>"Profile PIN"</h3>
+            <p class="muted">
+                "Asked for when someone switches to your profile on a shared device, so the kids can't. "
+                "Without a PIN your password is asked instead."
+            </p>
+            <label for="pin">{move || if has.get() { "New PIN" } else { "PIN (4 to 6 digits)" }}</label>
+            <input id="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{4,6}"
+                prop:value=move || pin.get() on:input=move |ev| pin.set(event_target_value(&ev))/>
+            <div class="row">
+                <button class="primary">{move || if has.get() { "Change PIN" } else { "Set PIN" }}</button>
+                {move || has.get().then(|| view! {
+                    <button type="button" class="danger" on:click=move |_| set_pin(String::new())>"Remove PIN"</button>
+                })}
+            </div>
+        </form>
+    }
+}
+
+#[component]
+fn SessionsCard() -> impl IntoView {
+    let ctx = ctx();
+    let sessions = RwSignal::new(None::<Vec<SessionRow>>);
+    let load = move || {
+        spawn_local(async move {
+            match api::sessions().await {
+                Ok(s) => sessions.set(Some(s)),
+                Err(e) => ctx.fail(e),
+            }
+        })
+    };
+    load();
+    view! {
+        <div class="card">
+            <h3>"Signed-in devices"</h3>
+            <ul class="list">
+                {move || sessions.get().map(|list| list.into_iter().map(|s| {
+                    let id = s.id;
+                    view! {
+                        <li>
+                            <div>
+                                <div>{if s.device.is_empty() { "Unknown device".to_owned() } else { s.device.clone() }}
+                                    {s.current.then(|| view! { <span class="pill">"This device"</span> })}</div>
+                                <div class="muted small">{format!("Last used {}", when(&s.last_seen))}</div>
+                            </div>
+                            {(!s.current).then(|| view! {
+                                <button class="ghost danger" title="Sign that device out"
+                                    on:click=move |_| spawn_local(async move {
+                                        match api::end_session(id).await {
+                                            Ok(()) => load(),
+                                            Err(e) => ctx.fail(e),
+                                        }
+                                    })>"Sign out"</button>
+                            })}
+                        </li>
+                    }
+                }).collect_view())}
+            </ul>
+        </div>
+    }
+}
+
+#[component]
+fn Accounts() -> impl IntoView {
+    let ctx = ctx();
+    let users = RwSignal::new(None::<Vec<UserRow>>);
+    let editing = RwSignal::new(None::<i64>);
+    let adding = RwSignal::new(false);
+    let load = move || {
+        spawn_local(async move {
+            match api::users().await {
+                Ok(u) => users.set(Some(u)),
+                Err(e) => ctx.fail(e),
+            }
+        })
+    };
+    load();
+    view! {
+        <div class="title-row">
+            <h1>"Accounts"</h1>
+            <button class="primary" title="Add someone in the family" on:click=move |_| adding.set(true)>"Add person"</button>
+        </div>
+        {move || adding.get().then(|| view! { <NewUserCard done=Callback::new(move |added: bool| {
+            adding.set(false);
+            if added { load() }
+        })/> })}
+        <div class="card">
+            <ul class="list">
+                {move || users.get().map(|list| list.into_iter().map(|u| {
+                    let id = u.id;
+                    let row = u.clone();
+                    view! {
+                        <li class:disabled=u.disabled>
+                            <span class="avatar small">{avatar_emoji(&u.avatar)}</span>
+                            <div class="grow">
+                                <div>{u.display_name.clone()}" "<span class="muted small">{format!("@{}", u.username)}</span></div>
+                                <div class="muted small">
+                                    {u.role.label()}
+                                    {u.disabled.then_some(" · disabled")}
+                                    {(!u.has_password).then_some(" · profile picker only")}
+                                    {u.has_pin.then_some(" · PIN")}
+                                </div>
+                            </div>
+                            <button class="ghost" title="Change role, password, PIN, or remove"
+                                on:click=move |_| editing.set(if editing.get_untracked() == Some(id) { None } else { Some(id) })>
+                                "Edit"
+                            </button>
+                        </li>
+                        {move || (editing.get() == Some(id)).then(|| view! {
+                            <li class="edit-row"><EditUser user=row.clone() done=Callback::new(move |_: ()| {
+                                editing.set(None);
+                                load();
+                            })/></li>
+                        })}
+                    }
+                }).collect_view())}
+            </ul>
+        </div>
+        <p class="muted small">
+            "Kids see only titles you approve once family rules arrive (phase 3). "
+            "A kid without a password can only be picked from Switch profile on a device someone already signed in to."
+        </p>
+    }
+}
+
+#[component]
+fn RoleChoice(selected: RwSignal<Role>) -> impl IntoView {
+    view! {
+        <div class="segmented">
+            {Role::ALL.into_iter().map(|r| view! {
+                <button type="button" title=r.describe() class:selected=move || selected.get() == r
+                    aria-pressed=move || (selected.get() == r).to_string()
+                    on:click=move |_| selected.set(r)>{r.label()}</button>
+            }).collect_view()}
+        </div>
+        <p class="hint">{move || selected.get().describe()}</p>
+    }
+}
+
+#[component]
+fn NewUserCard(done: Callback<bool>) -> impl IntoView {
+    let ctx = ctx();
+    let display_name = RwSignal::new(String::new());
+    let username = RwSignal::new(String::new());
+    let typed_username = RwSignal::new(false);
+    let role = RwSignal::new(Role::Kid);
+    let password = RwSignal::new(String::new());
+    let pin = RwSignal::new(String::new());
+    let avatar = RwSignal::new(AVATARS[5].to_owned());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let user = NewUser {
+            username: username.get_untracked(),
+            display_name: display_name.get_untracked(),
+            role: role.get_untracked(),
+            password: password.get_untracked(),
+            pin: pin.get_untracked(),
+            avatar: avatar.get_untracked(),
+        };
+        spawn_local(async move {
+            match api::create_user(&user).await {
+                Ok(u) => {
+                    ctx.say(format!("Added {}.", u.display_name), true);
+                    done.run(true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    view! {
+        <form class="card" on:submit=submit>
+            <h3>"Add person"</h3>
+            <label for="nd">"Name"</label>
+            <input id="nd" required prop:value=move || display_name.get() on:input=move |ev| {
+                let v = event_target_value(&ev);
+                if !typed_username.get_untracked() {
+                    username.set(v.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect());
+                }
+                display_name.set(v);
+            }/>
+            <label for="nu">"User name"</label>
+            <input id="nu" required autocapitalize="none" spellcheck="false" autocomplete="off"
+                prop:value=move || username.get() on:input=move |ev| {
+                    typed_username.set(true);
+                    username.set(event_target_value(&ev));
+                }/>
+            <label>"Role"</label>
+            <RoleChoice selected=role/>
+            <label for="np">{move || if role.get().needs_pin_to_switch() { "Password" } else { "Password (optional)" }}</label>
+            <input id="np" type="password" autocomplete="new-password"
+                required=move || role.get().needs_pin_to_switch()
+                prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+            <p class="hint">"Lets them sign in on their own devices. Leave it empty for a young kid who only uses shared screens."</p>
+            <label for="npin">"PIN (optional)"</label>
+            <input id="npin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" autocomplete="off"
+                prop:value=move || pin.get() on:input=move |ev| pin.set(event_target_value(&ev))/>
+            <p class="hint">"Asked for when switching to this profile."</p>
+            <label>"Picture"</label>
+            <AvatarChoice selected=avatar/>
+            <div class="row">
+                <button type="button" class="ghost" on:click=move |_| done.run(false)>"Cancel"</button>
+                <button class="primary">"Add"</button>
+            </div>
+        </form>
+    }
+}
+
+#[component]
+fn EditUser(user: UserRow, done: Callback<()>) -> impl IntoView {
+    let ctx = ctx();
+    let id = user.id;
+    let role = RwSignal::new(user.role);
+    let display_name = RwSignal::new(user.display_name.clone());
+    let password = RwSignal::new(String::new());
+    let pin = RwSignal::new(String::new());
+    let avatar = RwSignal::new(user.avatar.clone());
+    let save = move |update: UserUpdate, message: String| {
+        spawn_local(async move {
+            match api::update_user(id, &update).await {
+                Ok(_) => {
+                    ctx.say(message, true);
+                    done.run(());
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    let name = user.display_name.clone();
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let p = password.get_untracked();
+        let n = pin.get_untracked();
+        save(
+            UserUpdate {
+                display_name: Some(display_name.get_untracked()),
+                role: Some(role.get_untracked()),
+                avatar: Some(avatar.get_untracked()),
+                password: (!p.is_empty()).then_some(p),
+                pin: (!n.is_empty()).then_some(n),
+                disabled: None,
+            },
+            "Saved.".into(),
+        );
+    };
+    let disabled = user.disabled;
+    let remove_name = name.clone();
+    view! {
+        <form class="edit" on:submit=submit>
+            <label>"Name"</label>
+            <input prop:value=move || display_name.get() on:input=move |ev| display_name.set(event_target_value(&ev))/>
+            <label>"Role"</label>
+            <RoleChoice selected=role/>
+            <label>{if user.has_password { "New password" } else { "Set a password" }}</label>
+            <input type="password" autocomplete="new-password" placeholder="Leave empty to keep"
+                prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+            <label>{if user.has_pin { "New PIN" } else { "Set a PIN" }}</label>
+            <input type="password" inputmode="numeric" autocomplete="off" placeholder="Leave empty to keep"
+                prop:value=move || pin.get() on:input=move |ev| pin.set(event_target_value(&ev))/>
+            <label>"Picture"</label>
+            <AvatarChoice selected=avatar/>
+            <div class="row wrap">
+                <button class="primary">"Save"</button>
+                {user.has_pin.then(|| view! {
+                    <button type="button" on:click=move |_| save(
+                        UserUpdate { pin: Some(String::new()), ..Default::default() }, "PIN removed.".into())>"Remove PIN"</button>
+                })}
+                <button type="button" title=if disabled { "Let them sign in again" } else { "Stop them signing in, keep their history" }
+                    on:click=move |_| save(
+                        UserUpdate { disabled: Some(!disabled), ..Default::default() },
+                        if disabled { "Enabled." } else { "Disabled; their devices are signed out." }.into())>
+                    {if disabled { "Enable" } else { "Disable" }}
+                </button>
+                <button type="button" class="danger" title="Delete the account and its history"
+                    on:click=move |_| {
+                        let ok = web_sys::window()
+                            .and_then(|w| w.confirm_with_message(&format!("Delete {remove_name}'s account and history? This can't be undone.")).ok())
+                            .unwrap_or(false);
+                        if ok {
+                            spawn_local(async move {
+                                match api::delete_user(id).await {
+                                    Ok(()) => {
+                                        ctx.say("Deleted.", true);
+                                        done.run(());
+                                    }
+                                    Err(e) => ctx.fail(e),
+                                }
+                            });
+                        }
+                    }>"Delete"</button>
+            </div>
+        </form>
+    }
+}
