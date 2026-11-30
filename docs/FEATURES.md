@@ -215,6 +215,20 @@ Each line is one Matinee subsystem and the features it absorbs.
   only told when there are no candidates left, and even then Matinee keeps
   searching on its schedule. There is no "manual import needed" state.
 
+- **Black-bar trimming (Auto crop) in every player**, the same as Ben's
+  Jellyfin Desktop patch (`home-services/jellyfin-desktop-autocrop`):
+  mpv `cropdetect=limit=16/255:round=2:reset=0` for about 350 ms, up to three
+  tries if no metadata yet, reject any crop keeping less than half of either
+  dimension, apply `video-crop`, remove the filter right away; picking another
+  aspect ratio removes the crop. In Matinee: the desktop client (mpv) does
+  exactly this; the web player samples frames into a canvas with the same
+  threshold and trims with CSS (no transcoding); for the Chromecast the server
+  crops while transcoding (ffmpeg `cropdetect` + `crop`). A per-title "always
+  auto crop" option remembers it.
+- **Import from Stremio**: its library becomes Favorites, its watch progress
+  carries over, titles not yet in the library are added (phase 3). Its add-ons
+  come across in phase 4.
+
 ## Corrections to the design found by the audit
 
 - **VPN leak (found 2026-11-28, fixed 2026-11-30).** `pia-vpn` had no

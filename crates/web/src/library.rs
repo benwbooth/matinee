@@ -1,0 +1,345 @@
+//! The library: home rows, the browsable grid and title pages.
+
+use crate::api::ApiError;
+use crate::ctx;
+use gloo_net::http::Request;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use matinee_core::*;
+use serde::de::DeserializeOwned;
+
+async fn get<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+    let r = Request::get(url).send().await.map_err(|e| ApiError::Message(e.to_string()))?;
+    match r.status() {
+        401 => Err(ApiError::Unauthorized),
+        200..=299 => r.json().await.map_err(|e| ApiError::Message(e.to_string())),
+        _ => Err(ApiError::Message(r.text().await.unwrap_or_default())),
+    }
+}
+
+fn enc(s: &str) -> String {
+    js_sys::encode_uri_component(s).as_string().unwrap_or_default()
+}
+
+pub fn img(src: &str, w: u32) -> String {
+    format!("/api/img?src={}&w={w}", enc(src))
+}
+
+/// The title page shown, from the address (#title/123), so Back works.
+pub fn open_title(id: i64) {
+    if let Some(w) = web_sys::window() {
+        let _ = w.location().set_hash(&format!("title/{id}"));
+    }
+}
+
+pub fn title_from_hash() -> Option<i64> {
+    let hash = web_sys::window()?.location().hash().ok()?;
+    hash.strip_prefix("#title/")?.parse().ok()
+}
+
+fn initials(title: &str) -> String {
+    title.split_whitespace().filter_map(|w| w.chars().next()).filter(|c| c.is_alphanumeric()).take(2).collect()
+}
+
+fn fmt_runtime(min: i64) -> String {
+    if min <= 0 { String::new() } else if min >= 60 { format!("{}h {}m", min / 60, min % 60) } else { format!("{min}m") }
+}
+
+fn fmt_date(iso: &str) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_str(iso));
+    if d.get_time().is_nan() {
+        return iso.chars().take(10).collect();
+    }
+    let opts = js_sys::Object::new();
+    for (k, v) in [("year", "numeric"), ("month", "short"), ("day", "numeric")] {
+        let _ = js_sys::Reflect::set(&opts, &k.into(), &v.into());
+    }
+    d.to_locale_date_string("default", &opts).as_string().unwrap_or_default()
+}
+
+#[component]
+pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
+    let id = card.id;
+    let src = if wide { card.fanart.clone().or(card.poster.clone()) } else { card.poster.clone() };
+    let progress = match card.position {
+        Some(_) => None,
+        None if card.kind == "movie" => (card.watched >= 1.0).then_some(1.0),
+        None => (card.watched > 0.0).then_some(card.watched),
+    };
+    let badge = if card.kind == "movie" {
+        (card.files == 0).then(|| "Not on the drive".to_owned())
+    } else if card.episodes > 0 {
+        Some(format!("{}/{}", card.files, card.episodes))
+    } else {
+        None
+    };
+    let label = card.title.clone();
+    view! {
+        <button class="poster" class:wide=wide class:missing=card.files == 0 title=label.clone() on:click=move |_| open_title(id)>
+            <div class="poster-art">
+                {match src {
+                    Some(s) => view! { <img loading="lazy" src=img(&s, if wide { 500 } else { 300 }) alt=""/> }.into_any(),
+                    None => view! { <span class="poster-fallback">{initials(&label)}</span> }.into_any(),
+                }}
+                {badge.map(|b| view! { <span class="poster-badge">{b}</span> })}
+                {(card.kind == "movie" && card.watched >= 1.0).then(|| view! { <span class="poster-check" title="Watched">"✓"</span> })}
+                {progress.filter(|p| *p < 1.0).map(|p| view! { <div class="poster-progress"><div style=format!("width: {:.0}%", p * 100.0)></div></div> })}
+            </div>
+            <div class="poster-title ellipsis">{card.title.clone()}</div>
+            <div class="poster-sub ellipsis muted">{card.subtitle.clone().unwrap_or_else(|| card.year.map(|y| y.to_string()).unwrap_or_default())}</div>
+        </button>
+    }
+}
+
+#[component]
+fn Row(row: HomeRow) -> impl IntoView {
+    let wide = matches!(row.key.as_str(), "continue" | "next");
+    view! {
+        <section class="lib-row">
+            <h2>{row.title}</h2>
+            <div class="row-scroll">
+                {row.items.into_iter().map(|c| view! { <Poster card=c wide=wide/> }).collect_view()}
+            </div>
+        </section>
+    }
+}
+
+/// Rows for the Home page (owner and adults; kids get them with family rules).
+#[component]
+pub fn HomeRows() -> impl IntoView {
+    let ctx = ctx();
+    let rows = RwSignal::new(None::<Vec<HomeRow>>);
+    spawn_local(async move {
+        match get::<Vec<HomeRow>>("/api/library/home").await {
+            Ok(r) => rows.set(Some(r)),
+            Err(ApiError::Message(_)) => rows.set(Some(Vec::new())),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    view! {
+        {move || rows.get().map(|r| if r.is_empty() {
+            view! { <p class="muted">"The library is empty so far. It fills in from Sonarr, Radarr, Sportarr and Jellyfin (System › Tasks › Import the library)."</p> }.into_any()
+        } else {
+            r.into_iter().map(|row| view! { <Row row=row/> }).collect_view().into_any()
+        })}
+    }
+}
+
+#[component]
+pub fn Library() -> impl IntoView {
+    let ctx = ctx();
+    let kind = RwSignal::new(String::new());
+    let q = RwSignal::new(String::new());
+    let genre = RwSignal::new(String::new());
+    let sort = RwSignal::new("title".to_owned());
+    let on_disk = RwSignal::new(true);
+    let page = RwSignal::new(None::<LibraryPage>);
+    let genres = RwSignal::new(Vec::<String>::new());
+    let offset = RwSignal::new(0i64);
+    spawn_local(async move {
+        if let Ok(g) = get::<Vec<String>>("/api/library/genres").await {
+            genres.set(g);
+        }
+    });
+    let load = move |append: bool| {
+        let url = format!(
+            "/api/library?kind={}&q={}&genre={}&sort={}&on_disk={}&limit=120&offset={}",
+            enc(&kind.get_untracked()), enc(&q.get_untracked()), enc(&genre.get_untracked()), sort.get_untracked(), on_disk.get_untracked(), offset.get_untracked()
+        );
+        spawn_local(async move {
+            match get::<LibraryPage>(&url).await {
+                Ok(p) => page.update(|old| match (append, old.as_mut()) {
+                    (true, Some(o)) => o.items.extend(p.items),
+                    _ => *old = Some(p),
+                }),
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    Effect::new(move |_| {
+        kind.track();
+        genre.track();
+        sort.track();
+        on_disk.track();
+        offset.set(0);
+        load(false);
+    });
+    view! {
+        <div class="title-row"><h1>"Library"</h1></div>
+        <div class="filters">
+            <div class="segmented">
+                {[("", "Everything"), ("series", "Shows"), ("movie", "Movies"), ("sports", "Sports")].into_iter().map(|(k, l)| view! {
+                    <button class:selected=move || kind.get() == k on:click=move |_| kind.set(k.into())>{l}</button>
+                }).collect_view()}
+            </div>
+            <form class="grow" on:submit=move |ev| { ev.prevent_default(); offset.set(0); load(false); }>
+                <input type="search" placeholder="Search the library…" aria-label="Search the library" prop:value=move || q.get()
+                    on:input=move |ev| { q.set(event_target_value(&ev)); offset.set(0); load(false); }/>
+            </form>
+            <select aria-label="Genre" on:change=move |ev| genre.set(event_target_value(&ev))>
+                <option value="">"All genres"</option>
+                {move || genres.get().into_iter().map(|g| view! { <option value=g.clone()>{g.clone()}</option> }).collect_view()}
+            </select>
+            <select aria-label="Sort" on:change=move |ev| sort.set(event_target_value(&ev))>
+                <option value="title">"A–Z"</option>
+                <option value="added">"Recently added"</option>
+                <option value="year">"Newest"</option>
+                <option value="rating">"Best rated"</option>
+            </select>
+            <label class="check" title="Hide titles that are only monitored, with nothing on the drive yet">
+                <input type="checkbox" prop:checked=move || on_disk.get() on:change=move |ev| on_disk.set(event_target_checked(&ev))/>"On the drive"
+            </label>
+        </div>
+        {move || page.get().map(|p| {
+            let more = (p.items.len() as i64) < p.total;
+            view! {
+                <p class="muted small">{format!("{} titles", p.total)}</p>
+                <div class="poster-grid">{p.items.into_iter().map(|c| view! { <Poster card=c/> }).collect_view()}</div>
+                {more.then(|| view! { <div class="row center-row"><button on:click=move |_| { offset.update(|o| *o += 120); load(true); }>"Show more"</button></div> })}
+            }
+        })}
+    }
+}
+
+#[component]
+pub fn TitlePage(id: i64) -> impl IntoView {
+    let ctx = ctx();
+    let detail = RwSignal::new(None::<TitleDetail>);
+    let season = RwSignal::new(None::<i64>);
+    spawn_local(async move {
+        match get::<TitleDetail>(&format!("/api/titles/{id}")).await {
+            Ok(d) => {
+                // Start on the first season with something unwatched, else the latest.
+                let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.dedup(); s };
+                let first = d.episodes.iter().find(|e| e.season > 0 && !e.played && e.file.is_some()).map(|e| e.season).or(seasons.last().copied());
+                season.set(first);
+                detail.set(Some(d));
+            }
+            Err(e) => ctx.fail(e),
+        }
+    });
+    let back = move |_| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.history().map(|h| h.back());
+        }
+    };
+    view! {
+        {move || detail.get().map(|d| {
+            let c = d.card.clone();
+            let mut facts: Vec<String> = Vec::new();
+            if let Some(y) = c.year { facts.push(y.to_string()); }
+            if !c.certification.is_empty() { facts.push(c.certification.clone()); }
+            if d.runtime > 0 { facts.push(fmt_runtime(d.runtime)); }
+            if let Some(r) = c.rating { facts.push(format!("★ {r:.1}")); }
+            if !d.studio.is_empty() { facts.push(d.studio.clone()); }
+            if !d.status.is_empty() && c.kind != "movie" { facts.push(d.status.clone()); }
+            let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.sort(); s.dedup(); s };
+            let episodes = d.episodes.clone();
+            let links: Vec<(String, String)> = d.ids.iter().filter_map(|(k, v)| match k.as_str() {
+                "tmdb" => Some(("TMDB".into(), format!("https://www.themoviedb.org/{}/{v}", if c.kind == "movie" { "movie" } else { "tv" }))),
+                "imdb" => Some(("IMDb".into(), format!("https://www.imdb.com/title/{v}/"))),
+                "tvdb" => Some(("TVDB".into(), format!("https://thetvdb.com/?tab=series&id={v}"))),
+                _ => None,
+            }).collect();
+            view! {
+                <div class="title-page">
+                    <div class="backdrop" style=c.fanart.as_ref().map(|f| format!("background-image: url('{}')", img(f, 1280))).unwrap_or_default()></div>
+                    <button class="ghost back" on:click=back>"‹ Back"</button>
+                    <div class="title-head">
+                        <div class="title-poster">
+                            {c.poster.clone().map(|p| view! { <img src=img(&p, 500) alt=""/> })}
+                        </div>
+                        <div class="title-info">
+                            <h1>{c.title.clone()}</h1>
+                            {d.original_title.clone().filter(|o| *o != c.title).map(|o| view! { <p class="muted">{o}</p> })}
+                            <p class="facts-line muted">{facts.join(" · ")}</p>
+                            <div class="chips">{d.genres.iter().map(|g| view! { <span class="chip">{g.clone()}</span> }).collect_view()}</div>
+                            <p class="overview">{d.overview.clone()}</p>
+                            <div class="row wrap">
+                                <button class="primary" disabled=true title="Playback arrives in the next phase">"▶ Play"</button>
+                                {d.trailer.clone().map(|t| view! { <a class="button-like" href=format!("https://www.youtube.com/watch?v={t}") target="_blank" rel="noopener noreferrer">"Trailer"</a> })}
+                                {links.into_iter().map(|(l, u)| view! { <a class="button-like ghost" href=u target="_blank" rel="noopener noreferrer">{l}</a> }).collect_view()}
+                            </div>
+                            <p class="muted small">
+                                {if c.kind == "movie" {
+                                    if c.files > 0 { "On the drive".to_owned() } else {
+                                        let when = d.release_digital.as_deref().map(|r| format!(" · digital release {}", fmt_date(r))).unwrap_or_default();
+                                        format!("Not on the drive yet{when}")
+                                    }
+                                } else { format!("{} of {} episodes on the drive", c.files, c.episodes) }}
+                                {d.monitored.then_some(" · monitored")}
+                                {format!(" · from {}", d.source)}
+                            </p>
+                        </div>
+                    </div>
+
+                    {(!seasons.is_empty()).then(|| view! {
+                        <section class="seasons">
+                            <div class="tabs">
+                                {seasons.iter().map(|s| { let s = *s; view! {
+                                    <button class:active=move || season.get() == Some(s) on:click=move |_| season.set(Some(s))>{if s == 0 { "Specials".to_owned() } else if c.kind == "sports" { s.to_string() } else { format!("Season {s}") }}</button>
+                                } }).collect_view()}
+                            </div>
+                            <ul class="episodes">
+                                {move || episodes.iter().filter(|e| Some(e.season) == season.get()).cloned().map(|e| view! {
+                                    <li class="episode" class:missing=e.file.is_none()>
+                                        <span class="ep-num">{e.number}</span>
+                                        <div class="grow">
+                                            <div class="ep-title">{e.name.clone()}{e.played.then(|| view! { <span class="watched" title="Watched">" ✓"</span> })}</div>
+                                            <div class="muted small">
+                                                {e.air_date.as_deref().map(fmt_date)}
+                                                {(e.runtime > 0).then(|| format!(" · {}", fmt_runtime(e.runtime)))}
+                                                {e.file.as_ref().map(|f| format!(" · {} {}{}", f.resolution, f.quality, if f.hdr.is_empty() { String::new() } else { format!(" {}", f.hdr) }))}
+                                            </div>
+                                            {(!e.overview.is_empty()).then(|| view! { <p class="ep-overview">{e.overview.clone()}</p> })}
+                                            {(e.position > 0 && !e.played).then(|| view! { <div class="poster-progress inline"><div style=format!("width: {:.0}%", (e.position as f64 / (e.runtime.max(1) * 60) as f64 * 100.0).min(100.0))></div></div> })}
+                                        </div>
+                                        <span class=if e.file.is_some() { "pill ok-pill" } else { "pill" }>{if e.file.is_some() { "On the drive" } else { "Missing" }}</span>
+                                    </li>
+                                }).collect_view()}
+                            </ul>
+                        </section>
+                    })}
+
+                    {(!d.credits.is_empty()).then(|| view! {
+                        <section class="lib-row">
+                            <h2>"Cast and crew"</h2>
+                            <div class="row-scroll">
+                                {d.credits.iter().map(|p| view! {
+                                    <div class="person">
+                                        <div class="person-art">{match &p.image { Some(i) => view! { <img loading="lazy" src=img(i, 185) alt=""/> }.into_any(), None => view! { <span>{initials(&p.name)}</span> }.into_any() }}</div>
+                                        <div class="ellipsis">{p.name.clone()}</div>
+                                        <div class="ellipsis muted small">{if p.character.is_empty() { p.role.clone() } else { p.character.clone() }}</div>
+                                    </div>
+                                }).collect_view()}
+                            </div>
+                        </section>
+                    })}
+
+                    {d.collections.iter().map(|col| view! {
+                        <section class="lib-row">
+                            <h2>{col.name.clone()}</h2>
+                            <div class="row-scroll">{col.titles.iter().cloned().map(|t| view! { <Poster card=t/> }).collect_view()}</div>
+                        </section>
+                    }).collect_view()}
+
+                    {(!d.files.is_empty() && c.kind == "movie").then(|| view! {
+                        <section class="card files-card">
+                            <h3>"Files"</h3>
+                            {d.files.iter().map(|f| view! {
+                                <div class="file-row">
+                                    <div class="ellipsis selectable small" title=f.path.clone()>{f.path.clone()}</div>
+                                    <div class="chips">
+                                        {[f.quality.clone(), f.resolution.clone(), f.video_codec.clone(), f.hdr.clone(), format!("{} {}", f.audio_codec, f.audio_channels.map(|c| c.to_string()).unwrap_or_default()), crate::torrents::format::bytes(f.size as f64), f.duration.clone(), f.release_group.clone()]
+                                            .into_iter().filter(|x| !x.trim().is_empty()).map(|x| view! { <span class="chip">{x}</span> }).collect_view()}
+                                        {(!f.present).then(|| view! { <span class="chip bad-chip">"Missing on disk"</span> })}
+                                    </div>
+                                </div>
+                            }).collect_view()}
+                        </section>
+                    })}
+                </div>
+            }
+        })}
+    }
+}

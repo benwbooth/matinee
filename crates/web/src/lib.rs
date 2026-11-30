@@ -5,6 +5,7 @@
 mod alldownloads;
 mod api;
 mod downloads;
+mod library;
 mod system;
 mod torrents;
 
@@ -46,7 +47,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Home => "Home",
-            Page::Search => "Search",
+            Page::Search => "Library",
             Page::Calendar => "Calendar",
             Page::Downloads => "Downloads",
             Page::Account => "Profile",
@@ -57,7 +58,7 @@ impl Page {
     fn tip(self) -> &'static str {
         match self {
             Page::Home => "Continue watching, up next and what's new",
-            Page::Search => "Find movies, shows and sports to watch or add",
+            Page::Search => "Movies, shows and sports: browse and search",
             Page::Calendar => "Upcoming episodes, movie releases and events",
             Page::Downloads => "What's downloading and what's kept on disk",
             Page::Account => "Your name, picture, password, PIN and devices",
@@ -69,7 +70,7 @@ impl Page {
     fn icon(self) -> &'static str {
         match self {
             Page::Home => "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
-            Page::Search => "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5",
+            Page::Search => "M4 5h4v14H4zM10 5h4v14h-4zM16.5 5.5l3.8-1 3.4 13.5-3.8 1z",
             Page::Calendar => "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
             Page::Downloads => "M12 4v11M7 10l5 5 5-5M5 20h14",
             Page::Account => "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
@@ -467,6 +468,9 @@ fn Login() -> impl IntoView {
 #[component]
 fn Shell() -> impl IntoView {
     let ctx = ctx();
+    let grown = ctx.me.with_untracked(|m| m.as_ref().is_some_and(|m| !matches!(m.role, Role::Kid | Role::Guest)));
+    let title = RwSignal::new(library::title_from_hash());
+    let _hash = window_event_listener(leptos::ev::hashchange, move |_| title.set(library::title_from_hash()));
     let pages = move || ctx.me.with(|m| m.as_ref().map(|m| Page::for_role(m.role)).unwrap_or_default());
     let nav = move || {
         pages()
@@ -475,7 +479,12 @@ fn Shell() -> impl IntoView {
                 view! {
                     <button class="nav-item" class:active=move || ctx.page.get() == p title=p.tip()
                         aria-current=move || (ctx.page.get() == p).then_some("page")
-                        on:click=move |_| ctx.page.set(p)>
+                        on:click=move |_| {
+                            ctx.page.set(p);
+                            if title.get_untracked().is_some() {
+                                if let Some(w) = web_sys::window() { let _ = w.location().set_hash(""); }
+                            }
+                        }>
                         <Icon path=p.icon()/>
                         <span>{p.label()}</span>
                     </button>
@@ -502,16 +511,16 @@ fn Shell() -> impl IntoView {
             </header>
             <nav class="nav" aria-label="Sections">{nav}</nav>
             <main class="content">
-                {move || match ctx.page.get() {
+                {move || title.get().filter(|_| grown).map(|id| view! { <library::TitlePage id=id/> })}
+                {move || title.get().is_none().then(|| match ctx.page.get() {
                     Page::Home => view! { <Home/> }.into_any(),
-                    Page::Search => view! { <ComingSoon page=Page::Search phase=2
-                        text="Search the catalog and your Stremio add-ons, then play right away or add to the library."/> }.into_any(),
-                    Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=5
+                    Page::Search => view! { <library::Library/> }.into_any(),
+                    Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=9
                         text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
                     Page::Downloads => view! { <downloads::Downloads/> }.into_any(),
                     Page::Account => view! { <Account/> }.into_any(),
                     Page::System => view! { <system::System/> }.into_any(),
-                }}
+                })}
             </main>
             {move || ctx.picker.get().then(|| view! { <ProfilePicker/> })}
         </div>
@@ -522,14 +531,16 @@ fn Shell() -> impl IntoView {
 fn Home() -> impl IntoView {
     let ctx = ctx();
     let name = move || ctx.me.with(|m| m.as_ref().map(|m| m.display_name.clone()).unwrap_or_default());
+    let grown = move || ctx.me.with(|m| m.as_ref().is_some_and(|m| !matches!(m.role, Role::Kid | Role::Guest)));
     view! {
         <h1>{move || format!("Hi, {}", name())}</h1>
-        <p class="muted">"Matinee is just getting started. Here's what's coming:"</p>
+        {move || grown().then(|| view! { <library::HomeRows/> })}
+        <h2>"Coming next"</h2>
         <div class="grid">
-            <Plan title="Watch instantly" phase=2 text="Pick anything and press Play: from disk, from debrid, or streamed from a torrent."/>
-            <Plan title="Requests and approvals" phase=3 text="Kids ask for a title; a parent gets a notification and approves or declines."/>
-            <Plan title="Ready ahead of time" phase=4 text="Follow a show and new episodes download overnight, in the window you choose."/>
-            <Plan title="Calendar" phase=5 text="What's coming this week, here and in Hearth's menu bar."/>
+            <Plan title="Watch instantly" phase=4 text="Pick anything and press Play: from disk, from debrid, or streamed from a torrent."/>
+            <Plan title="Requests and approvals" phase=5 text="Kids ask for a title; a parent gets a notification and approves or declines."/>
+            <Plan title="Ready ahead of time" phase=7 text="Follow a show and new episodes download overnight, in the window you choose."/>
+            <Plan title="Calendar" phase=9 text="What's coming this week, here and in Hearth's menu bar."/>
         </div>
     }
 }

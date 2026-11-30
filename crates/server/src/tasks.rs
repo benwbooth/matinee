@@ -54,6 +54,22 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: true,
         },
         TaskDef {
+            name: "library_import",
+            label: "Import the library",
+            help: "Reads series, movies and sports from Sonarr, Radarr and Sportarr, and cast, collections and watched state from Jellyfin.",
+            interval: |_| 30 * 60,
+            run: |s| Box::pin(async move { crate::library::import::run(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
+            name: "library_scan",
+            label: "Scan the library folders",
+            help: "Finds video files the other apps don't know about and notices files that went away.",
+            interval: |_| 6 * 3600,
+            run: |s| Box::pin(async move { crate::library::scan::run(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "speed",
             label: "Download speed",
             help: "Applies the download windows: full speed inside them, slow or paused outside.",

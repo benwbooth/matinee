@@ -10,6 +10,7 @@ pub mod downloads;
 pub mod error;
 pub mod events;
 pub mod health;
+pub mod library;
 pub mod logs;
 pub mod premiumize;
 pub mod qbit;
@@ -65,6 +66,12 @@ impl AppState {
         if keys.iter().any(|k| k.starts_with("backup.")) {
             self.scheduler.reschedule(self);
         }
+        if keys.iter().any(|k| k.starts_with("library.") && k != "library.roots") {
+            self.scheduler.run_now("library_import");
+        }
+        if keys.iter().any(|k| k == "library.roots") {
+            self.scheduler.run_now("library_scan");
+        }
         if keys.iter().any(|k| k.starts_with("downloads.")) {
             self.scheduler.run_now("speed");
             self.debrid.nudge();
@@ -107,6 +114,7 @@ pub fn router(state: AppState) -> Router {
         .merge(tags::routes())
         .merge(qbit::routes())
         .merge(downloads::routes())
+        .merge(library::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);
