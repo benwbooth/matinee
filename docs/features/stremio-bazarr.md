@@ -418,7 +418,7 @@ Sources: Bazarr `master` frontend source (frontend/src/pages/Settings/*, compone
 | Disk indexing: update all episode/movie subtitles from disk (day/time), use cached embedded parser results | Full rescan. | **Must** (merge with library scanner schedule) |
 | Search for missing series/movie subtitles (6/12/24 h, weekly, manual) | | **Must** |
 | Upgrade previously downloaded subtitles interval | | **Must** |
-| Backup database + config (folder, retention, day/time) | | **Must** (merge: one Matinee backup covering everything) |
+| Backup database + config (folder, retention, day/time) | | **Must** ✅ (merge: one Matinee backup covering everything) |
 | Cleanup/other housekeeping tasks (cache, announcements, releases check) | Internal tasks listed in System > Tasks with last/next run, "run now". | **Must** (one Matinee task page for all subsystems) |
 | Concurrent jobs / Jobs manager | Limit parallel background jobs; job queue view. | **Must** (unified job queue) |
 
@@ -435,8 +435,8 @@ Sources: Bazarr `master` frontend source (frontend/src/pages/Settings/*, compone
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Host address/port/base URL, instance name | | **Skip** (Matinee server config) |
-| Authentication: none / basic / form, username/password | | **Must** (Matinee accounts; merged) |
-| API key (copy/regenerate), CORS | REST API access. | **Must** (one Matinee API with tokens; merge with Arr API keys) |
+| Authentication: none / basic / form, username/password | | **Must** ✅ (Matinee accounts; merged) |
+| API key (copy/regenerate), CORS | REST API access. | **Must** ✅ (one Matinee API with tokens; merge with Arr API keys) |
 | Incoming webhooks | Accept Sonarr/Radarr/Plex webhooks. | **Skip** (internal events) |
 | Proxy (HTTP/SOCKS, ignored addresses) | Outbound proxy for providers. | **Must** (merge with indexer VPN proxy routing setting) |
 | Updates: automatic, branch (master/development) | Self-update. | **Skip** (Nix/Docker managed) |
@@ -448,10 +448,10 @@ Sources: Bazarr `master` frontend source (frontend/src/pages/Settings/*, compone
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Tasks | Scheduled jobs, run now. | **Must** (unified) |
-| Logs | View/download/clear logs, per-entry detail modal. | **Must** (unified) |
+| Tasks | Scheduled jobs, run now. | **Must** ✅ (unified) |
+| Logs | View/download/clear logs, per-entry detail modal. | **Must** ✅ (unified) |
 | Providers | Provider throttle status, reset. | **Must** |
-| Backups | List, create, restore, delete, download backups. | **Must** (unified) |
+| Backups | List, create, restore, delete, download backups. | **Must** ✅ (unified) |
 | Status / Health | Versions, paths, DB engine, uptime, health issues (e.g. Arr unreachable). | **Must** (merge with Matinee status/VPN health page) |
 | Releases / Announcements | Changelog and project announcements. | **Skip** |
 | API documentation (Swagger) | Built-in API docs. | **Should** (OpenAPI for Matinee API) |

@@ -336,16 +336,16 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Bind Address, Port, URL Base, Instance Name | Host config | **Must** (bind/port); **Should** (URL base) |
 | Allowed Hosts | Host header allowlist | **Should**: security hardening |
 | Enable SSL (cert path/password, SSL port) | Native HTTPS | **Later**: tls-proxy exists |
-| Authentication: Basic / Forms / External (proxy) / OIDC (**v5**) | Login mechanism | **Must**: Matinee has real user accounts and passkeys (merge with Jellyfin/Seerr users) |
+| Authentication: Basic / Forms / External (proxy) / OIDC (**v5**) | Login mechanism | **Must** ✅: Matinee has real user accounts and passkeys (merge with Jellyfin/Seerr users) |
 | Authentication Required: Enabled / Disabled for Local Addresses | LAN bypass | **Skip**: a LAN bypass is unsafe with kid accounts (see the CVE note in the wiki) |
 | Trusted Networks (reverse proxy) | Trust proxy headers | **Should** |
-| API Key (+ regenerate) | API auth | **Must**: per-user API tokens for Hearth/desktop |
+| API Key (+ regenerate) | API auth | **Must** ✅: per-user API tokens for Hearth/desktop |
 | Certificate Validation: Enabled / Disabled for Local / Disabled | TLS checks | **Should** |
 | Proxy: HTTP(S)/SOCKS4/SOCKS5, host, port, auth, ignored addresses, bypass local | Outbound proxy | **Must**: indexer traffic goes through the VPN proxy (design §7) |
-| Log Level: Info / Debug / Trace | Logging | **Must** |
+| Log Level: Info / Debug / Trace | Logging | **Must** ✅ |
 | Analytics toggle | Send usage data | **Skip**: no telemetry |
 | Updates: Branch, Automatic, Mechanism (Built-in/Script/Docker), Script path | Self-update | **Skip**: Nix/Docker managed |
-| Backups: Folder, Interval (7 d), Retention (28 d) | Scheduled DB backups | **Must** |
+| Backups: Folder, Interval (7 d), Retention (28 d) | Scheduled DB backups | **Must** ✅ |
 
 ## Settings > UI
 
@@ -362,11 +362,11 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Status > Health checks: invalid API key, update available, proxy failures, system time off, allowed hosts, no/unavailable download client, completed download handling off, bad (Docker) remote path mapping, downloading into root folder, permissions, client removes completed, client sorting enabled, no indexers for RSS/search/interactive, indexers failing, Jackett /all endpoint, indexer client invalid, notifications failing, series removed from TVDB, lists failing, import list / series missing root folder, read-only mount, recycle bin not writable | Problems shown as warnings or errors | **Must**: one status page (design: "Status page, VPN health"). Add VPN/forwarded-port and debrid account checks |
-| Status > Disk Space | Free space per mount | **Must**: merge with the disk budget |
+| Status > Disk Space | Free space per mount | **Must** ✅: merge with the disk budget |
 | Status > About (version, runtime, DB, paths, uptime) | Info | **Should** |
-| Tasks > Scheduled: Application Check Update, Backup, Check Health, Clean Up Recycle Bin, Housekeeping, Import List Sync, Messaging Cleanup, Refresh Monitored Downloads, Refresh Series, RSS Sync (each runnable now; shows interval, last and next run) | Background jobs | **Must**: one scheduler for all subsystems (download windows, retention, subtitles, indexer sync) |
+| Tasks > Scheduled: Application Check Update, Backup, Check Health, Clean Up Recycle Bin, Housekeeping, Import List Sync, Messaging Cleanup, Refresh Monitored Downloads, Refresh Series, RSS Sync (each runnable now; shows interval, last and next run) | Background jobs | **Must** ✅: one scheduler for all subsystems (download windows, retention, subtitles, indexer sync) |
 | Tasks > Queue (running/queued commands with duration) | Command queue | **Should** |
-| Backup: Backup Now, Restore (upload zip), download, delete | Manual backups | **Must** |
+| Backup: Backup Now, Restore (upload zip), download, delete | Manual backups | **Must** ✅ |
 | Updates: version history and release notes | Changelog | **Later** |
 | Events (info-level log in a table, clear) | Lightweight event log | **Should** |
 | Log Files (rolling 1 MB, debug/trace files, updater logs, download, delete) | Log viewer | **Must**: admin page |
@@ -565,10 +565,10 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | Host: Bind Address, Port, URL Base, Instance Name, Enable SSL (cert path/password, SSL port), Launch Browser on Startup | Host | Same as Sonarr (merge) |
 | Security: Authentication Method (Forms / Basic / External: Authelia/Authentik/oauth-proxy / None), Authentication Required (Enabled / Disabled for Local Addresses), Username/Password, API Key, Certificate Validation | Auth | **Must** via Matinee accounts (merge) |
 | Proxy: HTTP(S)/SOCKS4/SOCKS5, ignored addresses, bypass local | Proxy | **Must** (VPN proxy, merge) |
-| Logging: Trace/Debug/Info/Warn/Error | Logging | **Must** (merge) |
+| Logging: Trace/Debug/Info/Warn/Error | Logging | **Must** ✅ (merge) |
 | Analytics: Send Anonymous Usage Data (team aliases, unmatched release titles) | Crowdsourced aliases | **Skip**: no telemetry. Note that aliases improve matching, so ship an alias table |
 | Updates: Branch (Main/Develop), Automatic, Mechanism (Built-in/Script/Docker) | Self-update | **Skip**: Nix/Docker managed |
-| Backups: Folder, Interval, Retention | Backups | **Must** (merge) |
+| Backups: Folder, Interval, Retention | Backups | **Must** ✅ (merge) |
 | UI: Theme, Timezone, Event View Mode (Spacious/Compact/Auto), date/time formats, First Day of Week, Week Column Header, Show Relative Dates, Show Event Path, Show Unknown League Items, Color-Impaired Mode, UI Language (EN/DE), Retry/Poll Backoff Cap | UI prefs | **Should** (timezone **Must**: event times shown in local time) |
 | Tags: create/edit/delete, Tag Usage (custom formats, download clients, notifications, indexers, leagues) | Tags | **Must** (one tag system) |
 
@@ -577,8 +577,8 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | System Health: errors/warnings/notices incl. orphaned events | Health checks | **Must** (merge) |
-| Tasks: scheduled tasks with interval/last/next, queued commands with progress and duration | Scheduler | **Must** (merge) |
-| Backup page: create/upload/restore backups, **path remap on restore** (old→new prefix), restore reports (files scanned/matched/missing), rescan library | Backup with path rewrite | **Must**: path remap is useful when moving disks |
+| Tasks: scheduled tasks with interval/last/next, queued commands with progress and duration | Scheduler | **Must** ✅ (merge) |
+| Backup page: create/upload/restore backups, **path remap on restore** (old→new prefix), restore reports (files scanned/matched/missing), rescan library | Backup with path rewrite | **Must** ✅: path remap is useful when moving disks |
 | Log Files page | Logs | **Must** (merge) |
 | Updates page | Version info | **Later** |
 | Support pages (in-app issue reporting to the developers) | Bug reports | **Skip**: single household |

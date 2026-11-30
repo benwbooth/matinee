@@ -128,7 +128,7 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Owner account | The user created in the setup wizard (user ID 1) has full rights. Others can't edit their permissions or delete them. | **Must** |
+| Owner account | The user created in the setup wizard (user ID 1) has full rights. Others can't edit their permissions or delete them. | **Must** ✅ |
 | User types | Local user, Jellyfin user, Emby user, Plex user. Badge in the user list. | **Must** (local only; import Jellyfin/Seerr users once) |
 | Permission bitmask | Admin, Manage Settings, Manage Users, Manage Requests, Request, Request Movies, Request Series, Auto-Approve (+Movies/Series), Request 4K (+Movies/Series), Auto-Approve 4K (+Movies/Series), Advanced Requests, View Requests, Auto-Request (+Movies/Series), View Recently Added, View Watchlists, Manage Issues, View Issues, Report Issues, Manage Blocklist, View Blocklist, "Blocklist media" (per the PermissionEdit UI), plus an unused Vote. Admin implies all. Parent/child checkboxes in the UI. | **Must** in simplified form. Matinee roles (Owner/Adult/Kid/Guest) with per-user toggles that map these. Merge with Jellyfin's user policy flags. |
 | Manage Users limits | Managers can edit everyone but Admins. Users can't change their own permissions. | **Must** |
@@ -136,14 +136,14 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 | User list | Columns: user, requests, type, role, joined. Sortable (v3.2). Search by username/email (v3.5). Paginated. | **Must** |
 | Bulk Edit | Select several users and set their permissions together. | **Should** |
 | Import users | "Import Jellyfin/Emby/Plex Users" (v3.4 also syncs Plex user details). | **Must** once (migration import of Jellyfin + Seerr users). Then **Skip**. |
-| Create Local User | Username, email, password, or "Automatically Generate Password" (emails a generated password; needs SMTP and Application URL). | **Must** (create user). Emailed password: **Skip**, household. |
-| Delete User | Deletes the user and all their requests and data. | **Must** (prefer keeping history, or ask) |
+| Create Local User | Username, email, password, or "Automatically Generate Password" (emails a generated password; needs SMTP and Application URL). | **Must** ✅ (create user). Emailed password: **Skip**, household. |
+| Delete User | Deletes the user and all their requests and data. | **Must** ✅ (prefer keeping history, or ask) |
 | Sign-in methods | Enable Local Sign-In (email + password). Enable Jellyfin/Emby/Plex Sign-In. Enable New Jellyfin/Emby/Plex Sign-In (unimported media-server users can sign in and get Default Permissions). Jellyfin/Emby **Quick Connect** (v3.4). Plex OAuth. | **Must**: local passwords. Matinee adds passkeys, profile picker and PIN. **Should**: a Quick Connect-style code login for TV/desktop pairing. Skip media-server SSO (Matinee is the server). |
 | Password reset | "Forgot password" email flow with an expiring GUID link (`/resetpassword/{guid}`). For Jellyfin users, a link to Jellyfin's forgot-password page (configurable URL). | **Should** (owner resets via UI). Email flow: **Later**. |
-| Password change | Profile > Password, minimum 8 characters. Media-server-imported users can set one for local login. | **Must** |
+| Password change | Profile > Password, minimum 8 characters. Media-server-imported users can set one for local login. | **Must** ✅ |
 | Linked accounts | Profile > Linked Accounts: link/unlink a Plex or Jellyfin account (incl. Quick Connect) to a local user. | **Skip** (no external media server) |
-| Sessions | Cookie sessions stored in the DB (Session entity). | **Must**. Merge with the device list and sign-out. |
-| Avatars | From Gravatar / Plex / Jellyfin (avatar proxy with ETag caching). | **Must** (local avatars) |
+| Sessions | Cookie sessions stored in the DB (Session entity). | **Must** ✅. Merge with the device list and sign-out. |
+| Avatars | From Gravatar / Plex / Jellyfin (avatar proxy with ETag caching). | **Must** ✅ (local avatars) |
 | Fetch user by Jellyfin ID (v3.3) | API route. | **Skip** (Jellyfin replaced) |
 
 ## User settings (profile)
@@ -240,9 +240,9 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| API Key | Admin-level key, copy/regenerate, or set by the `API_KEY` env var. Used by integrations (e.g. Homepage tiles). | **Must**. Merge with the one API key and token system for all subsystems. |
+| API Key | Admin-level key, copy/regenerate, or set by the `API_KEY` env var. Used by integrations (e.g. Homepage tiles). | **Must** ✅. Merge with the one API key and token system for all subsystems. |
 | Application Title | Rebrands the UI name. | **Skip** (always Matinee) |
-| Application URL | Public URL for email links and push. | **Must** (needed for push and Chromecast URLs) |
+| Application URL | Public URL for email links and push. | **Must** ✅ (needed for push and Chromecast URLs) |
 | Enable Image Caching | Proxies and caches TMDB images in `config/cache/images`. The cleanup job runs daily. | **Must**. Merge with the artwork cache from Jellyfin metadata. |
 | Display Language | Default UI locale (42 locale files incl. en, de, fr, es, es_MX, nl, pt_BR, zh_Hans, ja, …; v3.2 added Estonian, Luxembourgish, Vietnamese; 3.0 added Turkish and Basque). | **Later** (household is English). Keep strings externalized. |
 | Discover Region / Discover Language / Streaming Region | Global defaults. | **Should** |
@@ -256,7 +256,7 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Enable Local Sign-In | Email + password login on or off. | **Must** |
+| Enable Local Sign-In | Email + password login on or off. | **Must** ✅ |
 | Enable media-server sign-in / new media-server sign-in | SSO via Jellyfin/Emby/Plex, and auto-creating users on first login. | **Skip** (Matinee is the server) |
 | Global Movie / Series Request Limit | See Quotas. | **Must** |
 | Default Permissions | See Users. | **Must** |
@@ -310,7 +310,7 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Scheduled jobs list | Name, type, next run, Run Now, **Cancel** running job, **edit schedule** (`/settings/jobs/{id}/schedule`). | **Must**. Merge with the Sonarr/Radarr System > Tasks page into one task scheduler UI. |
+| Scheduled jobs list | Name, type, next run, Run Now, **Cancel** running job, **edit schedule** (`/settings/jobs/{id}/schedule`). | **Must** ✅. Merge with the Sonarr/Radarr System > Tasks page into one task scheduler UI. |
 | Jobs (defaults) | Plex Recently Added Scan (every 5 min). Plex Full Library Scan (03:00). Plex Watchlist Sync (every 3 min). Plex Refresh Token (05:00). Jellyfin Recently Added Scan (every 5 min). Jellyfin Full Library Scan (03:00). Radarr Scan (04:00). Sonarr Scan (04:30). Media Availability Sync (05:00). Download Sync (every minute). Download Sync Reset (01:00). Image Cache Cleanup (05:00). Process Blocklisted Tags (weekly 01:30). | **Must** in kind: Matinee keeps availability, image-cache and download-sync equivalents. Media-server/*arr scans: **Skip** (single DB). |
 | API cache stats | Per external-API cache (TMDB, Radarr, Sonarr, Plex.tv, GitHub, …) with hits/misses/keys/size and Flush Cache. | **Should** (TMDB cache visibility) |
 | Image cache stats | Size and count of cached images. | **Should**. Merge with the disk budget/status page. |

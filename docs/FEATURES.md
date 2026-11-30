@@ -242,7 +242,7 @@ it is stopped.
 | Phase | Builds | Switch off |
 |---|---|---|
 | 0 ✅ | Accounts, sessions, profile picker with PINs, web shell (desktop/mobile), Docker deploy | — |
-| 1 | Foundations: event bus, scheduler + Tasks page, settings store, tags, history log, health/status page (VPN, mount, disk), backups, logs | Homepage media tiles |
+| 1 ✅ | Foundations: event bus, scheduler + Tasks page, settings store, tags, history log, health/status page (VPN, mount, disk), backups, logs, access tokens | Homepage media tiles (status part; the queue/now-playing tiles wait for their phases) |
 | 2 | Downloads: qBittorrent client (all Must UI), native Premiumize (+ AllDebrid/TorBox), one Download model, bandwidth windows, free-space guard, magnet handler | qBittorrent WebUI use, rdtclient |
 | 3 | Catalog + metadata + library import (existing files, IDs, naming), artwork, people/collections | — |
 | 4 | Playback: direct play/remux/VAAPI, per-client profiles, resume/Up next, trickplay, segments + skip, Chromecast, web player; Stremio add-on client; instant streaming (local, debrid, torrent stream) | Stremio |

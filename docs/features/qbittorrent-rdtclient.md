@@ -137,7 +137,7 @@ torrent streaming and download management.
 |---|---|---|
 | Connection status | Connected / Firewalled / Disconnected (`server_state.connection_status`) | **Must** (merge with VPN/port-forward status page) |
 | DHT nodes count | `dht_nodes` | **Should** |
-| Free disk space | `free_space_on_disk`; `app/getFreeSpaceAtPath` (API 2.15.2) | **Must** (merge with janitor free-space floor) |
+| Free disk space | `free_space_on_disk`; `app/getFreeSpaceAtPath` (API 2.15.2) | **Must** ✅ (merge with janitor free-space floor) |
 | External IP | `status_bar_external_ip` (shows last external IPv4/IPv6) | **Must** (proves traffic exits PIA; merge with kill-switch check) |
 | Global D/U speed + session totals | `dl_info_speed`, `up_info_speed`, `dl_info_data`, `up_info_data` | **Must** |
 | Alternative speed indicator | Icon toggles alt mode | **Must** |
@@ -445,7 +445,7 @@ Live UI updates via SignalR. Single login user. Default port 6500.
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Authentication type | Username+password or none (warning) | **Must** (Matinee's own auth/roles; kids must never reach download settings) |
-| First-run setup | First credentials entered become the login; setup page for provider key | **Must** (merge into Matinee's setup wizard and import of existing rdtclient settings, DESIGN migration step) |
+| First-run setup | First credentials entered become the login; setup page for provider key | **Must** ✅ (merge into Matinee's setup wizard and import of existing rdtclient settings, DESIGN migration step) |
 | Profile | Change username/password | **Must** (Matinee user management) |
 | Log level | Serilog level (default Error); log file `rdtclient.log` | **Should** (unified log viewer) |
 | Tracker enrichment list | URL of a tracker list appended to magnets/torrents, cached N minutes | **Should** (merge with qBit "automatically add trackers from URL": one setting applied to both qBit adds and debrid magnets) |

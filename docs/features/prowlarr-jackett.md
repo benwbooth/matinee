@@ -192,10 +192,10 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Host: bind address, port, URL base, allowed hosts, instance name, application URL, SSL | Server binding and reverse-proxy settings. | Merge with Matinee's global server config (DuckDNS + DNS-01 cert); **Must** once globally |
 | Security: auth method (None/Forms/External), auth required (all / disabled for local), API key, certificate validation (enabled / disabled for local / disabled), trusted networks, CGNAT trust | Access control. | Merge with Matinee accounts. **Must**: API key for the exposed Torznab endpoint, and a TLS validation setting for indexers with bad certs (also the definition `certificates` pins) |
 | Proxy (global): type HTTP/SOCKS4/SOCKS5, host, port, user/pass, ignored addresses, bypass for local | Global outbound proxy for all of Prowlarr's traffic. | **Must** (the vpn-proxy route; Matinee scopes it to indexers and torrent sites, with debrid and metadata direct, and fails closed) |
-| Logging: level (Info/Debug/Trace), size limit | Rotating logs. | Merge with global logging. **Must** |
+| Logging: level (Info/Debug/Trace), size limit | Rotating logs. | Merge with global logging. **Must** ✅ |
 | Analytics | Anonymous telemetry. | **Skip**, no telemetry |
 | Updates: branch, automatic, mechanism (built-in/script/docker) | Self-update. | **Skip** (Nix/Docker deploy); definitions updates are separate and **Must** |
-| Backups: folder, interval (7 d), retention (28 d); manual backups kept forever | DB+config zip backups. | Merge with global Matinee backups. **Must** (indexer credentials and cookies are in it, so it must be private) |
+| Backups: folder, interval (7 d), retention (28 d); manual backups kept forever | DB+config zip backups. | Merge with global Matinee backups. **Must** ✅ (indexer credentials and cookies are in it, so it must be private) |
 
 ## Settings > UI
 
@@ -211,11 +211,11 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Status | Health list, disk space, about (version, paths, DB, runtime), links. | Merge with the Matinee status page. **Must** |
-| Tasks: scheduled list with "run now" | Application Check Update, Backup, Check Health, Clean Up History, Housekeeping, Messaging Cleanup, **Refresh Indexer Definitions**, Sync Application Indexers. | Merge with the job queue (design: "Tasks" page). **Must**: refresh definitions, check health, history cleanup, backup, housekeeping |
+| Tasks: scheduled list with "run now" | Application Check Update, Backup, Check Health, Clean Up History, Housekeeping, Messaging Cleanup, **Refresh Indexer Definitions**, Sync Application Indexers. | Merge with the job queue (design: "Tasks" page). **Must** ✅: refresh definitions, check health, history cleanup, backup, housekeeping |
 | Queue | Running/queued/recent tasks with durations. | **Must** (job queue UI) |
-| Backup page | Backup now, restore from zip, list/delete backups. | **Must**, merged |
+| Backup page | Backup now, restore from zip, list/delete backups. | **Must** ✅, merged |
 | Updates page | Changelog and install. | **Skip** (deploy via Nix/Docker) |
-| Events | Warning/error event log in the UI. | **Must**, merged |
+| Events | Warning/error event log in the UI. | **Must** ✅, merged |
 | Log files | Download app/update log files. | **Should**, merged |
 
 ## API
@@ -292,8 +292,8 @@ Jackett is the older indexer proxy (C#/.NET). It translates Torznab (and Torrent
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Admin password | Single password for the dashboard; logout button. | Merge with Matinee accounts (owner/admin role). **Must** |
-| API key (copy) | One API key for all Torznab feeds. | **Must** (for the exposed endpoint; separate per-consumer keys **Should**) |
+| Admin password | Single password for the dashboard; logout button. | Merge with Matinee accounts (owner/admin role). **Must** ✅ |
+| API key (copy) | One API key for all Torznab feeds. | **Must** ✅ (for the exposed endpoint; separate per-consumer keys **Should**) |
 | Server port / local bind address / external access (`AllowExternal`) | Networking; local-only by default with a "warning external access" banner. | Merge with the global server config |
 | Allow CORS | Lets browser clients call the API. | **Skip** (Matinee is same-origin) |
 | Base path override / base URL override | Reverse proxy path and the URL used in generated links. | Merge with global config. **Must** once |

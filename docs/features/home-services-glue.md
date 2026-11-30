@@ -336,7 +336,7 @@ Source files: `media-stack/README.md`, `media-stack/media_stack/{janitor,janitor
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Runtime check | Every default-profile daemon is running, not restarting, not unhealthy, and on the pinned digest. qbittorrent-vpn, prowlarr and port-update are in the pia-vpn namespace. `ip route get 1.1.1.1` inside pia-vpn uses `tun0`. | **Must** (status page: VPN routing + namespace) |
+| Runtime check | Every default-profile daemon is running, not restarting, not unhealthy, and on the pinned digest. qbittorrent-vpn, prowlarr and port-update are in the pia-vpn namespace. `ip route get 1.1.1.1` inside pia-vpn uses `tun0`. | **Must** ✅ (status page: VPN routing + namespace) |
 | Arr probes | `system/status` version, `health` (excluding UpdateCheck) warnings with source/type/message, inventory count (series/movie/indexer), queue count, at least one enabled download client (list). | **Must** (Matinee internal health: indexers, clients, queue) |
 | Optional integration refresh | `downloadclient/testall` and `indexer/testall` (400 is tolerated), then `CheckHealth`. Clears stale startup failures without grabbing anything. | **Must** (an indexer/client "Test all" button that never grabs) |
 | qBittorrent probe | Login, torrent count, version, `listen_port == /srv/pia/forwarded_port`. | **Must** |
@@ -372,10 +372,10 @@ Source files: `media-stack/README.md`, `media-stack/media_stack/{janitor,janitor
 | Watch group | Jellyfin (blocks + now playing), Seerr (request counts). | **Must** (Matinee home: now playing per user and pending requests) |
 | Library Management group | Sonarr and Radarr (queue), Sportarr (custom API queue size), Prowlarr (indexer stats), Jackett (indexers). | **Must** (Matinee status page) |
 | Downloads group | qBittorrent (leech progress and size), Premiumize/RDTClient (link). | **Must** (Matinee downloads page: speeds, progress, debrid) |
-| Automation group | Media Janitor, Stremio Importer, PIA VPN container status. | **Must** (status page items) |
+| Automation group | Media Janitor, Stremio Importer, PIA VPN container status. | **Must** ✅ (status page items) |
 | Container status dots | Through the read-only docker-socket-proxy (`CONTAINERS=1, POST=0`). | **Should** (Matinee reads container state for qBittorrent, pia-vpn and vpn-proxy through the same proxy) |
-| Media-volume free space | Shown on the dashboard. | **Must** |
-| HTTPS names | tls-proxy (nginx) vhost per service, `<svc>.benwbooth-nixos.duckdns.org`, including `matinee.` → 8797 and a wildcard Let's Encrypt cert through DuckDNS DNS-01 (`screentime-cert`, renewed when <30 days left). | **Must** (already in place for Matinee) |
+| Media-volume free space | Shown on the dashboard. | **Must** ✅ |
+| HTTPS names | tls-proxy (nginx) vhost per service, `<svc>.benwbooth-nixos.duckdns.org`, including `matinee.` → 8797 and a wildcard Let's Encrypt cert through DuckDNS DNS-01 (`screentime-cert`, renewed when <30 days left). | **Must** ✅ (already in place for Matinee) |
 
 ## Jellyfin Desktop Auto Crop (`jellyfin-desktop-autocrop/`)
 

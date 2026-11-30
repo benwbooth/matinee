@@ -330,15 +330,15 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Host | Bind address, port, URL base, instance name, application URL (for links), SSL (port, cert path, password). | **Must** |
-| Authentication | Forms (login page) or Basic; "Authentication Required": Enabled, or Disabled for Local Addresses; username/password; v7 adds OIDC and a localhost bypass. | **Must**. Matinee accounts with passkeys replace this. |
-| API key | Single API key (regenerate); API key validation health check. | **Must**. Per-user/per-integration tokens. |
+| Authentication | Forms (login page) or Basic; "Authentication Required": Enabled, or Disabled for Local Addresses; username/password; v7 adds OIDC and a localhost bypass. | **Must** ✅. Matinee accounts with passkeys replace this. |
+| API key | Single API key (regenerate); API key validation health check. | **Must** ✅. Per-user/per-integration tokens. |
 | Trusted networks / Allowed hosts (v6.4) | Restrict accepted Host headers, trust proxy IPs, CGNAT option. | **Should** |
 | Proxy | HTTP(S)/SOCKS4/SOCKS5 proxy with auth, bypass list, bypass for local addresses; proxy health check. | **Must**. All indexer traffic through the VPN proxy. |
 | Certificate Validation | Enabled / Disabled for local / Disabled. | **Later** |
-| Logging | Log level (Info/Debug/Trace), console log level; log rotation. | **Must** |
+| Logging | Log level (Info/Debug/Trace), console log level; log rotation. | **Must** ✅ |
 | Analytics | Send anonymous usage data to Servarr. | **Skip**. No telemetry wanted. |
 | Updates | Branch (master/develop/nightly), automatic update, mechanism (built-in/script/docker/external). | **Skip**. Nix-managed updates. |
-| Backups | Backup folder, interval (days), retention (days); includes DB and config. | **Must** |
+| Backups | Backup folder, interval (days), retention (days); includes DB and config. | **Must** ✅ |
 | Database | SQLite (default) or Postgres (with v6.2 connection string). | **Skip**. SQLite only. |
 
 ## Settings > UI
@@ -355,10 +355,10 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Status / About | Version, .NET/runtime, DB version, AppData dir, startup dir, mode, uptime; disk space for every root/mount; links to wiki/Discord/donate. | **Must** (disk space); **Should** (about). Merge with the Matinee status page. |
+| Status / About | Version, .NET/runtime, DB version, AppData dir, startup dir, mode, uptime; disk space for every root/mount; links to wiki/Discord/donate. | **Must** ✅ (disk space); **Should** (about). Merge with the Matinee status page. |
 | Health | Health check list with wiki links, e.g. root folder missing, mount read-only, download client unavailable, indexers failing, import lists failing, notifications failing, remote path mapping wrong, removed-from-TMDb movies, update available, system time off, SQLite version, app data in the install folder, recycle bin not writable, branch outdated, proxy failing, API key invalid, allowed hosts, OIDC config. | **Must**. One health system covering every component plus the VPN/qBittorrent. |
-| Tasks | Scheduled tasks with interval, last/next run and "run now": Application Update Check, Backup, Check Health, Clean Up Recycle Bin, Housekeeping, Import List Sync, Messaging Cleanup, Refresh Collections, Refresh Monitored Downloads, Refresh Movie, RSS Sync. Queue tab shows running/queued commands with durations. | **Must** |
-| Backup | List backups (scheduled/manual/update), create backup now, download, restore by upload. | **Must** |
+| Tasks | Scheduled tasks with interval, last/next run and "run now": Application Update Check, Backup, Check Health, Clean Up Recycle Bin, Housekeeping, Import List Sync, Messaging Cleanup, Refresh Collections, Refresh Monitored Downloads, Refresh Movie, RSS Sync. Queue tab shows running/queued commands with durations. | **Must** ✅ |
+| Backup | List backups (scheduled/manual/update), create backup now, download, restore by upload. | **Must** ✅ |
 | Updates | Changelog of versions, install update. | **Skip**. Nix-managed. |
 | Events | In-app log of recent info/warn/error events, clearable. | **Should**. Merge with the Matinee event log. |
 | Log Files | Download/view the app log and update logs, clear logs; log DB trimmed by housekeeping. | **Must** |

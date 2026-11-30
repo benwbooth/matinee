@@ -97,14 +97,14 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Users with username/password; admin flag | Accounts | **Must** (Owner/Adult/Kid roles in design) |
-| Profile image (avatar) | Shown on login screen and header | **Must** (profile picker) |
+| Users with username/password; admin flag | Accounts | **Must** ✅ (Owner/Adult/Kid roles in design) |
+| Profile image (avatar) | Shown on login screen and header | **Must** ✅ (profile picker) |
 | Login screen user picker with avatars; "Hide from login screen" per user (then type username) | Shared-screen login | **Must** (profile picker + PIN) |
 | Easy PIN / in-network passwordless login | Older versions only; removed in 10.x (unsure of version) | Profile PIN in design replaces it: **Must** |
 | Forgot password: writes a PIN file to the server config dir, local network only; password reset provider per user | Recovery | **Should** (owner CLI reset is enough) |
 | Authentication providers (default, LDAP plugin, SSO/OIDC plugin) per user | Pluggable auth | **Skip** (one household); passkeys in design instead |
 | Quick Connect: server-wide enable; device shows a 6-char code; signed-in user authorizes it from Profile > Quick Connect | Sign in TVs/phones without typing | **Should** (useful for desktop client and guests; the Chromecast uses signed tokens instead) |
-| Disable user (immediate logoff + block) | Suspend account | **Must** |
+| Disable user (immediate logoff + block) | Suspend account | **Must** ✅ |
 | Max failed login attempts → lockout until admin unlocks | Brute-force protection | **Must** (owner-level security) |
 | Max active sessions per user | Limit concurrent devices | **Later** |
 | Allow remote connections per user | LAN-only users | **Skip** (remote needs home VPN anyway) |
@@ -119,11 +119,11 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Allow remote control of other users / of shared devices | Session control | **Should** (parent can stop a kid's stream) |
 | Allow media downloading | Original-file download from web | **Should** (merge with desktop offline sync permission) |
 | SyncPlay access: create and join / join only / none | SyncPlay permission | **Later** |
-| User's own password change; admin sets password | Password management | **Must** |
-| Sessions/devices per user, sign out device | Device list | **Must** (design: device list with sign-out) |
+| User's own password change; admin sets password | Password management | **Must** ✅ |
+| Sessions/devices per user, sign out device | Device list | **Must** ✅ (design: device list with sign-out) |
 | Per-user data: played state, play count, last played, resume position, favorites, likes/user rating | Watch state | **Must**; import from Jellyfin on first run (design §14) |
 | Activity events per user (login, playback, failures) | Audit | **Must** (parent activity page) |
-| API keys (Dashboard > API Keys): create named key, list, revoke | Automation access (Homepage, Seerr, Arr, janitor use one) | **Must** (Matinee API tokens for Hearth CLI, iCal, automation) |
+| API keys (Dashboard > API Keys): create named key, list, revoke | Automation access (Homepage, Seerr, Arr, janitor use one) | **Must** ✅ (Matinee API tokens for Hearth CLI, iCal, automation) |
 | Deprecated legacy auth header forms (removal planned 10.12) | Compatibility | **Skip** |
 
 ## Parental controls (kids)
@@ -351,7 +351,7 @@ Configured here: Seerr enabled, Seerr results in Jellyfin search, detail-page re
 | Refuses to start with <2 GB free in data dirs; path misconfiguration detection at startup (10.11) | Safety checks | **Must** (health checks: disk, mounts present, `/mnt/stuff` mounted before scanning so a missing mount never looks like deleted media) |
 | Activity log: logins, failed logins, playback start/stop, user created/deleted/locked/password changed, plugin installed/updated, task failed, subtitle downloaded, item added (some unsure), filter by user vs system, "Clean activity log" retention | Audit trail | **Must** (merge with Arr history and Seerr request log into one event log) |
 | Logs: list log files, view and download, log rotation, log level via `logging.json` | Debug | **Must** (log viewer in design admin pages) |
-| Scheduled tasks list with progress, run now, cancel, last result, triggers (daily at time, weekly, interval, on startup) with max runtime | Job scheduler | **Must**: one job engine for scans, trickplay, segment detection, subtitle search, retention, RSS, backups (merge with Arr tasks) |
+| Scheduled tasks list with progress, run now, cancel, last result, triggers (daily at time, weekly, interval, on startup) with max runtime | Job scheduler | **Must** ✅: one job engine for scans, trickplay, segment detection, subtitle search, retention, RSS, backups (merge with Arr tasks) |
 | Built-in tasks: Scan media library, Refresh people, Extract chapter images, Generate trickplay images, Media segment scan, Clean transcode directory, Clean cache, Clean log directory, Clean activity log, Clean collections and playlists, Optimize database, Update plugins, Download missing subtitles (plugin), Keyframe extractor (plugin), Refresh guide (Live TV), audio normalization (music) | Specific jobs | **Must** for scan/trickplay/segments/cleanups/DB optimize; plugin update, guide, music **Skip** |
 | Server general settings: server name, preferred display language, cache path, metadata path, Quick Connect toggle, login disclaimer, custom CSS, splash screen, scan concurrency, image encoding limit | Global config | **Must** subset (name, paths) |
 | Server metadata defaults: preferred language/country, chapter image resolution, dummy chapter duration | Defaults | **Should** |
@@ -361,7 +361,7 @@ Configured here: Seerr enabled, Seerr results in Jellyfin search, detail-page re
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Built-in backup/restore (10.11): create, list, restore snapshots of the metadata DB and config; scheduled backups; restore only on same system; `BackupApi` | Disaster recovery | **Must**: scheduled SQLite snapshot (online backup API) + config, retention count, restore from UI/CLI; also export of watch state |
+| Built-in backup/restore (10.11): create, list, restore snapshots of the metadata DB and config; scheduled backups; restore only on same system; `BackupApi` | Disaster recovery | **Must** ✅: scheduled SQLite snapshot (online backup API) + config, retention count, restore from UI/CLI; also export of watch state |
 | External updater backups (home-services `update-containers.py --apply` archives `/srv` roots, verifies checksums, keeps rollback images) | Stack-level backups | **Should**: Matinee's backup must slot into this updater (one container, one `/srv/matinee`) |
 
 ## Networking
