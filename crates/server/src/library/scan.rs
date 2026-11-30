@@ -89,7 +89,6 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
     // New files: link to the title whose folder holds them.
     let titles: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, path, kind FROM titles WHERE path IS NOT NULL AND path != ''").fetch_all(&state.db).await?;
     let mut added = 0;
-    let mut unmatched = 0;
     for (path, size) in found.iter().filter(|(p, _)| !known_paths.contains(p)) {
         let title = titles.iter().filter(|(_, tp, _)| path.starts_with(&format!("{}/", tp.trim_end_matches('/')))).max_by_key(|(_, tp, _)| tp.len());
         let (title_id, episode_id) = match title {
@@ -104,9 +103,6 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
             Some((tid, _, _)) => (Some(*tid), None),
             None => (None, None),
         };
-        if title_id.is_none() {
-            unmatched += 1;
-        }
         sqlx::query("INSERT OR IGNORE INTO media_files (title_id, episode_id, path, size, added_at, present) VALUES (?, ?, ?, ?, ?, 1)")
             .bind(title_id)
             .bind(episode_id)
@@ -117,7 +113,24 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
             .await?;
         added += 1;
     }
-    Ok(format!("{} video files; {added} new ({unmatched} not matched to a title), {missing} gone", found.len()))
+    // Files nothing matched before: try again (their title may have arrived since).
+    let loose: Vec<(i64, String)> = sqlx::query_as("SELECT id, path FROM media_files WHERE title_id IS NULL AND present = 1").fetch_all(&state.db).await?;
+    let mut rematched = 0;
+    for (id, path) in loose {
+        let Some((tid, _, kind)) = titles.iter().filter(|(_, tp, _)| path.starts_with(&format!("{}/", tp.trim_end_matches('/')))).max_by_key(|(_, tp, _)| tp.len()) else { continue };
+        let ep = if kind != "movie" {
+            match episode_number(&Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) {
+                Some((s, e)) => sqlx::query_scalar::<_, i64>("SELECT id FROM episodes WHERE title_id = ? AND season = ? AND number = ?").bind(tid).bind(s).bind(e).fetch_optional(&state.db).await?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        sqlx::query("UPDATE media_files SET title_id = ?, episode_id = ? WHERE id = ?").bind(tid).bind(ep).bind(id).execute(&state.db).await?;
+        rematched += 1;
+    }
+    let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_files WHERE title_id IS NULL AND present = 1").fetch_one(&state.db).await?;
+    Ok(format!("{} video files; {added} new, {missing} gone, {rematched} matched now, {still} not matched to a title", found.len()))
 }
 
 #[cfg(test)]

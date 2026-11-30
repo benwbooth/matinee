@@ -138,8 +138,10 @@ impl Scheduler {
                     rt.last_duration_ms = row.5;
                 }
                 let interval = (d.interval)(&state);
-                // Due ones start a few seconds apart rather than all at once.
-                let soon = now + TimeDelta::seconds(5 + 3 * i as i64);
+                // Due ones start a few seconds apart rather than all at once
+                // (the drive scan last, once the import has had its turn).
+                let delay = if d.name == "library_scan" { 120 } else { 5 + 3 * i as i64 };
+                let soon = now + TimeDelta::seconds(delay);
                 rt.next_run = (interval > 0).then(|| {
                     let last = rt.last_finished.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
                     match last {

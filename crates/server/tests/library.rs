@@ -77,7 +77,7 @@ async fn import_scan_and_browse() {
     std::fs::write(media.path().join("Media/TV/Stray/random.mkv"), b"r").unwrap();
     std::fs::remove_file(movies.join("A Film (2024).mkv")).unwrap();
     let scanned = matinee_server::library::scan::run(&app.state).await.unwrap();
-    assert!(scanned.contains("2 new (1 not matched to a title), 1 gone"), "{scanned}");
+    assert!(scanned.contains("2 new, 1 gone, 0 matched now, 1 not matched to a title"), "{scanned}");
 
     let (_, page, _) = app.call("GET", "/api/library?kind=series", Some(&owner), None).await;
     let show = &page["items"][0];
