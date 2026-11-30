@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// What the client can decode (from MediaSource.isTypeSupported in a browser).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClientCaps {
     pub h264: bool,
     pub hevc: bool,
@@ -25,6 +26,7 @@ pub struct ClientCaps {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayRequest {
     pub file_id: Option<i64>,
     pub episode_id: Option<i64>,
