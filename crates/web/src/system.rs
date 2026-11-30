@@ -737,6 +737,14 @@ fn SettingRow(setting: Setting, edits: RwSignal<SettingsUpdate>) -> impl IntoVie
                 </select>
             }.into_any()
         }
+        SettingKind::Secret => {
+            let (k, set) = (key.clone(), set.clone());
+            let saved = value.as_str() == Some("set");
+            view! { <input id=id.clone() type="password" autocomplete="off"
+                placeholder=if saved { "Saved; type to replace" } else { "Not set" }
+                prop:value=move || edits.with(|e| e.get(&k).and_then(|v| v.as_str().map(str::to_owned))).unwrap_or_default()
+                on:input=move |ev| set(serde_json::Value::String(event_target_value(&ev)))/> }.into_any()
+        }
         SettingKind::List => {
             let (k, v, set) = (key.clone(), value.clone(), set.clone());
             view! { <textarea id=id.clone() rows="4"

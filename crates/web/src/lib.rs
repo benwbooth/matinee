@@ -3,7 +3,9 @@
 //! or forced per device.
 
 mod api;
+mod downloads;
 mod system;
+mod torrents;
 
 use api::ApiError;
 use leptos::prelude::*;
@@ -76,7 +78,7 @@ impl Page {
 
     fn for_role(role: Role) -> Vec<Page> {
         let mut pages = vec![Page::Home, Page::Search, Page::Calendar];
-        if role != Role::Guest {
+        if role == Role::Owner {
             pages.push(Page::Downloads);
         }
         pages.push(Page::Account);
@@ -502,8 +504,7 @@ fn Shell() -> impl IntoView {
                         text="Search the catalog and your Stremio add-ons, then play right away or add to the library."/> }.into_any(),
                     Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=5
                         text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
-                    Page::Downloads => view! { <ComingSoon page=Page::Downloads phase=1
-                        text="Torrents, debrid downloads, the download schedule and the VPN's status."/> }.into_any(),
+                    Page::Downloads => view! { <downloads::Downloads/> }.into_any(),
                     Page::Account => view! { <Account/> }.into_any(),
                     Page::System => view! { <system::System/> }.into_any(),
                 }}
