@@ -16,13 +16,13 @@ Relevance key: **Must** (core to replacing it for this household), **Should**, *
 | Sort | Sort by title, year, added date, release dates (in cinemas, digital, physical), size on disk, quality profile, monitored, status, studio, path, runtime, ratings, popularity, certification, original language, tags. | **Must** |
 | Filters (built-in) | Monitored only, unmonitored, missing, wanted, cutoff unmet, downloaded, released, in cinemas, announced. | **Must** |
 | Custom filters | A filter builder over any movie field (quality profile, tags, genre, year, ratings, studio, collection, file quality (v6.4), language, etc.), saved by name. | **Should** |
-| Jump bar / search | Letter jump bar plus search box; v6.4 header search also matches the original title. | **Must** |
-| Status indicators | Badges and colours for monitored, downloaded, missing, downloading (queue %), unreleased and cutoff-unmet. | **Must**. Matinee shows mode (Stream/Cache/Follow/Keep) instead of plain monitored. |
+| Jump bar / search | Letter jump bar plus search box; v6.4 header search also matches the original title. | **Must** ✅ |
+| Status indicators | Badges and colours for monitored, downloaded, missing, downloading (queue %), unreleased and cutoff-unmet. | **Must** ✅. Matinee shows mode (Stream/Cache/Follow/Keep) instead of plain monitored. |
 | Mass editor (select mode) | Multi-select movies, then change monitored, quality profile, minimum availability, root folder (moving files), tags (add/remove/replace) or delete them (optionally with files and a list exclusion). Bulk search and bulk "Organize/Rename". | **Must** |
 | Refresh & Scan / Update all | Refreshes metadata from TMDb (via Radarr's metadata proxy) and rescans disk for every movie. | **Must** |
 | RSS Sync button | Runs RSS sync right away. | **Should** |
 | Search all missing / cutoff unmet | Searches indexers for every monitored missing or below-cutoff movie. | **Must** |
-| Poster/fanart cache | Downloads and caches images (MediaCover), with cache busting. | **Must**. Merge with Jellyfin images. |
+| Poster/fanart cache | Downloads and caches images (MediaCover), with cache busting. | **Must** ✅. Merge with Jellyfin images. |
 | Table "options" | Toggle columns and the order shown. | **Later** |
 
 ## Library: Add movie
@@ -31,24 +31,24 @@ Relevance key: **Must** (core to replacing it for this household), **Should**, *
 |---|---|---|
 | Add New search | Search TMDb by title, or `tmdb:123` / `imdb:tt…` lookups; results show year, studio, ratings, whether already in the library, and whether excluded. | **Must**. Merge with catalog search and the Seerr request search. |
 | Add options | Root folder, Monitor (Movie Only / Movie and Collection / None), Minimum Availability, Quality Profile, Tags, "Start search for missing movie". | **Must**. Monitor ≈ Matinee Follow/Keep mode. |
-| Import existing library ("Library Import") | Scans a root folder for unmapped folders, matches each to TMDb (with manual correction), picks profile, availability and monitoring per row, then imports in bulk. | **Must**. Needed for first-run import of /mnt/stuff/Media/Movies. |
-| Import from Radarr DB | n/a (Matinee-specific). | **Must**. Design §"Import" reads Radarr's DB/API read-only; covered elsewhere. |
+| Import existing library ("Library Import") | Scans a root folder for unmapped folders, matches each to TMDb (with manual correction), picks profile, availability and monitoring per row, then imports in bulk. | **Must** ✅. Needed for first-run import of /mnt/stuff/Media/Movies. |
+| Import from Radarr DB | n/a (Matinee-specific). | **Must** ✅. Design §"Import" reads Radarr's DB/API read-only; covered elsewhere. |
 | Duplicate / excluded warnings | Warns when the movie exists already or is on the import list exclusion list. | **Should** |
 
 ## Library: Movie details page
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Header info | Title, year, certification, runtime, genres, studio, original language, status, path, size, quality profile, monitored toggle, minimum availability, tags. | **Must** |
+| Header info | Title, year, certification, runtime, genres, studio, original language, status, path, size, quality profile, monitored toggle, minimum availability, tags. | **Must** ✅ |
 | Ratings | TMDb, IMDb, Rotten Tomatoes, Trakt (and Metacritic in some versions; unsure) ratings shown. | **Should** |
 | Release dates | In Cinemas, Digital Release and Physical Release dates (per certification country), shown in details and the calendar. | **Must**. They drive Follow timing. |
 | Alternative titles | Alternative and translated titles from TMDb, used when parsing releases. | **Must**. Needed by the parser/matcher. |
-| Overview / translations | Overview in the configured Movie Info Language; translations are stored. | **Must** |
+| Overview / translations | Overview in the configured Movie Info Language; translations are stored. | **Must** ✅ |
 | Cast & crew | Credits with photos (links to TMDb people). | **Should**. Merge with Jellyfin people. |
 | Collection link | Shows the TMDb collection and links to the collection page. | **Should** |
 | External links | TMDb, IMDb, Trakt, Letterboxd, YouTube trailer, Wikipedia etc.; v6.4 shows the IDs. | **Should** |
 | Trailer | Plays a YouTube trailer link. | **Later** |
-| Files tab | Each movie file with relative path, size, languages, quality, custom formats + score, release group, media info (codec, audio, subs, HDR), edition; edit quality/language/release group/edition per file; delete a file. | **Must** |
+| Files tab | Each movie file with relative path, size, languages, quality, custom formats + score, release group, media info (codec, audio, subs, HDR), edition; edit quality/language/release group/edition per file; delete a file. | **Must** ✅ |
 | Extra files list | Subtitle, NFO and image extras attached to the movie. | **Should** |
 | History tab | Grabs, imports, failures, deletions, renames and ignored events for this movie, with details and "mark as failed". | **Must** |
 | Titles tab | Alternative titles with source/language. | **Later** |

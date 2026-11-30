@@ -294,10 +294,10 @@ Source files: `media-stack/README.md`, `media-stack/media_stack/{janitor,janitor
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Source | Stremio desktop LocalStorage `localstorage.sqlite3` (Flatpak `~/.var/app/com.stremio.Stremio/data/stremio/storage`, read-only). Tries the newest database first. Merges the `library` and `library_recent` keys (UTF-16LE or str JSON). The newest `_mtime` wins per (type, id). | **Must** (first-run import of the Stremio library, DESIGN §14). Later: sync through the Stremio account API / add-on protocol instead. |
-| Filters | Only `movie` and `series`. Skips entries that are `removed`, `temp`, or missing an id or name. | **Must** |
-| ID-first matching | IMDb `tt…`, `tmdb:N`, or bare digits (TVDB for series, TMDB for movies) are tried before the title. A title match must be unique (normalized alphanumeric) and is only allowed for the title lookup term. Ambiguous items are logged as unresolved. | **Must** |
-| Existing detection | Matched against existing entries by TVDB, TMDB or IMDb. Title is used only when either side lacks ids. | **Must** |
+| Source | Stremio desktop LocalStorage `localstorage.sqlite3` (Flatpak `~/.var/app/com.stremio.Stremio/data/stremio/storage`, read-only). Tries the newest database first. Merges the `library` and `library_recent` keys (UTF-16LE or str JSON). The newest `_mtime` wins per (type, id). | **Must** ✅ (first-run import of the Stremio library, DESIGN §14). Later: sync through the Stremio account API / add-on protocol instead. |
+| Filters | Only `movie` and `series`. Skips entries that are `removed`, `temp`, or missing an id or name. | **Must** ✅ |
+| ID-first matching | IMDb `tt…`, `tmdb:N`, or bare digits (TVDB for series, TMDB for movies) are tried before the title. A title match must be unique (normalized alphanumeric) and is only allowed for the title lookup term. Ambiguous items are logged as unresolved. | **Must** ✅ |
+| Existing detection | Matched against existing entries by TVDB, TMDB or IMDb. Title is used only when either side lacks ids. | **Must** ✅ |
 | Add policy | Quality profile `STREMIO_IMPORT_QUALITY_PROFILE` (Any), tag `STREMIO_IMPORT_TAG` (`stremio`), season folders. Series: monitor `future` (only episodes airing after the add date). Movies: **unmonitored** unless `STREMIO_IMPORT_MONITOR_MOVIES=true`. `minimumAvailability=released`. | **Must**. Map to Matinee modes: Stremio series = Follow (future only), Stremio movies = Stream (not Follow). |
 | No backfill | `STREMIO_IMPORT_SEARCH_MISSING` (default false), so the import doesn't queue the whole back catalogue. | **Must** |
 | Reconcile tagged items | On each run, `stremio`-tagged series get episodes monitored when aired ≥ the series' added date and unmonitored otherwise (undated episodes are left alone). Tagged movies are set to the movie-monitor policy. | **Should** |

@@ -12,7 +12,7 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 |---|---|---|
 | Series index views: Posters / Overview / Table | Three layouts with configurable poster size, columns and details | **Must**: merge with the Jellyfin library grid (one title grid) |
 | Sort and filter (built-in + custom filters) | Filter by monitored, status (continuing/ended), network, genre, quality profile, tags, size, episode counts, year, root folder, etc. Custom filters can be saved | **Should**: one filter engine across movies/series/sports |
-| Progress bar per series | Episodes on disk vs monitored | **Must**: shows Follow/Keep state at a glance |
+| Progress bar per series | Episodes on disk vs monitored | **Must** ✅: shows Follow/Keep state at a glance |
 | Jump bar / alphabet | Quick jump by first letter | **Later** |
 | Select mode / mass editor (v4 folds Mass Editor and Season Pass into the index) | Bulk change monitored, quality profile, series type, season folder, root folder (with move), tags; bulk delete (with files) | **Should**: bulk mode change (Stream/Follow/Keep) and bulk tag |
 | Season Pass (monitoring overview) | Per-series grid of seasons with missing counts; toggle season monitoring in bulk | **Should**: fold into the series page plus bulk edit |
@@ -49,7 +49,7 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Season list with per-season monitor toggle | Expand seasons and toggle monitoring | **Must**: per-season Follow/Keep (kids request "next season") |
-| Episode table: monitored, number, title, air date, status, file quality/size, languages, custom-format score | Per-episode state | **Must** (simplified for non-admins) |
+| Episode table: monitored, number, title, air date, status, file quality/size, languages, custom-format score | Per-episode state | **Must** ✅ (simplified for non-admins) |
 | Per-episode automatic search | Search the best release for one episode | **Must** |
 | Per-episode / per-season interactive search | Show all releases with quality, CF score, size, peers, age, indexer, rejection reasons; grab any one (override) | **Must**: design §6 "interactive search page"; add a "cached on debrid" column |
 | Season search (prefers season packs) | Searches whole seasons when all episodes have aired | **Must**: season packs are common and often cached on debrid |
@@ -62,7 +62,7 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Delete series (optionally delete files, add import-list exclusion) | Remove a series | **Must**: plus a "retention will delete N GB" preview |
 | Alternate titles / scene names display | Shows the aliases used in searches (from Sonarr services/XEM) | **Should**: needed for search accuracy |
 | Links: TVDB, TMDB, IMDb, TVMaze, Trakt | External links | **Later** |
-| Series status (continuing/ended/upcoming), network, runtime, certification, genres, ratings | Metadata display | **Must**: merge with Jellyfin and Seerr metadata (one catalog) |
+| Series status (continuing/ended/upcoming), network, runtime, certification, genres, ratings | Metadata display | **Must** ✅: merge with Jellyfin and Seerr metadata (one catalog) |
 
 ## Episode numbering and series types
 
@@ -75,7 +75,7 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Anime Standard Format Search (indexer option) | Also search anime with SxxEyy | **Should** |
 | Daily series (air-date parsing `2021.03.04`) | Talk shows and news | **Should** |
 | Multi-episode files (`S01E01E02`) | One file covers several episodes | **Must**: parser and import |
-| Specials (season 0) | Separate handling, unmonitored by default | **Must** |
+| Specials (season 0) | Separate handling, unmonitored by default | **Must** ✅ |
 | Anime has no season-pack searching | Each episode searched individually | **Should**: match the behaviour but allow batch torrents for anime (debrid has them cached) |
 
 ## Wanted
@@ -395,9 +395,9 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | League search and Add League | Search sportarr.net leagues (by name, sport) and add with options | **Must**: sports in the one catalog |
-| Leagues page (library grid, progress bar per league) | Library of leagues | **Must**: merge with the TV/movie library views |
+| Leagues page (library grid, progress bar per league) | Library of leagues | **Must** ✅: merge with the TV/movie library views |
 | Event search page: browse events by sport (Baseball, Basketball, Fighting, Football, Golf, Hockey, Racing, Soccer, Tennis), by date, by name, location | Find individual events and add them alone | **Should**: "Watch this one fight" without following the promotion |
-| League detail: seasons, events table (title, date, status Not Started/Live/Completed/Postponed/Cancelled, monitored, quality, file) | Per-league view | **Must** |
+| League detail: seasons, events table (title, date, status Not Started/Live/Completed/Postponed/Cancelled, monitored, quality, file) | Per-league view | **Must** ✅ |
 | Per-event monitor toggle, manual (interactive) search, auto-select best quality | Event-level control | **Must** |
 | Per-event part toggles (Early Prelims / Prelims / Main Card / Post Show, or Full Event) | Choose card parts for one event | **Must**: household follows Main Card only |
 | League Files modal / Scan Results | Show files on disk per league | **Should** |

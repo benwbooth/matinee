@@ -13,9 +13,9 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Configurable Discover sliders | The home page is an ordered list of rows. An admin can enable, disable, reorder, edit, delete or reset to defaults (Settings > Discover, `/settings/discover`, `add`, `reset`). | **Must**. Merge with Stremio add-on catalog rows and Jellyfin home rows into one row engine. |
-| Built-in row: Recently Added | Recently added items from the media-server library (needs the "View Recently Added" permission). | **Must**. Merge with Jellyfin "Latest". |
+| Built-in row: Recently Added | Recently added items from the media-server library (needs the "View Recently Added" permission). | **Must** ✅. Merge with Jellyfin "Latest". |
 | Built-in row: Recent Requests | The latest requests with status cards (needs View Requests to see other people's). | **Must** for parents, shown in the approval inbox. |
-| Built-in row: Your Watchlist | The user's watchlist (Plex watchlist, or Seerr's local watchlist for Jellyfin users). | **Must**. Merge with favourites / Follow. |
+| Built-in row: Your Watchlist | The user's watchlist (Plex watchlist, or Seerr's local watchlist for Jellyfin users). | **Must** ✅. Merge with favourites / Follow. |
 | Built-in row: Trending | TMDB trending (all/movie/tv, time window day/week). v3.2 added trending filter options. | **Must** |
 | Built-in rows: Popular Movies, Popular Series | TMDB popular. | **Must** |
 | Built-in rows: Upcoming Movies, Upcoming Series | TMDB upcoming. | **Must**. Merge with calendar "Coming this week". |
@@ -54,8 +54,8 @@ Relevance key: **Must** = core to replacing Seerr for this household; **Should**
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Movie page | Backdrop, poster, title, year, runtime, certification, genres, overview, tagline, original title and language, status, budget, revenue, studios, Theatrical/Digital/Physical release dates, keywords, cast row, "View Full Crew". | **Must**. Merge with Jellyfin item page. |
-| Series page | First/next air date, series type (incl. Anime badge), networks, episode runtime, seasons list with per-season status (and 4K status), episode count, expandable episode lists with air dates. | **Must** |
+| Movie page | Backdrop, poster, title, year, runtime, certification, genres, overview, tagline, original title and language, status, budget, revenue, studios, Theatrical/Digital/Physical release dates, keywords, cast row, "View Full Crew". | **Must** ✅. Merge with Jellyfin item page. |
+| Series page | First/next air date, series type (incl. Anime badge), networks, episode runtime, seasons list with per-season status (and 4K status), episode count, expandable episode lists with air dates. | **Must** ✅ |
 | Ratings | TMDB user score, Rotten Tomatoes Tomatometer and Audience Score, IMDb user score with vote count (`/movie/{id}/ratingscombined`). | **Should** |
 | Watch Trailer | Opens the trailer. A "YouTube URL" setting lets you use an alternative frontend (e.g. Invidious). | **Should** |
 | Currently Streaming On | Streaming providers in the user's Streaming Region (TMDB/JustWatch). | **Later** |

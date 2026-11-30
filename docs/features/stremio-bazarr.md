@@ -108,7 +108,7 @@ Sources: Stremio add-on SDK docs (github.com/Stremio/stremio-addon-sdk, docs/api
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Continue Watching row | Library items with progress, newest first; dismiss (remove from CW) per item. | **Must** (per user; merge with Jellyfin resume) |
+| Continue Watching row | Library items with progress, newest first; dismiss (remove from CW) per item. | **Must** ✅ (per user; merge with Jellyfin resume) |
 | Catalog rows from add-ons | Every non-required catalog becomes a row. | **Must** |
 | Board catalog picker ("Spotlight"/board settings, v5) | Choose and reorder which catalogs appear on the board. | **Should** (per-user home layout; parent sets kids') |
 | Discover page | Browse one catalog at a time with type / catalog / genre dropdowns, infinite scroll, side preview pane. | **Must** |
@@ -121,13 +121,13 @@ Sources: Stremio add-on SDK docs (github.com/Stremio/stremio-addon-sdk, docs/api
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Add to / remove from library | Bookmark a title (movies/series/channels). | **Must** (= favourites/watchlist; merge with Seerr watchlist, Jellyfin favourites) |
-| Library type filter | All / movie / series / other. | **Must** |
-| Sort | Last watched, A–Z, Z–A, most watched, watched, not watched (exact list may vary by version). | **Must** |
-| Watched / unwatched marks | Per movie, per episode, per season (mark season watched), "mark as watched up to here". | **Must** |
-| Progress / resume point | Stored per library item (`state.timeOffset`, `duration`, `video_id`); resumes from last episode. | **Must** |
+| Library type filter | All / movie / series / other. | **Must** ✅ |
+| Sort | Last watched, A–Z, Z–A, most watched, watched, not watched (exact list may vary by version). | **Must** ✅ |
+| Watched / unwatched marks | Per movie, per episode, per season (mark season watched), "mark as watched up to here". | **Must** ✅ |
+| Progress / resume point | Stored per library item (`state.timeOffset`, `duration`, `video_id`); resumes from last episode. | **Must** ✅ |
 | Watched bitfield per series | Compact record of which episodes were watched, synced. | **Must** (Matinee stores per-episode rows) |
 | Library sync across devices | Datastore synced to Stremio account. | **Must** (Matinee server is the source of truth) |
-| Import Stremio library | Not a Stremio feature; Matinee needs `stremio-importer` port. | **Must** (design §14) |
+| Import Stremio library | Not a Stremio feature; Matinee needs `stremio-importer` port. | **Must** ✅ (design §14) |
 
 ## Calendar
 

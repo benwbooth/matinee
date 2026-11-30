@@ -31,7 +31,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | "Automatically merge series spread across multiple folders" | One series from several paths | **Later** |
 | "Display specials within seasons they aired in" | Interleaves S00 episodes by airs-before/after data | **Should** |
 | Season zero display name | Renames "Specials" | **Later** |
-| Missing episodes (shows unaired/missing as placeholders, per-user "Display missing episodes") | Gaps visible in a season | **Must**; in Matinee every catalog episode exists without a file, and the UI shows on-disk / streamable / upcoming |
+| Missing episodes (shows unaired/missing as placeholders, per-user "Display missing episodes") | Gaps visible in a season | **Must** ✅; in Matinee every catalog episode exists without a file, and the UI shows on-disk / streamable / upcoming |
 | Shows grouped into collections when browsing (10.11) | Collection grouping in a Shows library | **Later** |
 | "Group movies into collections" (library display setting) | Hides collection members behind the box set | **Should** |
 | Library "Exclude from…" / hide library from home or "Latest" per user | Per-user home filtering | **Should** (merge with home rows) |
@@ -41,7 +41,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Real-time monitoring (filesystem watcher) | Picks up new files without a full scan | **Must** (inotify in design) |
-| "Scan Media Library" scheduled task + "Scan all libraries" button + per-library scan | Full or incremental scan | **Must** |
+| "Scan Media Library" scheduled task + "Scan all libraries" button + per-library scan | Full or incremental scan | **Must** ✅ |
 | Refresh metadata modes: scan for new/updated files, search for missing metadata, replace all metadata, replace existing images, replace existing trickplay images | Per item or library | **Must** (per-title "Refresh" with modes) |
 | Remote refresh via API (`/Library/Refresh`, `/Library/Media/Updated` used by the Arr "Jellyfin" connection) | Arr apps notify after import | **Must** internally (import calls the library directly); no external endpoint needed after cutover. During migration Matinee's importer could still ping Jellyfin (shadow mode) |
 | Library scan fanout concurrency, parallel image encoding limit (Dashboard > General) | Scan performance tuning | **Later** |
@@ -60,7 +60,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | OMDb (built in, key) | IMDb ratings, plots | **Later** (ratings row) |
 | TheTVDB (plugin) | Alternate episode ordering | **Should** (fallback ordering in design) |
 | TVmaze, AniDB/AniList/Kitsu, Fanart.tv, Studio Images, TMDb Box Sets (plugins) | Extra providers | Fanart.tv **Later** (logos/clearart); anime providers **Skip** (no anime need stated) |
-| Sportarr metadata plugin (league/season/event metadata, posters, banners, fanart, air dates, year seasons, `ptN` multi-part events, `sportarr-ev-…` ID in filename, API URL, image cache hours, debug logging) | Sports libraries as Shows | **Must**; Matinee does this natively (TheSportsDB per design); keep `{League}/Season {Year}/{League} - S{Year}E{N} - {Title}` layout so existing files match; event ID in filename |
+| Sportarr metadata plugin (league/season/event metadata, posters, banners, fanart, air dates, year seasons, `ptN` multi-part events, `sportarr-ev-…` ID in filename, API URL, image cache hours, debug logging) | Sports libraries as Shows | **Must** ✅; Matinee does this natively (TheSportsDB per design); keep `{League}/Season {Year}/{League} - S{Year}E{N} - {Title}` layout so existing files match; event ID in filename |
 | Provider order and enable per library and per item type (series, season, episode, movie, people) for metadata and images separately | Fallback chain | **Should** (fixed chain per type is enough) |
 | Preferred metadata language and country per library (server default too) | Titles, overviews, certifications in that locale | **Must** (US certifications drive kid rules) |
 | Image fetchers per type: Primary, Backdrop, Logo, Thumb, Banner, Art, Disc; max backdrops; min backdrop width | Artwork selection | **Must** for poster/backdrop/logo/thumb; others **Skip** |
@@ -151,7 +151,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Filters: played, unplayed, resumable, favorites, likes, dislikes; features (subtitles, trailers, special features, theme song/video); video type (SD, HD, 4K, 3D); status (continuing/ended); genres, ratings, tags, years | Filter panel | **Must** (played/unplayed/favorites/genre/rating/resolution); rest **Should** |
 | Alphabet picker, poster/thumb/banner/list view modes, library page size | Grid controls | **Should** |
 | Search with suggestions across types (much faster in 10.11) | Global search | **Must**; Matinee searches catalog + library in one box (merge with Seerr search and JE's Seerr-in-search) |
-| Item detail: backdrop, logo, overview, tagline, ratings, genres, studios, cast, media info (video/audio/sub tracks), versions picker, seasons/episodes list, special features, "More like this", external links, next/previous episode | Detail page | **Must** |
+| Item detail: backdrop, logo, overview, tagline, ratings, genres, studios, cast, media info (video/audio/sub tracks), versions picker, seasons/episodes list, special features, "More like this", external links, next/previous episode | Detail page | **Must** ✅ |
 | Item actions: Play, Resume, Play from beginning, Shuffle, Play trailer, Instant mix, Play all from here, Mark played/unplayed (also season/series), Favorite, Add to collection, Add to playlist, Download, Copy stream URL, Edit metadata, Identify, Edit images, Edit subtitles, Refresh, Media info, Delete, Cast to device, SyncPlay | Context menu | **Must** for play/resume/mark/fav/playlist/delete/cast/refresh; **Should** for copy stream URL (handy for mpv) |
 | Multi-select mode (bulk mark played, add to collection/playlist, group versions, delete, refresh) | Bulk actions | **Should** |
 | Favorites page | Per user | **Must** |
