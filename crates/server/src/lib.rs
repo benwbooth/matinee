@@ -9,6 +9,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod logs;
+pub mod qbit;
 pub mod settings;
 pub mod tags;
 pub mod tasks;
@@ -29,6 +30,7 @@ pub struct AppState {
     pub scheduler: tasks::Scheduler,
     pub health: health::Health,
     pub logs: logs::Logs,
+    pub qbit: qbit::Qbit,
 }
 
 impl AppState {
@@ -44,6 +46,7 @@ impl AppState {
             scheduler: tasks::Scheduler::default(),
             health: health::Health::default(),
             logs,
+            qbit: qbit::Qbit::new(),
         })
     }
 
@@ -55,7 +58,10 @@ impl AppState {
         if keys.iter().any(|k| k.starts_with("backup.")) {
             self.scheduler.reschedule(self);
         }
-        if keys.iter().any(|k| k.starts_with("health.") || k.starts_with("vpn.")) {
+        if keys.iter().any(|k| k.starts_with("qbit.")) {
+            self.qbit.reset();
+        }
+        if keys.iter().any(|k| k.starts_with("health.") || k.starts_with("vpn.") || k.starts_with("qbit.")) {
             self.scheduler.run_now("health");
         }
     }
@@ -84,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .merge(backup::routes())
         .merge(logs::routes())
         .merge(tags::routes())
+        .merge(qbit::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

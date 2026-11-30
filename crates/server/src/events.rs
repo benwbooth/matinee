@@ -49,6 +49,10 @@ impl EventInput {
         self.data = data;
         self
     }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
 }
 
 #[derive(Clone)]

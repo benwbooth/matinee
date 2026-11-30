@@ -120,6 +120,38 @@ const DEFS: &[Def] = &[
         default: || json!("http://pia-vpn:8888"),
     },
     Def {
+        key: "qbit.url",
+        section: "qBittorrent",
+        label: "Address",
+        help: "qBittorrent's web API, inside the VPN container.",
+        kind: || SettingKind::Text,
+        default: || json!("http://pia-vpn:8080"),
+    },
+    Def {
+        key: "qbit.username",
+        section: "qBittorrent",
+        label: "User name",
+        help: "qBittorrent's web UI login. Matinee is the only thing that signs in with it.",
+        kind: || SettingKind::Text,
+        default: || json!(env_or("MATINEE_QBIT_USERNAME", "admin")),
+    },
+    Def {
+        key: "qbit.password",
+        section: "qBittorrent",
+        label: "Password",
+        help: "Leave empty to use the one the server was started with (from home-services' .env).",
+        kind: || SettingKind::Secret,
+        default: || json!(env_or("MATINEE_QBIT_PASSWORD", "")),
+    },
+    Def {
+        key: "premiumize.api_key",
+        section: "Premiumize",
+        label: "API key",
+        help: "From premiumize.me › Account. Leave empty to use the one the server was started with.",
+        kind: || SettingKind::Secret,
+        default: || json!(env_or("MATINEE_PREMIUMIZE_API_KEY", "")),
+    },
+    Def {
         key: "logs.level",
         section: "Logs",
         label: "Log detail",
@@ -135,6 +167,10 @@ const DEFS: &[Def] = &[
         default: || json!("info"),
     },
 ];
+
+fn env_or(name: &str, fallback: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| fallback.to_owned())
+}
 
 fn def(key: &str) -> Option<&'static Def> {
     DEFS.iter().find(|d| d.key == key)
@@ -158,6 +194,10 @@ fn validate(def: &Def, value: Value) -> Result<Value, String> {
         SettingKind::Choice { options } => match value.as_str() {
             Some(s) if options.iter().any(|(v, _)| v == s) => Ok(value),
             _ => Err(format!("{}: not one of the choices", def.label)),
+        },
+        SettingKind::Secret => match value {
+            Value::String(s) => Ok(Value::String(s.trim().to_owned())),
+            _ => Err(format!("{}: expected text", def.label)),
         },
         SettingKind::List => {
             let items: Vec<String> = match value {
@@ -221,8 +261,11 @@ impl Settings {
                 label: d.label.into(),
                 help: d.help.into(),
                 kind: (d.kind)(),
-                default: (d.default)(),
-                value: self.get(d.key),
+                default: if matches!((d.kind)(), SettingKind::Secret) { json!("") } else { (d.default)() },
+                value: match (d.kind)() {
+                    SettingKind::Secret => json!(if self.text(d.key).is_empty() { "" } else { "set" }),
+                    _ => self.get(d.key),
+                },
             })
             .collect()
     }
@@ -233,6 +276,8 @@ impl Settings {
         for (key, value) in update {
             let d = def(&key).ok_or_else(|| format!("Unknown setting {key}"))?;
             let value = if value.is_null() { None } else { Some(validate(d, value)?) };
+            // An empty secret means "use the server's own".
+            let value = value.filter(|v| !(matches!((d.kind)(), SettingKind::Secret) && v.as_str() == Some("")));
             clean.push((d, value));
         }
         let now = Utc::now().to_rfc3339();

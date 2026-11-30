@@ -41,6 +41,8 @@ pub enum SettingKind {
     Choice { options: Vec<(String, String)> },
     /// One entry per line.
     List,
+    /// A password or key: never sent back; `value` is "set" or "".
+    Secret,
 }
 
 /// A setting with its explanation and current value (`GET /api/settings`).

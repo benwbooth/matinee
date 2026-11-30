@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
 use matinee_core::{ContainerState, DiskUsage, HealthCheck, HealthReport, Level, Role, VpnStatus};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -305,6 +305,53 @@ async fn check_containers(state: &AppState) -> (Outcome, Vec<ContainerState>) {
     (outcome, states)
 }
 
+fn check_qbit(state: &AppState, vpn_port: Option<u16>) -> Vec<Outcome> {
+    use crate::qbit::{num, text};
+    let snap = state.qbit.snapshot();
+    if !snap.connected {
+        return vec![err(
+            "qbit",
+            "qBittorrent",
+            format!("Can't reach it: {}", snap.error.unwrap_or_else(|| "not connected yet".into())),
+        )];
+    }
+    let mut out = Vec::new();
+    let ss = &snap.server_state;
+    let version = snap.version.clone().unwrap_or_default();
+    out.push(match text(ss, "connection_status").as_str() {
+        "connected" => ok("qbit", "qBittorrent", format!("Connected {version} · {} torrents · {} DHT nodes", snap.torrents.len(), num(ss, "dht_nodes"))),
+        "firewalled" => warn("qbit", "qBittorrent", "Firewalled: peers can't connect in, so downloads are slower. Check the forwarded port."),
+        other => err("qbit", "qBittorrent", format!("Not connected to the network ({other})")),
+    });
+    let prefs = &snap.preferences;
+    if prefs.is_empty() {
+        return out;
+    }
+    let listen = num(prefs, "listen_port") as u16;
+    out.push(match vpn_port {
+        Some(p) if p == listen => ok("qbit_port", "qBittorrent port", format!("Listening on the forwarded port {p}")),
+        Some(p) => warn("qbit_port", "qBittorrent port", format!("Listening on {listen}, but the VPN forwards {p}; the port updater should fix this within a minute")),
+        None => ok("qbit_port", "qBittorrent port", format!("Listening on {listen}")),
+    });
+    let iface = text(prefs, "current_network_interface");
+    out.push(if iface == "tun0" {
+        ok("qbit_bind", "qBittorrent VPN binding", "Bound to the VPN interface (tun0)")
+    } else {
+        err("qbit_bind", "qBittorrent VPN binding", format!("Bound to {}; it must be tun0 so a dropped tunnel stops it", if iface.is_empty() { "any interface" } else { &iface }))
+    });
+    let limits_on = prefs.get("max_ratio_enabled").and_then(Value::as_bool).unwrap_or(false)
+        || prefs.get("max_seeding_time_enabled").and_then(Value::as_bool).unwrap_or(false)
+        || prefs.get("max_inactive_seeding_time_enabled").and_then(Value::as_bool).unwrap_or(false);
+    // 1 = remove torrent, 3 = remove torrent and its files.
+    let action = num(prefs, "max_ratio_act") as i64;
+    out.push(if limits_on && (action == 1 || action == 3) {
+        warn("qbit_share", "qBittorrent seeding limits", "qBittorrent removes torrents itself when a seeding limit is reached; set the action to Stop so only Matinee's cleanup decides")
+    } else {
+        ok("qbit_share", "qBittorrent seeding limits", if limits_on { "Limits stop torrents; nothing is removed behind Matinee's back" } else { "No global seeding limits" })
+    });
+    out
+}
+
 fn check_backups(state: &AppState) -> Outcome {
     let every = TimeDelta::hours(state.settings.number("backup.every_hours").max(1));
     match crate::backup::newest(state) {
@@ -344,6 +391,7 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
     if let Some(v) = vpn.as_mut() {
         v.exit_ip = exit_ip;
     }
+    outcomes.extend(check_qbit(state, vpn.as_ref().and_then(|v| v.port)));
     let (containers_outcome, containers) = check_containers(state).await;
     outcomes.push(containers_outcome);
     outcomes.push(check_backups(state));
