@@ -243,7 +243,7 @@ it is stopped.
 |---|---|---|
 | 0 ✅ | Accounts, sessions, profile picker with PINs, web shell (desktop/mobile), Docker deploy | — |
 | 1 ✅ | Foundations: event bus, scheduler + Tasks page, settings store, tags, history log, health/status page (VPN, mount, disk), backups, logs, access tokens | Homepage media tiles (status part; the queue/now-playing tiles wait for their phases) |
-| 2 | Downloads: qBittorrent client (all Must UI), native Premiumize (+ AllDebrid/TorBox), one Download model, bandwidth windows, free-space guard, magnet handler | qBittorrent WebUI use, rdtclient |
+| 2 ✅ | Downloads: the full qBittorrent web UI rebuilt (every column, action, dialog, Options key, RSS, search, statistics, log, creator, cookies), native Premiumize (AllDebrid/TorBox later), one Downloads list, download windows, free-space guard, magnet handler | qBittorrent WebUI use now; rdtclient once Sonarr/Radarr move to Matinee (phase 7) |
 | 3 | Catalog + metadata + library import (existing files, IDs, naming), artwork, people/collections | — |
 | 4 | Playback: direct play/remux/VAAPI, per-client profiles, resume/Up next, trickplay, segments + skip, Chromecast, web player; Stremio add-on client; instant streaming (local, debrid, torrent stream) | Stremio |
 | 5 | Family + requests: rule language, kid filtering on every path, request engine, approvals with Web Push/ntfy buttons, quotas, issues | Seerr; Jellyfin for watching (with phase 4) |
