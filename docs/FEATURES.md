@@ -206,14 +206,15 @@ Each line is one Matinee subsystem and the features it absorbs.
 
 ## Corrections to the design found by the audit
 
-- **VPN leak (checked live 2026-11-28).** `pia-vpn` has no firewall rules,
-  and its routing table keeps `default via eth0`. qBittorrent wasn't bound to
-  an interface, so a dropped tunnel sent torrent traffic out with the home IP.
-  **Fixed 2026-11-30:** qBittorrent is bound to `tun0`, media-bootstrap
-  enforces it, and the maintenance check fails without it. Still open: the
-  other services in the VPN namespace (Prowlarr, vpn-proxy, aa-browser,
-  geckodriver) would still leak; a firewall kill switch in `pia-vpn` would
-  cover them. Matinee's health page checks both.
+- **VPN leak (found 2026-11-28, fixed 2026-11-30).** `pia-vpn` had no
+  firewall and a default route via eth0, qBittorrent wasn't bound to an
+  interface, and DNS went to the host's resolver. Now: qBittorrent is bound to
+  `tun0`, `pia-vpn` has an iptables kill switch (only tun0, the LAN, the VPN
+  server being connected to and PIA's sign-in API leave the namespace), and
+  DNS goes to PIA's resolver through the tunnel. The maintenance check
+  enforces all of it, and Matinee's health page should show it.
+  Recreating `pia-vpn` strands the services sharing its network until they
+  are recreated too; Matinee's VPN controls must do both.
 - **Restarting pia-vpn.** The docker-socket proxy is read-only (`POST=0`),
   so Matinee's "reconnect / change region" button needs a separate,
   restart-only path.
@@ -259,9 +260,7 @@ playback parity with Jellyfin and Stremio is the first thing everyone uses.
 
 1. Which user's "watched" counts for retention: the owner, everyone, or the
    title's followers?
-2. A firewall kill switch in `pia-vpn` for the rest of the VPN namespace
-   (qBittorrent itself is bound to `tun0` since 2026-11-30)?
-3. How should Matinee restart pia-vpn: a second docker-socket proxy that may
+2. How should Matinee restart pia-vpn: a second docker-socket proxy that may
    only restart that container, or a small host helper?
-4. 4K as a separate quality tier per title (Seerr's 4K requests), or just one
+3. 4K as a separate quality tier per title (Seerr's 4K requests), or just one
    profile?
