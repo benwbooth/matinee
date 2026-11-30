@@ -426,7 +426,7 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
     let audio_tracks = p
         .audio
         .iter()
-        .map(|(i, s)| Track {
+        .map(|(i, s)| MediaTrack {
             index: *i,
             language: tag(s, "language"),
             title: tag(s, "title"),
@@ -444,7 +444,7 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
         .map(|(i, s)| {
             let codec = sv(s, "codec_name");
             let image = is_image_sub(&codec);
-            Track {
+            MediaTrack {
                 index: *i,
                 language: tag(s, "language"),
                 title: tag(s, "title"),
@@ -452,7 +452,8 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
                 channels: None,
                 default: disposition(s, "default"),
                 forced: disposition(s, "forced"),
-                url: (!image).then(|| format!("/api/stream/file/{file_id}/sub/{i}")),
+                // Streams that start partway in count time from there; the cues shift to match.
+                url: (!image).then(|| if stream_start > 0.0 { format!("/api/stream/file/{file_id}/sub/{i}?offset={stream_start:.3}") } else { format!("/api/stream/file/{file_id}/sub/{i}") }),
                 image,
             }
         })
@@ -531,26 +532,72 @@ async fn direct(State(state): State<AppState>, user: User, Path(id): Path<i64>, 
 }
 
 /// A text subtitle stream as WebVTT, cached.
-async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(i64, String)>) -> AppResult<Response> {
+#[derive(serde::Deserialize, Default)]
+struct SubQuery {
+    #[serde(default)]
+    offset: f64,
+}
+
+async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(i64, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
     grown_up(&user)?;
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
     let path = file_path(&state, id).await?;
     let cache = state.config.data_dir.join("subtitles").join(format!("{id}-{n}.vtt"));
     if tokio::fs::metadata(&cache).await.is_err() {
         tokio::fs::create_dir_all(cache.parent().unwrap()).await?;
+        // Write beside it and rename, so a second request never reads half a file.
+        let tmp = cache.with_extension(format!("{}.tmp", crate::auth::new_token()[..8].to_owned()));
         let out = tokio::process::Command::new(ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &path, "-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"])
-            .arg(&cache)
+            .arg(&tmp)
             .output()
             .await
             .map_err(|e| anyhow::anyhow!("can't run ffmpeg: {e}"))?;
         if !out.status.success() {
-            let _ = tokio::fs::remove_file(&cache).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
             return Err(bad(format!("Couldn't read that subtitle: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
+        tokio::fs::rename(&tmp, &cache).await?;
     }
-    let body = tokio::fs::read(&cache).await?;
+    let body = tokio::fs::read_to_string(&cache).await?;
+    let body = if q.offset > 0.0 { shift_vtt(&body, q.offset) } else { body };
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
+}
+
+fn vtt_time(t: &str) -> Option<f64> {
+    let mut secs = 0.0;
+    for part in t.trim().split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(secs)
+}
+
+fn fmt_vtt_time(t: f64) -> String {
+    let ms = (t * 1000.0).round() as i64;
+    format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// Moves every cue `offset` seconds earlier, dropping the ones that end before 0.
+pub fn shift_vtt(body: &str, offset: f64) -> String {
+    let mut out = String::with_capacity(body.len());
+    for block in body.replace("\r\n", "\n").split("\n\n") {
+        let Some(line) = block.lines().find(|l| l.contains("-->")) else {
+            out.push_str(block);
+            out.push_str("\n\n");
+            continue;
+        };
+        let (a, rest) = line.split_once("-->").unwrap();
+        let mut rest = rest.trim().splitn(2, ' ');
+        let (b, settings) = (rest.next().unwrap_or(""), rest.next().unwrap_or(""));
+        let (Some(a), Some(b)) = (vtt_time(a), vtt_time(b)) else { continue };
+        if b - offset <= 0.0 {
+            continue;
+        }
+        let timing = format!("{} --> {} {settings}", fmt_vtt_time((a - offset).max(0.0)), fmt_vtt_time(b - offset));
+        out.push_str(&block.replacen(line, timing.trim_end(), 1));
+        out.push_str("\n\n");
+    }
+    out
 }
 
 /// Playlist and segments of a session; waits a little for ones still being written.
@@ -665,5 +712,19 @@ mod tests {
         let burn = PlayRequest { burn_subtitle: Some(0), ..req };
         let b = ffmpeg_args(&hevc, "/f.mkv", 0.0, 0, "transcode", out, &burn, 0).join(" ");
         assert!(b.contains("[0:v:0][0:s:0]overlay") && b.contains("-map [v]"), "{b}");
+    }
+}
+
+#[cfg(test)]
+mod vtt_tests {
+    use super::shift_vtt;
+
+    #[test]
+    fn shifts_and_drops_cues() {
+        let vtt = "WEBVTT\n\n00:30.998 --> 00:32.966\nBefore\n\n01:05.000 --> 01:10.500 line:90%\nAfter\n";
+        let out = shift_vtt(vtt, 60.0);
+        assert!(out.starts_with("WEBVTT\n\n"));
+        assert!(!out.contains("Before"));
+        assert!(out.contains("00:00:05.000 --> 00:00:10.500 line:90%\nAfter"));
     }
 }

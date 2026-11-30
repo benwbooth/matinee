@@ -47,7 +47,7 @@ pub struct PlayRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Track {
+pub struct MediaTrack {
     pub index: usize,
     pub language: String,
     pub title: String,
@@ -74,9 +74,9 @@ pub struct PlayInfo {
     /// Where this stream starts in the video (HLS sessions start at `start`).
     pub start: f64,
     pub duration: f64,
-    pub audio: Vec<Track>,
+    pub audio: Vec<MediaTrack>,
     pub audio_selected: usize,
-    pub subtitles: Vec<Track>,
+    pub subtitles: Vec<MediaTrack>,
     pub title: String,
     pub subtitle: Option<String>,
     pub title_id: Option<i64>,

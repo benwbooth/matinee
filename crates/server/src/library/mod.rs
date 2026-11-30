@@ -57,6 +57,7 @@ fn card(r: &sqlx::sqlite::SqliteRow) -> TitleCard {
         position: None,
         subtitle: None,
         episode_id: None,
+        playable: false,
     }
 }
 
@@ -131,7 +132,9 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
 
     // Continue watching: started but not finished, newest first.
     let resume = sqlx::query(
-        "SELECT w.position, w.last_played, w.title_id, w.episode_id, e.title_id AS series_id, e.season, e.number, e.name
+        "SELECT w.position, w.last_played, w.title_id, w.episode_id, e.title_id AS series_id, e.season, e.number, e.name,
+                EXISTS (SELECT 1 FROM media_files f WHERE f.present = 1 AND
+                        (f.episode_id = w.episode_id OR (w.episode_id IS NULL AND f.title_id = w.title_id AND f.episode_id IS NULL))) AS playable
          FROM watch_state w LEFT JOIN episodes e ON e.id = w.episode_id
          WHERE w.user_id = ? AND w.played = 0 AND w.position > 0 ORDER BY w.last_played DESC LIMIT 20",
     )
@@ -146,6 +149,7 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
         if let Some(mut c) = cards_where(&state, uid, &format!("c.id = {id}"), "c.id", 1).await?.pop() {
             c.position = Some(r.get("position"));
             c.episode_id = r.get("episode_id");
+            c.playable = r.get("playable");
             if sid.is_some() {
                 c.subtitle = Some(format!("S{:02}E{:02} · {}", r.get::<i64, _>("season"), r.get::<i64, _>("number"), r.get::<String, _>("name")));
             }
@@ -177,6 +181,7 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
         let id: i64 = r.get("title_id");
         if let Some(mut c) = cards_where(&state, uid, &format!("c.id = {id}"), "c.id", 1).await?.pop() {
             c.episode_id = Some(r.get("episode_id"));
+            c.playable = true;
             c.subtitle = Some(format!("S{:02}E{:02} · {}", r.get::<i64, _>("season"), r.get::<i64, _>("number"), r.get::<String, _>("name")));
             items.push(c);
         }

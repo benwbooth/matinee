@@ -1,0 +1,505 @@
+//! The video player: full-screen overlay with its own controls, audio and
+//! subtitle choice, auto crop, resume and Up next.
+
+use crate::api::ApiError;
+use crate::ctx;
+use crate::library::img;
+use gloo_net::http::Request;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use matinee_core::*;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(module = "/player.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = clientCaps)]
+    fn client_caps() -> String;
+    #[wasm_bindgen(catch)]
+    async fn attach(video: &web_sys::HtmlVideoElement, url: &str, hls: bool, start_at: f64) -> Result<JsValue, JsValue>;
+    fn detach(video: &web_sys::HtmlVideoElement);
+    #[wasm_bindgen(js_name = seekableEnd)]
+    fn seekable_end(video: &web_sys::HtmlVideoElement) -> f64;
+    #[wasm_bindgen(js_name = bufferedEnd)]
+    fn buffered_end(video: &web_sys::HtmlVideoElement) -> f64;
+    #[wasm_bindgen(js_name = detectCrop)]
+    async fn detect_crop(video: &web_sys::HtmlVideoElement) -> JsValue;
+    #[wasm_bindgen(js_name = applyCrop)]
+    fn apply_crop(video: &web_sys::HtmlVideoElement, crop: &str);
+    #[wasm_bindgen(js_name = toggleFullscreen)]
+    fn toggle_fullscreen(el: &web_sys::Element);
+    #[wasm_bindgen(js_name = showTextTrack)]
+    fn show_text_track(video: &web_sys::HtmlVideoElement, id: &str);
+    #[wasm_bindgen(js_name = playError)]
+    fn play_error(video: &web_sys::HtmlVideoElement) -> String;
+    #[wasm_bindgen(js_name = togglePip)]
+    fn toggle_pip(video: &web_sys::HtmlVideoElement);
+}
+
+/// What to play.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Target {
+    pub file_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub title_id: Option<i64>,
+    /// Seconds; None resumes.
+    pub start: Option<f64>,
+}
+
+async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(url: &str, body: &B) -> Result<T, ApiError> {
+    let r = Request::post(url).json(body).map_err(|e| ApiError::Message(e.to_string()))?.send().await.map_err(|e| ApiError::Message(e.to_string()))?;
+    match r.status() {
+        401 => Err(ApiError::Unauthorized),
+        200..=299 => r.json().await.map_err(|e| ApiError::Message(e.to_string())),
+        _ => Err(ApiError::Message(r.text().await.unwrap_or_default())),
+    }
+}
+
+async fn post_empty<B: serde::Serialize>(url: &str, body: &B) {
+    if let Ok(req) = Request::post(url).json(body) {
+        let _ = req.send().await;
+    }
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as i64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn track_name(t: &MediaTrack) -> String {
+    let mut parts = Vec::new();
+    if !t.language.is_empty() && t.language != "und" {
+        parts.push(t.language.to_uppercase());
+    }
+    if !t.title.is_empty() {
+        parts.push(t.title.clone());
+    }
+    parts.push(t.codec.to_uppercase());
+    if let Some(c) = t.channels {
+        parts.push(match c { 1 => "mono".into(), 2 => "stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") });
+    }
+    if t.forced {
+        parts.push("forced".into());
+    }
+    parts.join(" · ")
+}
+
+/// Material-style 24px icon paths for the controls.
+fn icon(name: &'static str) -> impl IntoView {
+    let d = match name {
+        "play" => "M8 5v14l11-7z",
+        "pause" => "M6 19h4V5H6v14zm8-14v14h4V5h-4z",
+        "prev" => "M6 6h2v12H6zm3.5 6 8.5 6V6z",
+        "next" => "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z",
+        "back" => "M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z",
+        "fwd" => "M12 5V1l5 5-5 5V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z",
+        "volume" => "M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
+        "mute" => "M16.5 12A4.5 4.5 0 0 0 14 7.97v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z",
+        "cc" => "M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1c0 .55-.45 1-1 1H7c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1z",
+        "audio" => "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z",
+        "crop" => "M17 15h2V7a2 2 0 0 0-2-2H9v2h8v8zM7 17V1H5v4H1v2h4v10a2 2 0 0 0 2 2h10v4h2v-4h4v-2H7z",
+        "pip" => "M19 7h-8v6h8V7zm2-4H3a2 2 0 0 0-2 2v14c0 1.1.9 1.98 2 1.98h18c1.1 0 2-.88 2-1.98V5a2 2 0 0 0-2-2zm0 16.01H3V4.98h18v14.03z",
+        "full" => "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
+        _ => "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z", // back arrow
+    };
+    view! { <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d=d/></svg> }
+}
+
+#[component]
+pub fn Player(target: Target) -> impl IntoView {
+    let ctx = ctx();
+    let video = NodeRef::<leptos::html::Video>::new();
+    let stage = NodeRef::<leptos::html::Div>::new();
+    let info = RwSignal::new(None::<PlayInfo>);
+    let error = RwSignal::new(None::<String>);
+    let loading = RwSignal::new(true);
+    // Position in the whole video = stream offset + video.currentTime.
+    let offset = RwSignal::new(0.0f64);
+    let now = RwSignal::new(0.0f64);
+    let buffered = RwSignal::new(0.0f64);
+    let paused = RwSignal::new(true);
+    let muted = RwSignal::new(false);
+    let volume = RwSignal::new(1.0f64);
+    let controls = RwSignal::new(true);
+    let menu = RwSignal::new(None::<&'static str>);
+    let subtitle = RwSignal::new(None::<usize>);
+    // Whether the current stream has a subtitle burned into the picture.
+    let burned = RwSignal::new(false);
+    let crop = RwSignal::new(String::new());
+    let up_next = RwSignal::new(None::<i64>);
+    let hide_at = StoredValue::new(0.0f64);
+    let alive = StoredValue::new(true);
+    let current = StoredValue::new(target.clone());
+    // Each stream request gets a number; replies to older ones are dropped.
+    let seq = StoredValue::new(0u32);
+    // While a new stream starts after a far seek, the clock shows where it's going.
+    let hold = StoredValue::new(None::<f64>);
+
+    let close = move || {
+        alive.set_value(false);
+        if let Some(v) = video.get_untracked() {
+            detach(&v);
+        }
+        if let Some(i) = info.get_untracked() {
+            let session = i.session.clone();
+            spawn_local(async move {
+                if let Ok(r) = Request::delete(&format!("/api/play/{session}")).build() {
+                    let _ = r.send().await;
+                }
+            });
+        }
+        if let Some(d) = web_sys::window().and_then(|w| w.document())
+            && d.fullscreen_element().is_some()
+        {
+            d.exit_fullscreen();
+        }
+        ctx.player.set(None);
+    };
+
+    let report = move |ended: bool| {
+        let Some(i) = info.get_untracked() else { return };
+        let body = ProgressReport { file_id: i.file_id, position: now.get_untracked(), duration: i.duration, ended, session: Some(i.session.clone()) };
+        spawn_local(async move { post_empty("/api/progress", &body).await });
+    };
+
+    // Ask the server for a stream (first time, or after audio/subtitle/far seek).
+    let load = move |t: Target, audio: Option<usize>, burn: Option<usize>, start: Option<f64>| {
+        loading.set(true);
+        error.set(None);
+        burned.set(burn.is_some());
+        let caps: ClientCaps = serde_json::from_str(&client_caps()).unwrap_or_default();
+        let req = PlayRequest {
+            file_id: t.file_id,
+            episode_id: t.episode_id,
+            title_id: t.title_id,
+            start: start.or(t.start),
+            caps,
+            audio,
+            burn_subtitle: burn,
+            crop: false,
+            force_transcode: false,
+        };
+        seq.update_value(|n| *n += 1);
+        let mine = seq.get_value();
+        let stop = |s: String| spawn_local(async move {
+            if let Ok(r) = Request::delete(&format!("/api/play/{s}")).build() {
+                let _ = r.send().await;
+            }
+        });
+        spawn_local(async move {
+            match post_json::<_, PlayInfo>("/api/play", &req).await {
+                Ok(p) if mine != seq.get_value() || !alive.get_value() => stop(p.session),
+                Ok(p) => {
+                    if let Some(s) = info.get_untracked().map(|i| i.session).filter(|s| *s != p.session) {
+                        stop(s);
+                    }
+                    let Some(v) = video.get_untracked() else { return };
+                    // Direct play starts at the resume point inside the file; HLS streams start there.
+                    let resume = req.start.unwrap_or(0.0);
+                    let direct_start = if p.hls { 0.0 } else { resume.max(p.start) };
+                    offset.set(p.start);
+                    if p.auto_crop {
+                        crop.set("auto".into());
+                    }
+                    let (url, hls) = (p.url.clone(), p.hls);
+                    info.set(Some(p));
+                    if let Err(e) = attach(&v, &url, hls, direct_start).await {
+                        error.set(Some(e.as_string().unwrap_or_else(|| "Couldn't start the video.".into())));
+                    }
+                    hold.set_value(None);
+                    // The subtitle <track>s were rebuilt for this stream: show the chosen one again.
+                    if !burned.get_untracked() {
+                        show_text_track(&v, &subtitle.get_untracked().map(|c| format!("sub-{c}")).unwrap_or_default());
+                    }
+                    let _ = v.play();
+                }
+                Err(_) if mine != seq.get_value() => return,
+                Err(ApiError::Unauthorized) => ctx.fail(ApiError::Unauthorized),
+                Err(ApiError::Message(m)) => error.set(Some(m)),
+            }
+            loading.set(false);
+        });
+    };
+    load(target.clone(), None, None, None);
+
+    // Clock: position, buffering, progress reports every 10 s, controls auto-hide.
+    let tick = set_interval_with_handle(
+        move || {
+            let Some(v) = video.get_untracked() else { return };
+            now.set(hold.get_value().unwrap_or_else(|| offset.get_untracked() + v.current_time()));
+            buffered.set(offset.get_untracked() + buffered_end(&v));
+            paused.set(v.paused());
+            let t = js_sys::Date::now();
+            if v.paused() && !controls.get_untracked() {
+                controls.set(true);
+            }
+            if controls.get_untracked() && !v.paused() && menu.get_untracked().is_none() && t > hide_at.get_value() {
+                controls.set(false);
+            }
+        },
+        std::time::Duration::from_millis(250),
+    )
+    .ok();
+    let reporter = set_interval_with_handle(move || if !paused.get_untracked() { report(false) }, std::time::Duration::from_secs(10)).ok();
+    on_cleanup(move || {
+        if let Some(t) = tick {
+            t.clear();
+        }
+        if let Some(r) = reporter {
+            r.clear();
+        }
+    });
+
+    let poke = move || {
+        controls.set(true);
+        hide_at.set_value(js_sys::Date::now() + 3000.0);
+    };
+
+    let play_pause = move || {
+        if let Some(v) = video.get_untracked() {
+            if v.paused() {
+                let _ = v.play();
+            } else {
+                let _ = v.pause();
+                report(false);
+            }
+        }
+        poke();
+    };
+
+    // Seek to `t` seconds into the video; past what this stream has, start a new one there.
+    let seek = move |t: f64| {
+        let Some(i) = info.get_untracked() else { return };
+        let t = t.clamp(0.0, (i.duration - 1.0).max(0.0));
+        let Some(v) = video.get_untracked() else { return };
+        let local = t - offset.get_untracked();
+        if !i.hls || (local >= 0.0 && local <= seekable_end(&v) + 1.0) {
+            v.set_current_time(local.max(0.0));
+        } else {
+            // Coalesce a burst of seeks (holding an arrow key) into one new stream.
+            hold.set_value(Some(t));
+            loading.set(true);
+            let _ = v.pause();
+            set_timeout(
+                move || {
+                    if hold.get_value() != Some(t) || !alive.get_value() {
+                        return;
+                    }
+                    let audio = Some(i.audio_selected);
+                    let burn = subtitle.get_untracked().filter(|s| i.subtitles.iter().any(|x| x.index == *s && x.image));
+                    load(current.get_value(), audio, burn, Some(t));
+                },
+                std::time::Duration::from_millis(400),
+            );
+        }
+        now.set(t);
+        poke();
+    };
+
+    // Text subtitles are <track> elements; image ones are burned in by a new stream.
+    let set_subtitle = move |choice: Option<usize>| {
+        subtitle.set(choice);
+        menu.set(None);
+        let Some(i) = info.get_untracked() else { return };
+        let image = choice.and_then(|c| i.subtitles.iter().find(|s| s.index == c)).is_some_and(|s| s.image);
+        if image || burned.get_untracked() {
+            load(current.get_value(), Some(i.audio_selected), choice, Some(now.get_untracked()));
+            return;
+        }
+        if let Some(v) = video.get_untracked() {
+            show_text_track(&v, &choice.map(|c| format!("sub-{c}")).unwrap_or_default());
+        }
+    };
+
+    let set_audio = move |a: usize| {
+        menu.set(None);
+        if info.get_untracked().is_some_and(|i| i.audio_selected == a) {
+            return;
+        }
+        load(current.get_value(), Some(a), None, Some(now.get_untracked()));
+    };
+
+    let run_crop = move |remember: Option<bool>| {
+        let Some(v) = video.get_untracked() else { return };
+        spawn_local(async move {
+            let found = detect_crop(&v).await.as_string().unwrap_or_default();
+            if found.is_empty() {
+                ctx.say("No black bars to crop here.", true);
+            }
+            apply_crop(&v, &found);
+            crop.set(found);
+        });
+        if let (Some(on), Some(t)) = (remember, info.get_untracked().and_then(|i| i.title_id)) {
+            spawn_local(async move { post_empty(&format!("/api/titles/{t}/autocrop"), &serde_json::json!({ "on": on })).await });
+        }
+    };
+    let clear_crop = move || {
+        if let Some(v) = video.get_untracked() {
+            apply_crop(&v, "");
+        }
+        crop.set(String::new());
+    };
+    // Keep the crop right when the window or picture size changes.
+    let _resize = window_event_listener(leptos::ev::resize, move |_| {
+        if let Some(v) = video.get_untracked() {
+            let c = crop.get_untracked();
+            if !c.is_empty() && c != "auto" {
+                apply_crop(&v, &c);
+            }
+        }
+    });
+
+    let go_episode = move |ep: i64| {
+        up_next.set(None);
+        let t = Target { episode_id: Some(ep), ..Default::default() };
+        current.set_value(t.clone());
+        subtitle.set(None);
+        load(t, None, None, Some(0.0));
+    };
+
+    let on_ended = move |_| {
+        report(true);
+        if let Some(next) = info.get_untracked().and_then(|i| i.next_episode) {
+            up_next.set(Some(next));
+            spawn_local(async move {
+                crate::torrents::store::sleep(10_000).await;
+                if alive.get_value() && up_next.get_untracked() == Some(next) {
+                    go_episode(next);
+                }
+            });
+        }
+    };
+
+    let keys = window_event_listener(leptos::ev::keydown, move |ev| {
+        let k = ev.key();
+        match k.as_str() {
+            " " | "k" => { ev.prevent_default(); play_pause(); }
+            "f" => if let Some(s) = stage.get_untracked() { toggle_fullscreen(&s); },
+            "m" => if let Some(v) = video.get_untracked() { v.set_muted(!v.muted()); muted.set(v.muted()); },
+            "ArrowLeft" => { ev.prevent_default(); seek(now.get_untracked() - if ev.shift_key() { 60.0 } else { 10.0 }); }
+            "ArrowRight" => { ev.prevent_default(); seek(now.get_untracked() + if ev.shift_key() { 60.0 } else { 10.0 }); }
+            "ArrowUp" => { ev.prevent_default(); if let Some(v) = video.get_untracked() { let n = (v.volume() + 0.1).min(1.0); v.set_volume(n); volume.set(n); } }
+            "ArrowDown" => { ev.prevent_default(); if let Some(v) = video.get_untracked() { let n = (v.volume() - 0.1).max(0.0); v.set_volume(n); volume.set(n); } }
+            "n" => if let Some(n) = info.get_untracked().and_then(|i| i.next_episode) { go_episode(n); },
+            "p" => if let Some(p) = info.get_untracked().and_then(|i| i.previous_episode) { go_episode(p); },
+            "c" => {
+                let subs: Vec<usize> = info.get_untracked().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| s.index).collect()).unwrap_or_default();
+                let next = match subtitle.get_untracked() { None => subs.first().copied(), Some(c) => subs.iter().skip_while(|x| **x != c).nth(1).copied() };
+                set_subtitle(next);
+            }
+            "Escape" => if menu.get_untracked().is_some() { menu.set(None) } else { close() },
+            _ => return,
+        }
+        poke();
+    });
+    on_cleanup(move || keys.remove());
+
+    view! {
+        <div class="player" node_ref=stage class:idle=move || !controls.get() on:mousemove=move |_| poke() on:click=move |_| poke()>
+            <video node_ref=video class="player-video" playsinline=true autoplay=true
+                on:ended=on_ended
+                on:waiting=move |_| loading.set(true)
+                on:playing=move |_| loading.set(false)
+                on:canplay=move |_| loading.set(false)
+                on:error=move |_| if let Some(v) = video.get_untracked() {
+                    let e = play_error(&v);
+                    // Detaching clears src and fires an error with nothing set: ignore that.
+                    if !e.is_empty() && alive.get_value() {
+                        loading.set(false);
+                        error.set(Some(format!("Playback stopped ({e}).")));
+                    }
+                }
+                on:loadeddata=move |_| if crop.get_untracked() == "auto" { run_crop(None) }
+                on:click=move |ev| { ev.stop_propagation(); play_pause(); }
+                on:dblclick=move |_| if let Some(s) = stage.get_untracked() { toggle_fullscreen(&s) }>
+                {move || info.get().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| view! {
+                    <track kind="subtitles" id=format!("sub-{}", s.index) src=s.url.clone().unwrap_or_default() srclang=s.language.clone() label=track_name(s)/>
+                }).collect_view())}
+            </video>
+            {move || (loading.get() && error.get().is_none()).then(|| view! { <div class="player-spinner" aria-label="Loading"></div> })}
+            {move || error.get().map(|e| view! {
+                <div class="player-error card"><p>{e}</p><button class="primary" on:click=move |_| close()>"Close"</button></div>
+            })}
+            {move || up_next.get().map(|next| view! {
+                <div class="up-next card" on:click=|ev| ev.stop_propagation()>
+                    <p>"Up next in 10 seconds"</p>
+                    <div class="row">
+                        <button class="primary" on:click=move |_| go_episode(next)>"Play now"</button>
+                        <button class="ghost" on:click=move |_| up_next.set(None)>"Cancel"</button>
+                    </div>
+                </div>
+            })}
+            <div class="player-top" on:click=|ev| ev.stop_propagation()>
+                <button class="ghost icon-button" title="Close (Esc)" aria-label="Close" on:click=move |_| close()>{icon("close")}</button>
+                <div class="player-title">
+                    <div class="ellipsis">{move || info.get().map(|i| i.title).unwrap_or_default()}</div>
+                    <div class="muted small ellipsis">{move || info.get().and_then(|i| i.subtitle).unwrap_or_default()}</div>
+                </div>
+                <span class="player-method muted small" title=move || info.get().map(|i| i.reason).unwrap_or_default()>
+                    {move || info.get().map(|i| match i.method.as_str() { "direct" => "Direct".to_owned(), "remux" => "Repackaged".into(), _ => "Converted".into() })}
+                </span>
+            </div>
+            <div class="player-controls" on:click=|ev| ev.stop_propagation()>
+                <div class="seek">
+                    <span class="time">{move || clock(now.get())}</span>
+                    <div class="seek-bar">
+                        <div class="seek-buffer" style=move || info.get().map(|i| format!("width: {:.2}%", (buffered.get() / i.duration.max(1.0) * 100.0).min(100.0))).unwrap_or_default()></div>
+                        <input type="range" min="0" step="1" aria-label="Position"
+                            max=move || info.get().map(|i| i.duration.floor().to_string()).unwrap_or_else(|| "0".into())
+                            prop:value=move || now.get().floor().to_string()
+                            on:change=move |ev| { if let Ok(t) = event_target_value(&ev).parse::<f64>() { seek(t) } }/>
+                    </div>
+                    <span class="time">{move || info.get().map(|i| format!("-{}", clock(i.duration - now.get()))).unwrap_or_default()}</span>
+                </div>
+                <div class="buttons">
+                    {move || info.get().and_then(|i| i.previous_episode).map(|p| view! { <button class="ghost" title="Previous episode (P)" aria-label="Previous episode" on:click=move |_| go_episode(p)>{icon("prev")}</button> })}
+                    <button class="ghost" title="Back 10 seconds (←)" aria-label="Back 10 seconds" on:click=move |_| seek(now.get_untracked() - 10.0)>{icon("back")}</button>
+                    <button class="ghost play" title="Play / pause (space)" aria-label="Play or pause" on:click=move |_| play_pause()>{move || if paused.get() { icon("play") } else { icon("pause") }}</button>
+                    <button class="ghost" title="Forward 10 seconds (→)" aria-label="Forward 10 seconds" on:click=move |_| seek(now.get_untracked() + 10.0)>{icon("fwd")}</button>
+                    {move || info.get().and_then(|i| i.next_episode).map(|n| view! { <button class="ghost" title="Next episode (N)" aria-label="Next episode" on:click=move |_| go_episode(n)>{icon("next")}</button> })}
+                    <button class="ghost" title="Mute (M)" aria-label="Mute" on:click=move |_| if let Some(v) = video.get_untracked() { v.set_muted(!v.muted()); muted.set(v.muted()); }>{move || if muted.get() { icon("mute") } else { icon("volume") }}</button>
+                    <input class="volume" type="range" min="0" max="1" step="0.05" aria-label="Volume" prop:value=move || volume.get().to_string()
+                        on:input=move |ev| { if let (Ok(n), Some(v)) = (event_target_value(&ev).parse::<f64>(), video.get_untracked()) { v.set_volume(n); volume.set(n); } }/>
+                    <span class="grow"></span>
+                    <div class="menu-wrap">
+                        <button class="ghost" title="Subtitles (C)" class:on=move || subtitle.get().is_some() aria-label="Subtitles" on:click=move |_| menu.update(|m| *m = if *m == Some("subs") { None } else { Some("subs") })>{icon("cc")}</button>
+                        {move || (menu.get() == Some("subs")).then(|| view! {
+                            <div class="player-menu">
+                                <button class="menu-item" class:selected=move || subtitle.get().is_none() on:click=move |_| set_subtitle(None)>"Off"</button>
+                                {info.get().map(|i| i.subtitles.into_iter().map(|s| { let idx = s.index; view! {
+                                    <button class="menu-item" class:selected=move || subtitle.get() == Some(idx) on:click=move |_| set_subtitle(Some(idx))>
+                                        {track_name(&s)}{s.image.then_some(" (burned in)")}
+                                    </button>
+                                } }).collect_view())}
+                            </div>
+                        })}
+                    </div>
+                    {move || info.get().filter(|i| i.audio.len() > 1).map(|_| view! {
+                        <div class="menu-wrap">
+                            <button class="ghost" title="Audio" aria-label="Audio track" on:click=move |_| menu.update(|m| *m = if *m == Some("audio") { None } else { Some("audio") })>{icon("audio")}</button>
+                            {move || (menu.get() == Some("audio")).then(|| view! {
+                                <div class="player-menu">
+                                    {info.get().map(|i| { let sel = i.audio_selected; i.audio.into_iter().map(move |a| { let idx = a.index; view! {
+                                        <button class="menu-item" class:selected=move || sel == idx on:click=move |_| set_audio(idx)>{track_name(&a)}</button>
+                                    } }).collect_view() })}
+                                </div>
+                            })}
+                        </div>
+                    })}
+                    <div class="menu-wrap">
+                        <button class="ghost" title="Crop black bars" class:on=move || !crop.get().is_empty() aria-label="Crop black bars" on:click=move |_| menu.update(|m| *m = if *m == Some("crop") { None } else { Some("crop") })>{icon("crop")}</button>
+                        {move || (menu.get() == Some("crop")).then(|| view! {
+                            <div class="player-menu">
+                                <button class="menu-item" on:click=move |_| { menu.set(None); run_crop(None); }>"Auto crop now"</button>
+                                <button class="menu-item" on:click=move |_| { menu.set(None); run_crop(Some(true)); }>"Always auto crop this title"</button>
+                                <button class="menu-item" on:click=move |_| { menu.set(None); clear_crop(); if let Some(t) = info.get_untracked().and_then(|i| i.title_id) { spawn_local(async move { post_empty(&format!("/api/titles/{t}/autocrop"), &serde_json::json!({ "on": false })).await }); } }>"Normal (no crop)"</button>
+                            </div>
+                        })}
+                    </div>
+                    <button class="ghost" title="Picture in picture" aria-label="Picture in picture" on:click=move |_| if let Some(v) = video.get_untracked() { toggle_pip(&v) }>{icon("pip")}</button>
+                    <button class="ghost" title="Full screen (F)" aria-label="Full screen" on:click=move |_| if let Some(s) = stage.get_untracked() { toggle_fullscreen(&s) }>{icon("full")}</button>
+                </div>
+            </div>
+            {move || info.get().and_then(|i| i.fanart.clone()).map(|f| view! { <div class="player-backdrop" style=format!("background-image: url('{}')", img(&f, 1280)) class:hidden=move || !loading.get()></div> })}
+        </div>
+    }
+}

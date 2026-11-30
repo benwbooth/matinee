@@ -95,6 +95,12 @@
                 "MATINEE_DB=sqlite:///data/matinee.db"
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
                 "TZDIR=${pkgs.tzdata}/share/zoneinfo"
+                # Playback: Jellyfin's ffmpeg and Mesa's AMD drivers (pass /dev/dri in).
+                "MATINEE_FFMPEG=${pkgs.jellyfin-ffmpeg}/bin/ffmpeg"
+                "MATINEE_FFPROBE=${pkgs.jellyfin-ffmpeg}/bin/ffprobe"
+                "VK_DRIVER_FILES=${pkgs.mesa}/share/vulkan/icd.d/radeon_icd.x86_64.json"
+                "LIBVA_DRIVERS_PATH=${pkgs.mesa}/lib/dri"
+                "LIBVA_DRIVER_NAME=radeonsi"
               ];
               ExposedPorts."8797/tcp" = { };
               Volumes."/data" = { };

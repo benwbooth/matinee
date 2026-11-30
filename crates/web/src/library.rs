@@ -74,14 +74,18 @@ pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
         None
     };
     let label = card.title.clone();
+    let resume = card.playable.then(|| crate::player::Target { episode_id: card.episode_id, title_id: card.episode_id.is_none().then_some(id), ..Default::default() });
+    let ctx = ctx();
     view! {
-        <button class="poster" class:wide=wide class:missing=card.files == 0 title=label.clone() on:click=move |_| open_title(id)>
+        <button class="poster" class:wide=wide class:missing=card.files == 0 title=label.clone()
+            on:click=move |_| match resume.clone() { Some(t) => ctx.player.set(Some(t)), None => open_title(id) }>
             <div class="poster-art">
                 {match src {
                     Some(s) => view! { <img loading="lazy" src=img(&s, if wide { 500 } else { 300 }) alt=""/> }.into_any(),
                     None => view! { <span class="poster-fallback">{initials(&label)}</span> }.into_any(),
                 }}
                 {badge.map(|b| view! { <span class="poster-badge">{b}</span> })}
+                {card.playable.then(|| view! { <span class="poster-play" aria-hidden="true">"▶"</span> })}
                 {(card.kind == "movie" && card.watched >= 1.0).then(|| view! { <span class="poster-check" title="Watched">"✓"</span> })}
                 {progress.filter(|p| *p < 1.0).map(|p| view! { <div class="poster-progress"><div style=format!("width: {:.0}%", p * 100.0)></div></div> })}
             </div>
@@ -235,6 +239,17 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             if !d.status.is_empty() && c.kind != "movie" { facts.push(d.status.clone()); }
             let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.sort(); s.dedup(); s };
             let episodes = d.episodes.clone();
+            // Play: the movie, or the episode in progress, else the first unwatched one on the drive.
+            let play_target: Option<(crate::player::Target, String)> = if c.kind == "movie" {
+                (c.files > 0).then(|| (crate::player::Target { title_id: Some(c.id), ..Default::default() }, if d.position > 30 && !d.played { "▶ Resume".to_owned() } else { "▶ Play".to_owned() }))
+            } else {
+                let on_drive = |e: &&EpisodeRow| e.file.is_some() && e.season > 0;
+                d.episodes.iter().filter(on_drive).find(|e| e.position > 30 && !e.played)
+                    .map(|e| (e, "Resume"))
+                    .or_else(|| d.episodes.iter().filter(on_drive).find(|e| !e.played).map(|e| (e, "Play")))
+                    .or_else(|| d.episodes.iter().find(|e| e.file.is_some()).map(|e| (e, "Play")))
+                    .map(|(e, verb)| (crate::player::Target { episode_id: Some(e.id), ..Default::default() }, format!("▶ {verb} S{}E{}", e.season, e.number)))
+            };
             let links: Vec<(String, String)> = d.ids.iter().filter_map(|(k, v)| match k.as_str() {
                 "tmdb" => Some(("TMDB".into(), format!("https://www.themoviedb.org/{}/{v}", if c.kind == "movie" { "movie" } else { "tv" }))),
                 "imdb" => Some(("IMDb".into(), format!("https://www.imdb.com/title/{v}/"))),
@@ -256,7 +271,7 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <div class="chips">{d.genres.iter().map(|g| view! { <span class="chip">{g.clone()}</span> }).collect_view()}</div>
                             <p class="overview">{d.overview.clone()}</p>
                             <div class="row wrap">
-                                <button class="primary" disabled=true title="Playback arrives in the next phase">"▶ Play"</button>
+                                {play_target.clone().map(|(t, label)| view! { <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button> })}
                                 {d.trailer.clone().map(|t| view! { <a class="button-like" href=format!("https://www.youtube.com/watch?v={t}") target="_blank" rel="noopener noreferrer">"Trailer"</a> })}
                                 {links.into_iter().map(|(l, u)| view! { <a class="button-like ghost" href=u target="_blank" rel="noopener noreferrer">{l}</a> }).collect_view()}
                             </div>
@@ -294,7 +309,10 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                             {(!e.overview.is_empty()).then(|| view! { <p class="ep-overview">{e.overview.clone()}</p> })}
                                             {(e.position > 0 && !e.played).then(|| view! { <div class="poster-progress inline"><div style=format!("width: {:.0}%", (e.position as f64 / (e.runtime.max(1) * 60) as f64 * 100.0).min(100.0))></div></div> })}
                                         </div>
-                                        <span class=if e.file.is_some() { "pill ok-pill" } else { "pill" }>{if e.file.is_some() { "On the drive" } else { "Missing" }}</span>
+                                        {match e.file.is_some() {
+                                            true => { let ep = e.id; view! { <button class="ghost ep-play" title="Play this episode" on:click=move |_| ctx.player.set(Some(crate::player::Target { episode_id: Some(ep), ..Default::default() }))>"▶"</button> }.into_any() }
+                                            false => view! { <span class="pill">"Missing"</span> }.into_any(),
+                                        }}
                                     </li>
                                 }).collect_view()}
                             </ul>

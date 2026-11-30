@@ -6,6 +6,7 @@ mod alldownloads;
 mod api;
 mod downloads;
 mod library;
+mod player;
 mod system;
 mod torrents;
 
@@ -210,6 +211,8 @@ pub(crate) struct Ctx {
     /// The newest event from the server's live feed (owners only); pages
     /// showing related data reload when it changes.
     live: RwSignal<Option<Event>>,
+    /// What the full-screen player is playing, if open.
+    pub(crate) player: RwSignal<Option<player::Target>>,
 }
 
 impl Ctx {
@@ -277,6 +280,7 @@ fn App() -> impl IntoView {
         toast: RwSignal::new(None),
         picker: RwSignal::new(false),
         live: RwSignal::new(None),
+        player: RwSignal::new(None),
     };
     provide_context(ctx);
     let _resize = window_event_listener(leptos::ev::resize, move |_| {
@@ -523,6 +527,7 @@ fn Shell() -> impl IntoView {
                 })}
             </main>
             {move || ctx.picker.get().then(|| view! { <ProfilePicker/> })}
+            {move || ctx.player.get().map(|t| view! { <player::Player target=t/> })}
         </div>
     }
 }

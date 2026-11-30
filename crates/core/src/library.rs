@@ -21,6 +21,9 @@ pub struct TitleCard {
     pub position: Option<i64>,
     pub subtitle: Option<String>,
     pub episode_id: Option<i64>,
+    /// Continue watching / Up next: the card plays straight away (its file is on the drive).
+    #[serde(default)]
+    pub playable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
