@@ -207,10 +207,13 @@ Each line is one Matinee subsystem and the features it absorbs.
 ## Corrections to the design found by the audit
 
 - **VPN leak (checked live 2026-11-28).** `pia-vpn` has no firewall rules,
-  and its routing table keeps `default via eth0`. qBittorrent has no network
-  interface binding. If OpenVPN drops, torrent traffic leaves with the home
-  IP. Fix independently of Matinee: bind qBittorrent to `tun0` and/or add a
-  kill switch to `pia-vpn`. Matinee's health page then checks both.
+  and its routing table keeps `default via eth0`. qBittorrent wasn't bound to
+  an interface, so a dropped tunnel sent torrent traffic out with the home IP.
+  **Fixed 2026-11-30:** qBittorrent is bound to `tun0`, media-bootstrap
+  enforces it, and the maintenance check fails without it. Still open: the
+  other services in the VPN namespace (Prowlarr, vpn-proxy, aa-browser,
+  geckodriver) would still leak; a firewall kill switch in `pia-vpn` would
+  cover them. Matinee's health page checks both.
 - **Restarting pia-vpn.** The docker-socket proxy is read-only (`POST=0`),
   so Matinee's "reconnect / change region" button needs a separate,
   restart-only path.
@@ -256,8 +259,8 @@ playback parity with Jellyfin and Stremio is the first thing everyone uses.
 
 1. Which user's "watched" counts for retention: the owner, everyone, or the
    title's followers?
-2. The VPN leak: bind qBittorrent to `tun0` now, add a kill switch to
-   `pia-vpn`, or both?
+2. A firewall kill switch in `pia-vpn` for the rest of the VPN namespace
+   (qBittorrent itself is bound to `tun0` since 2026-11-30)?
 3. How should Matinee restart pia-vpn: a second docker-socket proxy that may
    only restart that container, or a small host helper?
 4. 4K as a separate quality tier per title (Seerr's 4K requests), or just one
