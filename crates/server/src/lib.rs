@@ -3,8 +3,15 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod error;
+pub mod events;
+pub mod health;
+pub mod logs;
+pub mod settings;
+pub mod tags;
+pub mod tasks;
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
@@ -17,11 +24,40 @@ pub struct AppState {
     pub db: SqlitePool,
     pub config: Arc<Config>,
     pub throttle: Arc<auth::Throttle>,
+    pub settings: settings::Settings,
+    pub events: events::Events,
+    pub scheduler: tasks::Scheduler,
+    pub health: health::Health,
+    pub logs: logs::Logs,
 }
 
 impl AppState {
-    pub fn new(db: SqlitePool, config: Config) -> AppState {
-        AppState { db, config: Arc::new(config), throttle: Arc::default() }
+    pub async fn new(db: SqlitePool, config: Config, logs: logs::Logs) -> anyhow::Result<AppState> {
+        let settings = settings::Settings::load(&db).await?;
+        logs::Logs::set_level(&settings.text("logs.level"));
+        Ok(AppState {
+            events: events::Events::new(db.clone()),
+            db,
+            config: Arc::new(config),
+            throttle: Arc::default(),
+            settings,
+            scheduler: tasks::Scheduler::default(),
+            health: health::Health::default(),
+            logs,
+        })
+    }
+
+    /// Settings that take effect right away.
+    pub fn on_settings_changed(&self, keys: &[String]) {
+        if keys.iter().any(|k| k == "logs.level") {
+            logs::Logs::set_level(&self.settings.text("logs.level"));
+        }
+        if keys.iter().any(|k| k.starts_with("backup.")) {
+            self.scheduler.reschedule(self);
+        }
+        if keys.iter().any(|k| k.starts_with("health.") || k.starts_with("vpn.")) {
+            self.scheduler.run_now("health");
+        }
     }
 }
 
@@ -30,7 +66,7 @@ impl AppState {
 pub const UI_VERSION_HEADER: &str = "x-matinee-ui";
 
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; \
+    img-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
     base-uri 'none'; form-action 'self'";
 
 pub fn router(state: AppState) -> Router {
@@ -41,6 +77,13 @@ pub fn router(state: AppState) -> Router {
     let mut app = Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .merge(accounts::routes())
+        .merge(settings::routes())
+        .merge(events::routes())
+        .merge(tasks::routes())
+        .merge(health::routes())
+        .merge(backup::routes())
+        .merge(logs::routes())
+        .merge(tags::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

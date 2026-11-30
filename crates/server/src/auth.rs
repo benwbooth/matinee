@@ -7,7 +7,7 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::extract::FromRequestParts;
 use axum::http::HeaderValue;
-use axum::http::header::COOKIE;
+use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use chrono::{TimeDelta, Utc};
 use matinee_core::Role;
@@ -89,13 +89,53 @@ pub fn is_https(parts_headers: &axum::http::HeaderMap) -> bool {
 pub struct User {
     pub id: i64,
     pub role: Role,
+    /// 0 when the request came with an access token instead of a session.
     pub session_id: i64,
+}
+
+/// Access tokens look like `mt_<hex>` so they're easy to spot in configs.
+pub const TOKEN_PREFIX: &str = "mt_";
+
+/// A request with `Authorization: Bearer mt_…`: the token's account.
+async fn token_user(parts: &Parts, state: &AppState) -> AppResult<Option<User>> {
+    let Some(token) = parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return Ok(None);
+    };
+    let row: Option<(i64, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT t.id, u.id, u.role, t.last_used FROM api_tokens t JOIN users u ON u.id = t.user_id
+         WHERE t.token_hash = ? AND u.disabled = 0",
+    )
+    .bind(hash_token(token.trim()))
+    .fetch_optional(&state.db)
+    .await?;
+    let (token_id, id, role, last_used) = row.ok_or(AppError::Unauthorized)?;
+    let now = Utc::now();
+    let stale = last_used
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .is_none_or(|t| now - t.with_timezone(&Utc) > TOUCH_EVERY);
+    if stale {
+        sqlx::query("UPDATE api_tokens SET last_used = ? WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(token_id)
+            .execute(&state.db)
+            .await?;
+    }
+    let role = Role::parse(&role).ok_or_else(|| anyhow::anyhow!("bad role {role:?} in database"))?;
+    Ok(Some(User { id, role, session_id: 0 }))
 }
 
 impl FromRequestParts<AppState> for User {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<User> {
+        if let Some(user) = token_user(parts, state).await? {
+            return Ok(user);
+        }
         let token = cookie_value(parts, SESSION_COOKIE).ok_or(AppError::Unauthorized)?;
         let now = Utc::now();
         let row: Option<(i64, i64, String, String)> = sqlx::query_as(

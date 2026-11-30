@@ -4,6 +4,7 @@
 use crate::AppState;
 use crate::auth::{self, Owner, User};
 use crate::error::{AppError, AppResult, bad};
+use crate::events::EventInput;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +24,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/me/pin", post(change_pin))
         .route("/api/me/sessions", get(my_sessions))
         .route("/api/me/sessions/{id}", delete(end_session))
+        .route("/api/me/tokens", get(my_tokens).post(create_token))
+        .route("/api/me/tokens/{id}", delete(revoke_token))
         .route("/api/profiles", get(profiles))
         .route("/api/switch", post(switch))
         .route("/api/users", get(list_users).post(create_user))
@@ -197,7 +200,10 @@ async fn setup(State(state): State<AppState>, headers: HeaderMap, Json(req): Jso
         return Err(AppError::Forbidden);
     }
     let id = inserted.last_insert_rowid();
-    tracing::info!("created owner account {username}");
+    state
+        .events
+        .emit(EventInput::new("user.created", Level::Info, "accounts", format!("Set up Matinee with owner account {username}")).by(id))
+        .await;
     start_session(&state, &headers, id, "").await
 }
 
@@ -217,10 +223,24 @@ async fn login(State(state): State<AppState>, headers: HeaderMap, Json(req): Jso
     match (ok, user) {
         (true, Some(user)) => {
             state.throttle.clear(&key);
+            let device = if req.device.trim().is_empty() { "an unknown device".to_owned() } else { req.device.trim().to_owned() };
+            state
+                .events
+                .emit(EventInput::new("user.login", Level::Info, "accounts", format!("{} signed in on {device}", user.display_name)).by(user.id))
+                .await;
             start_session(&state, &headers, user.id, &req.device).await
         }
-        _ => {
+        (_, user) => {
             state.throttle.fail(&key);
+            let message = match &user {
+                Some(u) => format!("Wrong password for {}", u.display_name),
+                None => format!("Sign-in attempt for unknown user name {username:?}"),
+            };
+            let mut event = EventInput::new("user.login_failed", Level::Warning, "accounts", message);
+            if let Some(u) = &user {
+                event = event.by(u.id);
+            }
+            state.events.emit(event).await;
             Err(bad("That user name and password don't match."))
         }
     }
@@ -278,6 +298,10 @@ async fn change_password(
     check_password(&req.new)?;
     let hash = auth::hash_secret_blocking(req.new).await?;
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash).bind(user.id).execute(&state.db).await?;
+    state
+        .events
+        .emit(EventInput::new("user.password_changed", Level::Info, "accounts", format!("{} changed their password", record.display_name)).by(user.id))
+        .await;
     // Other devices signed in to this account have to sign in again.
     sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id != ?")
         .bind(user.id)
@@ -353,6 +377,9 @@ async fn profiles(State(state): State<AppState>, _user: User) -> AppResult<Json<
 /// Change the profile this device is signed in as. Owner and adult profiles,
 /// and any with a PIN, ask for the PIN (or the password when there's no PIN).
 async fn switch(State(state): State<AppState>, user: User, Json(req): Json<SwitchRequest>) -> AppResult<Json<Me>> {
+    if user.session_id == 0 {
+        return Err(bad("Access tokens can't switch profiles."));
+    }
     let target = user_by_id(&state.db, req.id).await?;
     if target.disabled {
         return Err(AppError::NotFound);
@@ -367,6 +394,10 @@ async fn switch(State(state): State<AppState>, user: User, Json(req): Json<Switc
         };
         if !ok {
             state.throttle.fail(&key);
+            state
+                .events
+                .emit(EventInput::new("user.pin_failed", Level::Warning, "accounts", format!("Wrong PIN for {}", target.display_name)).by(target.id))
+                .await;
             return Err(bad("That PIN isn't right."));
         }
         state.throttle.clear(&key);
@@ -383,7 +414,7 @@ async fn list_users(State(state): State<AppState>, _owner: Owner) -> AppResult<J
     Ok(Json(all_users(&state.db).await?.iter().map(UserRecord::row).collect()))
 }
 
-async fn create_user(State(state): State<AppState>, _owner: Owner, Json(req): Json<NewUser>) -> AppResult<Json<UserRow>> {
+async fn create_user(State(state): State<AppState>, Owner(owner): Owner, Json(req): Json<NewUser>) -> AppResult<Json<UserRow>> {
     let username = req.username.trim().to_lowercase();
     if !valid_username(&username) {
         return Err(bad("User names use lowercase letters, digits, '.', '-' and '_'."));
@@ -419,7 +450,12 @@ async fn create_user(State(state): State<AppState>, _owner: Owner, Json(req): Js
     if inserted.rows_affected() == 0 {
         return Err(bad(format!("There's already an account called {username}.")));
     }
-    Ok(Json(user_by_id(&state.db, inserted.last_insert_rowid()).await?.row()))
+    let row = user_by_id(&state.db, inserted.last_insert_rowid()).await?.row();
+    state
+        .events
+        .emit(EventInput::new("user.created", Level::Info, "accounts", format!("Added {} ({})", row.display_name, row.role.label())).by(owner.id))
+        .await;
+    Ok(Json(row))
 }
 
 async fn update_user(
@@ -483,7 +519,30 @@ async fn update_user(
             .execute(&state.db)
             .await?;
     }
-    Ok(Json(user_by_id(&state.db, id).await?.row()))
+    let row = user_by_id(&state.db, id).await?.row();
+    let mut changes = Vec::new();
+    if row.role != user.role() {
+        changes.push(format!("role {}", row.role.label()));
+    }
+    if req.password.is_some() {
+        changes.push("password".to_owned());
+    }
+    if req.pin.is_some() {
+        changes.push("PIN".to_owned());
+    }
+    if row.disabled != user.disabled {
+        changes.push(if row.disabled { "disabled" } else { "enabled" }.to_owned());
+    }
+    if row.display_name != user.display_name || row.avatar != user.avatar {
+        changes.push("name or picture".to_owned());
+    }
+    if !changes.is_empty() {
+        state
+            .events
+            .emit(EventInput::new("user.changed", Level::Info, "accounts", format!("Changed {}: {}", row.display_name, changes.join(", "))).by(owner.id))
+            .await;
+    }
+    Ok(Json(row))
 }
 
 async fn delete_user(State(state): State<AppState>, Owner(owner): Owner, Path(id): Path<i64>) -> AppResult<StatusCode> {
@@ -495,6 +554,10 @@ async fn delete_user(State(state): State<AppState>, Owner(owner): Owner, Path(id
         return Err(bad("Keep at least one owner account that can sign in."));
     }
     sqlx::query("DELETE FROM users WHERE id = ?").bind(id).execute(&state.db).await?;
+    state
+        .events
+        .emit(EventInput::new("user.deleted", Level::Info, "accounts", format!("Deleted {}'s account", user.display_name)).by(owner.id))
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -517,4 +580,65 @@ pub async fn reset_password(db: &SqlitePool, username: &str, password: &str) -> 
         .execute(db)
         .await?;
     Ok(())
+}
+
+async fn my_tokens(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<AccessToken>>> {
+    let rows: Vec<(i64, String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, name, created_at, last_used FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC")
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, name, created_at, last_used)| AccessToken { id, name, created_at, last_used })
+            .collect(),
+    ))
+}
+
+/// A token for a script or widget (Hearth, the updater's health check). It
+/// acts as this account; the secret is shown only in this reply.
+async fn create_token(
+    State(state): State<AppState>,
+    user: User,
+    Json(req): Json<NewAccessToken>,
+) -> AppResult<Json<CreatedToken>> {
+    if matches!(user.role, Role::Kid | Role::Guest) {
+        return Err(AppError::Forbidden);
+    }
+    if user.session_id == 0 {
+        return Err(bad("Sign in to make access tokens."));
+    }
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 60 {
+        return Err(bad("Name the token after what will use it (up to 60 characters)."));
+    }
+    let secret = format!("{}{}", auth::TOKEN_PREFIX, auth::new_token());
+    let now = Utc::now().to_rfc3339();
+    let id = sqlx::query("INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?)")
+        .bind(user.id)
+        .bind(name)
+        .bind(auth::hash_token(&secret))
+        .bind(&now)
+        .execute(&state.db)
+        .await?
+        .last_insert_rowid();
+    state
+        .events
+        .emit(EventInput::new("token.created", Level::Info, "accounts", format!("Made access token \"{name}\"")).by(user.id))
+        .await;
+    Ok(Json(CreatedToken { token: AccessToken { id, name: name.to_owned(), created_at: now, last_used: None }, secret }))
+}
+
+async fn revoke_token(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<StatusCode> {
+    let name: Option<String> = sqlx::query_scalar("DELETE FROM api_tokens WHERE id = ? AND user_id = ? RETURNING name")
+        .bind(id)
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await?;
+    let name = name.ok_or(AppError::NotFound)?;
+    state
+        .events
+        .emit(EventInput::new("token.revoked", Level::Info, "accounts", format!("Revoked access token \"{name}\"")).by(user.id))
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }

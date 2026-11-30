@@ -6,6 +6,9 @@ pub struct Config {
     /// Address to listen on (plain HTTP; TLS comes from the reverse proxy).
     pub listen: String,
     pub db_url: String,
+    /// Backups and other files Matinee keeps (`MATINEE_DATA_DIR`, default: the
+    /// database's folder).
+    pub data_dir: PathBuf,
     /// The built web UI. Defaults to `../share/matinee/web` next to the executable.
     pub web_dir: Option<PathBuf>,
 }
@@ -18,10 +21,17 @@ impl Config {
             let dir = exe.parent()?.parent()?.join("share/matinee/web");
             dir.join("index.html").exists().then_some(dir)
         });
-        Config {
-            listen: var("MATINEE_LISTEN").unwrap_or_else(|| "0.0.0.0:8797".into()),
-            db_url: var("MATINEE_DB").unwrap_or_else(|| "sqlite://matinee.db".into()),
-            web_dir,
-        }
+        let db_url = var("MATINEE_DB").unwrap_or_else(|| "sqlite://matinee.db".into());
+        let data_dir = var("MATINEE_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            db_file(&db_url).and_then(|f| f.parent().map(PathBuf::from)).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into())
+        });
+        Config { listen: var("MATINEE_LISTEN").unwrap_or_else(|| "0.0.0.0:8797".into()), db_url, data_dir, web_dir }
     }
+}
+
+/// The database file in a `sqlite://path?options` URL.
+pub fn db_file(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("sqlite://").or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next()?;
+    (!path.is_empty() && path != ":memory:").then(|| PathBuf::from(path))
 }

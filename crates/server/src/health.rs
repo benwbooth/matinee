@@ -1,0 +1,441 @@
+//! Health checks, run every minute by the scheduler. Each check reports a
+//! level and a plain-language message; a change of level goes into the
+//! history log (and later notifications). The Status page and
+//! `update-containers.py --check` read the same report.
+
+use crate::AppState;
+use crate::auth::User;
+use crate::error::{AppError, AppResult};
+use crate::events::EventInput;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
+use matinee_core::{ContainerState, DiskUsage, HealthCheck, HealthReport, Level, Role, VpnStatus};
+use serde::Deserialize;
+use serde_json::json;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// How often the VPN proxy is tried (it makes a real request through the VPN).
+const PROXY_EVERY: TimeDelta = TimeDelta::minutes(10);
+/// pia-vpn rewrites its status at least every port bind (15 minutes).
+const VPN_STATUS_STALE: TimeDelta = TimeDelta::minutes(20);
+
+#[derive(Default)]
+struct Inner {
+    checks: Vec<HealthCheck>,
+    disks: Vec<DiskUsage>,
+    containers: Vec<ContainerState>,
+    vpn: Option<VpnStatus>,
+    proxy_checked: Option<(DateTime<Utc>, Result<String, String>)>,
+}
+
+#[derive(Clone, Default)]
+pub struct Health {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Health {
+    pub fn report(&self) -> HealthReport {
+        let inner = self.inner.lock().unwrap();
+        HealthReport {
+            level: inner.checks.iter().map(|c| c.level).max().unwrap_or(Level::Info),
+            checks: inner.checks.clone(),
+            disks: inner.disks.clone(),
+            containers: inner.containers.clone(),
+            vpn: inner.vpn.clone(),
+        }
+    }
+}
+
+struct Outcome {
+    name: &'static str,
+    label: &'static str,
+    level: Level,
+    message: String,
+}
+
+fn ok(name: &'static str, label: &'static str, message: impl Into<String>) -> Outcome {
+    Outcome { name, label, level: Level::Info, message: message.into() }
+}
+fn warn(name: &'static str, label: &'static str, message: impl Into<String>) -> Outcome {
+    Outcome { name, label, level: Level::Warning, message: message.into() }
+}
+fn err(name: &'static str, label: &'static str, message: impl Into<String>) -> Outcome {
+    Outcome { name, label, level: Level::Error, message: message.into() }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < units.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", units[i]) }
+}
+
+fn disk(label: &str, path: &str) -> Option<DiskUsage> {
+    let st = rustix::fs::statvfs(path).ok()?;
+    Some(DiskUsage {
+        label: label.into(),
+        path: path.into(),
+        total_bytes: st.f_blocks * st.f_frsize,
+        free_bytes: st.f_bavail * st.f_frsize,
+    })
+}
+
+/// Whether `path` is a mount point of its own (not just a folder on the root
+/// file system, which is what a missing drive looks like).
+pub fn is_mount_point(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|info| info.lines().any(|l| l.split(' ').nth(4) == Some(path)))
+        .unwrap_or(false)
+}
+
+fn check_media(state: &AppState, disks: &mut Vec<DiskUsage>) -> Vec<Outcome> {
+    let path = state.settings.text("health.media_path");
+    let mut out = Vec::new();
+    let mounted = Path::new(&path).is_dir() && is_mount_point(&path);
+    let has_files = std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false);
+    if !mounted || !has_files {
+        out.push(err(
+            "media_mount",
+            "Media drive",
+            format!("{path} isn't mounted (or is empty). Nothing will be scanned or cleaned up until it's back."),
+        ));
+        return out;
+    }
+    out.push(ok("media_mount", "Media drive", format!("{path} is mounted")));
+    if let Some(d) = disk("Media drive", &path) {
+        let pct = if d.total_bytes > 0 { d.free_bytes as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 };
+        let min = state.settings.number("health.min_free_percent") as f64;
+        let text = format!("{} free of {} ({pct:.0}%)", human_bytes(d.free_bytes), human_bytes(d.total_bytes));
+        out.push(if pct < min / 2.0 {
+            err("media_space", "Media free space", format!("{text}, below half the {min:.0}% floor"))
+        } else if pct < min {
+            warn("media_space", "Media free space", format!("{text}, below the {min:.0}% floor"))
+        } else {
+            ok("media_space", "Media free space", text)
+        });
+        disks.push(d);
+    }
+    out
+}
+
+fn check_data_dir(state: &AppState, disks: &mut Vec<DiskUsage>) -> Outcome {
+    let dir = state.config.data_dir.to_string_lossy().into_owned();
+    match disk("Matinee data", &dir) {
+        Some(d) => {
+            let text = format!("{} free", human_bytes(d.free_bytes));
+            let out = if d.free_bytes < 1_000_000_000 {
+                err("data_space", "Matinee data", format!("{text}; below 1 GB the database can't grow"))
+            } else if d.free_bytes < 5_000_000_000 {
+                warn("data_space", "Matinee data", format!("{text}; getting low"))
+            } else {
+                ok("data_space", "Matinee data", text)
+            };
+            disks.push(d);
+            out
+        }
+        None => err("data_space", "Matinee data", format!("Can't read {dir}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusFile {
+    state: String,
+    server: Option<String>,
+    region: Option<String>,
+    port: Option<u16>,
+    kill_switch_verified_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+fn read_vpn_status(dir: &str) -> Option<VpnStatus> {
+    let file: StatusFile = serde_json::from_str(&std::fs::read_to_string(Path::new(dir).join("status.json")).ok()?).ok()?;
+    Some(VpnStatus {
+        state: file.state,
+        server: file.server,
+        region: file.region,
+        port: file.port,
+        kill_switch_verified_at: file.kill_switch_verified_at,
+        updated_at: file.updated_at,
+        exit_ip: None,
+    })
+}
+
+fn age(ts: Option<&str>) -> Option<TimeDelta> {
+    ts.and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| Utc::now() - t.with_timezone(&Utc))
+}
+
+fn check_vpn(state: &AppState) -> (Vec<Outcome>, Option<VpnStatus>) {
+    let dir = state.settings.text("vpn.status_dir");
+    let Some(status) = read_vpn_status(&dir) else {
+        // Older pia-vpn images only write the forwarded port.
+        let port = std::fs::read_to_string(Path::new(&dir).join("forwarded_port")).unwrap_or_default();
+        let port = port.trim();
+        return (
+            vec![if port.is_empty() || port == "0" {
+                err("vpn", "VPN", format!("No VPN status in {dir}: the tunnel is down or the folder isn't mounted"))
+            } else {
+                warn("vpn", "VPN", format!("Forwarded port {port}, but pia-vpn doesn't report its kill switch (update its image)"))
+            }],
+            None,
+        );
+    };
+    let mut out = Vec::new();
+    let stale = age(status.updated_at.as_deref()).is_none_or(|a| a > VPN_STATUS_STALE);
+    out.push(match status.state.as_str() {
+        _ if stale => err("vpn", "VPN", "pia-vpn hasn't updated its status for over 20 minutes"),
+        "connected" => ok(
+            "vpn",
+            "VPN",
+            format!(
+                "Connected to {}{}",
+                status.region.clone().unwrap_or_else(|| "PIA".into()),
+                status.server.as_ref().map(|s| format!(" ({s})")).unwrap_or_default()
+            ),
+        ),
+        "connecting" => warn("vpn", "VPN", "Connecting; downloads and indexers wait until it's up"),
+        other => err("vpn", "VPN", format!("Tunnel is {other}; downloads and indexers are stopped by the kill switch")),
+    });
+    if !stale && status.state == "connected" {
+        out.push(match &status.kill_switch_verified_at {
+            Some(_) => ok("kill_switch", "Kill switch", "Traffic outside the tunnel is blocked (checked at connect)"),
+            None => err("kill_switch", "Kill switch", "pia-vpn didn't confirm its kill switch"),
+        });
+        out.push(match status.port {
+            Some(p) if p > 0 => ok("vpn_port", "Forwarded port", format!("Port {p} forwarded for incoming peers")),
+            _ => warn("vpn_port", "Forwarded port", "No forwarded port yet; torrents connect more slowly"),
+        });
+    }
+    (out, Some(status))
+}
+
+async fn check_proxy(state: &AppState) -> (Outcome, Option<String>) {
+    let previous = state.health.inner.lock().unwrap().proxy_checked.clone();
+    let result = match previous {
+        Some((at, r)) if Utc::now() - at < PROXY_EVERY => r,
+        _ => {
+            let r = proxy_exit_ip(&state.settings.text("vpn.proxy_url")).await;
+            state.health.inner.lock().unwrap().proxy_checked = Some((Utc::now(), r.clone()));
+            r
+        }
+    };
+    match result {
+        Ok(ip) => (ok("vpn_proxy", "VPN proxy", format!("Working; the internet sees {ip}")), Some(ip)),
+        Err(e) => (err("vpn_proxy", "VPN proxy", format!("Not working: {e}. Indexer searches will fail")), None),
+    }
+}
+
+async fn proxy_exit_ip(proxy: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy).map_err(|e| e.to_string())?)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let ip = client
+        .get("https://api.ipify.org")
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| if e.is_timeout() { "timed out".into() } else { e.without_url().to_string() })?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ip.trim().to_owned())
+}
+
+#[derive(Deserialize)]
+struct DockerContainer {
+    #[serde(rename = "Names")]
+    names: Vec<String>,
+    #[serde(rename = "State")]
+    state: String,
+    #[serde(rename = "Status")]
+    status: String,
+}
+
+async fn check_containers(state: &AppState) -> (Outcome, Vec<ContainerState>) {
+    let wanted = state.settings.list("health.containers");
+    if wanted.is_empty() {
+        return (ok("containers", "Containers", "None watched"), Vec::new());
+    }
+    let url = format!("{}/containers/json?all=1", state.settings.text("health.docker_url").trim_end_matches('/'));
+    let found: Result<Vec<DockerContainer>, String> = async {
+        reqwest::Client::new()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.without_url().to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    let found = match found {
+        Ok(f) => f,
+        Err(e) => return (warn("containers", "Containers", format!("Can't ask Docker ({e})")), Vec::new()),
+    };
+    let mut states = Vec::new();
+    let mut problems = Vec::new();
+    for name in &wanted {
+        let c = found.iter().find(|c| c.names.iter().any(|n| n.trim_start_matches('/') == name));
+        let (st, status) = match c {
+            Some(c) => (c.state.clone(), c.status.clone()),
+            None => ("missing".to_owned(), "Not found".to_owned()),
+        };
+        if st != "running" || status.contains("unhealthy") || status.contains("Restarting") {
+            problems.push(format!("{name}: {status}"));
+        }
+        states.push(ContainerState { name: name.clone(), state: st, status });
+    }
+    let outcome = if problems.is_empty() {
+        ok("containers", "Containers", format!("All {} running", wanted.len()))
+    } else {
+        err("containers", "Containers", problems.join("; "))
+    };
+    (outcome, states)
+}
+
+fn check_backups(state: &AppState) -> Outcome {
+    let every = TimeDelta::hours(state.settings.number("backup.every_hours").max(1));
+    match crate::backup::newest(state) {
+        Some(at) if Utc::now() - at > every * 2 + TimeDelta::hours(1) => {
+            warn("backups", "Backups", format!("Last backup was {}", at.format("%b %-d %H:%M UTC")))
+        }
+        Some(at) => ok("backups", "Backups", format!("Last backup {}", at.format("%b %-d %H:%M UTC"))),
+        None => warn("backups", "Backups", "No backups yet"),
+    }
+}
+
+fn check_tasks(state: &AppState) -> Outcome {
+    let failed: Vec<String> = state
+        .scheduler
+        .failures()
+        .into_iter()
+        .filter(|(label, _)| *label != "Check health")
+        .map(|(label, msg)| format!("{label}: {msg}"))
+        .collect();
+    if failed.is_empty() { ok("tasks", "Tasks", "No failures") } else { warn("tasks", "Tasks", failed.join("; ")) }
+}
+
+/// Run every check and record the result. Called by the `health` task.
+pub async fn run(state: &AppState) -> anyhow::Result<String> {
+    let mut outcomes = Vec::new();
+    let mut disks = Vec::new();
+    outcomes.push(match sqlx::query("SELECT 1").execute(&state.db).await {
+        Ok(_) => ok("database", "Database", "Working"),
+        Err(e) => err("database", "Database", e.to_string()),
+    });
+    outcomes.extend(check_media(state, &mut disks));
+    outcomes.push(check_data_dir(state, &mut disks));
+    let (vpn_outcomes, mut vpn) = check_vpn(state);
+    outcomes.extend(vpn_outcomes);
+    let (proxy, exit_ip) = check_proxy(state).await;
+    outcomes.push(proxy);
+    if let Some(v) = vpn.as_mut() {
+        v.exit_ip = exit_ip;
+    }
+    let (containers_outcome, containers) = check_containers(state).await;
+    outcomes.push(containers_outcome);
+    outcomes.push(check_backups(state));
+    outcomes.push(check_tasks(state));
+
+    let now = Utc::now().to_rfc3339();
+    let mut changes = Vec::new();
+    let (worst, problems) = {
+        let mut inner = state.health.inner.lock().unwrap();
+        let checks: Vec<HealthCheck> = outcomes
+            .into_iter()
+            .map(|o| {
+                let before = inner.checks.iter().find(|c| c.name == o.name);
+                let since = match before {
+                    Some(b) if b.level == o.level => b.since.clone(),
+                    _ => now.clone(),
+                };
+                let first = before.is_none();
+                // Report a change of level, and anything wrong at startup.
+                if before.is_some_and(|b| b.level != o.level) || (first && o.level > Level::Info) {
+                    changes.push((o.label, before.map(|b| b.level), o.level, o.message.clone(), o.name));
+                }
+                HealthCheck { name: o.name.into(), label: o.label.into(), level: o.level, message: o.message, since, checked_at: now.clone() }
+            })
+            .collect();
+        let worst = checks.iter().map(|c| c.level).max().unwrap_or(Level::Info);
+        let problems = checks.iter().filter(|c| c.level > Level::Info).count();
+        inner.checks = checks;
+        inner.disks = disks;
+        inner.containers = containers;
+        inner.vpn = vpn;
+        (worst, problems)
+    };
+    {
+        for (label, before, after, message, name) in changes {
+            let text = match (before, after) {
+                (_, Level::Info) => format!("{label} is fine again: {message}"),
+                _ => format!("{label}: {message}"),
+            };
+            state
+                .events
+                .emit(
+                    EventInput::new("health.changed", if after == Level::Info { Level::Info } else { after }, "health", text)
+                        .data(json!({ "check": name, "from": before.map(Level::as_str), "to": after.as_str() })),
+                )
+                .await;
+        }
+        return Ok(match (worst, problems) {
+            (Level::Info, _) => "Everything is fine".into(),
+            (_, n) => format!("{n} problem{}", if n == 1 { "" } else { "s" }),
+        });
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/health", get(report)).route("/api/health/summary", get(summary))
+}
+
+/// The full report: the owner, or an access token of the owner's (for the updater).
+async fn report(State(state): State<AppState>, user: User) -> AppResult<Json<HealthReport>> {
+    if user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    Ok(Json(state.health.report()))
+}
+
+/// Just the overall level and which checks aren't fine; no details. For
+/// container health checks and the Hearth widget before sign-in.
+async fn summary(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let r = state.health.report();
+    Json(json!({
+        "level": r.level,
+        "problems": r.checks.iter().filter(|c| c.level > Level::Info).map(|c| &c.name).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_read_well() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1_500_000), "1.5 MB");
+        assert_eq!(human_bytes(18_200_000_000_000), "18.2 TB");
+    }
+
+    #[test]
+    fn root_is_a_mount_point_and_a_plain_folder_is_not() {
+        assert!(is_mount_point("/"));
+        let dir = tempfile::tempdir().unwrap();
+        // tmpfs may mount /tmp, but never a fresh folder inside it.
+        assert!(!is_mount_point(&dir.path().join("x").to_string_lossy()));
+    }
+}

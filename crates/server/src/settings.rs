@@ -1,0 +1,321 @@
+//! The settings store: every option Matinee has, with an explanation, a
+//! default and limits. Only values changed from the default are stored, so a
+//! new default reaches everyone who never touched it, and an upgrade never
+//! overwrites a choice someone made.
+
+use crate::AppState;
+use crate::auth::Owner;
+use crate::error::{AppResult, bad};
+use crate::events::EventInput;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use matinee_core::{Level, Setting, SettingKind, SettingsUpdate};
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+struct Def {
+    key: &'static str,
+    section: &'static str,
+    label: &'static str,
+    help: &'static str,
+    kind: fn() -> SettingKind,
+    default: fn() -> Value,
+}
+
+fn number(min: i64, max: i64, unit: &'static str) -> SettingKind {
+    SettingKind::Number { min, max, unit: unit.into() }
+}
+
+const DEFS: &[Def] = &[
+    Def {
+        key: "general.server_name",
+        section: "General",
+        label: "Server name",
+        help: "Shown in the browser tab, on the Chromecast and in notifications.",
+        kind: || SettingKind::Text,
+        default: || json!("Matinee"),
+    },
+    Def {
+        key: "general.public_url",
+        section: "General",
+        label: "Address",
+        help: "How family devices reach Matinee. Used in notification links and calendar feeds.",
+        kind: || SettingKind::Text,
+        default: || json!("https://matinee.benwbooth-nixos.duckdns.org"),
+    },
+    Def {
+        key: "history.keep_days",
+        section: "History",
+        label: "Keep history for",
+        help: "Older history entries are removed by the daily cleanup.",
+        kind: || number(7, 3650, "days"),
+        default: || json!(180),
+    },
+    Def {
+        key: "backup.every_hours",
+        section: "Backups",
+        label: "Back up every",
+        help: "A copy of Matinee's database (accounts, settings, history). Media files are never included.",
+        kind: || number(1, 720, "hours"),
+        default: || json!(24),
+    },
+    Def {
+        key: "backup.keep",
+        section: "Backups",
+        label: "Backups to keep",
+        help: "Older scheduled backups are deleted. Manual and uploaded ones are kept until you delete them.",
+        kind: || number(1, 100, "backups"),
+        default: || json!(7),
+    },
+    Def {
+        key: "health.media_path",
+        section: "Health",
+        label: "Media drive",
+        help: "Where movies, shows and downloads live. Matinee refuses to clean up anything while this isn't mounted.",
+        kind: || SettingKind::Text,
+        default: || json!("/mnt/stuff"),
+    },
+    Def {
+        key: "health.min_free_percent",
+        section: "Health",
+        label: "Warn when free space is below",
+        help: "Free space on the media drive. Below half of this it becomes an error (the janitor's emergency floor is 10%).",
+        kind: || number(1, 50, "%"),
+        default: || json!(10),
+    },
+    Def {
+        key: "health.containers",
+        section: "Health",
+        label: "Containers to watch",
+        help: "Docker containers Matinee relies on. A stopped or unhealthy one shows up on the Status page.",
+        kind: || SettingKind::List,
+        default: || json!(["pia_vpn", "qbittorrent_vpn", "qbittorrent_port_update", "vpn_proxy"]),
+    },
+    Def {
+        key: "health.docker_url",
+        section: "Health",
+        label: "Docker status address",
+        help: "The read-only Docker socket proxy Matinee asks for container states.",
+        kind: || SettingKind::Text,
+        default: || json!("http://docker-proxy:2375"),
+    },
+    Def {
+        key: "vpn.status_dir",
+        section: "VPN",
+        label: "VPN status folder",
+        help: "Where the pia-vpn container writes status.json and forwarded_port.",
+        kind: || SettingKind::Text,
+        default: || json!("/pia"),
+    },
+    Def {
+        key: "vpn.proxy_url",
+        section: "VPN",
+        label: "VPN proxy",
+        help: "Indexer and scraping traffic goes through this proxy inside the VPN. Requests fail rather than go around it.",
+        kind: || SettingKind::Text,
+        default: || json!("http://pia-vpn:8888"),
+    },
+    Def {
+        key: "logs.level",
+        section: "Logs",
+        label: "Log detail",
+        help: "How much the server writes to its log. More detail helps track down problems.",
+        kind: || SettingKind::Choice {
+            options: vec![
+                ("warn".into(), "Problems only".into()),
+                ("info".into(), "Normal".into()),
+                ("debug".into(), "Detailed".into()),
+                ("trace".into(), "Everything".into()),
+            ],
+        },
+        default: || json!("info"),
+    },
+];
+
+fn def(key: &str) -> Option<&'static Def> {
+    DEFS.iter().find(|d| d.key == key)
+}
+
+/// Checks `value` fits the setting; returns it normalised.
+fn validate(def: &Def, value: Value) -> Result<Value, String> {
+    match (def.kind)() {
+        SettingKind::Text => match value {
+            Value::String(s) => Ok(Value::String(s.trim().to_owned())),
+            _ => Err(format!("{}: expected text", def.label)),
+        },
+        SettingKind::Number { min, max, unit } => {
+            let n = value.as_i64().ok_or_else(|| format!("{}: expected a whole number", def.label))?;
+            if n < min || n > max {
+                return Err(format!("{}: between {min} and {max} {unit}", def.label));
+            }
+            Ok(json!(n))
+        }
+        SettingKind::Toggle => value.as_bool().map(Value::Bool).ok_or_else(|| format!("{}: expected on or off", def.label)),
+        SettingKind::Choice { options } => match value.as_str() {
+            Some(s) if options.iter().any(|(v, _)| v == s) => Ok(value),
+            _ => Err(format!("{}: not one of the choices", def.label)),
+        },
+        SettingKind::List => {
+            let items: Vec<String> = match value {
+                Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.trim().to_owned())).collect(),
+                Value::String(s) => s.lines().map(|l| l.trim().to_owned()).collect(),
+                _ => return Err(format!("{}: expected a list", def.label)),
+            };
+            Ok(json!(items.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>()))
+        }
+    }
+}
+
+/// Current values, cached in memory; changes go to the database and the cache.
+#[derive(Clone, Default)]
+pub struct Settings {
+    overrides: Arc<RwLock<HashMap<String, Value>>>,
+}
+
+impl Settings {
+    pub async fn load(db: &SqlitePool) -> anyhow::Result<Settings> {
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings").fetch_all(db).await?;
+        let mut map = HashMap::new();
+        for (key, value) in rows {
+            // A setting that was removed or whose stored value no longer fits falls back to the default.
+            if let (Some(d), Ok(v)) = (def(&key), serde_json::from_str(&value))
+                && let Ok(v) = validate(d, v)
+            {
+                map.insert(key, v);
+            }
+        }
+        Ok(Settings { overrides: Arc::new(RwLock::new(map)) })
+    }
+
+    pub fn get(&self, key: &str) -> Value {
+        if let Some(v) = self.overrides.read().unwrap().get(key) {
+            return v.clone();
+        }
+        def(key).map(|d| (d.default)()).unwrap_or(Value::Null)
+    }
+
+    pub fn text(&self, key: &str) -> String {
+        self.get(key).as_str().unwrap_or_default().to_owned()
+    }
+
+    pub fn number(&self, key: &str) -> i64 {
+        self.get(key).as_i64().unwrap_or_default()
+    }
+
+    pub fn list(&self, key: &str) -> Vec<String> {
+        self.get(key)
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn all(&self) -> Vec<Setting> {
+        DEFS.iter()
+            .map(|d| Setting {
+                key: d.key.into(),
+                section: d.section.into(),
+                label: d.label.into(),
+                help: d.help.into(),
+                kind: (d.kind)(),
+                default: (d.default)(),
+                value: self.get(d.key),
+            })
+            .collect()
+    }
+
+    /// Validates every change first, then stores them all. Returns the keys that changed.
+    pub async fn update(&self, db: &SqlitePool, update: SettingsUpdate, by: i64) -> Result<Vec<String>, String> {
+        let mut clean = Vec::new();
+        for (key, value) in update {
+            let d = def(&key).ok_or_else(|| format!("Unknown setting {key}"))?;
+            let value = if value.is_null() { None } else { Some(validate(d, value)?) };
+            clean.push((d, value));
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut changed = Vec::new();
+        for (d, value) in clean {
+            let before = self.get(d.key);
+            let result = match &value {
+                // Storing the default is the same as not storing anything.
+                Some(v) if *v != (d.default)() => sqlx::query(
+                    "INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                )
+                .bind(d.key)
+                .bind(v.to_string())
+                .bind(&now)
+                .bind(by)
+                .execute(db)
+                .await,
+                _ => sqlx::query("DELETE FROM settings WHERE key = ?").bind(d.key).execute(db).await,
+            };
+            result.map_err(|e| format!("saving {}: {e}", d.label))?;
+            {
+                let mut map = self.overrides.write().unwrap();
+                match value {
+                    Some(v) if v != (d.default)() => map.insert(d.key.to_owned(), v),
+                    _ => map.remove(d.key),
+                };
+            }
+            if self.get(d.key) != before {
+                changed.push(d.key.to_owned());
+            }
+        }
+        Ok(changed)
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/settings", get(list).patch(update))
+}
+
+async fn list(State(state): State<AppState>, _owner: Owner) -> Json<Vec<Setting>> {
+    Json(state.settings.all())
+}
+
+async fn update(
+    State(state): State<AppState>,
+    Owner(owner): Owner,
+    Json(update): Json<SettingsUpdate>,
+) -> AppResult<Json<Vec<Setting>>> {
+    let changed = state.settings.update(&state.db, update, owner.id).await.map_err(bad)?;
+    if !changed.is_empty() {
+        let labels: Vec<&str> = changed.iter().filter_map(|k| def(k)).map(|d| d.label).collect();
+        state
+            .events
+            .emit(EventInput::new("settings.changed", Level::Info, "settings", format!("Changed {}", labels.join(", ")))
+                .by(owner.id)
+                .data(json!({ "keys": changed })))
+            .await;
+        state.on_settings_changed(&changed);
+    }
+    Ok(Json(state.settings.all()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_default_is_valid() {
+        for d in DEFS {
+            assert_eq!(validate(d, (d.default)()), Ok((d.default)()), "{}", d.key);
+        }
+    }
+
+    #[test]
+    fn numbers_are_bounded_and_lists_split() {
+        let keep = def("backup.keep").unwrap();
+        assert!(validate(keep, json!(0)).is_err());
+        assert!(validate(keep, json!("3")).is_err());
+        assert_eq!(validate(keep, json!(3)), Ok(json!(3)));
+        let containers = def("health.containers").unwrap();
+        assert_eq!(validate(containers, json!(" a \n\nb ")), Ok(json!(["a", "b"])));
+        let level = def("logs.level").unwrap();
+        assert!(validate(level, json!("loud")).is_err());
+    }
+}
