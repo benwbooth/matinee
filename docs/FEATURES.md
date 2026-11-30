@@ -224,7 +224,9 @@ Each line is one Matinee subsystem and the features it absorbs.
   exactly this; the web player samples frames into a canvas with the same
   threshold and trims with CSS (no transcoding); for the Chromecast the server
   crops while transcoding (ffmpeg `cropdetect` + `crop`). A per-title "always
-  auto crop" option remembers it.
+  auto crop" option remembers it. Web player done (phase 4a): it also
+  ignores one-sided "bars" (top and bottom, or left and right, differing by
+  more than 1%), which are dark picture rather than letterboxing.
 - **Import from Stremio**: its library becomes Favorites, its watch progress
   carries over, titles not yet in the library are added (phase 3). Its add-ons
   come across in phase 4.

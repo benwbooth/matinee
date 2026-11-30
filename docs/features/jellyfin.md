@@ -165,7 +165,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Display language, date/time locale | i18n | **Later** (English household) |
 | Custom CSS (user-level and server branding), "disable server custom CSS" | Styling | **Skip** |
 | Branding: login disclaimer, splash screen image (10.11), extended disclaimers | Login page | **Later** |
-| Keyboard shortcuts (space, k, f, m, arrows, n/p next/prev, shift+arrows) | Player and nav keys | **Must** in web and desktop (house rule: searchable shortcuts) |
+| Keyboard shortcuts (space, k, f, m, arrows, n/p next/prev, shift+arrows) | Player and nav keys | **Must** in web ✅ and desktop (house rule: searchable shortcuts) |
 
 ## Collections and playlists
 
@@ -183,15 +183,15 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Client capability/device profiles: client reports containers, codecs, max bitrate, resolution, HDR support; server builds PlaybackInfo | Decision input | **Must** (per-client profiles: browsers, mpv desktop, Chromecast generations) |
-| Direct Play (file as-is, `/Videos/{id}/stream?Static=true`, range requests) | Lowest cost | **Must** (health probe also checks a sample direct stream) |
-| Remux (container change only) | e.g. MKV→fMP4/TS HLS | **Must** |
-| Direct Stream (video copied, audio transcoded) | Audio mismatch (DTS/TrueHD in browsers) | **Must** |
-| Full transcode to HLS (TS or fMP4 segments) / progressive | Video re-encode | **Must** |
+| Direct Play (file as-is, `/Videos/{id}/stream?Static=true`, range requests) | Lowest cost | **Must** ✅ (health probe also checks a sample direct stream) |
+| Remux (container change only) | e.g. MKV→fMP4/TS HLS | **Must** ✅ |
+| Direct Stream (video copied, audio transcoded) | Audio mismatch (DTS/TrueHD in browsers) | **Must** ✅ |
+| Full transcode to HLS (TS or fMP4 segments) / progressive | Video re-encode | **Must** ✅ |
 | User playback settings: max streaming bitrate (LAN / internet / Chromecast separately), allowed audio channels, prefer fMP4-HLS, enable DTS / TrueHD passthrough, enable HEVC / AV1 decoding in browser, limit max video resolution, always remux FLAC/MP3, audio VBR encoding, preferred transcode video/audio codec | Per-device overrides | **Must**: bitrate + Chromecast bitrate + resolution cap; **Should**: codec toggles; music remux **Skip** |
 | Playback info overlay (stats: play method, reason for transcode, codecs, bitrate, buffer, dropped frames) | Debugging | **Must** (also shows "why transcoding") |
-| Transcode reasons reported (container/video codec/audio codec/bitrate/subtitle/resolution not supported) | Diagnostics | **Must** |
+| Transcode reasons reported (container/video codec/audio codec/bitrate/subtitle/resolution not supported) | Diagnostics | **Must** ✅ |
 | Resume settings: min resume % (default 5), max resume % (default 90 = marked played), min resume duration (seconds), audiobook thresholds | When resume points and "played" are recorded | **Must** (design: watched at 90%); audiobook **Skip** |
-| Played/progress reporting (start/progress/stop, ping, session keepalive) | Watch state | **Must** |
+| Played/progress reporting (start/progress/stop, ping, session keepalive) | Watch state | **Must** ✅ |
 | Throttling (pause ffmpeg when far ahead of client), throttle delay seconds | Saves GPU | **Should** |
 | Segment deletion (delete old HLS segments), segment keep seconds | Saves disk | **Must** (transcode dir hygiene) |
 | Transcode path, "Clean transcode directory" task | Temp storage | **Must** |
@@ -203,7 +203,7 @@ Relevance key: **Must** = needed to replace Jellyfin for this household; **Shoul
 | Remove DoVi / HDR10+ metadata for single-dynamic-format devices (10.11) | Avoid black screens | **Should** (Chromecast/Google TV HDR quirks) |
 | Bitrate auto-detect / network test | Pick quality automatically | **Should** |
 | Playback speed control (0.5–2x), press-and-hold 2x (JE) | Speed | **Should** |
-| Audio track and subtitle track switching mid-stream (restarts transcode when needed) | Track choice | **Must** |
+| Audio track and subtitle track switching mid-stream (restarts transcode when needed) | Track choice | **Must** ✅ |
 | "Remember audio/subtitle selections" across episodes; "Play default audio track" vs preferred audio language | Track defaults | **Must** (per-user language profiles in design) |
 | Autoplay next episode, next-episode prompt, skip forward/back lengths (user setting) | Binge | **Must** |
 | "Are you still watching" prompt (unsure whether 10.11 web has it) | Stop runaway playback | **Should** (kids fall asleep; saves debrid/torrent work) |
