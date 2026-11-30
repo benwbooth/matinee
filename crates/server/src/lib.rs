@@ -5,10 +5,13 @@ pub mod accounts;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod debrid;
+pub mod downloads;
 pub mod error;
 pub mod events;
 pub mod health;
 pub mod logs;
+pub mod premiumize;
 pub mod qbit;
 pub mod settings;
 pub mod tags;
@@ -31,6 +34,8 @@ pub struct AppState {
     pub health: health::Health,
     pub logs: logs::Logs,
     pub qbit: qbit::Qbit,
+    pub debrid: debrid::Debrid,
+    pub downloads: downloads::Downloads,
 }
 
 impl AppState {
@@ -47,6 +52,8 @@ impl AppState {
             health: health::Health::default(),
             logs,
             qbit: qbit::Qbit::new(),
+            debrid: debrid::Debrid::new(&std::env::var("MATINEE_PREMIUMIZE_URL").unwrap_or_else(|_| "https://www.premiumize.me/api".into())),
+            downloads: downloads::Downloads::default(),
         })
     }
 
@@ -58,10 +65,18 @@ impl AppState {
         if keys.iter().any(|k| k.starts_with("backup.")) {
             self.scheduler.reschedule(self);
         }
+        if keys.iter().any(|k| k.starts_with("downloads.")) {
+            self.scheduler.run_now("speed");
+            self.debrid.nudge();
+        }
+        if keys.iter().any(|k| k.starts_with("premiumize.")) {
+            *self.debrid.account.lock().unwrap() = None;
+            self.debrid.nudge();
+        }
         if keys.iter().any(|k| k.starts_with("qbit.")) {
             self.qbit.reset();
         }
-        if keys.iter().any(|k| k.starts_with("health.") || k.starts_with("vpn.") || k.starts_with("qbit.")) {
+        if keys.iter().any(|k| k.starts_with("health.") || k.starts_with("vpn.") || k.starts_with("qbit.") || k.starts_with("premiumize.")) {
             self.scheduler.run_now("health");
         }
     }
@@ -91,6 +106,7 @@ pub fn router(state: AppState) -> Router {
         .merge(logs::routes())
         .merge(tags::routes())
         .merge(qbit::routes())
+        .merge(downloads::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

@@ -46,6 +46,7 @@ async fn serve(logs: Logs) -> Result<()> {
     let state = AppState::new(pool, config, logs).await?;
     Scheduler::start(state.clone()).await?;
     matinee_server::qbit::Qbit::start(state.clone());
+    matinee_server::debrid::Debrid::start(state.clone());
     let app = router(state);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())

@@ -352,6 +352,36 @@ fn check_qbit(state: &AppState, vpn_port: Option<u16>) -> Vec<Outcome> {
     out
 }
 
+async fn check_premiumize(state: &AppState) -> Option<Outcome> {
+    let key = crate::debrid::key(state);
+    if key.is_empty() {
+        return None;
+    }
+    let cached = state.debrid.account.lock().unwrap().clone();
+    let result = match cached {
+        Some((at, r)) if at.elapsed() < std::time::Duration::from_secs(600) => r,
+        _ => {
+            let r = state.debrid.api.account(&key).await.map_err(|e| e.to_string());
+            *state.debrid.account.lock().unwrap() = Some((std::time::Instant::now(), r.clone()));
+            r
+        }
+    };
+    Some(match result {
+        Err(e) => err("premiumize", "Premiumize", e),
+        Ok(a) => {
+            let days = a.premium_until.map(|t| (t - Utc::now().timestamp() as f64) / 86400.0);
+            let fair = a.limit_used.unwrap_or(0.0) * 100.0;
+            match days {
+                Some(d) if d < 0.0 => err("premiumize", "Premiumize", "The subscription has run out"),
+                Some(d) if d < 7.0 => warn("premiumize", "Premiumize", format!("The subscription ends in {d:.0} days")),
+                _ if fair > 90.0 => warn("premiumize", "Premiumize", format!("{fair:.0}% of the fair-use allowance used")),
+                Some(d) => ok("premiumize", "Premiumize", format!("Premium for {d:.0} more days · {fair:.0}% fair use")),
+                None => ok("premiumize", "Premiumize", "Signed in"),
+            }
+        }
+    })
+}
+
 fn check_backups(state: &AppState) -> Outcome {
     let every = TimeDelta::hours(state.settings.number("backup.every_hours").max(1));
     match crate::backup::newest(state) {
@@ -394,6 +424,10 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
     outcomes.extend(check_qbit(state, vpn.as_ref().and_then(|v| v.port)));
     let (containers_outcome, containers) = check_containers(state).await;
     outcomes.push(containers_outcome);
+    outcomes.extend(check_premiumize(state).await);
+    if let Some(g) = state.downloads.control.lock().unwrap().guard.clone() {
+        outcomes.push(err("space_guard", "Downloads", g));
+    }
     outcomes.push(check_backups(state));
     outcomes.push(check_tasks(state));
 

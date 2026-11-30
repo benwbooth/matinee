@@ -54,6 +54,22 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: true,
         },
         TaskDef {
+            name: "speed",
+            label: "Download speed",
+            help: "Applies the download windows: full speed inside them, slow or paused outside.",
+            interval: |_| 60,
+            run: |s| Box::pin(async move { crate::downloads::apply_speed(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
+            name: "space_guard",
+            label: "Free-space guard",
+            help: "Pauses downloads when the media drive gets nearly full and resumes them when there's room again.",
+            interval: |_| 60,
+            run: |s| Box::pin(async move { crate::downloads::guard_space(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "housekeeping",
             label: "Housekeeping",
             help: "Removes old history and expired sign-ins, and tidies the database.",
