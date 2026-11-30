@@ -497,7 +497,7 @@ fn Content(hash: String) -> impl IntoView {
 #[component]
 pub fn PrioritySelect(value: i64, on_change: Callback<i64>) -> impl IntoView {
     view! {
-        <select class="prio" on:change=move |ev| if let Ok(p) = event_target_value(&ev).parse() { on_change.run(p) }>
+        <select class="prio" on:change=move |ev| { if let Ok(p) = event_target_value(&ev).parse() { on_change.run(p) } }>
             {(value == -1).then(|| view! { <option selected=true value="-1" disabled=true>"Mixed"</option> })}
             {PRIORITIES.iter().map(|(v, l)| view! { <option value=v.to_string() selected=*v == value>{*l}</option> }).collect_view()}
         </select>

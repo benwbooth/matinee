@@ -5,7 +5,9 @@ pub mod add;
 pub mod columns;
 pub mod details;
 pub mod dialogs;
+pub mod extra;
 pub mod format;
+pub mod options;
 pub mod qapi;
 pub mod store;
 
@@ -112,7 +114,6 @@ pub enum Dialog {
     Columns,
     AddTrackers(String),
     AddPeers(String),
-    Text { title: String, text: String },
 }
 
 #[derive(Clone, Copy)]
@@ -297,6 +298,15 @@ pub fn TorrentsPage() -> impl IntoView {
     provide_context(ui);
     ui.store.run();
     ui.load_prefs();
+    // Search and RSS hand links over to the Add dialog.
+    if let Some(extra::AddRequest(req)) = use_context::<extra::AddRequest>() {
+        Effect::new(move |_| {
+            if let Some(link) = req.get() {
+                ui.dialog.set(Some(Dialog::Add(link)));
+                req.set(None);
+            }
+        });
+    }
     let visible = ui.visible();
     // Speeds in the browser tab's title, like qBittorrent.
     Effect::new(move |_| {

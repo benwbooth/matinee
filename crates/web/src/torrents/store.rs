@@ -76,11 +76,6 @@ impl Store {
         });
     }
 
-    /// Ask for everything again on the next poll (after big changes).
-    pub fn refresh(self) {
-        self.rid.set_value(0);
-    }
-
     fn apply(&self, data: &Value) {
         let full = data.get("full_update").and_then(Value::as_bool).unwrap_or(false);
         self.rid.set_value(data.get("rid").and_then(Value::as_i64).unwrap_or(0));

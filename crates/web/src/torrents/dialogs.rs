@@ -26,11 +26,10 @@ pub fn DialogHost(dialog: Dialog) -> impl IntoView {
         Dialog::Columns => view! { <ColumnsDialog/> }.into_any(),
         Dialog::AddTrackers(h) => view! { <AddTrackersDialog hash=h/> }.into_any(),
         Dialog::AddPeers(h) => view! { <AddPeersDialog hash=h/> }.into_any(),
-        Dialog::Text { title, text } => view! { <h2>{title}</h2><pre class="selectable wrap">{text}</pre><Buttons ok="Close" run=Callback::new(move |_| ui.dialog.set(None))/> }.into_any(),
     };
     view! {
         <div class="overlay dialog-overlay" on:click=move |_| ui.dialog.set(None)
-            on:keydown=move |ev| if ev.key() == "Escape" { ui.dialog.set(None) }>
+            on:keydown=move |ev| { if ev.key() == "Escape" { ui.dialog.set(None) } }>
             <div class="dialog card" role="dialog" aria-modal="true" on:click=|ev| ev.stop_propagation()>{body}</div>
         </div>
     }
