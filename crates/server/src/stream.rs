@@ -1,0 +1,669 @@
+//! Playback: probe the file, decide direct play / remux / transcode for what
+//! the client can decode, run ffmpeg into an HLS session when needed (Vulkan
+//! on the GPU: decode, scale and HDR tone mapping with libplacebo, H.264
+//! encode; VAAPI and software as fallbacks), serve subtitles as WebVTT, and
+//! record progress.
+
+use crate::AppState;
+use crate::auth::User;
+use crate::error::{AppError, AppResult, bad};
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use matinee_core::*;
+use serde_json::Value;
+use sqlx::Row;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+fn ffmpeg() -> String {
+    std::env::var("MATINEE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
+}
+fn ffprobe() -> String {
+    std::env::var("MATINEE_FFPROBE").unwrap_or_else(|_| "ffprobe".into())
+}
+
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub duration: f64,
+    pub format: String,
+    pub bitrate: u64,
+    pub video_codec: String,
+    pub pix_fmt: String,
+    pub width: u32,
+    pub height: u32,
+    pub hdr: bool,
+    pub audio: Vec<(usize, Value)>,
+    pub subs: Vec<(usize, Value)>,
+}
+
+fn sv(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+fn tag(v: &Value, k: &str) -> String {
+    v.get("tags").and_then(|t| t.get(k)).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+fn disposition(v: &Value, k: &str) -> bool {
+    v.get("disposition").and_then(|d| d.get(k)).and_then(Value::as_i64).unwrap_or(0) == 1
+}
+
+pub fn parse_probe(v: &Value) -> Probe {
+    let streams: Vec<Value> = v.get("streams").and_then(Value::as_array).cloned().unwrap_or_default();
+    let video = streams.iter().find(|s| sv(s, "codec_type") == "video" && !disposition(s, "attached_pic")).cloned().unwrap_or(Value::Null);
+    let audio: Vec<(usize, Value)> = streams.iter().filter(|s| sv(s, "codec_type") == "audio").cloned().enumerate().collect();
+    let subs: Vec<(usize, Value)> = streams.iter().filter(|s| sv(s, "codec_type") == "subtitle").cloned().enumerate().collect();
+    let format = v.get("format").cloned().unwrap_or(Value::Null);
+    let transfer = sv(&video, "color_transfer");
+    Probe {
+        duration: sv(&format, "duration").parse().unwrap_or(0.0),
+        format: sv(&format, "format_name"),
+        bitrate: sv(&format, "bit_rate").parse().unwrap_or(0),
+        video_codec: sv(&video, "codec_name"),
+        pix_fmt: sv(&video, "pix_fmt"),
+        width: video.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+        height: video.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        hdr: transfer == "smpte2084" || transfer == "arib-std-b67",
+        audio,
+        subs,
+    }
+}
+
+async fn probe(state: &AppState, file_id: i64, path: &str) -> AppResult<Probe> {
+    let cached: Option<String> = sqlx::query_scalar("SELECT probe FROM media_files WHERE id = ?").bind(file_id).fetch_one(&state.db).await?;
+    if let Some(json) = cached.and_then(|c| serde_json::from_str::<Value>(&c).ok()) {
+        return Ok(parse_probe(&json));
+    }
+    let out = tokio::process::Command::new(ffprobe())
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("can't run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(bad(format!("Can't read the video: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(anyhow::Error::from)?;
+    let p = parse_probe(&json);
+    sqlx::query("UPDATE media_files SET probe = ?, duration_secs = ? WHERE id = ?").bind(json.to_string()).bind(p.duration).bind(file_id).execute(&state.db).await?;
+    Ok(p)
+}
+
+pub fn video_ok(c: &ClientCaps, p: &Probe) -> Option<String> {
+    let ten_bit = p.pix_fmt.contains("10") || p.pix_fmt.contains("12");
+    let codec_ok = match p.video_codec.as_str() {
+        "h264" => c.h264 && !ten_bit,
+        "hevc" => c.hevc,
+        "av1" => c.av1,
+        "vp9" => c.vp9,
+        _ => false,
+    };
+    if !codec_ok {
+        return Some(format!("this device can't decode {}{}", p.video_codec.to_uppercase(), if ten_bit { " 10-bit" } else { "" }));
+    }
+    if p.hdr && !c.hdr {
+        return Some("it's HDR and this screen isn't; tone mapping".into());
+    }
+    if c.max_height > 0 && p.height > c.max_height + 64 {
+        return Some(format!("{}p is more than this screen needs", p.height));
+    }
+    if c.max_bitrate > 0 && p.bitrate > c.max_bitrate {
+        return Some("the file's bitrate is more than the connection allows".into());
+    }
+    None
+}
+
+fn audio_ok(c: &ClientCaps, codec: &str, channels: u32) -> bool {
+    let codec_ok = match codec {
+        "aac" | "mp3" => true,
+        "ac3" => c.ac3,
+        "eac3" => c.eac3,
+        "opus" | "vorbis" => c.opus,
+        "flac" => c.flac,
+        _ => false,
+    };
+    codec_ok && channels <= 8
+}
+
+pub fn container_ok(c: &ClientCaps, format: &str) -> bool {
+    format.contains("mp4") || format.contains("mov") || (format.contains("matroska") && c.mkv) || (format.contains("webm") && (c.vp9 || c.av1))
+}
+
+pub fn is_image_sub(codec: &str) -> bool {
+    matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub")
+}
+
+pub struct Session {
+    pub id: String,
+    pub user: i64,
+    pub dir: PathBuf,
+    child: Mutex<Option<tokio::process::Child>>,
+    last_access: Mutex<Instant>,
+}
+
+impl Session {
+    fn touch(&self) {
+        *self.last_access.lock().unwrap() = Instant::now();
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Sessions {
+    map: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+}
+
+impl Sessions {
+    pub fn get(&self, id: &str) -> Option<Arc<Session>> {
+        self.map.lock().unwrap().get(id).cloned()
+    }
+
+    fn insert(&self, s: Arc<Session>) {
+        self.map.lock().unwrap().insert(s.id.clone(), s);
+    }
+
+    pub fn stop(&self, id: &str) {
+        let removed = self.map.lock().unwrap().remove(id);
+        if let Some(s) = removed {
+            if let Some(mut c) = s.child.lock().unwrap().take() {
+                let _ = c.start_kill();
+            }
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+
+    /// Stop sessions nobody asked anything of for two minutes.
+    pub fn start_reaper(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let idle: Vec<String> = me
+                    .map
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|s| s.last_access.lock().unwrap().elapsed() > Duration::from_secs(120))
+                    .map(|s| s.id.clone())
+                    .collect();
+                for id in idle {
+                    me.stop(&id);
+                }
+            }
+        });
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/play", post(play))
+        .route("/api/play/{session}", delete(stop))
+        .route("/api/stream/file/{id}", get(direct))
+        .route("/api/stream/file/{id}/sub/{n}", get(subtitle))
+        .route("/api/hls/{session}/{name}", get(hls_file))
+        .route("/api/progress", post(progress))
+        .route("/api/titles/{id}/autocrop", post(set_auto_crop))
+}
+
+#[derive(serde::Deserialize)]
+struct AutoCrop {
+    on: bool,
+}
+
+/// "Always auto crop" for this title, for this person.
+async fn set_auto_crop(State(state): State<AppState>, user: User, Path(id): Path<i64>, Json(req): Json<AutoCrop>) -> AppResult<StatusCode> {
+    grown_up(&user)?;
+    sqlx::query(
+        "INSERT INTO watch_state (user_id, title_id, auto_crop) VALUES (?, ?, ?)
+         ON CONFLICT (user_id, title_id) WHERE title_id IS NOT NULL DO UPDATE SET auto_crop = excluded.auto_crop",
+    )
+    .bind(user.id)
+    .bind(id)
+    .bind(req.on)
+    .execute(&state.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn grown_up(user: &User) -> AppResult<()> {
+    if matches!(user.role, Role::Kid | Role::Guest) { Err(AppError::Forbidden) } else { Ok(()) }
+}
+
+/// The file to play: a file, an episode's file or a movie's.
+async fn resolve(state: &AppState, req: &PlayRequest) -> AppResult<(i64, String, Option<i64>, Option<i64>)> {
+    let row = if let Some(f) = req.file_id {
+        sqlx::query("SELECT id, path, title_id, episode_id FROM media_files WHERE id = ? AND present = 1").bind(f).fetch_optional(&state.db).await?
+    } else if let Some(e) = req.episode_id {
+        sqlx::query("SELECT id, path, title_id, episode_id FROM media_files WHERE episode_id = ? AND present = 1 ORDER BY size DESC LIMIT 1").bind(e).fetch_optional(&state.db).await?
+    } else if let Some(t) = req.title_id {
+        sqlx::query("SELECT id, path, title_id, episode_id FROM media_files WHERE title_id = ? AND episode_id IS NULL AND present = 1 ORDER BY size DESC LIMIT 1").bind(t).fetch_optional(&state.db).await?
+    } else {
+        None
+    };
+    let row = row.ok_or_else(|| bad("Nothing on the drive to play for that."))?;
+    Ok((row.get("id"), row.get("path"), row.get("title_id"), row.get("episode_id")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, out: &std::path::Path, req: &PlayRequest, attempt: usize) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into()];
+    let height = if req.caps.max_height > 0 { req.caps.max_height.min(p.height).max(360) } else { p.height.min(2160) };
+    let vk = mode == "transcode" && attempt == 0 && req.burn_subtitle.is_none();
+    let va = mode == "transcode" && attempt == 1 && req.burn_subtitle.is_none() && !p.hdr && !req.crop;
+    if vk {
+        a.extend(["-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"].map(String::from));
+    } else if va {
+        a.extend(["-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi", "-hwaccel_device", "va"].map(String::from));
+    }
+    if start > 0.0 {
+        a.extend(["-ss".into(), format!("{start:.3}")]);
+    }
+    a.extend(["-i".into(), path.into()]);
+    a.extend(["-map".into(), "0:v:0".into(), "-map".into(), format!("0:a:{audio}?")]);
+    if mode == "remux" {
+        a.extend(["-c:v", "copy"].map(String::from));
+        if p.video_codec == "hevc" {
+            a.extend(["-tag:v", "hvc1"].map(String::from));
+        }
+    } else {
+        let bitrate: u64 = match height {
+            h if h >= 2000 => 20_000_000,
+            h if h >= 1000 => 8_000_000,
+            h if h >= 700 => 4_000_000,
+            _ => 2_000_000,
+        };
+        let bitrate = if req.caps.max_bitrate > 0 { bitrate.min(req.caps.max_bitrate * 9 / 10) } else { bitrate };
+        let tonemap = if p.hdr && !req.caps.hdr { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
+        if vk {
+            a.extend(["-vf".into(), format!("libplacebo=w=-2:h={height}{tonemap}:format=nv12"), "-c:v".into(), "h264_vulkan".into()]);
+        } else if va {
+            a.extend(["-vf".into(), format!("scale_vaapi=w=-2:h={height}:format=nv12"), "-c:v".into(), "h264_vaapi".into()]);
+        } else {
+            // Software: tone map on the CPU, burn in an image subtitle if asked.
+            let mut chain = format!("scale=-2:{height}");
+            if p.hdr && !req.caps.hdr {
+                chain.push_str(",tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p");
+            } else {
+                chain.push_str(",format=yuv420p");
+            }
+            match req.burn_subtitle {
+                Some(s) => {
+                    a.extend(["-filter_complex".into(), format!("[0:v:0][0:s:{s}]overlay,{chain}[v]")]);
+                    if let Some(pos) = a.iter().position(|x| x == "0:v:0") {
+                        a[pos] = "[v]".into();
+                    }
+                }
+                None => a.extend(["-vf".into(), chain]),
+            }
+            a.extend(["-c:v", "libx264", "-preset", "veryfast"].map(String::from));
+        }
+        a.extend(["-b:v".into(), bitrate.to_string(), "-maxrate".into(), (bitrate * 3 / 2).to_string(), "-bufsize".into(), (bitrate * 2).to_string()]);
+        a.extend(["-g", "48", "-keyint_min", "48"].map(String::from));
+    }
+    let codec = p.audio.get(audio).map(|(_, s)| sv(s, "codec_name")).unwrap_or_default();
+    if mode == "remux" && matches!(codec.as_str(), "aac" | "mp3") {
+        a.extend(["-c:a", "copy"].map(String::from));
+    } else {
+        a.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k"].map(String::from));
+    }
+    a.extend(
+        [
+            "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4",
+            "-hls_flags", "independent_segments+temp_file", "-hls_fmp4_init_filename", "init.mp4",
+        ]
+        .map(String::from),
+    );
+    a.extend(["-hls_segment_filename".into(), out.join("seg%05d.m4s").to_string_lossy().into_owned(), out.join("index.m3u8").to_string_lossy().into_owned()]);
+    a
+}
+
+/// Start ffmpeg, GPU first, falling back; returns once the playlist exists.
+#[allow(clippy::too_many_arguments)]
+async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, dir: &std::path::Path, req: &PlayRequest) -> AppResult<(tokio::process::Child, String)> {
+    let attempts = if mode == "remux" { 1 } else { 3 };
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+        tokio::fs::create_dir_all(dir).await?;
+        let args = ffmpeg_args(p, path, start, audio, mode, dir, req, attempt);
+        let mut child = tokio::process::Command::new(ffmpeg())
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("can't run ffmpeg: {e}"))?;
+        let playlist = dir.join("index.m3u8");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if tokio::fs::metadata(&playlist).await.is_ok() {
+                let how = match (mode, attempt) {
+                    ("remux", _) => "remux",
+                    (_, 0) => "GPU, Vulkan",
+                    (_, 1) => "GPU, VAAPI",
+                    _ => "CPU",
+                };
+                return Ok((child, how.into()));
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = e.read_to_string(&mut err).await;
+                }
+                last_err = err.lines().rev().take(3).collect::<Vec<_>>().join(" / ");
+                tracing::warn!("ffmpeg attempt {attempt} for {path} failed: {last_err}");
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.start_kill();
+                last_err = "ffmpeg took too long to start".into();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    Err(bad(format!("Couldn't start the video: {last_err}")))
+}
+
+async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayRequest>) -> AppResult<Json<PlayInfo>> {
+    grown_up(&user)?;
+    let (file_id, path, title_id, episode_id) = resolve(&state, &req).await?;
+    let p = probe(&state, file_id, &path).await?;
+    let start = match req.start {
+        Some(s) => s.max(0.0),
+        None => {
+            let pos: Option<i64> = match (episode_id, title_id) {
+                (Some(e), _) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND episode_id = ? AND played = 0").bind(user.id).bind(e).fetch_optional(&state.db).await?,
+                (None, Some(t)) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND title_id = ? AND played = 0").bind(user.id).bind(t).fetch_optional(&state.db).await?,
+                _ => None,
+            };
+            pos.filter(|p| *p > 30).map(|p| p as f64).unwrap_or(0.0)
+        }
+    };
+    let default_audio = p.audio.iter().position(|(_, s)| disposition(s, "default")).unwrap_or(0);
+    let audio = req.audio.unwrap_or(default_audio).min(p.audio.len().saturating_sub(1));
+    let (acodec, achannels) = p.audio.get(audio).map(|(_, s)| (sv(s, "codec_name"), s.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32)).unwrap_or_default();
+    let video_reason = video_ok(&req.caps, &p);
+    let (mode, reason) = if req.burn_subtitle.is_some() {
+        ("transcode", "burning in an image subtitle".to_owned())
+    } else if req.crop {
+        ("transcode", "cropping black bars".to_owned())
+    } else if req.force_transcode {
+        ("transcode", "asked for a lower quality".to_owned())
+    } else if let Some(r) = video_reason {
+        ("transcode", r)
+    } else if !container_ok(&req.caps, &p.format) {
+        ("remux", format!("this device can't open {} files; repackaging", p.format.split(',').next().unwrap_or("these")))
+    } else if !audio_ok(&req.caps, &acodec, achannels) {
+        ("remux", format!("this device can't play {} audio; converting the sound only", acodec.to_uppercase()))
+    } else if audio != default_audio {
+        ("remux", "a different audio track was picked".to_owned())
+    } else {
+        ("direct", "Playing the file as it is".to_owned())
+    };
+    let session_id = crate::auth::new_token()[..20].to_owned();
+    let (url, hls, how, stream_start) = if mode == "direct" {
+        (format!("/api/stream/file/{file_id}"), false, "direct".to_owned(), 0.0)
+    } else {
+        let dir = state.config.data_dir.join("transcode").join(&session_id);
+        let (child, how) = start_ffmpeg(&p, &path, start, audio, mode, &dir, &req).await?;
+        state.sessions.insert(Arc::new(Session {
+            id: session_id.clone(),
+            user: user.id,
+            dir,
+            child: Mutex::new(Some(child)),
+            last_access: Mutex::new(Instant::now()),
+        }));
+        (format!("/api/hls/{session_id}/index.m3u8"), true, how, start)
+    };
+    let audio_tracks = p
+        .audio
+        .iter()
+        .map(|(i, s)| Track {
+            index: *i,
+            language: tag(s, "language"),
+            title: tag(s, "title"),
+            codec: sv(s, "codec_name"),
+            channels: s.get("channels").and_then(Value::as_u64).map(|c| c as u32),
+            default: disposition(s, "default"),
+            forced: false,
+            url: None,
+            image: false,
+        })
+        .collect();
+    let subtitles = p
+        .subs
+        .iter()
+        .map(|(i, s)| {
+            let codec = sv(s, "codec_name");
+            let image = is_image_sub(&codec);
+            Track {
+                index: *i,
+                language: tag(s, "language"),
+                title: tag(s, "title"),
+                codec,
+                channels: None,
+                default: disposition(s, "default"),
+                forced: disposition(s, "forced"),
+                url: (!image).then(|| format!("/api/stream/file/{file_id}/sub/{i}")),
+                image,
+            }
+        })
+        .collect();
+    let t = match title_id {
+        Some(t) => sqlx::query("SELECT title, poster, fanart FROM titles WHERE id = ?").bind(t).fetch_optional(&state.db).await?,
+        None => None,
+    };
+    let (subtitle, next, prev) = match episode_id {
+        Some(e) => {
+            let ep = sqlx::query("SELECT title_id, season, number, name FROM episodes WHERE id = ?").bind(e).fetch_one(&state.db).await?;
+            let (tid, season, number): (i64, i64, i64) = (ep.get("title_id"), ep.get("season"), ep.get("number"));
+            let key = season * 10000 + number;
+            let neighbour = |next: bool| {
+                let (cmp, order) = if next { (">", "ASC") } else { ("<", "DESC") };
+                format!(
+                    "SELECT e.id FROM episodes e WHERE e.title_id = ? AND e.season > 0 AND e.season * 10000 + e.number {cmp} ?
+                     AND EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e.id AND f.present = 1)
+                     ORDER BY e.season * 10000 + e.number {order} LIMIT 1"
+                )
+            };
+            let next: Option<i64> = sqlx::query_scalar(&neighbour(true)).bind(tid).bind(key).fetch_optional(&state.db).await?;
+            let prev: Option<i64> = sqlx::query_scalar(&neighbour(false)).bind(tid).bind(key).fetch_optional(&state.db).await?;
+            (Some(format!("S{season:02}E{number:02} · {}", ep.get::<String, _>("name"))), next, prev)
+        }
+        None => (None, None, None),
+    };
+    let auto_crop: bool = match title_id {
+        Some(t) => sqlx::query_scalar("SELECT auto_crop FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?.unwrap_or(false),
+        None => false,
+    };
+    tracing::info!(file = file_id, mode, how = %how, "playing {path}: {reason}");
+    Ok(Json(PlayInfo {
+        session: session_id,
+        method: mode.into(),
+        reason: if mode == "direct" { reason } else { format!("{reason} ({how})") },
+        url,
+        hls,
+        start: stream_start,
+        duration: p.duration,
+        audio: audio_tracks,
+        audio_selected: audio,
+        subtitles,
+        title: t.as_ref().map(|r| r.get::<String, _>("title")).unwrap_or_default(),
+        subtitle,
+        title_id,
+        episode_id,
+        file_id,
+        next_episode: next,
+        previous_episode: prev,
+        poster: t.as_ref().and_then(|r| r.get("poster")),
+        fanart: t.as_ref().and_then(|r| r.get("fanart")),
+        auto_crop,
+        width: p.width,
+        height: p.height,
+    }))
+}
+
+async fn stop(State(state): State<AppState>, user: User, Path(session): Path<String>) -> StatusCode {
+    if state.sessions.get(&session).is_some_and(|s| s.user == user.id || user.role == Role::Owner) {
+        state.sessions.stop(&session);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn file_path(state: &AppState, id: i64) -> AppResult<String> {
+    sqlx::query_scalar("SELECT path FROM media_files WHERE id = ? AND present = 1").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)
+}
+
+/// The file itself, with byte ranges (direct play).
+async fn direct(State(state): State<AppState>, user: User, Path(id): Path<i64>, req: Request) -> AppResult<Response> {
+    grown_up(&user)?;
+    let path = file_path(&state, id).await?;
+    let res = tower_http::services::ServeFile::new(path).oneshot(req).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(res.map(Body::new).into_response())
+}
+
+/// A text subtitle stream as WebVTT, cached.
+async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(i64, String)>) -> AppResult<Response> {
+    grown_up(&user)?;
+    let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
+    let path = file_path(&state, id).await?;
+    let cache = state.config.data_dir.join("subtitles").join(format!("{id}-{n}.vtt"));
+    if tokio::fs::metadata(&cache).await.is_err() {
+        tokio::fs::create_dir_all(cache.parent().unwrap()).await?;
+        let out = tokio::process::Command::new(ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &path, "-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"])
+            .arg(&cache)
+            .output()
+            .await
+            .map_err(|e| anyhow::anyhow!("can't run ffmpeg: {e}"))?;
+        if !out.status.success() {
+            let _ = tokio::fs::remove_file(&cache).await;
+            return Err(bad(format!("Couldn't read that subtitle: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+    }
+    let body = tokio::fs::read(&cache).await?;
+    Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
+}
+
+/// Playlist and segments of a session; waits a little for ones still being written.
+async fn hls_file(State(state): State<AppState>, user: User, Path((session, name)): Path<(String, String)>) -> AppResult<Response> {
+    let s = state.sessions.get(&session).ok_or(AppError::NotFound)?;
+    if s.user != user.id && user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    let valid = name == "index.m3u8" || name == "init.mp4" || (name.starts_with("seg") && name.ends_with(".m4s") && name[3..name.len() - 4].chars().all(|c| c.is_ascii_digit()));
+    if !valid {
+        return Err(AppError::NotFound);
+    }
+    s.touch();
+    let file = s.dir.join(&name);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(bytes) = tokio::fs::read(&file).await {
+            let ctype = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp4" };
+            return Ok(([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")], bytes).into_response());
+        }
+        if Instant::now() > deadline {
+            return Err(AppError::NotFound);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Resume point and watched state; 90% counts as watched.
+async fn progress(State(state): State<AppState>, user: User, Json(r): Json<ProgressReport>) -> AppResult<StatusCode> {
+    if let Some(s) = r.session.as_deref().and_then(|id| state.sessions.get(id)) {
+        s.touch();
+    }
+    let row = sqlx::query("SELECT title_id, episode_id FROM media_files WHERE id = ?").bind(r.file_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let (title_id, episode_id): (Option<i64>, Option<i64>) = (row.get("title_id"), row.get("episode_id"));
+    let watched = r.ended || (r.duration > 0.0 && r.position / r.duration >= 0.9);
+    let (t, e) = if episode_id.is_some() { (None, episode_id) } else { (title_id, None) };
+    if t.is_none() && e.is_none() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let conflict = if t.is_some() { "(user_id, title_id) WHERE title_id IS NOT NULL" } else { "(user_id, episode_id) WHERE episode_id IS NOT NULL" };
+    let now = Utc::now().to_rfc3339();
+    if watched {
+        sqlx::query(&format!(
+            "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, 1, 0, 1, ?)
+             ON CONFLICT {conflict} DO UPDATE SET play_count = watch_state.play_count + CASE WHEN watch_state.played = 0 OR watch_state.position > 0 THEN 1 ELSE 0 END,
+                played = 1, position = 0, last_played = excluded.last_played"
+        ))
+        .bind(user.id)
+        .bind(t)
+        .bind(e)
+        .bind(&now)
+        .execute(&state.db)
+        .await?;
+    } else if r.position >= 10.0 {
+        sqlx::query(&format!(
+            "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, last_played) VALUES (?, ?, ?, 0, ?, ?)
+             ON CONFLICT {conflict} DO UPDATE SET position = excluded.position, played = 0, last_played = excluded.last_played"
+        ))
+        .bind(user.id)
+        .bind(t)
+        .bind(e)
+        .bind(r.position as i64)
+        .bind(&now)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe_of(codec: &str, pix: &str, transfer: &str, format: &str, audio: &str) -> Probe {
+        parse_probe(&serde_json::json!({
+            "format": {"duration": "100.0", "format_name": format, "bit_rate": "5000000"},
+            "streams": [
+                {"codec_type": "video", "codec_name": codec, "pix_fmt": pix, "color_transfer": transfer, "width": 3840, "height": 2160},
+                {"codec_type": "audio", "codec_name": audio, "channels": 6, "disposition": {"default": 1}},
+                {"codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+            ]
+        }))
+    }
+
+    #[test]
+    fn decisions() {
+        let chrome = ClientCaps { h264: true, av1: true, vp9: true, opus: true, flac: true, max_height: 2160, ..Default::default() };
+        let p = probe_of("h264", "yuv420p", "bt709", "mov,mp4,m4a", "aac");
+        assert!(video_ok(&chrome, &p).is_none() && container_ok(&chrome, &p.format));
+        let hevc = probe_of("hevc", "yuv420p10le", "smpte2084", "matroska,webm", "eac3");
+        assert!(hevc.hdr);
+        assert!(video_ok(&chrome, &hevc).unwrap().contains("HEVC"));
+        let safari = ClientCaps { h264: true, hevc: true, ac3: true, eac3: true, hdr: true, max_height: 2160, ..Default::default() };
+        assert!(video_ok(&safari, &hevc).is_none());
+        assert!(!container_ok(&safari, &hevc.format), "Safari can't open MKV: remux");
+        let phone = ClientCaps { max_height: 1080, ..safari.clone() };
+        assert!(video_ok(&phone, &hevc).unwrap().contains("2160p"));
+        assert!(is_image_sub(&sv(&hevc.subs[0].1, "codec_name")));
+    }
+
+    #[test]
+    fn args_use_the_gpu_first_then_fall_back() {
+        let hevc = probe_of("hevc", "yuv420p10le", "smpte2084", "matroska,webm", "eac3");
+        let req = PlayRequest { caps: ClientCaps { h264: true, max_height: 1080, ..Default::default() }, ..Default::default() };
+        let out = std::path::Path::new("/tmp/x");
+        let vk = ffmpeg_args(&hevc, "/f.mkv", 30.0, 0, "transcode", out, &req, 0).join(" ");
+        assert!(vk.contains("h264_vulkan") && vk.contains("tonemapping=bt.2390") && vk.contains("-ss 30.000"), "{vk}");
+        let cpu = ffmpeg_args(&hevc, "/f.mkv", 0.0, 0, "transcode", out, &req, 2).join(" ");
+        assert!(cpu.contains("libx264") && cpu.contains("tonemapx"), "{cpu}");
+        let remux = ffmpeg_args(&hevc, "/f.mkv", 0.0, 0, "remux", out, &req, 0).join(" ");
+        assert!(remux.contains("-c:v copy") && remux.contains("hvc1") && remux.contains("-c:a aac"), "{remux}");
+        let burn = PlayRequest { burn_subtitle: Some(0), ..req };
+        let b = ffmpeg_args(&hevc, "/f.mkv", 0.0, 0, "transcode", out, &burn, 0).join(" ");
+        assert!(b.contains("[0:v:0][0:s:0]overlay") && b.contains("-map [v]"), "{b}");
+    }
+}

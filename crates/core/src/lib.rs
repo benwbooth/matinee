@@ -4,8 +4,10 @@
 use serde::{Deserialize, Serialize};
 
 mod library;
+mod playback;
 mod system;
 pub use library::*;
+pub use playback::*;
 pub use system::*;
 
 /// What an account may do. Ordered from most to least trusted.

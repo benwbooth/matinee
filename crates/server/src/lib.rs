@@ -15,6 +15,7 @@ pub mod logs;
 pub mod premiumize;
 pub mod qbit;
 pub mod settings;
+pub mod stream;
 pub mod tags;
 pub mod tasks;
 
@@ -37,6 +38,7 @@ pub struct AppState {
     pub qbit: qbit::Qbit,
     pub debrid: debrid::Debrid,
     pub downloads: downloads::Downloads,
+    pub sessions: stream::Sessions,
 }
 
 impl AppState {
@@ -55,6 +57,7 @@ impl AppState {
             qbit: qbit::Qbit::new(),
             debrid: debrid::Debrid::new(&std::env::var("MATINEE_PREMIUMIZE_URL").unwrap_or_else(|_| "https://www.premiumize.me/api".into())),
             downloads: downloads::Downloads::default(),
+            sessions: stream::Sessions::default(),
         })
     }
 
@@ -115,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .merge(qbit::routes())
         .merge(downloads::routes())
         .merge(library::routes())
+        .merge(stream::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);
