@@ -204,6 +204,17 @@ Each line is one Matinee subsystem and the features it absorbs.
 
 ---
 
+## Ben's rules for acquisition and streaming (2026-11-30)
+
+- **Match Sonarr, Radarr, Sportarr and Stremio** in everything they do well.
+- **No stuck queue, ever.** The *arr queue that fills with "import blocked",
+  "stalled", "no files found" and waits for a person does not exist in Matinee.
+  Anything that stalls, fails, can't be imported, turns out fake or dangerous,
+  or misses its deadline is blocklisted and the next best release is grabbed
+  automatically (same for streams: the next best stream starts). A person is
+  only told when there are no candidates left, and even then Matinee keeps
+  searching on its schedule. There is no "manual import needed" state.
+
 ## Corrections to the design found by the audit
 
 - **VPN leak (found 2026-11-28, fixed 2026-11-30).** `pia-vpn` had no
