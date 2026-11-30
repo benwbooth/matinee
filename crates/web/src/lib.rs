@@ -2,6 +2,7 @@
 //! a desktop layout (sidebar) and a mobile one (bottom tabs), chosen by width
 //! or forced per device.
 
+mod alldownloads;
 mod api;
 mod downloads;
 mod system;
@@ -226,7 +227,7 @@ impl Ctx {
 
     fn signed_in(self, me: Me) {
         let pages = Page::for_role(me.role);
-        if !pages.contains(&self.page.get_untracked()) {
+        if !pages.contains(&self.page.get_untracked()) || self.page.get_untracked() == Page::Downloads && !pages.contains(&Page::Downloads) {
             self.page.set(Page::Home);
         }
         let owner = me.role == Role::Owner;
@@ -283,6 +284,9 @@ fn App() -> impl IntoView {
             ctx.narrow.set(narrow);
         }
     });
+    if web_sys::window().and_then(|w| w.location().pathname().ok()).as_deref() == Some("/add") {
+        ctx.page.set(Page::Downloads);
+    }
     spawn_local(async move {
         match api::setup_state().await {
             Ok(s) if s.needs_setup => ctx.stage.set(Stage::Setup),

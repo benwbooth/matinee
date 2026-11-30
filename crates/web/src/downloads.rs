@@ -2,6 +2,7 @@
 //! statistics, log, torrent creator, cookies, options) and soon the debrid
 //! service.
 
+use crate::alldownloads::AllDownloads;
 use crate::torrents::TorrentsPage;
 use crate::torrents::extra::{AddRequest, Cookies, Creator, Log, Rss, Search, Statistics};
 use crate::torrents::options::Options;
@@ -9,6 +10,7 @@ use leptos::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    All,
     Torrents,
     Search,
     Rss,
@@ -19,7 +21,8 @@ enum Tab {
     Options,
 }
 
-const TABS: [(Tab, &str, &str); 8] = [
+const TABS: [(Tab, &str, &str); 9] = [
+    (Tab::All, "All", "qBittorrent and Premiumize together; add, speed and space"),
     (Tab::Torrents, "Torrents", "Everything qBittorrent is downloading and seeding"),
     (Tab::Search, "Search", "Search torrent sites with qBittorrent's plugins"),
     (Tab::Rss, "RSS", "Feeds, and rules that download from them automatically"),
@@ -32,7 +35,9 @@ const TABS: [(Tab, &str, &str); 8] = [
 
 #[component]
 pub fn Downloads() -> impl IntoView {
-    let tab = RwSignal::new(Tab::Torrents);
+    // A magnet link opened in the browser arrives as /add?link=…
+    let incoming = magnet_from_url();
+    let tab = RwSignal::new(Tab::All);
     let add = AddRequest(RwSignal::new(None));
     provide_context(add);
     // Search and RSS ask for an add: show the Torrents tab, which opens its dialog.
@@ -50,6 +55,7 @@ pub fn Downloads() -> impl IntoView {
             </div>
             <div class="downloads-body">
                 {move || match tab.get() {
+                    Tab::All => view! { <AllDownloads prefill=incoming.clone().unwrap_or_default()/> }.into_any(),
                     Tab::Torrents => view! { <TorrentsPage/> }.into_any(),
                     Tab::Search => view! { <Search/> }.into_any(),
                     Tab::Rss => view! { <Rss/> }.into_any(),
@@ -62,4 +68,20 @@ pub fn Downloads() -> impl IntoView {
             </div>
         </div>
     }
+}
+
+/// The link from `/add?link=…` (the magnet handler), once; the address goes back to `/`.
+fn magnet_from_url() -> Option<String> {
+    let w = web_sys::window()?;
+    let loc = w.location();
+    if loc.pathname().ok()? != "/add" {
+        return None;
+    }
+    let search = loc.search().ok()?;
+    let link = search.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("link="))?;
+    let link = js_sys::decode_uri_component(link).ok()?.as_string()?;
+    if let Ok(h) = w.history() {
+        let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/"));
+    }
+    Some(link)
 }
