@@ -144,3 +144,103 @@ pub async fn update_user(id: i64, update: &UserUpdate) -> ApiResult<UserRow> {
 pub async fn delete_user(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/users/{id}"), &()).await.map(drop)
 }
+
+// System pages (owner only).
+
+pub async fn settings() -> ApiResult<Vec<Setting>> {
+    get("/api/settings").await
+}
+
+pub async fn update_settings(update: &SettingsUpdate) -> ApiResult<Vec<Setting>> {
+    json(send("PATCH", "/api/settings", update).await?).await
+}
+
+pub async fn tags() -> ApiResult<Vec<Tag>> {
+    get("/api/tags").await
+}
+
+pub async fn create_tag(input: &TagInput) -> ApiResult<Tag> {
+    json(send("POST", "/api/tags", input).await?).await
+}
+
+pub async fn update_tag(id: i64, input: &TagInput) -> ApiResult<Tag> {
+    json(send("PATCH", &format!("/api/tags/{id}"), input).await?).await
+}
+
+pub async fn delete_tag(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/tags/{id}"), &()).await.map(drop)
+}
+
+fn encode(s: &str) -> String {
+    js_sys::encode_uri_component(s).as_string().unwrap_or_default()
+}
+
+pub async fn history(before: Option<i64>, level: &str, kind: &str, q: &str) -> ApiResult<HistoryPage> {
+    let mut url = format!("/api/history?limit=100&level={}", encode(level));
+    if let Some(b) = before {
+        url.push_str(&format!("&before={b}"));
+    }
+    if !kind.is_empty() {
+        url.push_str(&format!("&kind={}", encode(kind)));
+    }
+    if !q.is_empty() {
+        url.push_str(&format!("&q={}", encode(q)));
+    }
+    get(&url).await
+}
+
+pub async fn tasks() -> ApiResult<Vec<TaskInfo>> {
+    get("/api/tasks").await
+}
+
+pub async fn run_task(name: &str) -> ApiResult<()> {
+    send("POST", &format!("/api/tasks/{name}/run"), &()).await.map(drop)
+}
+
+pub async fn cancel_task(name: &str) -> ApiResult<()> {
+    send("POST", &format!("/api/tasks/{name}/cancel"), &()).await.map(drop)
+}
+
+pub async fn health() -> ApiResult<HealthReport> {
+    get("/api/health").await
+}
+
+pub async fn backups() -> ApiResult<Vec<BackupFile>> {
+    get("/api/backups").await
+}
+
+pub async fn backup_now() -> ApiResult<BackupFile> {
+    json(send("POST", "/api/backups", &()).await?).await
+}
+
+pub async fn delete_backup(name: &str) -> ApiResult<()> {
+    send("DELETE", &format!("/api/backups/{}", encode(name)), &()).await.map(drop)
+}
+
+pub async fn restore_backup(name: &str) -> ApiResult<()> {
+    send("POST", &format!("/api/backups/{}/restore", encode(name)), &()).await.map(drop)
+}
+
+pub async fn upload_backup(file: web_sys::File) -> ApiResult<BackupFile> {
+    let req = Request::post("/api/backups/upload")
+        .header("content-type", "application/octet-stream")
+        .body(file)
+        .map_err(|e| ApiError::Message(e.to_string()))?;
+    json(check(req.send().await).await?).await
+}
+
+pub async fn logs(level: &str, q: &str) -> ApiResult<Vec<LogLine>> {
+    get(&format!("/api/logs?limit=1000&level={}&q={}", encode(level), encode(q))).await
+}
+
+pub async fn tokens() -> ApiResult<Vec<AccessToken>> {
+    get("/api/me/tokens").await
+}
+
+pub async fn create_token(name: &str) -> ApiResult<CreatedToken> {
+    json(send("POST", "/api/me/tokens", &NewAccessToken { name: name.to_owned() }).await?).await
+}
+
+pub async fn revoke_token(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/me/tokens/{id}"), &()).await.map(drop)
+}

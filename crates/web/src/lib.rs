@@ -3,6 +3,7 @@
 //! or forced per device.
 
 mod api;
+mod system;
 
 use api::ApiError;
 use leptos::prelude::*;
@@ -35,7 +36,7 @@ enum Page {
     Calendar,
     Downloads,
     Account,
-    Accounts,
+    System,
 }
 
 impl Page {
@@ -46,7 +47,7 @@ impl Page {
             Page::Calendar => "Calendar",
             Page::Downloads => "Downloads",
             Page::Account => "Profile",
-            Page::Accounts => "Accounts",
+            Page::System => "System",
         }
     }
 
@@ -57,7 +58,7 @@ impl Page {
             Page::Calendar => "Upcoming episodes, movie releases and events",
             Page::Downloads => "What's downloading and what's kept on disk",
             Page::Account => "Your name, picture, password, PIN and devices",
-            Page::Accounts => "Add family members and set what each may do",
+            Page::System => "Status, family accounts, tasks, history, backups and settings",
         }
     }
 
@@ -69,7 +70,7 @@ impl Page {
             Page::Calendar => "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
             Page::Downloads => "M12 4v11M7 10l5 5 5-5M5 20h14",
             Page::Account => "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
-            Page::Accounts => "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2 20a7 7 0 0 1 14 0M16 4.5a3.5 3.5 0 0 1 0 6.5M18 14a6 6 0 0 1 4 6",
+            Page::System => "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01M12 8h5M12 16h5",
         }
     }
 
@@ -80,7 +81,7 @@ impl Page {
         }
         pages.push(Page::Account);
         if role == Role::Owner {
-            pages.push(Page::Accounts);
+            pages.push(Page::System);
         }
         pages
     }
@@ -175,7 +176,7 @@ fn avatar_emoji(name: &str) -> &'static str {
 }
 
 /// "2026-11-28T10:00:00+00:00" as "Nov 28, 10:00" in the browser's time zone.
-fn when(iso: &str) -> String {
+pub(crate) fn when(iso: &str) -> String {
     let date = js_sys_date(iso);
     date.unwrap_or_else(|| iso.to_owned())
 }
@@ -194,7 +195,7 @@ fn js_sys_date(iso: &str) -> Option<String> {
 
 /// App-wide state, provided as context.
 #[derive(Clone, Copy)]
-struct Ctx {
+pub(crate) struct Ctx {
     stage: RwSignal<Stage>,
     me: RwSignal<Option<Me>>,
     page: RwSignal<Page>,
@@ -202,10 +203,13 @@ struct Ctx {
     narrow: RwSignal<bool>,
     toast: RwSignal<Option<(String, bool)>>,
     picker: RwSignal<bool>,
+    /// The newest event from the server's live feed (owners only); pages
+    /// showing related data reload when it changes.
+    live: RwSignal<Option<Event>>,
 }
 
 impl Ctx {
-    fn say(self, text: impl Into<String>, ok: bool) {
+    pub(crate) fn say(self, text: impl Into<String>, ok: bool) {
         let text = text.into();
         self.toast.set(Some((text.clone(), ok)));
         set_timeout(
@@ -223,8 +227,12 @@ impl Ctx {
         if !pages.contains(&self.page.get_untracked()) {
             self.page.set(Page::Home);
         }
+        let owner = me.role == Role::Owner;
         self.me.set(Some(me));
         self.stage.set(Stage::SignedIn);
+        if owner {
+            system::connect_live(self);
+        }
     }
 
     fn signed_out(self) {
@@ -234,14 +242,14 @@ impl Ctx {
     }
 
     /// An API error: sign-in screen when the session ended, a toast otherwise.
-    fn fail(self, e: ApiError) {
+    pub(crate) fn fail(self, e: ApiError) {
         match e {
             ApiError::Unauthorized => self.signed_out(),
             e => self.say(e.to_string(), false),
         }
     }
 
-    fn mobile(self) -> bool {
+    pub(crate) fn mobile(self) -> bool {
         match self.layout.get() {
             LayoutPref::Auto => self.narrow.get(),
             LayoutPref::Desktop => false,
@@ -250,7 +258,7 @@ impl Ctx {
     }
 }
 
-fn ctx() -> Ctx {
+pub(crate) fn ctx() -> Ctx {
     expect_context()
 }
 
@@ -264,6 +272,7 @@ fn App() -> impl IntoView {
         narrow: RwSignal::new(window_width() < MOBILE_MAX_WIDTH),
         toast: RwSignal::new(None),
         picker: RwSignal::new(false),
+        live: RwSignal::new(None),
     };
     provide_context(ctx);
     let _resize = window_event_listener(leptos::ev::resize, move |_| {
@@ -316,7 +325,7 @@ fn Logo(#[prop(optional)] big: bool) -> impl IntoView {
 }
 
 #[component]
-fn Icon(path: &'static str) -> impl IntoView {
+pub(crate) fn Icon(path: &'static str) -> impl IntoView {
     view! {
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -496,7 +505,7 @@ fn Shell() -> impl IntoView {
                     Page::Downloads => view! { <ComingSoon page=Page::Downloads phase=1
                         text="Torrents, debrid downloads, the download schedule and the VPN's status."/> }.into_any(),
                     Page::Account => view! { <Account/> }.into_any(),
-                    Page::Accounts => view! { <Accounts/> }.into_any(),
+                    Page::System => view! { <system::System/> }.into_any(),
                 }}
             </main>
             {move || ctx.picker.get().then(|| view! { <ProfilePicker/> })}
@@ -701,7 +710,7 @@ fn Account() -> impl IntoView {
             <div class="row"><button class="primary">"Save"</button></div>
         </form>
         <LayoutCard/>
-        {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/> })}
+        {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/><system::TokensCard/> })}
         <SessionsCard/>
         <div class="card">
             <h3>"Sign out"</h3>
@@ -861,7 +870,7 @@ fn SessionsCard() -> impl IntoView {
 }
 
 #[component]
-fn Accounts() -> impl IntoView {
+pub(crate) fn Accounts() -> impl IntoView {
     let ctx = ctx();
     let users = RwSignal::new(None::<Vec<UserRow>>);
     let editing = RwSignal::new(None::<i64>);
@@ -877,7 +886,7 @@ fn Accounts() -> impl IntoView {
     load();
     view! {
         <div class="title-row">
-            <h1>"Accounts"</h1>
+            <h2>"People"</h2>
             <button class="primary" title="Add someone in the family" on:click=move |_| adding.set(true)>"Add person"</button>
         </div>
         {move || adding.get().then(|| view! { <NewUserCard done=Callback::new(move |added: bool| {
