@@ -91,6 +91,22 @@ pub struct User {
     pub role: Role,
     /// 0 when the request came with an access token instead of a session.
     pub session_id: i64,
+    /// Private mode is on for this device (only ever for owners and adults).
+    pub private: bool,
+}
+
+impl User {
+    /// Whether what this person watches is recorded. Kids and guests always
+    /// are, whatever the session says: family rules and the parents'
+    /// activity view depend on it.
+    pub fn tracked(&self) -> bool {
+        !self.private || !Self::may_go_private(self.role)
+    }
+
+    /// Only grown-ups with their own say can switch private mode on.
+    pub fn may_go_private(role: Role) -> bool {
+        matches!(role, Role::Owner | Role::Adult)
+    }
 }
 
 /// Access tokens look like `mt_<hex>` so they're easy to spot in configs.
@@ -126,7 +142,7 @@ async fn token_user(parts: &Parts, state: &AppState) -> AppResult<Option<User>> 
             .await?;
     }
     let role = Role::parse(&role).ok_or_else(|| anyhow::anyhow!("bad role {role:?} in database"))?;
-    Ok(Some(User { id, role, session_id: 0 }))
+    Ok(Some(User { id, role, session_id: 0, private: false }))
 }
 
 impl FromRequestParts<AppState> for User {
@@ -146,15 +162,15 @@ impl FromRequestParts<AppState> for User {
 pub async fn session_user(state: &AppState, token: &str) -> AppResult<User> {
     {
         let now = Utc::now();
-        let row: Option<(i64, i64, String, String)> = sqlx::query_as(
-            "SELECT s.id, u.id, u.role, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id
+        let row: Option<(i64, i64, String, String, bool)> = sqlx::query_as(
+            "SELECT s.id, u.id, u.role, s.last_seen, s.private FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
         )
         .bind(hash_token(token))
         .bind(now.to_rfc3339())
         .fetch_optional(&state.db)
         .await?;
-        let (session_id, id, role, last_seen) = row.ok_or(AppError::Unauthorized)?;
+        let (session_id, id, role, last_seen, private) = row.ok_or(AppError::Unauthorized)?;
         let stale = chrono::DateTime::parse_from_rfc3339(&last_seen)
             .map(|t| now - t.with_timezone(&Utc) > TOUCH_EVERY)
             .unwrap_or(true);
@@ -169,7 +185,7 @@ pub async fn session_user(state: &AppState, token: &str) -> AppResult<User> {
             sqlx::query("UPDATE users SET last_seen = ? WHERE id = ?").bind(&now_s).bind(id).execute(&state.db).await?;
         }
         let role = Role::parse(&role).ok_or_else(|| anyhow::anyhow!("bad role {role:?} in database"))?;
-        Ok(User { id, role, session_id })
+        Ok(User { id, private: private && User::may_go_private(role), role, session_id })
     }
 }
 

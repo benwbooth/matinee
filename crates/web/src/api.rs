@@ -118,6 +118,10 @@ pub async fn change_password(change: &PasswordChange) -> ApiResult<()> {
     send("POST", "/api/me/password", change).await.map(drop)
 }
 
+pub async fn set_private(on: bool) -> ApiResult<Me> {
+    json(send("POST", "/api/me/private", &PrivateMode { on }).await?).await
+}
+
 pub async fn change_pin(pin: &str) -> ApiResult<()> {
     send("POST", "/api/me/pin", &PinChange { pin: pin.to_owned() }).await.map(drop)
 }

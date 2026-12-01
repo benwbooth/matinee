@@ -608,6 +608,13 @@ fn Shell() -> impl IntoView {
     let me_button = move || {
         ctx.me.get().map(|me| {
             view! {
+                {me.private.then(|| view! {
+                    <button class="private-badge" title="Private mode is on: nothing you watch on this device is saved. Tap to change."
+                        on:click=move |_| ctx.page.set(Page::Account)>
+                        <Icon path=EYE_OFF/>
+                        <span>"Private"</span>
+                    </button>
+                })}
                 <button class="me-button" title="Switch profile" on:click=move |_| ctx.picker.set(true)>
                     <span class="avatar small">{avatar_emoji(&me.avatar)}</span>
                     <span class="me-name">{me.display_name.clone()}</span>
@@ -849,6 +856,7 @@ fn Account() -> impl IntoView {
             <AvatarChoice selected=avatar/>
             <div class="row"><button class="primary">"Save"</button></div>
         </form>
+        {can_manage_secrets.then(|| view! { <PrivateCard/> })}
         <LayoutCard/>
         <family::NotificationsCard/>
         {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/><system::TokensCard/> })}
@@ -862,6 +870,42 @@ fn Account() -> impl IntoView {
                     let _ = api::logout().await;
                     ctx.signed_out();
                 })>"Sign out"</button>
+            </div>
+        </div>
+    }
+}
+
+const EYE_OFF: &str = "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24M1 1l22 22";
+
+/// Private mode for this device (owners and adults): nothing watched is saved.
+#[component]
+fn PrivateCard() -> impl IntoView {
+    let ctx = ctx();
+    let private = move || ctx.me.with(|m| m.as_ref().is_some_and(|m| m.private));
+    let set = move |on: bool| {
+        spawn_local(async move {
+            match api::set_private(on).await {
+                Ok(me) => {
+                    ctx.me.set(Some(me));
+                    ctx.say(if on { "Private mode on. Nothing you watch here is saved." } else { "Private mode off. Watching is saved again." }, true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    view! {
+        <div class="card">
+            <h3>"Private mode"</h3>
+            <p class="muted">
+                "While it's on, nothing you watch on this device is saved: no resume points, nothing marked watched, "
+                "nothing in Continue watching, and nothing in the activity history. Playback works as usual. "
+                "It stays on for this device until you turn it off, switch profile or sign out."
+            </p>
+            <div class="segmented">
+                <button type="button" title="Save what you watch, as usual" class:selected=move || !private()
+                    aria-pressed=move || (!private()).to_string() on:click=move |_| set(false)>"Save my watching"</button>
+                <button type="button" title="Don't save anything you watch on this device" class:selected=private
+                    aria-pressed=move || private().to_string() on:click=move |_| set(true)>"Private"</button>
             </div>
         </div>
     }

@@ -119,6 +119,9 @@ pub struct Me {
     pub role: Role,
     pub avatar: String,
     pub has_pin: bool,
+    /// Private mode is on for this device: nothing watched here is recorded.
+    #[serde(default)]
+    pub private: bool,
 }
 
 /// A profile in the picker (`GET /api/profiles`, signed in on this device).
@@ -191,6 +194,13 @@ pub struct PasswordChange {
     #[serde(default)]
     pub current: String,
     pub new: String,
+}
+
+/// `POST /api/me/private`: private mode on or off for this device
+/// (owners and adults only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivateMode {
+    pub on: bool,
 }
 
 /// `POST /api/me/pin`: empty `pin` removes it.

@@ -547,6 +547,9 @@ pub fn Player(target: Target) -> impl IntoView {
                     <div class="ellipsis">{move || info.get().map(|i| i.title).unwrap_or_default()}</div>
                     <div class="muted small ellipsis">{move || info.get().and_then(|i| i.subtitle).unwrap_or_default()}</div>
                 </div>
+                {move || ctx.me.with(|m| m.as_ref().is_some_and(|m| m.private)).then(|| view! {
+                    <span class="pill" title="Private mode is on: where you stop and what you finish won't be saved">"Private"</span>
+                })}
                 <span class="player-method muted small" title=move || info.get().map(|i| i.reason).unwrap_or_default()>
                     {move || info.get().map(|i| format!("{}{}", if current.get_value().source.is_some() { "Premiumize · " } else { "" }, match i.method.as_str() { "direct" => "Direct", "remux" => "Repackaged", _ => "Converted" }))}
                 </span>

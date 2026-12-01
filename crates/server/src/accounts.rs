@@ -22,6 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/me", get(me).patch(update_me))
         .route("/api/me/password", post(change_password))
         .route("/api/me/pin", post(change_pin))
+        .route("/api/me/private", post(set_private))
         .route("/api/me/sessions", get(my_sessions))
         .route("/api/me/sessions/{id}", delete(end_session))
         .route("/api/me/tokens", get(my_tokens).post(create_token))
@@ -59,6 +60,7 @@ impl UserRecord {
             role: self.role(),
             avatar: self.avatar.clone(),
             has_pin: self.pin_hash.is_some(),
+            private: false,
         }
     }
 
@@ -254,7 +256,22 @@ async fn logout(State(state): State<AppState>, user: Result<User, AppError>) -> 
 }
 
 async fn me(State(state): State<AppState>, user: User) -> AppResult<Json<Me>> {
-    Ok(Json(user_by_id(&state.db, user.id).await?.me()))
+    let mut me = user_by_id(&state.db, user.id).await?.me();
+    me.private = user.private;
+    Ok(Json(me))
+}
+
+/// Private mode for this device: while on, nothing watched is recorded.
+/// Kids and guests are always tracked, so they can't turn it on.
+async fn set_private(State(state): State<AppState>, user: User, Json(req): Json<PrivateMode>) -> AppResult<Json<Me>> {
+    if req.on && !User::may_go_private(user.role) {
+        return Err(AppError::Forbidden);
+    }
+    if user.session_id == 0 {
+        return Err(bad("Private mode is for a signed-in device, not an access token."));
+    }
+    sqlx::query("UPDATE sessions SET private = ? WHERE id = ?").bind(req.on).bind(user.session_id).execute(&state.db).await?;
+    me(State(state), User { private: req.on && User::may_go_private(user.role), ..user }).await
 }
 
 /// Your own name and avatar (nothing else: role and secrets have their own rules).
@@ -402,7 +419,8 @@ async fn switch(State(state): State<AppState>, user: User, Json(req): Json<Switc
         }
         state.throttle.clear(&key);
     }
-    sqlx::query("UPDATE sessions SET user_id = ? WHERE id = ?")
+    // A new profile on this device starts tracked: private mode was the last person's.
+    sqlx::query("UPDATE sessions SET user_id = ?, private = 0 WHERE id = ?")
         .bind(target.id)
         .bind(user.session_id)
         .execute(&state.db)

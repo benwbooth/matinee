@@ -444,7 +444,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         }));
     }
     crate::family::check_play(&state, &user, title_id, episode_id).await?;
-    if req.start.is_none() || req.start == Some(0.0) {
+    if user.tracked() && (req.start.is_none() || req.start == Some(0.0)) {
         let device: String = sqlx::query_scalar("SELECT device FROM sessions WHERE id = ?").bind(user.session_id).fetch_optional(&state.db).await?.unwrap_or_default();
         crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, &device, 0.0).await;
     }
@@ -942,6 +942,10 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
             (row.get("title_id"), row.get("episode_id"))
         }
     };
+    if !user.tracked() {
+        // Private mode: playback works, but nothing about it is kept.
+        return Ok(StatusCode::NO_CONTENT);
+    }
     save_progress(&state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;
     crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, "", r.position).await;
     Ok(StatusCode::NO_CONTENT)
@@ -950,7 +954,6 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
 /// Records how far someone got: watched at 90% (or the end), else the
 /// position once past 10 seconds.
 pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>, episode_id: Option<i64>, position: f64, duration: f64, ended: bool) -> AppResult<()> {
-    let user = User { id: user_id, role: Role::Adult, session_id: 0 };
     let r = ProgressReport { file_id: 0, position, duration, ended, session: None };
     let watched = r.ended || (r.duration > 0.0 && r.position / r.duration >= 0.9);
     let (t, e) = if episode_id.is_some() { (None, episode_id) } else { (title_id, None) };
@@ -965,7 +968,7 @@ pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>
              ON CONFLICT {conflict} DO UPDATE SET play_count = watch_state.play_count + CASE WHEN watch_state.played = 0 OR watch_state.position > 0 THEN 1 ELSE 0 END,
                 played = 1, position = 0, last_played = excluded.last_played"
         ))
-        .bind(user.id)
+        .bind(user_id)
         .bind(t)
         .bind(e)
         .bind(&now)
@@ -976,7 +979,7 @@ pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>
             "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, last_played) VALUES (?, ?, ?, 0, ?, ?)
              ON CONFLICT {conflict} DO UPDATE SET position = excluded.position, played = 0, last_played = excluded.last_played"
         ))
-        .bind(user.id)
+        .bind(user_id)
         .bind(t)
         .bind(e)
         .bind(r.position as i64)
