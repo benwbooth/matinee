@@ -145,6 +145,37 @@ async fn import_scan_and_browse() {
     let (s, _, _) = app.call("POST", "/api/requests", Some(&kid), Some(json!({"kind": "movie", "name": "Another Film", "tmdb_id": 999}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "one request a week, already used");
 
+    // Blocklist beats an approval: the kid loses the show until it's unblocked.
+    let (s, block, _) = app.call("POST", "/api/blocklist", Some(&owner), Some(json!({"title_id": id, "reason": "too scary"}))).await;
+    assert_eq!(s, StatusCode::OK, "{block}");
+    let (_, page, _) = app.call("GET", "/api/library", Some(&kid), None).await;
+    assert_eq!(page["total"], 1, "{page}");
+    let (s, _, _) = app.call("POST", "/api/requests", Some(&owner), Some(json!({"title_id": id}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "blocked titles can't be requested");
+    app.call("DELETE", &format!("/api/blocklist/{}", block["id"]), Some(&owner), None).await;
+    let (_, page, _) = app.call("GET", "/api/library", Some(&kid), None).await;
+    assert_eq!(page["total"], 2);
+
+    // Watchlist and a problem report.
+    let film = page["items"].as_array().unwrap().iter().find(|c| c["title"] == "A Film").unwrap()["id"].as_i64().unwrap();
+    let (s, _, _) = app.call("POST", "/api/watchlist", Some(&kid), Some(json!({"title_id": film}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, wl, _) = app.call("GET", "/api/watchlist", Some(&kid), None).await;
+    assert_eq!(wl[0]["name"], "A Film");
+    let (s, issue, _) = app.call("POST", "/api/issues", Some(&kid), Some(json!({"title_id": film, "kind": "audio", "description": "no sound"}))).await;
+    assert_eq!(s, StatusCode::OK, "{issue}");
+    let (_, badges, _) = app.call("GET", "/api/badges", Some(&owner), None).await;
+    assert_eq!(badges["open_issues"], 1);
+    let iid = issue["id"].as_i64().unwrap();
+    let (s, _, _) = app.call("POST", &format!("/api/issues/{iid}/resolve"), Some(&kid), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "kids don't close reports");
+    app.call("POST", &format!("/api/issues/{iid}/comments"), Some(&owner), Some(json!({"body": "fixed the file"}))).await;
+    let (_, done, _) = app.call("POST", &format!("/api/issues/{iid}/resolve"), Some(&owner), None).await;
+    assert_eq!(done["status"], "resolved");
+    assert_eq!(done["comments"].as_array().unwrap().len(), 2);
+    let (_, q, _) = app.call("GET", "/api/requests/quota", Some(&kid), None).await;
+    assert_eq!(q["days"], 7);
+
     // A missing drive never marks files gone.
     let roots = json!({"library.roots": ["/nonexistent/TV"]});
     app.call("PATCH", "/api/settings", Some(&owner), Some(roots)).await;

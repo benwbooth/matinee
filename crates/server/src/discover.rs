@@ -1,0 +1,376 @@
+//! Discover: rows of things to watch or ask for (trending, popular, coming
+//! soon, by genre), beyond what's in the library. From TMDB when a key is
+//! set, else from Cinemeta (Stremio's public catalog, no key). Every item is
+//! matched against the library, requests and the blocklist so cards can say
+//! Available / Requested / Blocked.
+
+use crate::auth::User;
+use crate::error::{AppError, AppResult};
+use crate::AppState;
+use axum::extract::{Path, Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use matinee_core::*;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/discover", get(rows))
+        .route("/api/discover/genres", get(genres))
+        .route("/api/discover/search", get(search))
+        .route("/api/discover/row/{key}", get(row_page))
+}
+
+const CINEMETA: &str = "https://v3-cinemeta.strem.io";
+const TMDB: &str = "https://api.themoviedb.org/3";
+const TMDB_IMG: &str = "https://image.tmdb.org/t/p";
+
+/// The rows, in order (key, title).
+pub const ROWS: &[(&str, &str)] = &[
+    ("trending", "Trending"),
+    ("popular_movies", "Popular movies"),
+    ("popular_series", "Popular shows"),
+    ("upcoming_movies", "Coming soon"),
+    ("upcoming_series", "New shows"),
+    ("top_movies", "Top rated movies"),
+    ("top_series", "Top rated shows"),
+];
+
+static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> = LazyLock::new(Default::default);
+
+async fn fetch(state: &AppState, url: &str) -> anyhow::Result<Value> {
+    if let Some((at, v)) = CACHE.lock().unwrap().get(url) {
+        if at.elapsed() < Duration::from_secs(1800) {
+            return Ok(v.clone());
+        }
+    }
+    let v: Value = crate::indexers::http(state)?.get(url).send().await?.error_for_status()?.json().await?;
+    let mut c = CACHE.lock().unwrap();
+    if c.len() > 400 {
+        c.clear();
+    }
+    c.insert(url.to_owned(), (Instant::now(), v.clone()));
+    Ok(v)
+}
+
+fn tmdb_key(state: &AppState) -> String {
+    state.settings.text("discover.tmdb_api_key")
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+fn from_cinemeta(v: &Value) -> DiscoverItem {
+    let kind = if s(v, "type") == "series" { "series" } else { "movie" };
+    let year = s(v, "releaseInfo").get(..4).and_then(|y| y.parse().ok()).or_else(|| s(v, "year").get(..4).and_then(|y| y.parse().ok()));
+    DiscoverItem {
+        kind: kind.into(),
+        name: s(v, "name"),
+        year,
+        overview: s(v, "description"),
+        poster: Some(s(v, "poster")).filter(|p| !p.is_empty()),
+        backdrop: Some(s(v, "background")).filter(|p| !p.is_empty()),
+        rating: s(v, "imdbRating").parse().ok(),
+        genres: v.get("genres").or(v.get("genre")).and_then(Value::as_array).map(|a| a.iter().filter_map(|g| g.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+        imdb_id: Some(s(v, "imdb_id")).filter(|i| !i.is_empty()).or_else(|| Some(s(v, "id")).filter(|i| i.starts_with("tt"))),
+        tmdb_id: v.get("moviedb_id").and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))),
+        ..Default::default()
+    }
+}
+
+static TMDB_GENRES: LazyLock<HashMap<i64, &'static str>> = LazyLock::new(|| {
+    [
+        (28, "Action"), (12, "Adventure"), (16, "Animation"), (35, "Comedy"), (80, "Crime"), (99, "Documentary"), (18, "Drama"), (10751, "Family"),
+        (14, "Fantasy"), (36, "History"), (27, "Horror"), (10402, "Music"), (9648, "Mystery"), (10749, "Romance"), (878, "Science Fiction"),
+        (53, "Thriller"), (10752, "War"), (37, "Western"), (10759, "Action & Adventure"), (10762, "Kids"), (10763, "News"), (10764, "Reality"),
+        (10765, "Sci-Fi & Fantasy"), (10766, "Soap"), (10767, "Talk"), (10768, "War & Politics"),
+    ]
+    .into_iter()
+    .collect()
+});
+
+fn from_tmdb(v: &Value, default_kind: &str) -> Option<DiscoverItem> {
+    let media = v.get("media_type").and_then(Value::as_str).unwrap_or(default_kind);
+    let kind = match media {
+        "movie" => "movie",
+        "tv" | "series" => "series",
+        _ => return None,
+    };
+    let date = s(v, if kind == "movie" { "release_date" } else { "first_air_date" });
+    Some(DiscoverItem {
+        kind: kind.into(),
+        name: s(v, if kind == "movie" { "title" } else { "name" }),
+        year: date.get(..4).and_then(|y| y.parse().ok()),
+        overview: s(v, "overview"),
+        poster: Some(s(v, "poster_path")).filter(|p| !p.is_empty()).map(|p| format!("{TMDB_IMG}/w500{p}")),
+        backdrop: Some(s(v, "backdrop_path")).filter(|p| !p.is_empty()).map(|p| format!("{TMDB_IMG}/w1280{p}")),
+        rating: v.get("vote_average").and_then(Value::as_f64).filter(|r| *r > 0.0),
+        genres: v.get("genre_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|g| g.as_i64().and_then(|g| TMDB_GENRES.get(&g).map(|n| n.to_string()))).collect()).unwrap_or_default(),
+        tmdb_id: v.get("id").and_then(Value::as_i64),
+        ..Default::default()
+    })
+}
+
+/// One page of a row (TMDB: 20 a page; Cinemeta: up to 100, skip-based).
+async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) -> anyhow::Result<Vec<DiscoverItem>> {
+    let tk = tmdb_key(state);
+    if !tk.is_empty() {
+        let genre_id = genre.and_then(|g| TMDB_GENRES.iter().find(|(_, n)| n.eq_ignore_ascii_case(g)).map(|(id, _)| *id));
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let (path, kind) = match key {
+            "trending" => ("trending/all/week".to_owned(), "movie"),
+            "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "movie"),
+            "popular_series" => (format!("discover/tv?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "tv"),
+            "upcoming_movies" => (format!("discover/movie?sort_by=popularity.desc&primary_release_date.gte={today}"), "movie"),
+            "upcoming_series" => (format!("discover/tv?sort_by=popularity.desc&first_air_date.gte={today}"), "tv"),
+            "top_movies" => ("movie/top_rated".to_owned(), "movie"),
+            "top_series" => ("tv/top_rated".to_owned(), "tv"),
+            _ => anyhow::bail!("no such row"),
+        };
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let v = fetch(state, &format!("{TMDB}/{path}{sep}page={page}&api_key={tk}")).await?;
+        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, kind)).collect());
+    }
+    // Cinemeta: top = popular now, year = this year's, imdbRating = best rated.
+    let (kind, catalog) = match key {
+        "trending" | "popular_movies" => ("movie", "top"),
+        "popular_series" => ("series", "top"),
+        "upcoming_movies" => ("movie", "year"),
+        "upcoming_series" => ("series", "year"),
+        "top_movies" => ("movie", "imdbRating"),
+        "top_series" => ("series", "imdbRating"),
+        _ => anyhow::bail!("no such row"),
+    };
+    let mut extra = Vec::new();
+    if let Some(g) = genre {
+        extra.push(format!("genre={}", url::form_urlencoded::byte_serialize(g.as_bytes()).collect::<String>()));
+    } else if catalog == "year" {
+        extra.push(format!("genre={}", chrono::Utc::now().format("%Y")));
+    }
+    let skip = (page - 1).max(0) * 50;
+    if skip > 0 {
+        extra.push(format!("skip={skip}"));
+    }
+    let url = if extra.is_empty() { format!("{CINEMETA}/catalog/{kind}/{catalog}.json") } else { format!("{CINEMETA}/catalog/{kind}/{catalog}/{}.json", extra.join("&")) };
+    let v = fetch(state, &url).await?;
+    let mut items: Vec<DiscoverItem> = v.get("metas").and_then(Value::as_array).into_iter().flatten().map(from_cinemeta).collect();
+    // "Trending": movies and shows together.
+    if key == "trending" && page == 1 {
+        if let Ok(series) = fetch(state, &format!("{CINEMETA}/catalog/series/top.json")).await {
+            let shows: Vec<DiscoverItem> = series.get("metas").and_then(Value::as_array).into_iter().flatten().map(from_cinemeta).collect();
+            let mut mixed = Vec::new();
+            for i in 0..items.len().max(shows.len()) {
+                if let Some(m) = items.get(i) {
+                    mixed.push(m.clone());
+                }
+                if let Some(t) = shows.get(i) {
+                    mixed.push(t.clone());
+                }
+            }
+            items = mixed;
+        }
+    }
+    Ok(items.into_iter().take(50).collect())
+}
+
+/// Library status, requests and blocklist for each item; kids lose blocked ones.
+async fn annotate(state: &AppState, user: &User, items: Vec<DiscoverItem>) -> AppResult<Vec<DiscoverItem>> {
+    let viewer = crate::family::viewer(state, user).await?;
+    let blocked_genres: Vec<String> = if viewer.kid {
+        sqlx::query_scalar::<_, String>("SELECT blocked_genres FROM user_rules WHERE user_id = ?").bind(user.id).fetch_optional(&state.db).await?.and_then(|g| serde_json::from_str(&g).ok()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for mut it in items {
+        if it.name.is_empty() {
+            continue;
+        }
+        // In the catalog?
+        let mut title: Option<i64> = None;
+        for (k, v) in [("tmdb", it.tmdb_id.map(|x| x.to_string())), ("imdb", it.imdb_id.clone())] {
+            if let Some(v) = v {
+                if title.is_none() {
+                    title = sqlx::query_scalar("SELECT e.title_id FROM external_ids e JOIN titles t ON t.id = e.title_id WHERE e.kind = ? AND e.value = ? AND t.kind = ? LIMIT 1")
+                        .bind(k)
+                        .bind(&v)
+                        .bind(if it.kind == "movie" { "movie" } else { "series" })
+                        .fetch_optional(&state.db)
+                        .await?;
+                }
+            }
+        }
+        it.title_id = title;
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM blocklist b WHERE (b.title_id IS NOT NULL AND b.title_id = ?) OR (b.tmdb_id IS NOT NULL AND b.tmdb_id = ? AND b.kind = ?) OR (b.imdb_id IS NOT NULL AND b.imdb_id = ?))",
+        )
+        .bind(title)
+        .bind(it.tmdb_id)
+        .bind(&it.kind)
+        .bind(&it.imdb_id)
+        .fetch_one(&state.db)
+        .await?;
+        if viewer.kid && (blocked || it.genres.iter().any(|g| blocked_genres.contains(g))) {
+            continue;
+        }
+        it.status = if blocked {
+            "blocked".into()
+        } else if let Some(t) = title {
+            let (files, eps): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(DISTINCT COALESCE(f.episode_id, 0)) FROM media_files f WHERE f.title_id = ?1 AND f.present = 1),
+                        (SELECT COUNT(*) FROM episodes e WHERE e.title_id = ?1 AND e.season > 0 AND (e.air_date IS NULL OR e.air_date <= date('now')))",
+            )
+            .bind(t)
+            .fetch_one(&state.db)
+            .await?;
+            if files == 0 {
+                String::new()
+            } else if it.kind == "series" && files < eps {
+                "partial".into()
+            } else {
+                "available".into()
+            }
+        } else {
+            String::new()
+        };
+        if it.status.is_empty() {
+            let req: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM requests WHERE status IN ('pending', 'approved') AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (imdb_id IS NOT NULL AND imdb_id = ?)) ORDER BY id DESC LIMIT 1",
+            )
+            .bind(title)
+            .bind(it.tmdb_id)
+            .bind(&it.imdb_id)
+            .fetch_optional(&state.db)
+            .await?;
+            it.status = match req.as_deref() {
+                Some("pending") => "pending".into(),
+                Some(_) => "requested".into(),
+                None => String::new(),
+            };
+        }
+        it.allowed = match (&viewer.filter, title) {
+            (None, _) => true,
+            (Some(f), Some(t)) => sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND {f})")).bind(t).fetch_one(&state.db).await?,
+            (Some(_), None) => false,
+        };
+        it.on_watchlist = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM watchlist w WHERE w.user_id = ? AND ((w.title_id IS NOT NULL AND w.title_id = ?) OR (w.tmdb_id IS NOT NULL AND w.tmdb_id = ? AND w.kind = ?) OR (w.imdb_id IS NOT NULL AND w.imdb_id = ?)))",
+        )
+        .bind(user.id)
+        .bind(title)
+        .bind(it.tmdb_id)
+        .bind(&it.kind)
+        .bind(&it.imdb_id)
+        .fetch_one(&state.db)
+        .await?;
+        out.push(it);
+    }
+    Ok(out)
+}
+
+/// The rows the owner turned on, first page each (plus the person's watchlist).
+async fn rows(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<DiscoverRow>>> {
+    crate::family::viewer(&state, &user).await?;
+    let enabled = state.settings.list("discover.rows");
+    let mut out = Vec::new();
+    let wl = crate::lists::watchlist_items(&state, user.id).await?;
+    if !wl.is_empty() {
+        out.push(DiscoverRow { key: "watchlist".into(), title: "Your watchlist".into(), items: annotate(&state, &user, wl).await? });
+    }
+    let jobs: Vec<_> = ROWS
+        .iter()
+        .filter(|(k, _)| enabled.is_empty() || enabled.iter().any(|e| e == k))
+        .map(|(k, t)| {
+            let state = state.clone();
+            let (k, t) = (k.to_string(), t.to_string());
+            tokio::spawn(async move { (k.clone(), t, row_items(&state, &k, 1, None).await) })
+        })
+        .collect();
+    for j in jobs {
+        match j.await {
+            Ok((key, title, Ok(items))) => {
+                let items = annotate(&state, &user, items.into_iter().take(20).collect()).await?;
+                if !items.is_empty() {
+                    out.push(DiscoverRow { key, title, items });
+                }
+            }
+            Ok((key, _, Err(e))) => tracing::warn!("discover row {key}: {e:#}"),
+            Err(_) => {}
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    #[serde(default)]
+    page: Option<i64>,
+    genre: Option<String>,
+}
+
+async fn row_page(State(state): State<AppState>, user: User, Path(key): Path<String>, q: Query<PageQuery>) -> AppResult<Json<Vec<DiscoverItem>>> {
+    if key == "watchlist" {
+        let wl = crate::lists::watchlist_items(&state, user.id).await?;
+        return Ok(Json(annotate(&state, &user, wl).await?));
+    }
+    if !ROWS.iter().any(|(k, _)| *k == key) {
+        return Err(AppError::NotFound);
+    }
+    let items = row_items(&state, &key, q.page.unwrap_or(1).max(1), q.genre.as_deref().filter(|g| !g.is_empty())).await.map_err(|e| crate::error::bad(format!("Couldn't load that list: {e:#}")))?;
+    Ok(Json(annotate(&state, &user, items).await?))
+}
+
+async fn genres(State(state): State<AppState>, _user: User) -> AppResult<Json<Vec<String>>> {
+    if !tmdb_key(&state).is_empty() {
+        let mut g: Vec<String> = TMDB_GENRES.values().map(|s| s.to_string()).collect();
+        g.sort();
+        g.dedup();
+        return Ok(Json(g));
+    }
+    let manifest = fetch(&state, &format!("{CINEMETA}/manifest.json")).await.map_err(|e| crate::error::bad(format!("Couldn't load genres: {e:#}")))?;
+    let mut out: Vec<String> = manifest
+        .get("catalogs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| s(c, "id") == "top")
+        .flat_map(|c| c.get("genres").or_else(|| c.get("extra").and_then(|e| e.as_array()).and_then(|e| e.iter().find(|x| s(x, "name") == "genre")).and_then(|x| x.get("options"))).and_then(Value::as_array).cloned().unwrap_or_default())
+        .filter_map(|g| g.as_str().map(str::to_owned))
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+/// Search movies and shows everywhere (not just the library).
+async fn search(State(state): State<AppState>, user: User, q: Query<SearchQuery>) -> AppResult<Json<Vec<DiscoverItem>>> {
+    let term = q.q.trim();
+    if term.len() < 2 {
+        return Ok(Json(Vec::new()));
+    }
+    let enc: String = url::form_urlencoded::byte_serialize(term.as_bytes()).collect();
+    let tk = tmdb_key(&state);
+    let mut items = Vec::new();
+    if !tk.is_empty() {
+        if let Ok(v) = fetch(&state, &format!("{TMDB}/search/multi?query={enc}&api_key={tk}")).await {
+            items.extend(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, "movie")));
+        }
+    } else {
+        for kind in ["movie", "series"] {
+            if let Ok(v) = fetch(&state, &format!("{CINEMETA}/catalog/{kind}/top/search={enc}.json")).await {
+                items.extend(v.get("metas").and_then(Value::as_array).into_iter().flatten().take(20).map(from_cinemeta));
+            }
+        }
+    }
+    Ok(Json(annotate(&state, &user, items).await?))
+}

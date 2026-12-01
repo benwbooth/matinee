@@ -152,6 +152,110 @@ const DEFS: &[Def] = &[
         default: || json!(env_or("MATINEE_PUBLIC_URL", "")),
     },
     Def {
+        key: "discover.tmdb_api_key",
+        section: "Discover",
+        label: "TMDB API key",
+        help: "Optional, free from themoviedb.org › Settings › API. With it Discover shows real trending, upcoming and new shows; without it Discover uses Stremio's Cinemeta catalog.",
+        kind: || SettingKind::Secret,
+        default: || json!(env_or("MATINEE_TMDB_API_KEY", "")),
+    },
+    Def {
+        key: "discover.rows",
+        section: "Discover",
+        label: "Rows on Discover",
+        help: "Which rows Discover shows, in order, one per line: trending, popular_movies, popular_series, upcoming_movies, upcoming_series, top_movies, top_series. Empty shows them all.",
+        kind: || SettingKind::List,
+        default: || json!([]),
+    },
+    Def {
+        key: "requests.movie_limit",
+        section: "Requests",
+        label: "Movie requests allowed",
+        help: "How many movies each person may request per period (0 = no limit). A person's own limit in System › People wins. The owner is never limited.",
+        kind: || number(0, 1000, "movies"),
+        default: || json!(0),
+    },
+    Def {
+        key: "requests.season_limit",
+        section: "Requests",
+        label: "Season requests allowed",
+        help: "How many seasons each person may request per period (a whole show counts as one; 0 = no limit).",
+        kind: || number(0, 1000, "seasons"),
+        default: || json!(0),
+    },
+    Def {
+        key: "requests.quota_days",
+        section: "Requests",
+        label: "Request limit period",
+        help: "The period the limits above count over.",
+        kind: || number(1, 365, "days"),
+        default: || json!(7),
+    },
+    Def {
+        key: "requests.radarr_profile",
+        section: "Requests",
+        label: "Radarr quality profile",
+        help: "The profile requested movies get (its name, as in Radarr). Empty: Radarr's first.",
+        kind: || SettingKind::Text,
+        default: || json!(""),
+    },
+    Def {
+        key: "requests.radarr_root",
+        section: "Requests",
+        label: "Radarr folder",
+        help: "Where requested movies go (one of Radarr's root folders). Empty: Radarr's first.",
+        kind: || SettingKind::Text,
+        default: || json!(""),
+    },
+    Def {
+        key: "requests.radarr_min_availability",
+        section: "Requests",
+        label: "Movies: get them once",
+        help: "When Radarr looks for a requested movie.",
+        kind: || SettingKind::Choice { options: vec![("announced".into(), "Announced".into()), ("inCinemas".into(), "In cinemas".into()), ("released".into(), "Released".into())] },
+        default: || json!("released"),
+    },
+    Def {
+        key: "requests.sonarr_profile",
+        section: "Requests",
+        label: "Sonarr quality profile",
+        help: "The profile requested shows get (its name, as in Sonarr). Empty: Sonarr's first.",
+        kind: || SettingKind::Text,
+        default: || json!(""),
+    },
+    Def {
+        key: "requests.sonarr_root",
+        section: "Requests",
+        label: "Sonarr folder",
+        help: "Where requested shows go (one of Sonarr's root folders). Empty: Sonarr's first.",
+        kind: || SettingKind::Text,
+        default: || json!(""),
+    },
+    Def {
+        key: "requests.sonarr_monitor_new",
+        section: "Requests",
+        label: "Follow new seasons",
+        help: "Requested shows also get seasons that come out later.",
+        kind: || SettingKind::Toggle,
+        default: || json!(true),
+    },
+    Def {
+        key: "requests.tag_requests",
+        section: "Requests",
+        label: "Tag who asked",
+        help: "Requested titles get a tag in Radarr/Sonarr naming who asked (matinee-chloe).",
+        kind: || SettingKind::Toggle,
+        default: || json!(true),
+    },
+    Def {
+        key: "requests.seerr_dir",
+        section: "Requests",
+        label: "Seerr's folder",
+        help: "Seerr's data folder, mounted read-only, for the one-time import of its requests and watchlist.",
+        kind: || SettingKind::Text,
+        default: || json!("/seerr"),
+    },
+    Def {
         key: "notify.ntfy_url",
         section: "Notifications",
         label: "ntfy topic",
@@ -512,6 +616,10 @@ impl Settings {
 
     pub fn text(&self, key: &str) -> String {
         self.get(key).as_str().unwrap_or_default().to_owned()
+    }
+
+    pub fn bool(&self, key: &str) -> bool {
+        self.get(key).as_bool().unwrap_or(false)
     }
 
     pub fn number(&self, key: &str) -> i64 {

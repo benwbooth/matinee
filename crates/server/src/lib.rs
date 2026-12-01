@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod discover;
 pub mod debrid;
 pub mod downloads;
 pub mod error;
@@ -12,7 +13,9 @@ pub mod events;
 pub mod family;
 pub mod health;
 pub mod indexers;
+pub mod issues;
 pub mod library;
+pub mod lists;
 pub mod logs;
 pub mod notify;
 pub mod premiumize;
@@ -132,6 +135,9 @@ pub fn router(state: AppState) -> Router {
         .merge(family::routes())
         .merge(requests::routes())
         .merge(notify::routes())
+        .merge(discover::routes())
+        .merge(lists::routes())
+        .merge(issues::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

@@ -137,3 +137,135 @@ pub struct LookupResult {
     /// Already asked and waiting.
     pub pending: bool,
 }
+
+/// Something from Discover (or search), with how it stands here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverItem {
+    pub kind: String,
+    pub name: String,
+    pub year: Option<i64>,
+    pub overview: String,
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub tmdb_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    /// In the library under this id.
+    pub title_id: Option<i64>,
+    /// available, partial, pending, requested, blocked, or "".
+    pub status: String,
+    /// Kids: may already watch it.
+    pub allowed: bool,
+    pub on_watchlist: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiscoverRow {
+    pub key: String,
+    pub title: String,
+    pub items: Vec<DiscoverItem>,
+}
+
+/// A watchlist or blocklist entry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListEntry {
+    pub id: i64,
+    pub kind: String,
+    pub title_id: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub name: String,
+    pub year: Option<i64>,
+    pub poster: Option<String>,
+    pub reason: String,
+    pub added_by: Option<String>,
+    pub added_at: String,
+}
+
+/// A reported problem with a title.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Issue {
+    pub id: i64,
+    pub title_id: i64,
+    pub title: String,
+    pub poster: Option<String>,
+    pub episode_id: Option<i64>,
+    pub episode: Option<String>,
+    pub season: Option<i64>,
+    /// video, audio, subtitles, other
+    pub kind: String,
+    /// open, resolved
+    pub status: String,
+    pub created_by: i64,
+    pub created_by_name: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub comments: Vec<IssueComment>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: i64,
+    pub user_name: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewIssue {
+    pub title_id: i64,
+    pub episode_id: Option<i64>,
+    pub season: Option<i64>,
+    pub kind: String,
+    pub description: String,
+}
+
+/// How much someone has left to request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quota {
+    pub days: i64,
+    pub movies_used: i64,
+    pub movie_limit: Option<i64>,
+    pub seasons_used: i64,
+    pub season_limit: Option<i64>,
+    /// The owner (and people with no limits) aren't counted.
+    pub unlimited: bool,
+}
+
+/// Counts for the sidebar badges.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Badges {
+    pub pending_requests: i64,
+    pub open_issues: i64,
+}
+
+/// Which events someone gets notified about.
+pub const NOTIFY_EVENTS: &[(&str, &str)] = &[
+    ("request_pending", "Someone asks for something (approvers)"),
+    ("request_approved", "Your request was approved"),
+    ("request_denied", "Your request was turned down"),
+    ("request_available", "Something you asked for is ready"),
+    ("request_failed", "A download couldn't start (approvers)"),
+    ("issue_created", "Someone reported a problem (approvers)"),
+    ("issue_comment", "A reply on a problem report"),
+    ("issue_resolved", "A problem you reported was fixed"),
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NotifyPrefs {
+    pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PushDevice {
+    pub id: i64,
+    pub label: String,
+    pub created_at: String,
+}

@@ -33,14 +33,14 @@ pub struct Viewer {
 /// the sibling they inherit from), or within their auto-allow rules.
 pub fn allowed_sql(uid: i64) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM grants g WHERE g.title_id = t.id
+        "(NOT EXISTS (SELECT 1 FROM blocklist bl WHERE bl.title_id = t.id) AND (EXISTS (SELECT 1 FROM grants g WHERE g.title_id = t.id
               AND (g.user_id = {uid} OR g.user_id IS NULL OR g.user_id = (SELECT inherit_from FROM user_rules WHERE user_id = {uid}))
               AND (g.until IS NULL OR g.until > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')))
           OR EXISTS (SELECT 1 FROM user_rules r WHERE r.user_id = {uid} AND r.max_age IS NOT NULL
               AND ((t.age IS NOT NULL AND t.age <= r.max_age) OR (t.age IS NULL AND r.allow_unrated = 1))
               AND NOT EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.blocked_genres) b WHERE tg.value = b.value)
               AND (json_array_length(r.allowed_genres) = 0
-                   OR EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.allowed_genres) a WHERE tg.value = a.value))))"
+                   OR EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.allowed_genres) a WHERE tg.value = a.value)))))"
     )
 }
 
@@ -102,6 +102,9 @@ pub async fn check_play(state: &AppState, user: &User, title_id: Option<i64>, ep
     .bind(season)
     .fetch_one(&state.db)
     .await?;
+    if crate::lists::is_blocked(state, Some(title), None, None).await? {
+        return Err(AppError::NotFound);
+    }
     if !by_rules && !granted {
         return Err(bad("Ask a grown-up first: press Request on this one."));
     }

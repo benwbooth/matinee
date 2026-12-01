@@ -27,6 +27,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/requests/{id}/deny", post(deny))
         .route("/api/requests/{id}/cancel", post(cancel))
         .route("/api/requests/act/{id}/{token}/{action}", post(act))
+        .route("/api/requests/{id}", axum::routing::delete(delete_request))
+        .route("/api/requests/{id}/retry", post(retry))
+        .route("/api/requests/quota", get(quota))
+        .route("/api/requests/import-seerr", post(import_seerr))
+        .route("/api/badges", get(badges))
 }
 
 
@@ -87,15 +92,29 @@ struct ListQuery {
     /// mine (default), pending, all
     #[serde(default)]
     scope: String,
+    /// pending, approved, available, denied, failed
+    #[serde(default)]
+    status: String,
+    /// movie, series
+    #[serde(default)]
+    kind: String,
+    /// someone's requests (approvers)
+    user: Option<i64>,
 }
 
 async fn list(State(state): State<AppState>, user: User, q: Query<ListQuery>) -> AppResult<Json<Vec<MediaRequest>>> {
     let approver = may_approve(&state, &user).await?;
-    let filter = match (q.scope.as_str(), approver) {
+    let mut filter = match (q.scope.as_str(), approver) {
         ("pending", true) => "q.status = 'pending'".to_owned(),
-        ("all", true) => "1 = 1".to_owned(),
+        ("all", true) => match q.user { Some(u) => format!("q.user_id = {u}"), None => "1 = 1".to_owned() },
         _ => format!("q.user_id = {}", user.id),
     };
+    if matches!(q.status.as_str(), "pending" | "approved" | "available" | "denied" | "failed") {
+        filter.push_str(&format!(" AND q.status = '{}'", q.status));
+    }
+    if matches!(q.kind.as_str(), "movie" | "series") {
+        filter.push_str(&format!(" AND q.kind = '{}'", q.kind));
+    }
     let rows = sqlx::query(&format!("{SELECT} WHERE {filter} ORDER BY q.status = 'pending' DESC, q.created_at DESC LIMIT 300")).fetch_all(&state.db).await?;
     Ok(Json(rows.iter().map(row_dto).collect()))
 }
@@ -148,12 +167,25 @@ async fn create(State(state): State<AppState>, user: User, Json(mut r): Json<New
     if let Some(id) = dup {
         return Ok(Json(one(&state, id).await?));
     }
-    // Weekly quota.
+    if crate::lists::is_blocked(&state, r.title_id, r.tmdb_id, r.imdb_id.as_deref()).await? {
+        return Err(bad("That one can't be requested."));
+    }
+    // Weekly cap, then Seerr-style limits: movies, and seasons, per so many days.
     let quota: Option<i64> = sqlx::query_scalar("SELECT weekly_requests FROM user_rules WHERE user_id = ?").bind(user.id).fetch_optional(&state.db).await?.flatten();
-    if let Some(q) = quota {
+    if let Some(q) = quota.filter(|_| user.role != Role::Owner) {
         let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests WHERE user_id = ? AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')").bind(user.id).fetch_one(&state.db).await?;
         if used >= q {
             return Err(bad(format!("That's all {q} requests for this week. More can be asked for in a few days.")));
+        }
+    }
+    let qu = quota_for(&state, &user).await?;
+    if !qu.unlimited {
+        if r.kind == "movie" && qu.movie_limit.is_some_and(|l| qu.movies_used >= l) {
+            return Err(bad(format!("That's all {} movie requests for {} days.", qu.movie_limit.unwrap_or(0), qu.days)));
+        }
+        let asking = if r.seasons.is_empty() { 1 } else { r.seasons.len() as i64 };
+        if r.kind == "series" && qu.season_limit.is_some_and(|l| qu.seasons_used + asking > l) {
+            return Err(bad(format!("Not enough season requests left: {} of {} used in the last {} days.", qu.seasons_used, qu.season_limit.unwrap_or(0), qu.days)));
         }
     }
     let token = crate::auth::new_token()[..24].to_owned();
@@ -219,7 +251,7 @@ async fn notify_approvers(state: &AppState, id: i64, token: &str) {
             vec![PayloadAction { title: "Approve".into(), url: act("follow") }, PayloadAction { title: "Deny".into(), url: act("deny") }]
         },
     };
-    notify::push(state, &to, &payload).await;
+    notify::send(state, &to, "request_pending", &payload).await;
     let reply = |a: &str| format!("req:{id}:{token}:{a}");
     let actions = if q.for_kid {
         vec![("Approve".into(), reply("approve")), ("For 24 h".into(), reply("day")), ("Deny".into(), reply("deny"))]
@@ -262,6 +294,10 @@ pub async fn decide(state: &AppState, id: i64, by: i64, approve: bool, d: &Decis
                 if !q.for_kid || q.title_id.is_none() {
                     status = "failed";
                 }
+                if let Ok(to) = approvers(state, -1).await {
+                    let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+                    notify::send(state, &to, "request_failed", &Payload { title: format!("{}: download didn't start", q.name), body: reason.clone(), url: format!("{base}/#requests"), ..Default::default() }).await;
+                }
             }
         } else if on_drive {
             status = "available";
@@ -290,9 +326,10 @@ pub async fn decide(state: &AppState, id: i64, by: i64, approve: bool, d: &Decis
             (true, _) => "It's on its way; you'll get another message when it's ready.".into(),
         };
         let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
-        notify::push(
+        notify::send(
             state,
             &[after.user_id],
+            if approve { "request_approved" } else { "request_denied" },
             &Payload { title: format!("{}: {}", after.name, if approve { "yes!" } else { "no" }), body, url: format!("{base}/#requests"), tag: Some(format!("request-{id}")), ..Default::default() },
         )
         .await;
@@ -385,14 +422,44 @@ async fn acquire(state: &AppState, q: &MediaRequest) -> anyhow::Result<()> {
     let mut item = found.as_array().and_then(|a| a.first()).cloned().ok_or_else(|| anyhow::anyhow!("{app} couldn't find {}", q.name))?;
     let profiles = arr.get("qualityprofile").await?;
     let roots = arr.get("rootfolder").await?;
-    let profile = profiles.as_array().and_then(|a| a.first()).and_then(|p| p.get("id")).cloned().ok_or_else(|| anyhow::anyhow!("{app} has no quality profile"))?;
-    let root = roots.as_array().and_then(|a| a.first()).and_then(|r| r.get("path")).cloned().ok_or_else(|| anyhow::anyhow!("{app} has no root folder"))?;
+    // The chosen profile / folder (by name or path), else the app's first.
+    let want_profile = state.settings.text(&format!("requests.{app}_profile"));
+    let want_root = state.settings.text(&format!("requests.{app}_root"));
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let profile = list(&profiles)
+        .iter()
+        .find(|p| !want_profile.is_empty() && p.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(&want_profile)))
+        .or(list(&profiles).first())
+        .and_then(|p| p.get("id"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("{app} has no quality profile"))?;
+    let root = list(&roots)
+        .iter()
+        .find(|r| !want_root.is_empty() && r.get("path").and_then(Value::as_str) == Some(want_root.as_str()))
+        .or(list(&roots).first())
+        .and_then(|r| r.get("path"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("{app} has no root folder"))?;
+    // Who asked, as an *arr tag ("matinee-chloe"), when that's turned on.
+    if state.settings.bool("requests.tag_requests") {
+        let who: String = sqlx::query_scalar("SELECT username FROM users WHERE id = ?").bind(q.user_id).fetch_one(&state.db).await?;
+        let label = format!("matinee-{}", who.to_lowercase());
+        let tags = arr.get("tag").await?;
+        let id = match list(&tags).iter().find(|t| t.get("label").and_then(Value::as_str) == Some(label.as_str())).and_then(|t| t.get("id").cloned()) {
+            Some(id) => id,
+            None => arr.post("tag", &json!({ "label": label })).await?.get("id").cloned().unwrap_or(Value::Null),
+        };
+        if !id.is_null() {
+            item["tags"] = json!([id]);
+        }
+    }
     item["qualityProfileId"] = profile;
     item["rootFolderPath"] = root;
     item["monitored"] = json!(true);
     if app == "radarr" {
         item["addOptions"] = json!({ "searchForMovie": true });
-        item["minimumAvailability"] = json!("released");
+        let min = state.settings.text("requests.radarr_min_availability");
+        item["minimumAvailability"] = json!(if min.is_empty() { "released".to_owned() } else { min });
     } else {
         item["seasonFolder"] = json!(true);
         if let Some(seasons) = item.get_mut("seasons").and_then(Value::as_array_mut) {
@@ -402,6 +469,7 @@ async fn acquire(state: &AppState, q: &MediaRequest) -> anyhow::Result<()> {
             }
         }
         item["addOptions"] = json!({ "searchForMissingEpisodes": true, "monitor": if q.seasons.is_empty() { "all" } else { "none" } });
+        item["monitorNewItems"] = json!(if state.settings.bool("requests.sonarr_monitor_new") { "all" } else { "none" });
     }
     arr.post(if app == "radarr" { "movie" } else { "series" }, &item).await?;
     // Pull it into the catalog soon so the request can link up.
@@ -412,6 +480,15 @@ async fn acquire(state: &AppState, q: &MediaRequest) -> anyhow::Result<()> {
 /// Links approved requests to catalog titles as they appear (allowing them for
 /// the kid who asked), and marks them available when files arrive.
 pub async fn follow_up(state: &AppState) -> anyhow::Result<String> {
+    // Failed downloads get tried again, three times in all (the *arr may have been down).
+    let failed = sqlx::query(&format!("{SELECT} WHERE q.status = 'failed' AND q.attempts < 3")).fetch_all(&state.db).await?;
+    for r in failed {
+        let q = row_dto(&r);
+        sqlx::query("UPDATE requests SET attempts = attempts + 1 WHERE id = ?").bind(q.id).execute(&state.db).await?;
+        if acquire(state, &q).await.is_ok() {
+            sqlx::query("UPDATE requests SET status = 'approved', reason = '' WHERE id = ?").bind(q.id).execute(&state.db).await?;
+        }
+    }
     let rows = sqlx::query(&format!("{SELECT} WHERE q.status = 'approved'")).fetch_all(&state.db).await?;
     let mut ready = 0;
     for r in rows {
@@ -439,7 +516,7 @@ pub async fn follow_up(state: &AppState) -> anyhow::Result<String> {
             sqlx::query("UPDATE requests SET status = 'available' WHERE id = ?").bind(q.id).execute(&state.db).await?;
             ready += 1;
             let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
-            notify::push(state, &[q.user_id], &Payload { title: format!("{} is ready", q.name), body: "It's ready to watch.".into(), url: format!("{base}/#title/{t}"), tag: Some(format!("request-{}", q.id)), ..Default::default() }).await;
+            notify::send(state, &[q.user_id], "request_available", &Payload { title: format!("{} is ready", q.name), body: "It's ready to watch.".into(), url: format!("{base}/#title/{t}"), tag: Some(format!("request-{}", q.id)), ..Default::default() }).await;
         }
     }
     Ok(format!("{ready} requests became available"))
@@ -513,4 +590,166 @@ mod tests {
         assert_eq!(super::rating_line(""), "Not rated");
         assert_eq!(super::rating_line("PG"), "Rated PG");
     }
+}
+
+// ---------- Quotas, badges, housekeeping ----------
+
+/// Someone's limits and what they've used (Seerr-style: per so many days).
+pub async fn quota_for(state: &AppState, user: &User) -> AppResult<Quota> {
+    let r = sqlx::query("SELECT movie_limit, season_limit, quota_days FROM user_rules WHERE user_id = ?").bind(user.id).fetch_optional(&state.db).await?;
+    let own = |k: &str| r.as_ref().and_then(|r| r.get::<Option<i64>, _>(k));
+    let global = |k: &str| Some(state.settings.number(k)).filter(|n| *n > 0);
+    let movie_limit = own("movie_limit").or(global("requests.movie_limit"));
+    let season_limit = own("season_limit").or(global("requests.season_limit"));
+    let days = own("quota_days").or(global("requests.quota_days")).unwrap_or(7).max(1);
+    let since = format!("-{days} days");
+    let movies_used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests WHERE user_id = ? AND kind = 'movie' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)")
+        .bind(user.id)
+        .bind(&since)
+        .fetch_one(&state.db)
+        .await?;
+    let seasons_used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(MAX(1, json_array_length(seasons))), 0) FROM requests WHERE user_id = ? AND kind = 'series' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+    )
+    .bind(user.id)
+    .bind(&since)
+    .fetch_one(&state.db)
+    .await?;
+    let unlimited = user.role == Role::Owner || (movie_limit.is_none() && season_limit.is_none());
+    Ok(Quota { days, movies_used, movie_limit, seasons_used, season_limit, unlimited })
+}
+
+async fn quota(State(state): State<AppState>, user: User) -> AppResult<Json<Quota>> {
+    Ok(Json(quota_for(&state, &user).await?))
+}
+
+/// Waiting requests and open problem reports (for the sidebar).
+async fn badges(State(state): State<AppState>, user: User) -> AppResult<Json<Badges>> {
+    let manager = may_approve(&state, &user).await?;
+    let pending: i64 = if manager {
+        sqlx::query_scalar("SELECT COUNT(*) FROM requests WHERE status = 'pending'").fetch_one(&state.db).await?
+    } else {
+        0
+    };
+    let issues: i64 = if manager {
+        sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE status = 'open'").fetch_one(&state.db).await?
+    } else {
+        0
+    };
+    Ok(Json(Badges { pending_requests: pending, open_issues: issues }))
+}
+
+async fn delete_request(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<Json<()>> {
+    if user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    sqlx::query("DELETE FROM requests WHERE id = ?").bind(id).execute(&state.db).await?;
+    Ok(Json(()))
+}
+
+/// Send an approved or failed request to the download again.
+async fn retry(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<Json<MediaRequest>> {
+    if !may_approve(&state, &user).await? {
+        return Err(AppError::Forbidden);
+    }
+    let q = one(&state, id).await?;
+    if !matches!(q.status.as_str(), "failed" | "approved") {
+        return Err(bad("Only approved or failed requests can be tried again."));
+    }
+    match acquire(&state, &q).await {
+        Ok(()) => {
+            sqlx::query("UPDATE requests SET status = 'approved', reason = '', attempts = 0 WHERE id = ?").bind(id).execute(&state.db).await?;
+        }
+        Err(e) => {
+            sqlx::query("UPDATE requests SET status = 'failed', reason = ? WHERE id = ?").bind(format!("Couldn't start the download: {e:#}")).bind(id).execute(&state.db).await?;
+        }
+    }
+    Ok(Json(one(&state, id).await?))
+}
+
+// ---------- Seerr import (once) ----------
+
+/// Brings Seerr's requests and watchlist across, as the owner's.
+async fn import_seerr(State(state): State<AppState>, user: User) -> AppResult<Json<String>> {
+    if user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    let path = std::path::PathBuf::from(state.settings.text("requests.seerr_dir")).join("db/db.sqlite3");
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true).immutable(true);
+    let mut conn = sqlx::ConnectOptions::connect(&opts).await.map_err(|e| bad(format!("Can't open Seerr's database ({}): {e}", path.display())))?;
+    let rows = sqlx::query(
+        "SELECT r.id, r.status, r.type, r.createdAt, m.tmdbId, m.tvdbId, m.imdbId, m.status AS media_status,
+                (SELECT group_concat(s.seasonNumber) FROM season_request s WHERE s.requestId = r.id) AS seasons
+         FROM media_request r JOIN media m ON m.id = r.mediaId",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .map_err(|e| bad(format!("Seerr's database looks different: {e}")))?;
+    let watch = sqlx::query("SELECT w.title, w.mediaType, w.tmdbId, w.createdAt FROM watchlist w").fetch_all(&mut conn).await.unwrap_or_default();
+    let (mut added, mut skipped) = (0, 0);
+    for r in rows {
+        let kind = if r.get::<String, _>("type") == "movie" { "movie" } else { "series" };
+        let tmdb: Option<i64> = r.get("tmdbId");
+        let tvdb: Option<i64> = r.get("tvdbId");
+        let imdb: Option<String> = r.get("imdbId");
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM requests WHERE kind = ? AND tmdb_id IS ? AND source = 'seerr')").bind(kind).bind(tmdb).fetch_one(&state.db).await?;
+        if exists {
+            skipped += 1;
+            continue;
+        }
+        let nr = NewRequest { tmdb_id: tmdb, tvdb_id: tvdb, imdb_id: imdb.clone(), ..Default::default() };
+        let title_id = catalog_id(&state, &nr).await?;
+        let (name, year, poster): (String, Option<i64>, Option<String>) = match title_id {
+            Some(t) => sqlx::query_as("SELECT title, year, poster FROM titles WHERE id = ?").bind(t).fetch_one(&state.db).await?,
+            None => (format!("TMDB {}", tmdb.unwrap_or(0)), None, None),
+        };
+        // Seerr: request 1 pending, 2 approved, 3 declined; media 5 available, 4 partly.
+        let media: i64 = r.get("media_status");
+        let status = match (r.get::<i64, _>("status"), media) {
+            (3, _) => "denied",
+            (_, 5) | (_, 4) => "available",
+            (1, _) => "pending",
+            _ => "approved",
+        };
+        let seasons: Vec<i64> = r.get::<Option<String>, _>("seasons").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+        sqlx::query(
+            "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, seasons, status, follow, created_at, action_token, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'seerr')",
+        )
+        .bind(user.id)
+        .bind(title_id)
+        .bind(kind)
+        .bind(tmdb)
+        .bind(tvdb)
+        .bind(&imdb)
+        .bind(&name)
+        .bind(year)
+        .bind(&poster)
+        .bind(serde_json::to_string(&seasons).map_err(anyhow::Error::from)?)
+        .bind(status)
+        .bind(r.get::<Option<String>, _>("createdAt").unwrap_or_else(crate::family::now_text))
+        .bind(&crate::auth::new_token()[..24])
+        .execute(&state.db)
+        .await?;
+        added += 1;
+    }
+    let mut watched = 0;
+    for w in watch {
+        let kind = if w.get::<String, _>("mediaType") == "movie" { "movie" } else { "series" };
+        let tmdb: Option<i64> = w.get("tmdbId");
+        let nr = NewRequest { tmdb_id: tmdb, ..Default::default() };
+        let title_id = catalog_id(&state, &nr).await?;
+        let n = sqlx::query("INSERT OR IGNORE INTO watchlist (user_id, title_id, kind, tmdb_id, name, added_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(user.id)
+            .bind(title_id)
+            .bind(kind)
+            .bind(tmdb)
+            .bind(w.get::<Option<String>, _>("title").unwrap_or_default())
+            .bind(w.get::<Option<String>, _>("createdAt").unwrap_or_else(crate::family::now_text))
+            .execute(&state.db)
+            .await?
+            .rows_affected();
+        watched += n;
+    }
+    Ok(Json(format!("Imported {added} requests ({skipped} already here) and {watched} watchlist titles from Seerr")))
 }

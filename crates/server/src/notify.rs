@@ -44,6 +44,9 @@ pub fn public_key(state: &AppState) -> Result<String> {
 pub struct Subscription {
     pub endpoint: String,
     pub keys: SubscriptionKeys,
+    /// "iPhone", "Android"... so people can tell their devices apart.
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -80,6 +83,22 @@ pub struct PayloadAction {
 
 fn public_url(state: &AppState) -> String {
     state.settings.text("server.public_url").trim_end_matches('/').to_owned()
+}
+
+/// Web Push for an event, to those of these people who want that event.
+pub async fn send(state: &AppState, users: &[i64], event: &str, payload: &Payload) -> usize {
+    let mut wanted = Vec::new();
+    for u in users {
+        let prefs: Option<String> = sqlx::query_scalar("SELECT notify_events FROM user_rules WHERE user_id = ?").bind(u).fetch_optional(&state.db).await.ok().flatten().flatten();
+        let on = match prefs.and_then(|p| serde_json::from_str::<Vec<String>>(&p).ok()) {
+            Some(list) => list.iter().any(|e| e == event),
+            None => true,
+        };
+        if on {
+            wanted.push(*u);
+        }
+    }
+    push(state, &wanted, payload).await
 }
 
 /// Web Push to these people's browsers. Gone subscriptions are dropped.
@@ -242,16 +261,43 @@ async fn subscribe(State(state): State<AppState>, user: User, Json(sub): Json<Su
     }
     builder_for(&sub.endpoint, &sub.keys.p256dh, &sub.keys.auth).map_err(|e| bad(format!("That subscription won't work: {e}")))?;
     sqlx::query(
-        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth",
+        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at, label) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label",
     )
     .bind(user.id)
     .bind(&sub.endpoint)
     .bind(&sub.keys.p256dh)
     .bind(&sub.keys.auth)
     .bind(crate::family::now_text())
+    .bind(sub.label.chars().take(40).collect::<String>())
     .execute(&state.db)
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn devices(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<matinee_core::PushDevice>>> {
+    let rows: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, label, created_at FROM push_subscriptions WHERE user_id = ? ORDER BY id").bind(user.id).fetch_all(&state.db).await?;
+    Ok(Json(rows.into_iter().map(|(id, label, created_at)| matinee_core::PushDevice { id, label: if label.is_empty() { "A browser".into() } else { label }, created_at }).collect()))
+}
+
+async fn remove_device(State(state): State<AppState>, user: User, axum::extract::Path(id): axum::extract::Path<i64>) -> AppResult<StatusCode> {
+    sqlx::query("DELETE FROM push_subscriptions WHERE id = ? AND user_id = ?").bind(id).bind(user.id).execute(&state.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_prefs(State(state): State<AppState>, user: User) -> AppResult<Json<matinee_core::NotifyPrefs>> {
+    let saved: Option<String> = sqlx::query_scalar("SELECT notify_events FROM user_rules WHERE user_id = ?").bind(user.id).fetch_optional(&state.db).await?.flatten();
+    let events = saved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| matinee_core::NOTIFY_EVENTS.iter().map(|(k, _)| k.to_string()).collect());
+    Ok(Json(matinee_core::NotifyPrefs { events }))
+}
+
+async fn put_prefs(State(state): State<AppState>, user: User, Json(p): Json<matinee_core::NotifyPrefs>) -> AppResult<StatusCode> {
+    let events: Vec<String> = p.events.into_iter().filter(|e| matinee_core::NOTIFY_EVENTS.iter().any(|(k, _)| k == e)).collect();
+    sqlx::query("INSERT INTO user_rules (user_id, notify_events) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET notify_events = excluded.notify_events")
+        .bind(user.id)
+        .bind(serde_json::to_string(&events).map_err(anyhow::Error::from)?)
+        .execute(&state.db)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -265,4 +311,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/push/key", get(vapid))
         .route("/api/push/subscribe", post(subscribe))
         .route("/api/push/test", post(test))
+        .route("/api/push/devices", get(devices))
+        .route("/api/push/devices/{id}", axum::routing::delete(remove_device))
+        .route("/api/notifications", get(get_prefs).put(put_prefs))
 }
