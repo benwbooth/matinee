@@ -150,6 +150,9 @@ async fn rules_dto(state: &AppState, uid: i64) -> AppResult<FamilyRules> {
             weekly_requests: r.get("weekly_requests"),
             auto_approve: r.get("auto_approve"),
             can_approve: r.get("can_approve"),
+            movie_limit: r.get("movie_limit"),
+            season_limit: r.get("season_limit"),
+            quota_days: r.get("quota_days"),
         },
         None => FamilyRules { user_id: uid, show_locked: true, ..Default::default() },
     })
@@ -170,11 +173,12 @@ async fn put_rules(State(state): State<AppState>, Owner(owner): Owner, Path(uid)
         return Err(bad("Someone can't inherit from themselves."));
     }
     sqlx::query(
-        "INSERT INTO user_rules (user_id, max_age, allow_unrated, allowed_genres, blocked_genres, inherit_from, show_locked, hours, weekly_requests, auto_approve, can_approve)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO user_rules (user_id, max_age, allow_unrated, allowed_genres, blocked_genres, inherit_from, show_locked, hours, weekly_requests, auto_approve, can_approve, movie_limit, season_limit, quota_days)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (user_id) DO UPDATE SET max_age = excluded.max_age, allow_unrated = excluded.allow_unrated, allowed_genres = excluded.allowed_genres,
             blocked_genres = excluded.blocked_genres, inherit_from = excluded.inherit_from, show_locked = excluded.show_locked, hours = excluded.hours,
-            weekly_requests = excluded.weekly_requests, auto_approve = excluded.auto_approve, can_approve = excluded.can_approve",
+            weekly_requests = excluded.weekly_requests, auto_approve = excluded.auto_approve, can_approve = excluded.can_approve,
+            movie_limit = excluded.movie_limit, season_limit = excluded.season_limit, quota_days = excluded.quota_days",
     )
     .bind(uid)
     .bind(r.max_age)
@@ -187,6 +191,9 @@ async fn put_rules(State(state): State<AppState>, Owner(owner): Owner, Path(uid)
     .bind(r.weekly_requests)
     .bind(r.auto_approve)
     .bind(r.can_approve)
+    .bind(r.movie_limit)
+    .bind(r.season_limit)
+    .bind(r.quota_days)
     .execute(&state.db)
     .await?;
     let name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = ?").bind(uid).fetch_one(&state.db).await?;

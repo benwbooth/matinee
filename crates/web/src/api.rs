@@ -346,3 +346,105 @@ pub async fn push_subscribe(sub_json: &str) -> ApiResult<()> {
 pub async fn push_test() -> ApiResult<usize> {
     json(send("POST", "/api/push/test", &()).await?).await
 }
+
+// ---------- Discover, lists, issues ----------
+
+pub async fn discover_rows() -> ApiResult<Vec<DiscoverRow>> {
+    get("/api/discover").await
+}
+
+pub async fn discover_row(key: &str, page: i64, genre: &str) -> ApiResult<Vec<DiscoverItem>> {
+    get(&format!("/api/discover/row/{key}?page={page}&genre={}", js_sys::encode_uri_component(genre))).await
+}
+
+pub async fn discover_genres() -> ApiResult<Vec<String>> {
+    get("/api/discover/genres").await
+}
+
+pub async fn discover_search(q: &str) -> ApiResult<Vec<DiscoverItem>> {
+    get(&format!("/api/discover/search?q={}", js_sys::encode_uri_component(q))).await
+}
+
+pub async fn watchlist_add(e: &ListEntry) -> ApiResult<ListEntry> {
+    json(send("POST", "/api/watchlist", e).await?).await
+}
+
+pub async fn watchlist() -> ApiResult<Vec<ListEntry>> {
+    get("/api/watchlist").await
+}
+
+pub async fn watchlist_remove(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/watchlist/{id}"), &()).await.map(drop)
+}
+
+pub async fn watchlist_remove_title(title_id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/watchlist/title/{title_id}"), &()).await.map(drop)
+}
+
+pub async fn blocklist() -> ApiResult<Vec<ListEntry>> {
+    get("/api/blocklist").await
+}
+
+pub async fn block(e: &ListEntry) -> ApiResult<ListEntry> {
+    json(send("POST", "/api/blocklist", e).await?).await
+}
+
+pub async fn unblock(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/blocklist/{id}"), &()).await.map(drop)
+}
+
+pub async fn issues(status: &str) -> ApiResult<Vec<Issue>> {
+    get(&format!("/api/issues?status={status}")).await
+}
+
+pub async fn issue(id: i64) -> ApiResult<Issue> {
+    get(&format!("/api/issues/{id}")).await
+}
+
+pub async fn report_issue(n: &NewIssue) -> ApiResult<Issue> {
+    json(send("POST", "/api/issues", n).await?).await
+}
+
+pub async fn issue_comment(id: i64, body: &str) -> ApiResult<Issue> {
+    json(send("POST", &format!("/api/issues/{id}/comments"), &serde_json::json!({ "body": body })).await?).await
+}
+
+pub async fn issue_status(id: i64, resolve: bool) -> ApiResult<Issue> {
+    json(send("POST", &format!("/api/issues/{id}/{}", if resolve { "resolve" } else { "reopen" }), &()).await?).await
+}
+
+pub async fn quota() -> ApiResult<Quota> {
+    get("/api/requests/quota").await
+}
+
+pub async fn badges() -> ApiResult<Badges> {
+    get("/api/badges").await
+}
+
+pub async fn delete_request(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/requests/{id}"), &()).await.map(drop)
+}
+
+pub async fn retry_request(id: i64) -> ApiResult<MediaRequest> {
+    json(send("POST", &format!("/api/requests/{id}/retry"), &()).await?).await
+}
+
+pub async fn import_seerr() -> ApiResult<String> {
+    json(send("POST", "/api/requests/import-seerr", &()).await?).await
+}
+
+pub async fn notify_prefs() -> ApiResult<NotifyPrefs> {
+    get("/api/notifications").await
+}
+
+pub async fn save_notify_prefs(p: &NotifyPrefs) -> ApiResult<()> {
+    send("PUT", "/api/notifications", p).await.map(drop)
+}
+
+pub async fn push_devices() -> ApiResult<Vec<PushDevice>> {
+    get("/api/push/devices").await
+}
+
+pub async fn remove_push_device(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/push/devices/{id}"), &()).await.map(drop)
+}

@@ -4,6 +4,7 @@
 
 mod alldownloads;
 mod api;
+mod discover;
 mod downloads;
 mod family;
 mod indexers;
@@ -42,6 +43,7 @@ enum Stage {
 enum Page {
     Home,
     Search,
+    Discover,
     Calendar,
     Requests,
     Downloads,
@@ -54,6 +56,7 @@ impl Page {
         match self {
             Page::Home => "Home",
             Page::Search => "Library",
+            Page::Discover => "Discover",
             Page::Calendar => "Calendar",
             Page::Requests => "Requests",
             Page::Downloads => "Downloads",
@@ -66,6 +69,7 @@ impl Page {
         match self {
             Page::Home => "Continue watching, up next and what's new",
             Page::Search => "Movies, shows and sports: browse and search",
+            Page::Discover => "Popular, coming soon and well rated, here or not: request or ask for it",
             Page::Calendar => "Upcoming episodes, movie releases and events",
             Page::Requests => "Ask for something to watch, and answer requests",
             Page::Downloads => "What's downloading and what's kept on disk",
@@ -79,6 +83,7 @@ impl Page {
         match self {
             Page::Home => "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
             Page::Search => "M4 5h4v14H4zM10 5h4v14h-4zM16.5 5.5l3.8-1 3.4 13.5-3.8 1z",
+            Page::Discover => "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.5l-2 5-5 2 2-5z",
             Page::Calendar => "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
             Page::Requests => "M4 5h16v11H4zM4 16l3 4h10l3-4M8 9h8M8 12h5",
             Page::Downloads => "M12 4v11M7 10l5 5 5-5M5 20h14",
@@ -88,7 +93,11 @@ impl Page {
     }
 
     fn for_role(role: Role) -> Vec<Page> {
-        let mut pages = vec![Page::Home, Page::Search, Page::Calendar];
+        let mut pages = vec![Page::Home, Page::Search];
+        if role != Role::Guest {
+            pages.push(Page::Discover);
+        }
+        pages.push(Page::Calendar);
         if role != Role::Guest {
             pages.push(Page::Requests);
         }
@@ -494,7 +503,7 @@ fn Shell() -> impl IntoView {
     let grown = ctx.me.with_untracked(|m| m.as_ref().is_some_and(|m| !matches!(m.role, Role::Kid | Role::Guest)));
     let title = RwSignal::new(library::title_from_hash());
     let open_hash_page = move || {
-        if web_sys::window().and_then(|w| w.location().hash().ok()).as_deref() == Some("#requests") {
+        if matches!(web_sys::window().and_then(|w| w.location().hash().ok()).as_deref(), Some("#requests" | "#issues")) {
             ctx.page.set(Page::Requests);
         }
     };
@@ -504,6 +513,26 @@ fn Shell() -> impl IntoView {
         open_hash_page();
     });
     let pages = move || ctx.me.with(|m| m.as_ref().map(|m| Page::for_role(m.role)).unwrap_or_default());
+    // Waiting requests + open problem reports, for approvers.
+    let badge = RwSignal::new(0i64);
+    let refresh_badge = move || {
+        spawn_local(async move {
+            if let Ok(b) = api::badges().await {
+                badge.set(b.pending_requests + b.open_issues);
+            }
+        })
+    };
+    refresh_badge();
+    let badge_timer = set_interval_with_handle(refresh_badge, std::time::Duration::from_secs(60)).ok();
+    on_cleanup(move || {
+        if let Some(t) = badge_timer {
+            t.clear();
+        }
+    });
+    Effect::new(move |_| {
+        ctx.page.track();
+        refresh_badge();
+    });
     let nav = move || {
         pages()
             .into_iter()
@@ -519,6 +548,7 @@ fn Shell() -> impl IntoView {
                         }>
                         <Icon path=p.icon()/>
                         <span>{p.label()}</span>
+                        {(p == Page::Requests).then(|| view! { {move || (badge.get() > 0).then(|| view! { <span class="nav-badge" title="Waiting for you">{badge.get()}</span> })} })}
                     </button>
                 }
             })
@@ -550,6 +580,7 @@ fn Shell() -> impl IntoView {
                     Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=9
                         text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
                     Page::Requests => view! { <requests::Requests/> }.into_any(),
+                    Page::Discover => view! { <discover::Discover/> }.into_any(),
                     Page::Downloads => view! { <downloads::Downloads/> }.into_any(),
                     Page::Account => view! { <Account/> }.into_any(),
                     Page::System => view! { <system::System/> }.into_any(),

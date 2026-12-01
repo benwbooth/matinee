@@ -32,6 +32,10 @@ pub fn open_title(id: i64) {
     }
 }
 
+async fn api_watchlist() -> Result<Vec<ListEntry>, ApiError> {
+    crate::api::watchlist().await
+}
+
 pub fn title_from_hash() -> Option<i64> {
     let hash = web_sys::window()?.location().hash().ok()?;
     hash.strip_prefix("#title/")?.parse().ok()
@@ -215,6 +219,13 @@ pub fn TitlePage(id: i64) -> impl IntoView {
     let sheet = RwSignal::new(None::<crate::sources::SourcesFor>);
     // The "Ask to watch" dialog, when open.
     let asking = RwSignal::new(None::<(NewRequest, Vec<i64>)>);
+    let reporting = RwSignal::new(false);
+    let on_list = RwSignal::new(false);
+    spawn_local(async move {
+        if let Ok(l) = api_watchlist().await {
+            on_list.set(l.iter().any(|w| w.title_id == Some(id)));
+        }
+    });
     spawn_local(async move {
         match get::<TitleDetail>(&format!("/api/titles/{id}")).await {
             Ok(d) => {
@@ -299,6 +310,24 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                 })}
                                 {d.trailer.clone().map(|t| view! { <a class="button-like" href=format!("https://www.youtube.com/watch?v={t}") target="_blank" rel="noopener noreferrer">"Trailer"</a> })}
                                 {links.into_iter().map(|(l, u)| view! { <a class="button-like ghost" href=u target="_blank" rel="noopener noreferrer">{l}</a> }).collect_view()}
+                                <button class="ghost" class:on=move || on_list.get() title=move || if on_list.get() { "On your watchlist (remove)" } else { "Add to your watchlist" }
+                                    on:click=move |_| {
+                                        let on = on_list.get_untracked();
+                                        spawn_local(async move {
+                                            let r = if on { crate::api::watchlist_remove_title(id).await } else { crate::api::watchlist_add(&ListEntry { title_id: Some(id), ..Default::default() }).await.map(drop) };
+                                            match r { Ok(()) => on_list.set(!on), Err(e) => ctx.fail(e) }
+                                        });
+                                    }>{move || if on_list.get() { "✓ Watchlist" } else { "＋ Watchlist" }}</button>
+                                <button class="ghost" title="Report a problem with this (no sound, bad subtitles...)" on:click=move |_| reporting.set(true)>"⚑ Report"</button>
+                                {ctx.is_owner().then(|| { let name = c.title.clone(); view! {
+                                    <button class="ghost danger" title="Block: can't be requested, and kids won't see it"
+                                        on:click=move |_| {
+                                            let Some(reason) = web_sys::window().and_then(|w| w.prompt_with_message(&format!("Block {name}? Kids won't see it and it can't be requested. Reason (optional):")).ok().flatten()) else { return };
+                                            spawn_local(async move {
+                                                match crate::api::block(&ListEntry { title_id: Some(id), reason, ..Default::default() }).await { Ok(_) => ctx.say("Blocked.", true), Err(e) => ctx.fail(e) }
+                                            });
+                                        }>"⊘ Block"</button>
+                                } })}
                             </div>
                             <p class="muted small">
                                 {if c.kind == "movie" {
@@ -397,5 +426,9 @@ pub fn TitlePage(id: i64) -> impl IntoView {
         })}
         {move || sheet.get().map(|t| view! { <crate::sources::SourcesSheet target=t on_close=Callback::new(move |_| sheet.set(None))/> })}
         {move || asking.get().map(|(req, seasons)| view! { <crate::requests::RequestDialog item=req seasons=seasons on_done=Callback::new(move |_| asking.set(None))/> })}
+        {move || (reporting.get()).then(|| detail.get().map(|d| {
+            let eps: Vec<(i64, String)> = d.episodes.iter().filter(|e| e.file.is_some()).map(|e| (e.id, format!("S{:02}E{:02} · {}", e.season, e.number, e.name))).collect();
+            view! { <crate::requests::ReportIssue title_id=id name=d.card.title.clone() episodes=eps on_done=Callback::new(move |_| reporting.set(false))/> }
+        })).flatten()}
     }
 }

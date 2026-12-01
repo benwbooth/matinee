@@ -34,3 +34,13 @@ export async function enablePush(publicKey) {
   }
   return JSON.stringify(sub.toJSON());
 }
+
+export function deviceLabel() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  if (/Android/.test(ua)) return "Android";
+  if (/Mac/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows";
+  return "Linux";
+}

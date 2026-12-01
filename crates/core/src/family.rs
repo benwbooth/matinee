@@ -22,6 +22,10 @@ pub struct FamilyRules {
     pub weekly_requests: Option<i64>,
     pub auto_approve: bool,
     pub can_approve: bool,
+    /// Their own limits (None = the global default).
+    pub movie_limit: Option<i64>,
+    pub season_limit: Option<i64>,
+    pub quota_days: Option<i64>,
 }
 
 /// A title a parent allowed (for one kid, or every kid when user_id is None).

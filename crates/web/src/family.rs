@@ -19,6 +19,8 @@ extern "C" {
     async fn push_enabled() -> JsValue;
     #[wasm_bindgen(js_name = enablePush, catch)]
     async fn enable_push(key: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = deviceLabel)]
+    fn device_label() -> String;
 }
 
 const AGES: [(Option<i64>, &str); 7] = [
@@ -162,6 +164,16 @@ pub fn FamilyPanel(user_id: i64, role: Role, name: String) -> impl IntoView {
                 <h3>"Requests per week"</h3>
                 <input type="number" min="0" max="100" placeholder="No limit" prop:value=r.weekly_requests.map(|n| n.to_string()).unwrap_or_default()
                     on:input=move |ev| { let v = event_target_value(&ev); edit(Box::new(move |r| r.weekly_requests = v.parse().ok())); }/>
+                <h3>"Request limits"</h3>
+                <div class="row wrap limits-row">
+                    <label>"Movies"<input type="number" min="0" max="1000" placeholder="Default" prop:value=r.movie_limit.map(|n| n.to_string()).unwrap_or_default()
+                        on:input=move |ev| { let v = event_target_value(&ev); edit(Box::new(move |r| r.movie_limit = v.parse().ok())); }/></label>
+                    <label>"Seasons"<input type="number" min="0" max="1000" placeholder="Default" prop:value=r.season_limit.map(|n| n.to_string()).unwrap_or_default()
+                        on:input=move |ev| { let v = event_target_value(&ev); edit(Box::new(move |r| r.season_limit = v.parse().ok())); }/></label>
+                    <label>"Every"<input type="number" min="1" max="365" placeholder="7" prop:value=r.quota_days.map(|n| n.to_string()).unwrap_or_default()
+                        on:input=move |ev| { let v = event_target_value(&ev); edit(Box::new(move |r| r.quota_days = v.parse().ok())); }/>" days"</label>
+                </div>
+                <p class="hint">"Empty uses the defaults in Settings › Requests."</p>
                 {(role == Role::Adult).then(|| view! {
                     <label class="check"><input type="checkbox" prop:checked=r.auto_approve on:change=move |ev| { let c = event_target_checked(&ev); edit(Box::new(move |r| r.auto_approve = c)); }/>"Their requests go through without waiting for me"</label>
                     <label class="check"><input type="checkbox" prop:checked=r.can_approve on:change=move |ev| { let c = event_target_checked(&ev); edit(Box::new(move |r| r.can_approve = c)); }/>"They can approve the kids' requests too"</label>
@@ -225,7 +237,7 @@ pub fn NotificationsCard() -> impl IntoView {
                 Err(e) => return ctx.fail(e),
             };
             match enable_push(&key).await {
-                Ok(sub) => match api::push_subscribe(&sub.as_string().unwrap_or_default()).await {
+                Ok(sub) => match api::push_subscribe(&with_label(&sub.as_string().unwrap_or_default())).await {
                     Ok(()) => {
                         on.set(true);
                         ctx.say("Notifications are on for this device.", true);
@@ -248,6 +260,7 @@ pub fn NotificationsCard() -> impl IntoView {
         <div class="card">
             <h3>"Notifications on this device"</h3>
             <p class="muted">{if ctx.is_kid() { "Get a message when a grown-up answers your request." } else { "Get requests on your phone with Approve and Deny buttons, and a message when something you asked for is ready." }}</p>
+            <NotifyPrefsEditor/>
             {match support.as_str() {
                 "ok" => view! {
                     <div class="row">
@@ -260,5 +273,66 @@ pub fn NotificationsCard() -> impl IntoView {
                 _ => view! { <p class="hint">"This browser can't show notifications."</p> }.into_any(),
             }}
         </div>
+    }
+}
+
+fn with_label(sub: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(sub).unwrap_or_default();
+    v["label"] = serde_json::json!(device_label());
+    v.to_string()
+}
+
+/// Which events to be told about, and this person's devices.
+#[component]
+fn NotifyPrefsEditor() -> impl IntoView {
+    let ctx = ctx();
+    let prefs = RwSignal::new(None::<Vec<String>>);
+    let devices = RwSignal::new(Vec::<PushDevice>::new());
+    let load = move || {
+        spawn_local(async move {
+            if let Ok(p) = api::notify_prefs().await {
+                prefs.set(Some(p.events));
+            }
+            if let Ok(d) = api::push_devices().await {
+                devices.set(d);
+            }
+        })
+    };
+    load();
+    let toggle = move |e: &'static str| {
+        let mut list = prefs.get_untracked().unwrap_or_default();
+        if let Some(i) = list.iter().position(|x| x == e) {
+            list.remove(i);
+        } else {
+            list.push(e.to_owned());
+        }
+        prefs.set(Some(list.clone()));
+        spawn_local(async move {
+            if let Err(err) = api::save_notify_prefs(&NotifyPrefs { events: list }).await {
+                ctx.fail(err);
+            }
+        });
+    };
+    let kid = ctx.is_kid();
+    view! {
+        {move || prefs.get().map(|p| view! {
+            <details class="notify-prefs">
+                <summary>"What to be told about"</summary>
+                {NOTIFY_EVENTS.iter().filter(|(k, _)| !kid || !k.contains("pending") && !k.contains("failed") && *k != "issue_created").map(|(k, label)| { let on = p.contains(&k.to_string()); view! {
+                    <label class="check"><input type="checkbox" prop:checked=on on:change=move |_| toggle(k)/>{*label}</label>
+                } }).collect_view()}
+            </details>
+        })}
+        {move || (!devices.get().is_empty()).then(|| view! {
+            <details class="notify-prefs">
+                <summary>{move || format!("Devices getting notifications ({})", devices.get().len())}</summary>
+                <ul class="grant-list">
+                    {move || devices.get().into_iter().map(|d| { let id = d.id; view! {
+                        <li><span class="grow">{d.label.clone()}<span class="muted small">{format!("  since {}", crate::when(&d.created_at))}</span></span>
+                            <button class="ghost small danger" on:click=move |_| spawn_local(async move { if api::remove_push_device(id).await.is_ok() { load() } })>"Remove"</button></li>
+                    } }).collect_view()}
+                </ul>
+            </details>
+        })}
     }
 }
