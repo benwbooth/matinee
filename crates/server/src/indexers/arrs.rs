@@ -170,8 +170,12 @@ async fn plan(state: &AppState, app: &str, label: &str, want_cat: u32, apply: bo
                         let _ = sqlx::query("INSERT OR REPLACE INTO arr_switch (app, arr_indexer_id, before, matinee_indexer_id, added) VALUES (?, ?, '{}', ?, 1)").bind(app).bind(arr_id).bind(m.id).execute(&state.db).await;
                     }
                     Err(e) => {
-                        out.error = Some(format!("adding {}: {e:#}", m.name));
-                        return out;
+                        // The app checks a new feed itself (Radarr refuses one whose
+                        // newest releases have no movies): leave that one out.
+                        out.added.retain(|a| *a != format!("{} (Matinee)", m.name));
+                        let why = e.to_string();
+                        let why = why.split("\"errorMessage\": \"").nth(1).and_then(|x| x.split('"').next()).unwrap_or(&why).to_owned();
+                        out.left.push(format!("{} (the app refused it: {why})", m.name));
                     }
                 }
             }

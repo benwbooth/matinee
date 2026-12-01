@@ -654,7 +654,11 @@ pub async fn search_with(state: &AppState, queries: &[Query], opts: SearchOpts<'
             if !asked.is_empty() {
                 record(&state, ix.id(), &asked, found.len(), started.elapsed(), error.as_deref().filter(|_| found.is_empty()), &Log { kind, source: &source, title: None }).await;
             }
-            found.retain(|r| r.seeders.is_none_or(|s| s >= min_seeders));
+            // Matinee's own searches apply the minimum; the apps reading the
+            // feeds apply their own (as with Prowlarr), so those get everything.
+            if !matches!(source.as_str(), "sonarr" | "radarr" | "sportarr" | "torznab") {
+                found.retain(|r| r.seeders.is_none_or(|s| s >= min_seeders));
+            }
             (ix.name(), found, error)
         }));
     }
