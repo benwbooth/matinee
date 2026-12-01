@@ -70,6 +70,7 @@ async fn serve(logs: Logs) -> Result<()> {
     matinee_server::qbit::Qbit::start(state.clone());
     matinee_server::debrid::Debrid::start(state.clone());
     state.sessions.start_reaper();
+    matinee_server::indexers::Indexers::start(state.clone());
     let app = router(state);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())

@@ -86,6 +86,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "indexer_definitions",
+            label: "Update indexer definitions",
+            help: "Downloads the latest indexer definitions (Prowlarr's files), so sites that change their pages keep working.",
+            interval: |_| 24 * 3600,
+            run: |s| Box::pin(async move { crate::indexers::sync_definitions(&s).await }),
+            log_success: true,
+        },
+        TaskDef {
             name: "housekeeping",
             label: "Housekeeping",
             help: "Removes old history and expired sign-ins, and tidies the database.",

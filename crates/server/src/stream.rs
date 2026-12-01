@@ -145,6 +145,10 @@ pub struct Session {
     pub dir: PathBuf,
     child: Mutex<Option<tokio::process::Child>>,
     last_access: Mutex<Instant>,
+    /// A debrid link being streamed (instead of a file on the drive).
+    pub remote: Option<String>,
+    pub title_id: Option<i64>,
+    pub episode_id: Option<i64>,
 }
 
 impl Session {
@@ -174,6 +178,7 @@ impl Sessions {
                 let _ = c.start_kill();
             }
             let _ = std::fs::remove_dir_all(&s.dir);
+            let _ = std::fs::remove_dir_all(s.dir.with_extension("subs"));
         }
     }
 
@@ -205,6 +210,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/play/{session}", delete(stop))
         .route("/api/stream/file/{id}", get(direct))
         .route("/api/stream/file/{id}/sub/{n}", get(subtitle))
+        .route("/api/stream/remote/{session}", get(remote_file))
+        .route("/api/stream/remote/{session}/sub/{n}", get(remote_subtitle))
         .route("/api/hls/{session}/{name}", get(hls_file))
         .route("/api/progress", post(progress))
         .route("/api/titles/{id}/autocrop", post(set_auto_crop))
@@ -262,6 +269,9 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
     }
     if start > 0.0 {
         a.extend(["-ss".into(), format!("{start:.3}")]);
+    }
+    if path.starts_with("http") {
+        a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10", "-rw_timeout", "20000000"].map(String::from));
     }
     a.extend(["-i".into(), path.into()]);
     a.extend(["-map".into(), "0:v:0".into(), "-map".into(), format!("0:a:{audio}?")]);
@@ -374,8 +384,12 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
 
 async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayRequest>) -> AppResult<Json<PlayInfo>> {
     grown_up(&user)?;
-    let (file_id, path, title_id, episode_id) = resolve(&state, &req).await?;
-    let p = probe(&state, file_id, &path).await?;
+    let remote = req.source.is_some();
+    let (file_id, path, title_id, episode_id) = match &req.source {
+        Some(src) => resolve_remote(&state, &req, src).await?,
+        None => resolve(&state, &req).await?,
+    };
+    let p = if remote { probe_url(&path).await? } else { probe(&state, file_id, &path).await? };
     let start = match req.start {
         Some(s) => s.max(0.0),
         None => {
@@ -409,7 +423,19 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
         ("direct", "Playing the file as it is".to_owned())
     };
     let session_id = crate::auth::new_token()[..20].to_owned();
-    let (url, hls, how, stream_start) = if mode == "direct" {
+    let (url, hls, how, stream_start) = if mode == "direct" && remote {
+        state.sessions.insert(Arc::new(Session {
+            id: session_id.clone(),
+            user: user.id,
+            dir: state.config.data_dir.join("transcode").join(&session_id),
+            child: Mutex::new(None),
+            last_access: Mutex::new(Instant::now()),
+            remote: Some(path.clone()),
+            title_id,
+            episode_id,
+        }));
+        (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
+    } else if mode == "direct" {
         (format!("/api/stream/file/{file_id}"), false, "direct".to_owned(), 0.0)
     } else {
         let dir = state.config.data_dir.join("transcode").join(&session_id);
@@ -420,6 +446,9 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
             dir,
             child: Mutex::new(Some(child)),
             last_access: Mutex::new(Instant::now()),
+            remote: remote.then(|| path.clone()),
+            title_id,
+            episode_id,
         }));
         (format!("/api/hls/{session_id}/index.m3u8"), true, how, start)
     };
@@ -453,11 +482,18 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
                 default: disposition(s, "default"),
                 forced: disposition(s, "forced"),
                 // Streams that start partway in count time from there; the cues shift to match.
-                url: (!image).then(|| if stream_start > 0.0 { format!("/api/stream/file/{file_id}/sub/{i}?offset={stream_start:.3}") } else { format!("/api/stream/file/{file_id}/sub/{i}") }),
+                url: (!image).then(|| {
+                    let base = if remote { format!("/api/stream/remote/{session_id}/sub/{i}") } else { format!("/api/stream/file/{file_id}/sub/{i}") };
+                    if stream_start > 0.0 { format!("{base}?offset={stream_start:.3}") } else { base }
+                }),
                 image,
             }
         })
         .collect();
+    if remote {
+        let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
+        extract_remote_subs(path.clone(), state.config.data_dir.join("transcode").join(&session_id).with_extension("subs"), text);
+    }
     let t = match title_id {
         Some(t) => sqlx::query("SELECT title, poster, fanart FROM titles WHERE id = ?").bind(t).fetch_optional(&state.db).await?,
         None => None,
@@ -512,6 +548,138 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
     }))
 }
 
+
+const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"];
+
+/// A release on Premiumize: the file in it to play, as a direct link.
+async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef) -> AppResult<(i64, String, Option<i64>, Option<i64>)> {
+    let key = crate::debrid::key(state);
+    if key.is_empty() {
+        return Err(bad("Streaming needs Premiumize: set its API key in System › Settings."));
+    }
+    let src = crate::indexers::resolve_source(state, src).await.map_err(|e| bad(format!("Couldn't get the link for that release: {e:#}")))?;
+    let link = src.magnet.clone().or(src.download.clone()).ok_or_else(|| bad("That release has no link."))?;
+    let files = state.debrid.api.directdl(&key, &link).await.map_err(|e| bad(format!("Premiumize can't stream that one ({e}). Try another, or Download it.")))?;
+    let videos: Vec<&crate::premiumize::RemoteFile> = files
+        .iter()
+        .filter(|f| f.path.rsplit('.').next().is_some_and(|x| VIDEO_EXT.contains(&x.to_lowercase().as_str())))
+        .filter(|f| !f.path.to_lowercase().contains("sample") || files.len() == 1)
+        .collect();
+    let (title_id, episode_id) = match (req.episode_id, req.title_id) {
+        (Some(e), _) => (sqlx::query_scalar("SELECT title_id FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?, Some(e)),
+        (None, t) => (t, None),
+    };
+    let pick = match episode_id {
+        Some(e) => {
+            let (season, number): (i64, i64) = sqlx::query_as("SELECT season, number FROM episodes WHERE id = ?").bind(e).fetch_one(&state.db).await?;
+            videos
+                .iter()
+                .find(|f| crate::library::scan::episode_number(f.path.rsplit('/').next().unwrap_or(&f.path)) == Some((season, number)))
+                .or_else(|| if videos.len() == 1 { videos.first() } else { None })
+                .copied()
+                .ok_or_else(|| bad(format!("S{season:02}E{number:02} isn't in that release.")))?
+        }
+        None => videos.iter().max_by_key(|f| f.size).copied().ok_or_else(|| bad("No video in that release."))?,
+    };
+    tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
+    Ok((0, pick.link.clone(), title_id, episode_id))
+}
+
+/// For passing debrid files through: no overall timeout (a film takes hours), only to connect.
+static STREAM_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().expect("HTTP client"));
+
+static REMOTE_PROBES: std::sync::LazyLock<Mutex<HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+
+/// ffprobe over HTTP (remembered for the session's life of the server).
+async fn probe_url(url: &str) -> AppResult<Probe> {
+    if let Some(v) = REMOTE_PROBES.lock().unwrap().get(url) {
+        return Ok(parse_probe(v));
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::process::Command::new(ffprobe()).args(["-v", "error", "-rw_timeout", "20000000", "-print_format", "json", "-show_format", "-show_streams", url]).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| bad("The stream took too long to open."))?
+    .map_err(|e| anyhow::anyhow!("can't run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(bad(format!("Can't read the stream: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let json: Value = serde_json::from_slice(&out.stdout).map_err(anyhow::Error::from)?;
+    let mut cache = REMOTE_PROBES.lock().unwrap();
+    if cache.len() > 200 {
+        cache.clear();
+    }
+    cache.insert(url.to_owned(), json.clone());
+    Ok(parse_probe(&json))
+}
+
+fn remote_session(state: &AppState, user: &User, id: &str) -> AppResult<(Arc<Session>, String)> {
+    let s = state.sessions.get(id).ok_or(AppError::NotFound)?;
+    if s.user != user.id && user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    let url = s.remote.clone().ok_or(AppError::NotFound)?;
+    s.touch();
+    Ok((s, url))
+}
+
+/// The debrid file, passed through with byte ranges (so the browser can seek, and canvas crop works).
+async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<String>, req: Request) -> AppResult<Response> {
+    let (_, url) = remote_session(&state, &user, &id)?;
+    let mut up = STREAM_HTTP.get(&url);
+    if let Some(r) = req.headers().get(header::RANGE) {
+        up = up.header(header::RANGE, r.clone());
+    }
+    let res = up.send().await.map_err(|e| anyhow::anyhow!("can't reach Premiumize: {}", e.without_url()))?;
+    let mut out = Response::builder().status(res.status().as_u16());
+    for h in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::LAST_MODIFIED, header::ETAG] {
+        if let Some(v) = res.headers().get(h.as_str()) {
+            out = out.header(h, v.as_bytes());
+        }
+    }
+    Ok(out.body(Body::from_stream(res.bytes_stream())).map_err(anyhow::Error::from)?)
+}
+
+async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(String, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
+    let (s, url) = remote_session(&state, &user, &id)?;
+    let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
+    let cache = s.dir.with_extension("subs").join(format!("{n}.vtt"));
+    // The session's background job reads them all in one pass; wait for it.
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while tokio::fs::metadata(&cache).await.is_err() && Instant::now() < deadline {
+        if tokio::fs::metadata(s.dir.with_extension("subs").join("failed")).await.is_ok() {
+            break;
+        }
+        s.touch();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    vtt_response(&url, n, &cache, q.offset).await
+}
+
+/// Pulls every text subtitle of a remote file in one read (they're spread through the whole file).
+fn extract_remote_subs(url: String, dir: PathBuf, subs: Vec<usize>) {
+    if subs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let mut cmd = tokio::process::Command::new(ffmpeg());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-reconnect", "1", "-rw_timeout", "20000000", "-i", &url]);
+        for n in &subs {
+            cmd.args(["-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"]).arg(dir.join(format!("{n}.part")));
+        }
+        let ok = cmd.kill_on_drop(true).output().await.is_ok_and(|o| o.status.success());
+        if ok {
+            for n in &subs {
+                let _ = tokio::fs::rename(dir.join(format!("{n}.part")), dir.join(format!("{n}.vtt"))).await;
+            }
+        } else {
+            let _ = tokio::fs::write(dir.join("failed"), b"").await;
+        }
+    });
+}
+
 async fn stop(State(state): State<AppState>, user: User, Path(session): Path<String>) -> StatusCode {
     if state.sessions.get(&session).is_some_and(|s| s.user == user.id || user.role == Role::Owner) {
         state.sessions.stop(&session);
@@ -543,12 +711,22 @@ async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
     let path = file_path(&state, id).await?;
     let cache = state.config.data_dir.join("subtitles").join(format!("{id}-{n}.vtt"));
-    if tokio::fs::metadata(&cache).await.is_err() {
+    vtt_response(&path, n, &cache, q.offset).await
+}
+
+/// Extracts subtitle stream `n` as WebVTT (cached), shifted for streams starting at `offset`.
+async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset: f64) -> AppResult<Response> {
+    if tokio::fs::metadata(cache).await.is_err() {
         tokio::fs::create_dir_all(cache.parent().unwrap()).await?;
         // Write beside it and rename, so a second request never reads half a file.
         let tmp = cache.with_extension(format!("{}.tmp", crate::auth::new_token()[..8].to_owned()));
-        let out = tokio::process::Command::new(ffmpeg())
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &path, "-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"])
+        let mut cmd = tokio::process::Command::new(ffmpeg());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if input.starts_with("http") {
+            cmd.args(["-reconnect", "1", "-rw_timeout", "20000000"]);
+        }
+        let out = cmd
+            .args(["-i", input, "-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"])
             .arg(&tmp)
             .output()
             .await
@@ -557,10 +735,10 @@ async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(bad(format!("Couldn't read that subtitle: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
-        tokio::fs::rename(&tmp, &cache).await?;
+        tokio::fs::rename(&tmp, cache).await?;
     }
-    let body = tokio::fs::read_to_string(&cache).await?;
-    let body = if q.offset > 0.0 { shift_vtt(&body, q.offset) } else { body };
+    let body = tokio::fs::read_to_string(cache).await?;
+    let body = if offset > 0.0 { shift_vtt(&body, offset) } else { body };
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
 }
 
@@ -630,8 +808,14 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
     if let Some(s) = r.session.as_deref().and_then(|id| state.sessions.get(id)) {
         s.touch();
     }
-    let row = sqlx::query("SELECT title_id, episode_id FROM media_files WHERE id = ?").bind(r.file_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
-    let (title_id, episode_id): (Option<i64>, Option<i64>) = (row.get("title_id"), row.get("episode_id"));
+    let session = r.session.as_deref().and_then(|id| state.sessions.get(id));
+    let (title_id, episode_id): (Option<i64>, Option<i64>) = match session.filter(|s| s.remote.is_some()) {
+        Some(s) => (s.title_id, s.episode_id),
+        None => {
+            let row = sqlx::query("SELECT title_id, episode_id FROM media_files WHERE id = ?").bind(r.file_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+            (row.get("title_id"), row.get("episode_id"))
+        }
+    };
     let watched = r.ended || (r.duration > 0.0 && r.position / r.duration >= 0.9);
     let (t, e) = if episode_id.is_some() { (None, episode_id) } else { (title_id, None) };
     if t.is_none() && e.is_none() {

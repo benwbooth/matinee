@@ -255,6 +255,10 @@ fn fix_links(r: &mut Release, base: &url::Url) {
     if r.infohash.is_none() {
         r.infohash = r.magnet.as_deref().and_then(crate::premiumize::magnet_hash);
     }
+    // Many sites put the info hash in their links (torrentdownload.info/<HASH>/name).
+    if r.infohash.is_none() {
+        r.infohash = [r.download.as_deref(), r.details.as_deref()].into_iter().flatten().find_map(|u| HASH_IN_URL.captures(u).map(|c| c[1].to_lowercase()));
+    }
     if r.magnet.is_none() {
         if let Some(h) = &r.infohash {
             let name: String = url::form_urlencoded::byte_serialize(r.title.as_bytes()).collect();
@@ -285,6 +289,7 @@ pub async fn fetch_text(req: reqwest::RequestBuilder, encoding: &str) -> Result<
 
 // ---------- HTML ----------
 
+static HASH_IN_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[/=])([0-9A-Fa-f]{40})(?:[/&?.]|$)").unwrap());
 static CONTAINS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#":contains\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)"#).unwrap());
 
 /// A CSS selector with jQuery's :contains() taken out (checked by hand on the matches).

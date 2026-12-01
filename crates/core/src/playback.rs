@@ -44,6 +44,8 @@ pub struct PlayRequest {
     /// Ask for a transcode even if direct play would work (e.g. lower bitrate).
     #[serde(default)]
     pub force_transcode: bool,
+    /// Stream a release (debrid) instead of a file on the drive.
+    pub source: Option<crate::SourceRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -40,6 +40,7 @@ pub struct AppState {
     pub debrid: debrid::Debrid,
     pub downloads: downloads::Downloads,
     pub sessions: stream::Sessions,
+    pub indexers: indexers::Indexers,
 }
 
 impl AppState {
@@ -59,6 +60,7 @@ impl AppState {
             debrid: debrid::Debrid::new(&std::env::var("MATINEE_PREMIUMIZE_URL").unwrap_or_else(|_| "https://www.premiumize.me/api".into())),
             downloads: downloads::Downloads::default(),
             sessions: stream::Sessions::default(),
+            indexers: indexers::Indexers::default(),
         })
     }
 
@@ -120,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .merge(downloads::routes())
         .merge(library::routes())
         .merge(stream::routes())
+        .merge(indexers::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

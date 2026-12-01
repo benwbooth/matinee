@@ -142,6 +142,22 @@ impl Premiumize {
         Ok((id.to_owned(), v.get("name").and_then(Value::as_str).unwrap_or_default().to_owned()))
     }
 
+    /// The files of a cached torrent with direct links, without creating a transfer.
+    pub async fn directdl(&self, key: &str, src: &str) -> R<Vec<RemoteFile>> {
+        let v = self.call(key, reqwest::Method::POST, "transfer/directdl", &[], &[("src", src)]).await?;
+        let list = v.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|f| {
+                Some(RemoteFile {
+                    path: f.get("path")?.as_str()?.to_owned(),
+                    size: f.get("size").and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(|x| x.parse().ok()))).unwrap_or(0),
+                    link: f.get("link")?.as_str()?.to_owned(),
+                })
+            })
+            .collect())
+    }
+
     pub async fn transfers(&self, key: &str) -> R<Vec<Transfer>> {
         let v = self.call(key, reqwest::Method::GET, "transfer/list", &[], &[]).await?;
         serde_json::from_value(v.get("transfers").cloned().unwrap_or(Value::Array(vec![]))).map_err(|e| PmError::Other(e.to_string()))
