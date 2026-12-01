@@ -74,10 +74,10 @@ pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
         None
     };
     let label = card.title.clone();
-    let resume = card.playable.then(|| crate::player::Target { episode_id: card.episode_id, title_id: card.episode_id.is_none().then_some(id), ..Default::default() });
+    let resume = (card.playable && !card.locked).then(|| crate::player::Target { episode_id: card.episode_id, title_id: card.episode_id.is_none().then_some(id), ..Default::default() });
     let ctx = ctx();
     view! {
-        <button class="poster" class:wide=wide class:missing=card.files == 0 title=label.clone()
+        <button class="poster" class:wide=wide class:missing=card.files == 0 class:locked=card.locked title=if card.locked { format!("{label}: ask to watch") } else { label.clone() }
             on:click=move |_| match resume.clone() { Some(t) => ctx.player.set(Some(t)), None => open_title(id) }>
             <div class="poster-art">
                 {match src {
@@ -86,6 +86,7 @@ pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
                 }}
                 {badge.map(|b| view! { <span class="poster-badge">{b}</span> })}
                 {card.playable.then(|| view! { <span class="poster-play" aria-hidden="true">"▶"</span> })}
+                {card.locked.then(|| view! { <span class="poster-lock" aria-label="Ask to watch">"🔒"</span> })}
                 {(card.kind == "movie" && card.watched >= 1.0).then(|| view! { <span class="poster-check" title="Watched">"✓"</span> })}
                 {progress.filter(|p| *p < 1.0).map(|p| view! { <div class="poster-progress"><div style=format!("width: {:.0}%", p * 100.0)></div></div> })}
             </div>
@@ -212,6 +213,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
     let season = RwSignal::new(None::<i64>);
     // The Stream / Download sheet, when open.
     let sheet = RwSignal::new(None::<crate::sources::SourcesFor>);
+    // The "Ask to watch" dialog, when open.
+    let asking = RwSignal::new(None::<(NewRequest, Vec<i64>)>);
     spawn_local(async move {
         match get::<TitleDetail>(&format!("/api/titles/{id}")).await {
             Ok(d) => {
@@ -242,6 +245,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.sort(); s.dedup(); s };
             let episodes = d.episodes.clone();
             let series_name = c.title.clone();
+            let c_locked = c.locked;
+            let kid = ctx.is_kid();
             let today = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()[..10].to_owned();
             // Play: the movie, or the episode in progress, else the first unwatched one on the drive.
             let play_target: Option<(crate::player::Target, String)> = if c.kind == "movie" {
@@ -275,8 +280,13 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <div class="chips">{d.genres.iter().map(|g| view! { <span class="chip">{g.clone()}</span> }).collect_view()}</div>
                             <p class="overview">{d.overview.clone()}</p>
                             <div class="row wrap">
-                                {play_target.clone().map(|(t, label)| view! { <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button> })}
-                                {(c.kind == "movie").then(|| {
+                                {(!c.locked).then(|| play_target.clone().map(|(t, label)| view! { <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button> }))}
+                                {c.locked.then(|| {
+                                    let req = NewRequest { title_id: Some(c.id), ..Default::default() };
+                                    let seasons_list: Vec<i64> = if c.kind == "movie" { Vec::new() } else { seasons.iter().copied().filter(|s| *s > 0).collect() };
+                                    view! { <button class="primary" title="A grown-up gets a message and can say yes" on:click=move |_| asking.set(Some((req.clone(), seasons_list.clone())))>"🔒 Ask to watch"</button> }
+                                })}
+                                {(c.kind == "movie" && !ctx.is_kid()).then(|| {
                                     let (id, label) = (c.id, format!("{}{}", c.title, c.year.map(|y| format!(" ({y})")).unwrap_or_default()));
                                     let none_here = c.files == 0;
                                     view! {
@@ -325,7 +335,9 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                             {(e.position > 0 && !e.played).then(|| view! { <div class="poster-progress inline"><div style=format!("width: {:.0}%", (e.position as f64 / (e.runtime.max(1) * 60) as f64 * 100.0).min(100.0))></div></div> })}
                                         </div>
                                         {match e.file.is_some() {
+                                            true if c_locked => view! { <span class="pill">"🔒"</span> }.into_any(),
                                             true => { let ep = e.id; view! { <button class="ghost ep-play" title="Play this episode" on:click=move |_| ctx.player.set(Some(crate::player::Target { episode_id: Some(ep), ..Default::default() }))>"▶"</button> }.into_any() }
+                                            false if kid => view! { <span class="pill">"Not here yet"</span> }.into_any(),
                                             false => {
                                                 let (ep, label) = (e.id, format!("{} · S{:02}E{:02} · {}", series_name, e.season, e.number, e.name));
                                                 let aired = e.air_date.as_deref().is_none_or(|d| d <= today.as_str());
@@ -384,5 +396,6 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             }
         })}
         {move || sheet.get().map(|t| view! { <crate::sources::SourcesSheet target=t on_close=Callback::new(move |_| sheet.set(None))/> })}
+        {move || asking.get().map(|(req, seasons)| view! { <crate::requests::RequestDialog item=req seasons=seasons on_done=Callback::new(move |_| asking.set(None))/> })}
     }
 }

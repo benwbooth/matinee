@@ -291,3 +291,58 @@ pub async fn import_indexers(from: &str) -> ApiResult<String> {
 pub async fn sync_definitions() -> ApiResult<String> {
     json(send("POST", "/api/indexers/sync", &()).await?).await
 }
+
+// ---------- Family and requests ----------
+
+pub async fn requests(scope: &str) -> ApiResult<Vec<MediaRequest>> {
+    get(&format!("/api/requests?scope={scope}")).await
+}
+
+pub async fn create_request(r: &NewRequest) -> ApiResult<MediaRequest> {
+    json(send("POST", "/api/requests", r).await?).await
+}
+
+pub async fn decide_request(id: i64, approve: bool, d: &Decision) -> ApiResult<MediaRequest> {
+    json(send("POST", &format!("/api/requests/{id}/{}", if approve { "approve" } else { "deny" }), d).await?).await
+}
+
+pub async fn cancel_request(id: i64) -> ApiResult<()> {
+    send("POST", &format!("/api/requests/{id}/cancel"), &()).await.map(drop)
+}
+
+pub async fn lookup(q: &str) -> ApiResult<Vec<LookupResult>> {
+    get(&format!("/api/requests/lookup?q={}", js_sys::encode_uri_component(q))).await
+}
+
+pub async fn family_rules(uid: i64) -> ApiResult<FamilyRules> {
+    get(&format!("/api/family/{uid}/rules")).await
+}
+
+pub async fn save_family_rules(uid: i64, r: &FamilyRules) -> ApiResult<FamilyRules> {
+    json(send("PUT", &format!("/api/family/{uid}/rules"), r).await?).await
+}
+
+pub async fn grants(uid: i64) -> ApiResult<Vec<Grant>> {
+    get(&format!("/api/family/{uid}/grants")).await
+}
+
+pub async fn remove_grant(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/family/grants/{id}"), &()).await.map(drop)
+}
+
+pub async fn activity(uid: i64) -> ApiResult<Vec<PlayRecord>> {
+    get(&format!("/api/family/{uid}/activity")).await
+}
+
+pub async fn push_key() -> ApiResult<String> {
+    get("/api/push/key").await
+}
+
+pub async fn push_subscribe(sub_json: &str) -> ApiResult<()> {
+    let v: serde_json::Value = serde_json::from_str(sub_json).map_err(|e| ApiError::Message(e.to_string()))?;
+    send("POST", "/api/push/subscribe", &v).await.map(drop)
+}
+
+pub async fn push_test() -> ApiResult<usize> {
+    json(send("POST", "/api/push/test", &()).await?).await
+}

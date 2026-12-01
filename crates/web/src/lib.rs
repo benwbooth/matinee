@@ -5,9 +5,11 @@
 mod alldownloads;
 mod api;
 mod downloads;
+mod family;
 mod indexers;
 mod library;
 mod player;
+mod requests;
 mod sources;
 mod system;
 mod torrents;
@@ -41,6 +43,7 @@ enum Page {
     Home,
     Search,
     Calendar,
+    Requests,
     Downloads,
     Account,
     System,
@@ -52,6 +55,7 @@ impl Page {
             Page::Home => "Home",
             Page::Search => "Library",
             Page::Calendar => "Calendar",
+            Page::Requests => "Requests",
             Page::Downloads => "Downloads",
             Page::Account => "Profile",
             Page::System => "System",
@@ -63,6 +67,7 @@ impl Page {
             Page::Home => "Continue watching, up next and what's new",
             Page::Search => "Movies, shows and sports: browse and search",
             Page::Calendar => "Upcoming episodes, movie releases and events",
+            Page::Requests => "Ask for something to watch, and answer requests",
             Page::Downloads => "What's downloading and what's kept on disk",
             Page::Account => "Your name, picture, password, PIN and devices",
             Page::System => "Status, family accounts, tasks, history, backups and settings",
@@ -75,6 +80,7 @@ impl Page {
             Page::Home => "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
             Page::Search => "M4 5h4v14H4zM10 5h4v14h-4zM16.5 5.5l3.8-1 3.4 13.5-3.8 1z",
             Page::Calendar => "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
+            Page::Requests => "M4 5h16v11H4zM4 16l3 4h10l3-4M8 9h8M8 12h5",
             Page::Downloads => "M12 4v11M7 10l5 5 5-5M5 20h14",
             Page::Account => "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
             Page::System => "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01M12 8h5M12 16h5",
@@ -83,6 +89,9 @@ impl Page {
 
     fn for_role(role: Role) -> Vec<Page> {
         let mut pages = vec![Page::Home, Page::Search, Page::Calendar];
+        if role != Role::Guest {
+            pages.push(Page::Requests);
+        }
         if role == Role::Owner {
             pages.push(Page::Downloads);
         }
@@ -256,6 +265,10 @@ impl Ctx {
             ApiError::Unauthorized => self.signed_out(),
             e => self.say(e.to_string(), false),
         }
+    }
+
+    pub(crate) fn is_kid(self) -> bool {
+        self.me.with_untracked(|m| m.as_ref().is_some_and(|m| m.role == Role::Kid))
     }
 
     pub(crate) fn is_owner(self) -> bool {
@@ -480,7 +493,16 @@ fn Shell() -> impl IntoView {
     let ctx = ctx();
     let grown = ctx.me.with_untracked(|m| m.as_ref().is_some_and(|m| !matches!(m.role, Role::Kid | Role::Guest)));
     let title = RwSignal::new(library::title_from_hash());
-    let _hash = window_event_listener(leptos::ev::hashchange, move |_| title.set(library::title_from_hash()));
+    let open_hash_page = move || {
+        if web_sys::window().and_then(|w| w.location().hash().ok()).as_deref() == Some("#requests") {
+            ctx.page.set(Page::Requests);
+        }
+    };
+    open_hash_page();
+    let _hash = window_event_listener(leptos::ev::hashchange, move |_| {
+        title.set(library::title_from_hash());
+        open_hash_page();
+    });
     let pages = move || ctx.me.with(|m| m.as_ref().map(|m| Page::for_role(m.role)).unwrap_or_default());
     let nav = move || {
         pages()
@@ -521,12 +543,13 @@ fn Shell() -> impl IntoView {
             </header>
             <nav class="nav" aria-label="Sections">{nav}</nav>
             <main class="content">
-                {move || title.get().filter(|_| grown).map(|id| view! { <library::TitlePage id=id/> })}
+                {move || title.get().filter(|_| grown || ctx.is_kid()).map(|id| view! { <library::TitlePage id=id/> })}
                 {move || title.get().is_none().then(|| match ctx.page.get() {
                     Page::Home => view! { <Home/> }.into_any(),
                     Page::Search => view! { <library::Library/> }.into_any(),
                     Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=9
                         text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
+                    Page::Requests => view! { <requests::Requests/> }.into_any(),
                     Page::Downloads => view! { <downloads::Downloads/> }.into_any(),
                     Page::Account => view! { <Account/> }.into_any(),
                     Page::System => view! { <system::System/> }.into_any(),
@@ -542,17 +565,24 @@ fn Shell() -> impl IntoView {
 fn Home() -> impl IntoView {
     let ctx = ctx();
     let name = move || ctx.me.with(|m| m.as_ref().map(|m| m.display_name.clone()).unwrap_or_default());
-    let grown = move || ctx.me.with(|m| m.as_ref().is_some_and(|m| !matches!(m.role, Role::Kid | Role::Guest)));
+    let watcher = move || ctx.me.with(|m| m.as_ref().is_some_and(|m| m.role != Role::Guest));
+    let kid = ctx.is_kid();
     view! {
         <h1>{move || format!("Hi, {}", name())}</h1>
-        {move || grown().then(|| view! { <library::HomeRows/> })}
+        {move || watcher().then(|| view! { <library::HomeRows/> })}
+        {kid.then(|| view! {
+            <div class="card ask-hint">
+                <p>"Want something that isn't here? Ask for it, and a grown-up gets a message."</p>
+                <button class="primary" on:click=move |_| ctx.page.set(Page::Requests)>"Ask for something"</button>
+            </div>
+        })}
+        {(!kid).then(|| view! {
         <h2>"Coming next"</h2>
         <div class="grid">
-            <Plan title="Watch instantly" phase=4 text="Pick anything and press Play: from disk, from debrid, or streamed from a torrent."/>
-            <Plan title="Requests and approvals" phase=5 text="Kids ask for a title; a parent gets a notification and approves or declines."/>
             <Plan title="Ready ahead of time" phase=7 text="Follow a show and new episodes download overnight, in the window you choose."/>
             <Plan title="Calendar" phase=9 text="What's coming this week, here and in Hearth's menu bar."/>
         </div>
+        })}
     }
 }
 
@@ -737,6 +767,7 @@ fn Account() -> impl IntoView {
             <div class="row"><button class="primary">"Save"</button></div>
         </form>
         <LayoutCard/>
+        <family::NotificationsCard/>
         {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/><system::TokensCard/> })}
         <SessionsCard/>
         <div class="card">
@@ -901,6 +932,7 @@ pub(crate) fn Accounts() -> impl IntoView {
     let ctx = ctx();
     let users = RwSignal::new(None::<Vec<UserRow>>);
     let editing = RwSignal::new(None::<i64>);
+    let family = RwSignal::new(None::<i64>);
     let adding = RwSignal::new(false);
     let load = move || {
         spawn_local(async move {
@@ -937,11 +969,20 @@ pub(crate) fn Accounts() -> impl IntoView {
                                     {u.has_pin.then_some(" · PIN")}
                                 </div>
                             </div>
+                            {(u.role != Role::Owner && u.role != Role::Guest).then(|| view! {
+                                <button class="ghost" title=if u.role == Role::Kid { "What they can watch, when, approvals and what they watched" } else { "Requests: weekly limit, auto-approve, approving the kids'" }
+                                    on:click=move |_| family.set(if family.get_untracked() == Some(id) { None } else { Some(id) })>
+                                    {if u.role == Role::Kid { "Family rules" } else { "Requests" }}
+                                </button>
+                            })}
                             <button class="ghost" title="Change role, password, PIN, or remove"
                                 on:click=move |_| editing.set(if editing.get_untracked() == Some(id) { None } else { Some(id) })>
                                 "Edit"
                             </button>
                         </li>
+                        {let (r, n) = (u.role, u.display_name.clone()); move || (family.get() == Some(id)).then(|| { let n = n.clone(); view! {
+                            <li class="edit-row"><family::FamilyPanel user_id=id role=r name=n/></li>
+                        } })}
                         {move || (editing.get() == Some(id)).then(|| view! {
                             <li class="edit-row"><EditUser user=row.clone() done=Callback::new(move |_: ()| {
                                 editing.set(None);
