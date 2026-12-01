@@ -260,17 +260,18 @@ async fn import_series_app(state: &AppState, app: &str, kind: &str, report: &mut
         let sid = int(sr, "id");
         let path = opt(sr, "path").map(|p| map_path(state, &p));
         let id = upsert_title(state, app, sid, kind, sr, &HashMap::from([("path", path)])).await?;
+        sqlx::query("UPDATE titles SET series_type = ? WHERE id = ?").bind(s(sr, "seriesType")).bind(id).execute(&state.db).await?;
         ids.push(id);
         report.titles += 1;
         let episodes = arr.get(&format!("episode?seriesId={sid}")).await?;
         let mut ep_ids: HashMap<i64, i64> = HashMap::new();
         for e in episodes.as_array().into_iter().flatten() {
             let eid: i64 = sqlx::query_scalar(
-                "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, absolute)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (title_id, source_id) DO UPDATE SET season = excluded.season, number = excluded.number, name = excluded.name,
                     overview = excluded.overview, air_date = excluded.air_date, air_date_utc = excluded.air_date_utc,
-                    runtime = excluded.runtime, monitored = excluded.monitored
+                    runtime = excluded.runtime, monitored = excluded.monitored, absolute = excluded.absolute
                  RETURNING id",
             )
             .bind(id)
@@ -283,6 +284,7 @@ async fn import_series_app(state: &AppState, app: &str, kind: &str, report: &mut
             .bind(int(e, "runtime"))
             .bind(e.get("monitored").and_then(Value::as_bool).unwrap_or(false))
             .bind(int(e, "id"))
+            .bind(e.get("absoluteEpisodeNumber").and_then(Value::as_i64).filter(|n| *n > 0))
             .fetch_one(&state.db)
             .await?;
             report.episodes += 1;

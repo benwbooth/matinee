@@ -101,12 +101,21 @@ pub async fn send(state: &AppState, users: &[i64], event: &str, payload: &Payloa
     push(state, &wanted, payload).await
 }
 
+/// The last time sending a notification failed, and why (cleared by a success).
+pub static LAST_FAILURE: std::sync::Mutex<Option<(chrono::DateTime<chrono::Utc>, String)>> = std::sync::Mutex::new(None);
+
 /// Web Push to these people's browsers. Gone subscriptions are dropped.
 pub async fn push(state: &AppState, users: &[i64], payload: &Payload) -> usize {
     match push_inner(state, users, payload).await {
-        Ok(n) => n,
+        Ok(n) => {
+            if n > 0 {
+                *LAST_FAILURE.lock().unwrap() = None;
+            }
+            n
+        }
         Err(e) => {
             tracing::warn!("web push failed: {e:#}");
+            *LAST_FAILURE.lock().unwrap() = Some((chrono::Utc::now(), format!("{e:#}")));
             0
         }
     }

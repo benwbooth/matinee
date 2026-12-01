@@ -61,6 +61,37 @@ pub struct Indexer {
     pub session: Option<String>,
     /// Keeps the site's `requestDelay` between requests.
     pub pace: Option<std::sync::Arc<Pacer>>,
+    /// Log each request and the start of each reply (secrets hidden).
+    pub debug: bool,
+    /// FlareSolverr, when this site may use it.
+    pub flare: Option<Flare>,
+    /// Cloudflare clearance from FlareSolverr (cookies, user agent), shared by this site's searches.
+    pub clearance: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+/// Where FlareSolverr runs, and the proxy it should use (the VPN).
+#[derive(Clone, Debug)]
+pub struct Flare {
+    pub url: String,
+    pub proxy: String,
+    pub timeout_ms: u64,
+}
+
+/// An address with its secret-looking values hidden.
+pub fn redact(url: &str) -> String {
+    let Ok(mut u) = url::Url::parse(url) else { return url.to_owned() };
+    let secret = |k: &str| {
+        let k = k.to_lowercase();
+        ["pass", "key", "token", "auth", "sid", "secret", "hash", "uid", "cookie"].iter().any(|s| k.contains(s))
+    };
+    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.to_string(), if secret(&k) { "***".into() } else { v.to_string() })).collect();
+    if !pairs.is_empty() {
+        u.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    if u.password().is_some() {
+        let _ = u.set_password(Some("***"));
+    }
+    u.to_string()
 }
 
 /// The error text for "the site signed us out" (the caller signs in again).
@@ -96,23 +127,69 @@ impl Indexer {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// Adds cookies and a pasted user agent to a request.
+    /// Adds cookies and a pasted user agent (or FlareSolverr's) to a request.
     pub fn prepare(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(c) = self.cookie_header() {
+        let clearance = self.clearance.lock().unwrap().clone();
+        let mut cookie = self.cookie_header();
+        if let Some((c, _)) = &clearance {
+            cookie = Some(match cookie {
+                Some(x) => format!("{x}; {c}"),
+                None => c.clone(),
+            });
+        }
+        if let Some(c) = cookie {
             req = req.header("cookie", c);
         }
-        if let Some(ua) = self.settings.get("useragent").filter(|u| !u.trim().is_empty()) {
+        if let Some((_, ua)) = &clearance {
+            req = req.header("user-agent", ua);
+        } else if let Some(ua) = self.settings.get("useragent").filter(|u| !u.trim().is_empty()) {
             req = req.header("user-agent", ua.trim());
         }
         req
     }
 
-    /// Sends a request (after the site's delay); the final address and the decoded page.
+    /// Sends a request (after the site's delay); the final address and the
+    /// decoded page. Behind a Cloudflare check, asks FlareSolverr (through the
+    /// VPN) for clearance and tries once more.
     pub async fn page(&self, req: reqwest::RequestBuilder) -> Result<(url::Url, String)> {
+        let retry = req.try_clone();
+        let r = self.page_once(req).await;
+        match (r, retry, &self.flare) {
+            (Err(e), Some(again), Some(flare)) if e.to_string().contains("Cloudflare") => {
+                let url = again.try_clone().and_then(|r| r.build().ok()).map(|r| r.url().to_string()).unwrap_or_default();
+                let (cookies, ua) = solve(flare, &url).await.with_context(|| format!("{e}; FlareSolverr couldn't get past it either"))?;
+                *self.clearance.lock().unwrap() = Some((cookies, ua));
+                self.page_once(again).await
+            }
+            (r, _, _) => r,
+        }
+    }
+
+    async fn page_once(&self, req: reqwest::RequestBuilder) -> Result<(url::Url, String)> {
         if let Some(p) = &self.pace {
             p.wait().await;
         }
-        fetch_page(self.prepare(req), &self.def.encoding).await
+        let req = self.prepare(req);
+        if !self.debug {
+            return fetch_page(req, &self.def.encoding).await;
+        }
+        let (method, url) = req.try_clone().and_then(|r| r.build().ok()).map(|r| (r.method().to_string(), redact(r.url().as_str()))).unwrap_or_default();
+        let started = std::time::Instant::now();
+        let r = fetch_page(req, &self.def.encoding).await;
+        match &r {
+            Ok((final_url, body)) => tracing::info!(
+                target: "matinee_server::indexers::debug",
+                "{}: {method} {url} → {} in {} ms, {} bytes{}: {}",
+                self.name,
+                redact(final_url.as_str()),
+                started.elapsed().as_millis(),
+                body.len(),
+                if final_url.as_str() != url { " (redirected)" } else { "" },
+                body.chars().take(1500).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+            ),
+            Err(e) => tracing::info!(target: "matinee_server::indexers::debug", "{}: {method} {url} failed after {} ms: {e:#}", self.name, started.elapsed().as_millis()),
+        }
+        r
     }
 
     /// The page shows we're not signed in (sent to the sign-in page, or the test mark is missing).
@@ -367,6 +444,38 @@ pub async fn fetch_page(req: reqwest::RequestBuilder, encoding: &str) -> Result<
         bail!("the site is behind a Cloudflare check");
     }
     Ok((final_url, text.into_owned()))
+}
+
+/// Asks FlareSolverr to open a page (through the VPN proxy) and hands back
+/// the Cloudflare clearance cookies and the user agent they belong to.
+pub async fn solve(flare: &Flare, url: &str) -> Result<(String, String)> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_millis(flare.timeout_ms + 15_000)).build()?;
+    let mut body = serde_json::json!({ "cmd": "request.get", "url": url, "maxTimeout": flare.timeout_ms });
+    if !flare.proxy.is_empty() {
+        body["proxy"] = serde_json::json!({ "url": flare.proxy });
+    }
+    let v: J = http
+        .post(format!("{}/v1", flare.url.trim_end_matches('/')))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| anyhow!("can't reach FlareSolverr ({})", e.without_url()))?
+        .json()
+        .await?;
+    if v.get("status").and_then(J::as_str) != Some("ok") {
+        bail!("FlareSolverr: {}", v.get("message").and_then(J::as_str).unwrap_or("failed"));
+    }
+    let sol = v.get("solution").context("FlareSolverr gave no solution")?;
+    let cookies = sol
+        .get("cookies")
+        .and_then(J::as_array)
+        .map(|a| a.iter().filter_map(|c| Some(format!("{}={}", c.get("name")?.as_str()?, c.get("value")?.as_str()?))).collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
+    let ua = sol.get("userAgent").and_then(J::as_str).unwrap_or(super::USER_AGENT).to_owned();
+    if cookies.is_empty() {
+        bail!("FlareSolverr got no cookies");
+    }
+    Ok((cookies, ua))
 }
 
 /// What a download link gives: a .torrent file or a magnet link.
@@ -744,7 +853,7 @@ mod tests {
     fn indexer(yaml: &str) -> Indexer {
         let def = Definition::parse(yaml).unwrap();
         let settings = def.defaults();
-        Indexer { id: 1, name: def.name.clone(), def, settings, session: None, pace: None }
+        Indexer { id: 1, name: def.name.clone(), def, settings, session: None, pace: None, debug: false, flare: None, clearance: Default::default() }
     }
 
     const HTML_DEF: &str = r#"

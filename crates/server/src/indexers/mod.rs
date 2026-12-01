@@ -41,6 +41,7 @@ pub struct Indexers {
     defs: Arc<RwLock<HashMap<String, Arc<Definition>>>>,
     pacers: Arc<std::sync::Mutex<HashMap<i64, Arc<engine::Pacer>>>>,
     cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<Release>)>>>,
+    clearances: Arc<std::sync::Mutex<HashMap<i64, Arc<std::sync::Mutex<Option<(String, String)>>>>>>,
 }
 
 impl Indexers {
@@ -48,6 +49,10 @@ impl Indexers {
         let delay = def.request_delay.filter(|d| *d > 0.0)?;
         let mut p = self.pacers.lock().unwrap();
         Some(p.entry(id).or_insert_with(|| Arc::new(engine::Pacer::new(Duration::from_secs_f64(delay.min(60.0))))).clone())
+    }
+
+    fn clearance(&self, id: i64) -> Arc<std::sync::Mutex<Option<(String, String)>>> {
+        self.clearances.lock().unwrap().entry(id).or_default().clone()
     }
 
     fn cached(&self, key: &str, ttl: Duration) -> Option<Vec<Release>> {
@@ -105,6 +110,7 @@ impl Indexers {
     pub fn start(state: AppState) {
         tokio::spawn(async move {
             state.indexers.load(&state);
+            seal_existing(&state).await;
             if (std::fs::read_dir(own_dir(&state)).map(|d| d.count()).unwrap_or(0) == 0 || std::fs::read_dir(jackett_defs_dir(&state)).map(|d| d.count()).unwrap_or(0) < 10)
                 && let Err(e) = sync_definitions(&state).await {
                     tracing::warn!("couldn't download indexer definitions: {e:#}");
@@ -132,6 +138,41 @@ fn own_dir(state: &AppState) -> PathBuf {
 /// Jackett's definition files for sites Prowlarr's set doesn't have.
 fn jackett_defs_dir(state: &AppState) -> PathBuf {
     state.config.data_dir.join("definitions-jackett")
+}
+
+/// Settings that are secrets (kept encrypted): passwords, cookies, API keys.
+fn is_secret(def: Option<&Definition>, k: &str) -> bool {
+    matches!(k, "cookie" | "apikey" | "password" | "passkey") || def.is_some_and(|d| d.settings.iter().any(|s| s.name == k && s.kind == "password"))
+}
+
+/// Encrypts the secret values of a settings map before it's stored.
+fn seal_settings(def: Option<&Definition>, map: &mut HashMap<String, String>) {
+    for (k, v) in map.iter_mut() {
+        if is_secret(def, k) {
+            *v = crate::crypt::seal(v);
+        }
+    }
+}
+
+/// Stored settings, decrypted.
+fn open_settings(json: &str) -> HashMap<String, String> {
+    let map: HashMap<String, String> = serde_json::from_str(json).unwrap_or_default();
+    map.into_iter().map(|(k, v)| (k, crate::crypt::open(&v))).collect()
+}
+
+/// Encrypts credentials stored before encryption existed.
+pub async fn seal_existing(state: &AppState) {
+    let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as("SELECT id, definition, settings, session_cookies FROM indexers").fetch_all(&state.db).await.unwrap_or_default();
+    for (id, definition, settings, session) in rows {
+        let def = state.indexers.get(&definition);
+        let mut map: HashMap<String, String> = serde_json::from_str(&settings).unwrap_or_default();
+        let before = map.clone();
+        seal_settings(def.as_deref(), &mut map);
+        let session_sealed = session.as_deref().map(crate::crypt::seal);
+        if map != before || session_sealed != session {
+            let _ = sqlx::query("UPDATE indexers SET settings = ?, session_cookies = ? WHERE id = ?").bind(serde_json::to_string(&map).unwrap_or_default()).bind(session_sealed).bind(id).execute(&state.db).await;
+        }
+    }
 }
 
 /// The pseudo-definition behind a plain Torznab feed (URL + API key).
@@ -220,7 +261,7 @@ pub async fn sign_in(state: &AppState, ix: &mut Indexer) -> anyhow::Result<()> {
     let log = Log { kind: "login", source: "matinee", ..Default::default() };
     match r {
         Ok(cookies) => {
-            let _ = sqlx::query("UPDATE indexers SET session_cookies = ?, session_at = ? WHERE id = ?").bind(&cookies).bind(Utc::now().to_rfc3339()).bind(ix.id).execute(&state.db).await;
+            let _ = sqlx::query("UPDATE indexers SET session_cookies = ?, session_at = ? WHERE id = ?").bind(crate::crypt::seal(&cookies)).bind(Utc::now().to_rfc3339()).bind(ix.id).execute(&state.db).await;
             ix.session = Some(cookies);
             record(state, ix.id, &[], 0, started.elapsed(), None, &log).await;
             Ok(())
@@ -236,7 +277,7 @@ pub async fn sign_in(state: &AppState, ix: &mut Indexer) -> anyhow::Result<()> {
 
 async fn load_any(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option<Ix> {
     if row.get::<String, _>("definition") == TORZNAB {
-        let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
+        let saved = open_settings(&row.get::<String, _>("settings"));
         return Some(Ix::Torznab(torznab::Torznab {
             id: row.get("id"),
             name: row.get("name"),
@@ -444,6 +485,7 @@ pub async fn import_jackett(state: &AppState) -> anyhow::Result<usize> {
                     settings.insert(s.name.clone(), v.clone());
                 }
         }
+        seal_settings(Some(&def), &mut settings);
         sqlx::query("INSERT INTO indexers (definition, name, settings) VALUES (?, ?, ?)")
             .bind(&def.id)
             .bind(&def.name)
@@ -462,12 +504,22 @@ pub async fn import_jackett(state: &AppState) -> anyhow::Result<usize> {
 async fn load_indexer(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option<Indexer> {
     let def = state.indexers.get(&row.get::<String, _>("definition")).filter(|d| d.id != TORZNAB)?;
     let mut settings = def.defaults();
-    let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
+    let saved = open_settings(&row.get::<String, _>("settings"));
     settings.extend(saved.into_iter().filter(|(_, v)| !v.is_empty()));
     let id: i64 = row.get("id");
     let pace = state.indexers.pacer(id, &def);
-    let session = row.try_get::<Option<String>, _>("session_cookies").ok().flatten().filter(|s| !s.is_empty());
-    Some(Indexer { id, name: row.get("name"), def: (*def).clone(), settings, session, pace })
+    let session = row.try_get::<Option<String>, _>("session_cookies").ok().flatten().map(|s| crate::crypt::open(&s)).filter(|s| !s.is_empty());
+    let debug = row.try_get::<bool, _>("debug").unwrap_or(false);
+    // FlareSolverr: for every site, or only ones carrying one of its tags.
+    let flare_url = state.settings.text("indexers.flaresolverr_url");
+    let flare_tags = state.settings.list("indexers.flaresolverr_tags");
+    let tags: Vec<String> = row.try_get::<String, _>("tags").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let flare = (!flare_url.trim().is_empty() && (flare_tags.is_empty() || tags.iter().any(|t| flare_tags.iter().any(|f| f.eq_ignore_ascii_case(t))))).then(|| engine::Flare {
+        url: flare_url.trim().to_owned(),
+        proxy: state.settings.text("vpn.proxy_url"),
+        timeout_ms: (state.settings.number("indexers.flaresolverr_timeout").clamp(10, 180) * 1000) as u64,
+    });
+    Some(Indexer { id, name: row.get("name"), def: (*def).clone(), settings, session, pace, debug, flare, clearance: state.indexers.clearance(id) })
 }
 
 /// Why a search runs: decides which indexers take part (their RSS /
@@ -734,15 +786,16 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
     if matches!(user.role, Role::Kid | Role::Guest) {
         return Err(AppError::Forbidden);
     }
-    let (title_id, season, episode) = match (q.episode_id, q.title_id) {
+    let (title_id, season, episode, absolute) = match (q.episode_id, q.title_id) {
         (Some(e), _) => {
-            let r = sqlx::query("SELECT title_id, season, number FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
-            (r.get::<i64, _>("title_id"), Some(r.get::<i64, _>("season")), Some(r.get::<i64, _>("number")))
+            let r = sqlx::query("SELECT title_id, season, number, absolute FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+            (r.get::<i64, _>("title_id"), Some(r.get::<i64, _>("season")), Some(r.get::<i64, _>("number")), r.get::<Option<i64>, _>("absolute"))
         }
-        (None, Some(t)) => (t, None, None),
+        (None, Some(t)) => (t, None, None, None),
         _ => return Err(bad("Say which title or episode.")),
     };
-    let t = sqlx::query("SELECT kind, title, original_title, year FROM titles WHERE id = ?").bind(title_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let t = sqlx::query("SELECT kind, title, original_title, year, series_type FROM titles WHERE id = ?").bind(title_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let anime = t.get::<String, _>("series_type") == "anime";
     let (kind, title, original, year): (String, String, Option<String>, Option<i64>) = (t.get("kind"), t.get("title"), t.get("original_title"), t.get("year"));
     let ids: Vec<(String, String)> = sqlx::query_as("SELECT kind, value FROM external_ids WHERE title_id = ?").bind(title_id).fetch_all(&state.db).await?;
     let id_of = |k: &str| ids.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
@@ -759,7 +812,12 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
             ..Default::default()
         });
     } else {
-        let base = Query { keywords: words.clone(), mode: "tv-search".into(), imdb: id_of("imdb"), tvdb: id_of("tvdb").and_then(|v| v.parse().ok()), categories: vec![5000], ..Default::default() };
+        let cats = if anime { vec![5000, 5070] } else { vec![5000] };
+        let base = Query { keywords: words.clone(), mode: "tv-search".into(), imdb: id_of("imdb"), tvdb: id_of("tvdb").and_then(|v| v.parse().ok()), categories: cats, ..Default::default() };
+        // Anime sites name episodes by their absolute number ("Title - 105").
+        if let Some(a) = absolute.filter(|_| anime) {
+            queries.push(Query { keywords: format!("{words} {a:02}"), mode: "search".into(), categories: vec![5070, 5000], ..Default::default() });
+        }
         // The episode itself, and its season pack.
         queries.push(Query { season, episode, ..base.clone() });
         if season.is_some() {
@@ -773,7 +831,7 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
     let mut by_key: HashMap<String, (Release, release::Parsed)> = HashMap::new();
     for r in found {
         let p = release::parse(&r.title);
-        if !release::matches(&p, &names, year, season, episode) {
+        if !release::matches_anime(&p, &names, year, season, episode, absolute.filter(|_| anime)) {
             continue;
         }
         let key = r.infohash.clone().unwrap_or_else(|| format!("{}|{}", release::normalize(&r.title), r.size / 1_000_000));
@@ -891,6 +949,7 @@ fn options_of(row: &sqlx::sqlite::SqliteRow) -> IndexerOptions {
         limit_unit: row.try_get("limit_unit").unwrap_or(d.limit_unit),
         prefer_magnet: row.try_get("prefer_magnet").unwrap_or(d.prefer_magnet),
         tags: row.try_get::<String, _>("tags").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        debug: row.try_get("debug").unwrap_or(false),
     }
 }
 
@@ -903,7 +962,7 @@ async fn save_options(state: &AppState, id: i64, o: &IndexerOptions) -> AppResul
     }
     sqlx::query(
         "UPDATE indexers SET rss = ?, auto_search = ?, interactive = ?, min_seeders = ?, seed_ratio = ?, seed_time = ?, pack_seed_time = ?,
-         query_limit = ?, grab_limit = ?, limit_unit = ?, prefer_magnet = ?, tags = ? WHERE id = ?",
+         query_limit = ?, grab_limit = ?, limit_unit = ?, prefer_magnet = ?, tags = ?, debug = ? WHERE id = ?",
     )
     .bind(o.rss)
     .bind(o.auto_search)
@@ -917,6 +976,7 @@ async fn save_options(state: &AppState, id: i64, o: &IndexerOptions) -> AppResul
     .bind(if o.limit_unit == "hour" { "hour" } else { "day" })
     .bind(o.prefer_magnet)
     .bind(serde_json::to_string(&tags).map_err(anyhow::Error::from)?)
+    .bind(o.debug)
     .bind(id)
     .execute(&state.db)
     .await?;
@@ -1030,11 +1090,11 @@ async fn save_settings(state: &AppState, id: Option<i64>, s: &IndexerSave) -> Ap
         None => HashMap::new(),
     };
     for (k, v) in &s.settings {
-        let secret = k == "cookie" || k == "apikey" || def.settings.iter().any(|x| x.name == *k && x.kind == "password");
+        let secret = is_secret(Some(&def), k);
         if secret && (v.is_empty() || v == "set") {
             continue; // unchanged
         }
-        merged.insert(k.clone(), v.clone());
+        merged.insert(k.clone(), if secret { crate::crypt::seal(v) } else { v.clone() });
     }
     Ok(serde_json::to_string(&merged).map_err(anyhow::Error::from)?)
 }
@@ -1090,7 +1150,7 @@ async fn retry(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> 
 }
 
 /// A test search (what the site lists without keywords, like Prowlarr's Test).
-async fn test_one(state: &AppState, id: i64) -> Result<String, String> {
+pub async fn test_one(state: &AppState, id: i64) -> Result<String, String> {
     let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(id).fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("gone")?;
     let mut ix = load_any(state, &row).await.ok_or("This indexer's definition is gone.")?;
     let http = http(state).map_err(|e| e.to_string())?;
@@ -1324,6 +1384,7 @@ pub async fn import_prowlarr(state: &AppState) -> anyhow::Result<String> {
             present += 1;
             continue;
         }
+        seal_settings(state.indexers.get(&definition).as_deref(), &mut map);
         sqlx::query("INSERT INTO indexers (definition, name, enabled, priority, settings) VALUES (?, ?, ?, ?, ?)")
             .bind(&definition)
             .bind(&name)

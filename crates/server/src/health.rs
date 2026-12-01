@@ -480,6 +480,10 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
         outcomes.push(err("space_guard", "Downloads", g));
     }
     outcomes.extend(check_indexers(state).await);
+    outcomes.push(match crate::notify::LAST_FAILURE.lock().unwrap().clone() {
+        Some((at, why)) if Utc::now() - at < TimeDelta::days(1) => warn("notifications", "Notifications", format!("Sending failed at {}: {why}", at.format("%H:%M"))),
+        _ => ok("notifications", "Notifications", "Working"),
+    });
     outcomes.push(check_backups(state));
     outcomes.push(check_tasks(state));
 

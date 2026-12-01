@@ -394,6 +394,7 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, info: Op
     let unit = RwSignal::new(o.limit_unit.clone());
     let magnet = RwSignal::new(o.prefer_magnet);
     let tags = RwSignal::new(o.tags.join(", "));
+    let debug = RwSignal::new(o.debug);
     let feed = RwSignal::new(None::<String>);
     let values: Vec<(String, RwSignal<String>)> = ["sitelink".to_owned()]
         .into_iter()
@@ -425,6 +426,7 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, info: Op
             limit_unit: unit.get_untracked(),
             prefer_magnet: magnet.get_untracked(),
             tags: tags.get_untracked().split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect(),
+            debug: debug.get_untracked(),
         };
         let s = IndexerSave { definition: definition.clone(), name: name.get_untracked(), enabled, priority: priority.get_untracked(), settings, options: Some(options) };
         spawn_local(async move {
@@ -530,6 +532,8 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, info: Op
                         </label>
                     </div>
                     <p class="hint">"Sites with API limits: once used up, the site is skipped until the period is over."</p>
+                    <label class="check"><input type="checkbox" prop:checked=move || debug.get() on:change=move |ev| debug.set(event_target_checked(&ev))/>"Log requests"</label>
+                    <p class="hint">"Writes each request and the start of each reply to System › Logs (passwords, keys and cookies hidden). For finding out why a site stopped working; turn it off afterwards."</p>
                 </details>
                 <label>"Tags"<input placeholder="anime, kids" prop:value=move || tags.get() on:input=move |ev| tags.set(event_target_value(&ev))/></label>
                 {feed_url.map(|u| view! {
@@ -550,6 +554,20 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, info: Op
 }
 
 // ---------- Search ----------
+
+/// The Search page on its own (Downloads › Search).
+#[component]
+pub fn SearchSites() -> impl IntoView {
+    let ctx = ctx();
+    let list = RwSignal::new(None::<Vec<IndexerInfo>>);
+    spawn_local(async move {
+        match api::indexers().await {
+            Ok(l) => list.set(Some(l)),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    view! { <SearchPage list=list/> }
+}
 
 #[component]
 fn SearchPage(list: RwSignal<Option<Vec<IndexerInfo>>>) -> impl IntoView {

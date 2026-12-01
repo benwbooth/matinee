@@ -59,6 +59,8 @@ pub struct IndexerOptions {
     /// When a site has both, take the magnet rather than the .torrent.
     pub prefer_magnet: bool,
     pub tags: Vec<String>,
+    /// Log each request and reply (secrets hidden) to System › Logs.
+    pub debug: bool,
 }
 
 impl Default for IndexerOptions {
@@ -76,6 +78,7 @@ impl Default for IndexerOptions {
             limit_unit: "day".into(),
             prefer_magnet: true,
             tags: Vec::new(),
+            debug: false,
         }
     }
 }

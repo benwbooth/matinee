@@ -181,25 +181,36 @@ async fn plan(state: &AppState, app: &str, label: &str, want_cat: u32, apply: bo
 }
 
 async fn preview(State(state): State<AppState>, _: Owner) -> AppResult<Json<Vec<ArrSwitch>>> {
-    let mut out = Vec::new();
-    for (app, label, cat) in APPS {
-        out.push(plan(&state, app, label, cat, false).await);
-    }
-    Ok(Json(out))
+    Ok(Json(switch_over(&state, false, None).await))
 }
 
 async fn switch(State(state): State<AppState>, Owner(owner): Owner) -> AppResult<Json<Vec<ArrSwitch>>> {
+    Ok(Json(switch_over(&state, true, Some(owner.id)).await))
+}
+
+/// Plans (`apply` false) or makes the switch-over in all three apps.
+pub async fn switch_over(state: &AppState, apply: bool, by: Option<i64>) -> Vec<ArrSwitch> {
     let mut out = Vec::new();
     for (app, label, cat) in APPS {
-        out.push(plan(&state, app, label, cat, true).await);
+        out.push(plan(state, app, label, cat, apply).await);
     }
-    let n: usize = out.iter().map(|a| a.changed.len() + a.added.len()).sum();
-    state.events.emit(EventInput::new("indexers.switched", Level::Info, "indexers", format!("Pointed {n} Sonarr/Radarr/Sportarr indexers at Matinee")).by(owner.id)).await;
-    Ok(Json(out))
+    if apply {
+        let n: usize = out.iter().map(|a| a.changed.len() + a.added.len()).sum();
+        let mut ev = EventInput::new("indexers.switched", Level::Info, "indexers", format!("Pointed {n} Sonarr/Radarr/Sportarr indexers at Matinee"));
+        if let Some(b) = by {
+            ev = ev.by(b);
+        }
+        state.events.emit(ev).await;
+    }
+    out
+}
+
+async fn switch_back(State(state): State<AppState>, Owner(owner): Owner) -> AppResult<Json<Vec<ArrSwitch>>> {
+    Ok(Json(switch_back_all(&state, Some(owner.id)).await?))
 }
 
 /// Puts the apps' indexers back the way they were (Prowlarr's key restored).
-async fn switch_back(State(state): State<AppState>, Owner(owner): Owner) -> AppResult<Json<Vec<ArrSwitch>>> {
+pub async fn switch_back_all(state: &AppState, by: Option<i64>) -> AppResult<Vec<ArrSwitch>> {
     let prowlarr_key = crate::library::import::arr_key(&format!("{}/config.xml", state.settings.text("indexers.prowlarr_dir").trim_end_matches('/'))).ok();
     let mut out = Vec::new();
     for (app, label, _) in APPS {
@@ -209,7 +220,7 @@ async fn switch_back(State(state): State<AppState>, Owner(owner): Owner) -> AppR
             out.push(r);
             continue;
         }
-        let Some(arr) = Arr::new(&state, app).map_err(|e| bad(format!("{e:#}")))? else {
+        let Some(arr) = Arr::new(state, app).map_err(|e| bad(format!("{e:#}")))? else {
             out.push(r);
             continue;
         };
@@ -234,6 +245,10 @@ async fn switch_back(State(state): State<AppState>, Owner(owner): Owner) -> AppR
         }
         out.push(r);
     }
-    state.events.emit(EventInput::new("indexers.switched_back", Level::Info, "indexers", "Pointed Sonarr/Radarr/Sportarr back at their old indexers").by(owner.id)).await;
-    Ok(Json(out))
+    let mut ev = EventInput::new("indexers.switched_back", Level::Info, "indexers", "Pointed Sonarr/Radarr/Sportarr back at their old indexers");
+    if let Some(b) = by {
+        ev = ev.by(b);
+    }
+    state.events.emit(ev).await;
+    Ok(out)
 }

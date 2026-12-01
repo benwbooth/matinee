@@ -8,7 +8,10 @@ const USAGE: &str = "usage:
   matinee-server indexer-test DEF.yml QUERY [movie|tv SEASON EPISODE]
                                       run one search with a definition file (proxy: MATINEE_TEST_PROXY)
   matinee-server check-definitions DIR
-                                      parse every definition file in DIR and report failures";
+                                      parse every definition file in DIR and report failures
+  matinee-server indexers ACTION      import-jackett, import-prowlarr, test-all,
+                                      preview-arrs, switch-arrs, switch-back
+                                      (the System › Indexers buttons, run against the database)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -32,6 +35,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         ["indexer-test", def, query, rest @ ..] => indexer_test(def, query, rest).await,
+        ["indexers", action] => indexers_cli(logs, action).await,
         ["check-definitions", dir] => {
             let (mut ok, mut bad) = (0, 0);
             for e in std::fs::read_dir(dir)? {
@@ -86,11 +90,52 @@ async fn shutdown() {
     }
 }
 
+/// The owner's indexer buttons, from the command line (works before any account exists).
+async fn indexers_cli(logs: Logs, action: &str) -> Result<()> {
+    use matinee_server::indexers::{self, arrs};
+    let config = Config::from_env();
+    let pool = open_db(&config.db_url).await?;
+    let state = AppState::new(pool, config, logs).await?;
+    state.indexers.load(&state);
+    indexers::seal_existing(&state).await;
+    let show = |list: Vec<matinee_core::ArrSwitch>| {
+        for a in list {
+            println!("{}:", a.app);
+            for (label, items) in [("  moves", &a.changed), ("  adds", &a.added), ("  leaves", &a.left)] {
+                for i in items {
+                    println!("{label}: {i}");
+                }
+            }
+            if let Some(e) = a.error {
+                println!("  ERROR: {e}");
+            }
+        }
+    };
+    match action {
+        "import-jackett" => println!("imported {} from Jackett", indexers::import_jackett(&state).await?),
+        "import-prowlarr" => println!("{}", indexers::import_prowlarr(&state).await?),
+        "test-all" => {
+            let ids: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM indexers WHERE enabled = 1 ORDER BY name").fetch_all(&state.db).await?;
+            for (id, name) in ids {
+                match indexers::test_one(&state, id).await {
+                    Ok(m) => println!("ok   {name}: {m}"),
+                    Err(e) => println!("FAIL {name}: {e}"),
+                }
+            }
+        }
+        "preview-arrs" => show(arrs::switch_over(&state, false, None).await),
+        "switch-arrs" => show(arrs::switch_over(&state, true, None).await),
+        "switch-back" => show(arrs::switch_back_all(&state, None).await.map_err(|e| anyhow::anyhow!("{e:?}"))?),
+        _ => anyhow::bail!("unknown action {action}\n{USAGE}"),
+    }
+    Ok(())
+}
+
 async fn indexer_test(def: &str, query: &str, rest: &[&str]) -> Result<()> {
     use matinee_server::indexers::{definition::Definition, engine};
     let def = Definition::parse(&std::fs::read_to_string(def)?)?;
     let settings = def.defaults();
-    let ix = engine::Indexer { id: 0, name: def.name.clone(), def, settings, session: None, pace: None };
+    let ix = engine::Indexer { id: 0, name: def.name.clone(), def, settings, session: None, pace: None, debug: true, flare: None, clearance: Default::default() };
     let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).user_agent(matinee_server::indexers::USER_AGENT);
     if let Ok(p) = std::env::var("MATINEE_TEST_PROXY") {
         b = b.proxy(reqwest::Proxy::all(p)?);

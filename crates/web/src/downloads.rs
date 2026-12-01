@@ -4,7 +4,7 @@
 
 use crate::alldownloads::AllDownloads;
 use crate::torrents::TorrentsPage;
-use crate::torrents::extra::{AddRequest, Cookies, Creator, Log, Rss, Search, Statistics};
+use crate::torrents::extra::{AddRequest, Cookies, Creator, Log, Rss, Statistics};
 use crate::torrents::options::Options;
 use leptos::prelude::*;
 
@@ -24,7 +24,7 @@ enum Tab {
 const TABS: [(Tab, &str, &str); 9] = [
     (Tab::All, "All", "qBittorrent and Premiumize together; add, speed and space"),
     (Tab::Torrents, "Torrents", "Everything qBittorrent is downloading and seeding"),
-    (Tab::Search, "Search", "Search torrent sites with qBittorrent's plugins"),
+    (Tab::Search, "Search", "Search every indexer and send a release to Premiumize or qBittorrent"),
     (Tab::Rss, "RSS", "Feeds, and rules that download from them automatically"),
     (Tab::Statistics, "Statistics", "All-time totals, cache and versions"),
     (Tab::Log, "Log", "qBittorrent's messages and blocked addresses"),
@@ -57,7 +57,7 @@ pub fn Downloads() -> impl IntoView {
                 {move || match tab.get() {
                     Tab::All => view! { <AllDownloads prefill=incoming.clone().unwrap_or_default()/> }.into_any(),
                     Tab::Torrents => view! { <TorrentsPage/> }.into_any(),
-                    Tab::Search => view! { <Search/> }.into_any(),
+                    Tab::Search => view! { <crate::indexers::SearchSites/> }.into_any(),
                     Tab::Rss => view! { <Rss/> }.into_any(),
                     Tab::Statistics => view! { <Statistics/> }.into_any(),
                     Tab::Log => view! { <Log/> }.into_any(),

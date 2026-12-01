@@ -13,6 +13,8 @@ pub struct Parsed {
     /// Last season of a multi-season pack (S01-S03).
     pub season_to: Option<i64>,
     pub episodes: Vec<i64>,
+    /// Anime numbering: "[Group] Title - 105 [1080p]".
+    pub absolute: Option<i64>,
     /// Season pack / complete series.
     pub pack: bool,
     pub resolution: u32,
@@ -40,6 +42,8 @@ re!(SEASON_ONLY, r"(?i)\b(?:S(\d{1,2})|Season[ ._]?(\d{1,2}))\b");
 re!(COMPLETE, r"(?i)\b(complete[ ._]series|complete|all[ ._]seasons)\b");
 re!(YEAR, r"\b(19[2-9]\d|20[0-4]\d)\b");
 re!(RES, r"(?i)\b(2160p|4k|uhd|1080[pi]|720p|576p|480p|360p)\b");
+re!(ABSOLUTE, r"(?:\s-\s|\s#|\bE(?:P|p)?\.?\s?)(\d{1,4})(?:v\d)?(?:\s|\[|\(|\.|$)");
+re!(LEADING_GROUP, r"^\[([^\]]+)\]\s*");
 re!(GROUP, r"-([A-Za-z0-9]+)(?:\.[a-z0-9]{2,4})?(?:\[[^\]]*\])?$");
 re!(LOW, r"(?i)\b(cam|camrip|hdcam|ts|telesync|hdts|tc|telecine|scr|screener|dvdscr|workprint)\b");
 
@@ -69,6 +73,9 @@ pub fn normalize(s: &str) -> String {
 
 pub fn parse(title: &str) -> Parsed {
     let mut p = Parsed::default();
+    // Anime releases start with the group in brackets: "[SubsPlease] Title - 05".
+    let lead = LEADING_GROUP.captures(title).map(|c| (c.get(0).unwrap().end(), c[1].to_owned()));
+    let (title_full, title) = (title, &title[lead.as_ref().map(|l| l.0).unwrap_or(0)..]);
     // Where the name ends: the first of episode/season/year/resolution markers.
     let mut cut = title.len();
     let mut mark = |m: Option<regex::Match>| {
@@ -98,6 +105,12 @@ pub fn parse(title: &str) -> Parsed {
         p.episodes.push(c[2].parse().unwrap_or(0));
         mark(c.get(0));
     }
+    if p.season.is_none() && p.episodes.is_empty()
+        && let Some(c) = ABSOLUTE.captures(title)
+        && let Some(n) = c[1].parse::<i64>().ok().filter(|n| !(1900..=2100).contains(n) || c[1].len() < 4) {
+            p.absolute = Some(n);
+            mark(c.get(0));
+        }
     if let Some(m) = COMPLETE.find(title) {
         p.pack = p.episodes.is_empty();
         mark(Some(m));
@@ -167,7 +180,10 @@ pub fn parse(title: &str) -> Parsed {
             p.languages.push(lang.into());
         }
     }
-    p.group = GROUP.captures(title.trim()).map(|c| c[1].to_owned()).unwrap_or_default();
+    p.group = match &lead {
+        Some((_, g)) => g.clone(),
+        None => GROUP.captures(title_full.trim()).map(|c| c[1].to_owned()).unwrap_or_default(),
+    };
     p.proper = has(title, "proper|repack");
     p.low_quality = LOW.is_match(title);
     p
@@ -175,10 +191,20 @@ pub fn parse(title: &str) -> Parsed {
 
 /// Does this release belong to the title (and episode)?
 pub fn matches(p: &Parsed, names: &[String], year: Option<i64>, season: Option<i64>, episode: Option<i64>) -> bool {
+    matches_anime(p, names, year, season, episode, None)
+}
+
+/// Like `matches`, also accepting anime's absolute numbering ("Title - 105").
+pub fn matches_anime(p: &Parsed, names: &[String], year: Option<i64>, season: Option<i64>, episode: Option<i64>, absolute: Option<i64>) -> bool {
+    if let (Some(a), Some(pa)) = (absolute, p.absolute)
+        && p.season.is_none() {
+            return pa == a && names.iter().any(|n| !n.is_empty() && p.name == *n);
+        }
     if !names.iter().any(|n| !n.is_empty() && (p.name == *n || p.name.strip_prefix(n.as_str()).is_some_and(|rest| rest.trim().chars().all(|c| c.is_ascii_digit()) && !rest.trim().is_empty() && year.is_some_and(|y| rest.trim() == y.to_string())))) {
         return false;
     }
     match (season, episode) {
+        (Some(_), Some(_)) if p.absolute.is_some() && p.season.is_none() => false,
         (Some(s), Some(e)) => match p.season {
             Some(ps) if p.pack => ps <= s && s <= p.season_to.unwrap_or(ps),
             Some(ps) => ps == s && p.episodes.contains(&e),
@@ -244,6 +270,23 @@ pub fn score(p: &Parsed, cached: bool, seeders: Option<i64>, size: u64, pack: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anime_absolute_numbers() {
+        let p = parse("[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCD1234].mkv");
+        assert_eq!(p.absolute, Some(28));
+        assert_eq!(p.name, "sousou no frieren");
+        assert_eq!(p.group, "SubsPlease");
+        assert_eq!(p.resolution, 1080);
+        let names = vec!["sousou no frieren".to_owned()];
+        assert!(matches_anime(&p, &names, None, Some(2), Some(0), Some(28)));
+        assert!(!matches_anime(&p, &names, None, Some(2), Some(0), Some(27)));
+        // Normal releases are unchanged.
+        let q = parse("Black.Mirror.S03E01.1080p.WEB-DL-GRP");
+        assert_eq!(q.absolute, None);
+        assert!(matches(&q, &["black mirror".to_owned()], None, Some(3), Some(1)));
+        assert_eq!(parse("Blade Runner 2049 2017 1080p").absolute, None);
+    }
 
     #[test]
     fn episodes_and_quality() {

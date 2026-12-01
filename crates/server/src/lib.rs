@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod crypt;
 pub mod discover;
 pub mod debrid;
 pub mod downloads;
@@ -53,6 +54,7 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new(db: SqlitePool, config: Config, logs: logs::Logs) -> anyhow::Result<AppState> {
+        crypt::init(&config.data_dir)?;
         let settings = settings::Settings::load(&db).await?;
         logs::Logs::set_level(&settings.text("logs.level"));
         Ok(AppState {
