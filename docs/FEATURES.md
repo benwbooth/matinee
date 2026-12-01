@@ -227,6 +227,14 @@ Each line is one Matinee subsystem and the features it absorbs.
   auto crop" option remembers it. Web player done (phase 4a): it also
   ignores one-sided "bars" (top and bottom, or left and right, differing by
   more than 1%), which are dark picture rather than letterboxing.
+- **Stream like Stremio, without add-ons** (Ben, 2026-11-30): no Torrentio
+  or add-on layer. Matinee searches the same indexers Sonarr/Radarr/Sportarr
+  use and offers each release as **Stream now** (Premiumize-cached → its link
+  straight into the player; otherwise qBittorrent in sequential order) or
+  **Download**. The indexers are Matinee's own: a native Cardigann engine
+  running Prowlarr's definition files (kept up to date from Prowlarr's
+  Indexers repo), with the indexer list imported from Jackett/Prowlarr.
+  This pulls phase 6's indexer core into phase 4b.
 - **Import from Stremio**: its library becomes Favorites, its watch progress
   carries over, titles not yet in the library are added (phase 3). Its add-ons
   come across in phase 4.
