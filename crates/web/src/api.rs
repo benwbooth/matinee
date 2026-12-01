@@ -79,7 +79,15 @@ async fn send<B: Serialize>(method: &str, url: &str, body: &B) -> ApiResult<Resp
         _ => Request::post(url),
     };
     let req = builder.json(body).map_err(|e| ApiError::Message(e.to_string()))?;
-    check(req.send().await).await
+    let resp = check(req.send().await).await?;
+    // Requests / problems changed: the nav badge counts them again.
+    if (url.starts_with("/api/requests") || url.starts_with("/api/issues") || url.starts_with("/api/blocklist"))
+        && let Some(w) = web_sys::window()
+        && let Ok(ev) = web_sys::Event::new("matinee-badges")
+    {
+        let _ = w.dispatch_event(&ev);
+    }
+    Ok(resp)
 }
 
 pub async fn setup_state() -> ApiResult<SetupState> {

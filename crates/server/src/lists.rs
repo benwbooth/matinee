@@ -70,7 +70,17 @@ async fn complete(state: &AppState, mut e: ListEntry) -> AppResult<ListEntry> {
 
 /// Someone's watchlist as Discover items (for the row and the page).
 pub async fn watchlist_items(state: &AppState, uid: i64) -> AppResult<Vec<DiscoverItem>> {
-    let rows = sqlx::query("SELECT * FROM watchlist WHERE user_id = ? ORDER BY added_at DESC").bind(uid).fetch_all(&state.db).await?;
+    // Imported entries (Seerr) come without poster/year: borrow them from the
+    // library or from a request for the same title.
+    let rows = sqlx::query(
+        "SELECT w.kind, w.name, w.tmdb_id, w.tvdb_id, w.imdb_id, w.title_id,
+                COALESCE(w.year, t.year, (SELECT r.year FROM requests r WHERE r.tmdb_id = w.tmdb_id AND r.year IS NOT NULL LIMIT 1)) AS year,
+                COALESCE(w.poster, t.poster, (SELECT r.poster FROM requests r WHERE r.tmdb_id = w.tmdb_id AND r.poster IS NOT NULL LIMIT 1)) AS poster
+         FROM watchlist w LEFT JOIN titles t ON t.id = w.title_id WHERE w.user_id = ? ORDER BY w.added_at DESC",
+    )
+    .bind(uid)
+    .fetch_all(&state.db)
+    .await?;
     Ok(rows
         .iter()
         .map(|r| DiscoverItem {

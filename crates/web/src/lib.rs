@@ -31,6 +31,9 @@ pub fn start() {
 const MOBILE_MAX_WIDTH: f64 = 760.0;
 const LAYOUT_KEY: &str = "matinee.layout";
 
+/// What a phone's bottom bar shows (in this order) when there are too many pages.
+const PHONE_BAR: [Page; 5] = [Page::Home, Page::Search, Page::Discover, Page::Requests, Page::Calendar];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Checking,
@@ -533,19 +536,32 @@ fn Shell() -> impl IntoView {
         ctx.page.track();
         refresh_badge();
     });
+    let _badges = window_event_listener(leptos::ev::Custom::<web_sys::Event>::new("matinee-badges"), move |_| refresh_badge());
+    // Phones get five slots: the first four pages and More (a sheet with the rest).
+    let more_open = RwSignal::new(false);
+    let shown = move || {
+        let all = pages();
+        if ctx.mobile() && all.len() > 5 { PHONE_BAR.into_iter().filter(|p| all.contains(p)).take(4).collect() } else { all }
+    };
+    let overflow = move || {
+        let all = pages();
+        if ctx.mobile() && all.len() > 5 { all.into_iter().filter(|p| !shown().contains(p)).collect() } else { Vec::new() }
+    };
+    let go = move |p: Page| {
+        more_open.set(false);
+        ctx.page.set(p);
+        if title.get_untracked().is_some() {
+            if let Some(w) = web_sys::window() { let _ = w.location().set_hash(""); }
+        }
+    };
     let nav = move || {
-        pages()
+        shown()
             .into_iter()
             .map(|p| {
                 view! {
                     <button class="nav-item" class:active=move || ctx.page.get() == p title=p.tip()
                         aria-current=move || (ctx.page.get() == p).then_some("page")
-                        on:click=move |_| {
-                            ctx.page.set(p);
-                            if title.get_untracked().is_some() {
-                                if let Some(w) = web_sys::window() { let _ = w.location().set_hash(""); }
-                            }
-                        }>
+                        on:click=move |_| go(p)>
                         <Icon path=p.icon()/>
                         <span>{p.label()}</span>
                         {(p == Page::Requests).then(|| view! { {move || (badge.get() > 0).then(|| view! { <span class="nav-badge" title="Waiting for you">{badge.get()}</span> })} })}
@@ -553,6 +569,39 @@ fn Shell() -> impl IntoView {
                 }
             })
             .collect_view()
+    };
+    let more_button = move || {
+        let rest = overflow();
+        (!rest.is_empty()).then(|| {
+            let in_rest = rest.clone();
+            let rest_badge = rest.contains(&Page::Requests);
+            view! {
+                <button class="nav-item" class:active=move || in_rest.contains(&ctx.page.get()) title="More sections"
+                    aria-expanded=move || more_open.get().to_string() on:click=move |_| more_open.update(|o| *o = !*o)>
+                    <Icon path="M5 12h.01M12 12h.01M19 12h.01"/>
+                    <span>"More"</span>
+                    {rest_badge.then(|| view! { {move || (badge.get() > 0).then(|| view! { <span class="nav-badge">{badge.get()}</span> })} })}
+                </button>
+            }
+        })
+    };
+    let more_sheet = move || {
+        more_open.get().then(|| view! {
+            <div class="sheet-backdrop" on:click=move |_| more_open.set(false)>
+                <div class="sources-sheet more-sheet" on:click=|ev| ev.stop_propagation()>
+                    {overflow().into_iter().map(|p| view! {
+                        <button class="more-item" class:active=move || ctx.page.get() == p on:click=move |_| go(p)>
+                            <Icon path=p.icon()/>
+                            <span class="grow">
+                                <strong>{p.label()}</strong>
+                                <span class="muted small">{p.tip()}</span>
+                            </span>
+                            {(p == Page::Requests).then(|| view! { {move || (badge.get() > 0).then(|| view! { <span class="nav-badge">{badge.get()}</span> })} })}
+                        </button>
+                    }).collect_view()}
+                </div>
+            </div>
+        })
     };
     let me_button = move || {
         ctx.me.get().map(|me| {
@@ -571,7 +620,8 @@ fn Shell() -> impl IntoView {
                 <div class="spacer"></div>
                 {me_button}
             </header>
-            <nav class="nav" aria-label="Sections">{nav}</nav>
+            <nav class="nav" aria-label="Sections">{nav}{more_button}</nav>
+            {more_sheet}
             <main class="content">
                 {move || title.get().filter(|_| grown || ctx.is_kid()).map(|id| view! { <library::TitlePage id=id/> })}
                 {move || title.get().is_none().then(|| match ctx.page.get() {
