@@ -34,6 +34,8 @@ pub struct Title {
     pub available: bool,
     /// The title's folder in the library.
     pub path: Option<String>,
+    /// A league's card parts followed ("Main Card").
+    pub monitored_parts: Option<String>,
 }
 
 impl Title {
@@ -63,6 +65,10 @@ pub struct Episode {
     pub monitored: bool,
     pub runtime: Option<i64>,
     pub file_path: Option<String>,
+    /// Sports: Sportarr's event id, the event type and the parts wanted.
+    pub event_id: Option<String>,
+    pub event_type: Option<String>,
+    pub monitored_parts: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +78,8 @@ pub struct File {
     pub path: String,
     pub size: u64,
     pub quality: String,
+    /// Sports: which card part.
+    pub part: Option<String>,
 }
 
 /// Why something is wanted.
@@ -88,6 +96,7 @@ pub struct Catalog {
     by_title: HashMap<i64, Vec<i64>>,
     files_by_episode: HashMap<i64, File>,
     files_by_path: HashMap<String, File>,
+    files_by_part: HashMap<(i64, String), File>,
     files_by_title: HashMap<i64, File>,
     names: HashMap<String, Vec<i64>>,
     pub setup: QualitySetup,
@@ -114,7 +123,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
     let mut names: HashMap<String, Vec<i64>> = HashMap::new();
     let ids: Vec<(i64, String, String)> = sqlx::query_as("SELECT title_id, kind, value FROM external_ids").fetch_all(&state.db).await?;
     let id_of = |t: i64, k: &str| ids.iter().find(|(x, kk, _)| *x == t && kk == k).map(|(_, _, v)| v.clone());
-    for r in sqlx::query("SELECT id, kind, title, original_title, year, series_type, monitored, runtime, poster, quality_profile_id, release_digital, release_physical, in_cinemas, min_availability, path FROM titles").fetch_all(&state.db).await? {
+    for r in sqlx::query("SELECT id, kind, title, original_title, year, series_type, monitored, runtime, poster, quality_profile_id, release_digital, release_physical, in_cinemas, min_availability, path, monitored_parts FROM titles").fetch_all(&state.db).await? {
         let id: i64 = r.get("id");
         let (title, original, year): (String, Option<String>, Option<i64>) = (r.get("title"), r.get("original_title"), r.get("year"));
         for n in title_names(&title, original.as_deref(), year) {
@@ -149,6 +158,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
                 tmdb: id_of(id, "tmdb").and_then(|v| v.parse().ok()),
                 available,
                 path: r.get("path"),
+                monitored_parts: r.get("monitored_parts"),
             },
         );
     }
@@ -163,7 +173,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
     }
     let mut episodes = HashMap::new();
     let mut by_title: HashMap<i64, Vec<i64>> = HashMap::new();
-    for r in sqlx::query("SELECT id, title_id, season, number, absolute, name, air_date, air_date_utc, monitored, runtime, file_path FROM episodes").fetch_all(&state.db).await? {
+    for r in sqlx::query("SELECT id, title_id, season, number, absolute, name, air_date, air_date_utc, monitored, runtime, file_path, event_id, event_type, monitored_parts FROM episodes").fetch_all(&state.db).await? {
         let (air, air_utc): (Option<String>, Option<String>) = (r.get("air_date"), r.get("air_date_utc"));
         let e = Episode {
             id: r.get("id"),
@@ -177,6 +187,9 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
             monitored: r.get("monitored"),
             runtime: r.get::<Option<i64>, _>("runtime").filter(|x| *x > 0),
             file_path: r.get("file_path"),
+            event_id: r.get("event_id"),
+            event_type: r.get("event_type"),
+            monitored_parts: r.get("monitored_parts"),
         };
         by_title.entry(e.title_id).or_default().push(e.id);
         episodes.insert(e.id, e);
@@ -184,9 +197,13 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
     let mut files_by_episode = HashMap::new();
     let mut files_by_title = HashMap::new();
     let mut files_by_path = HashMap::new();
-    for r in sqlx::query("SELECT title_id, episode_id, path, size, quality FROM media_files WHERE present = 1").fetch_all(&state.db).await? {
-        let f = File { title_id: r.get("title_id"), episode_id: r.get("episode_id"), path: r.get("path"), size: r.get::<i64, _>("size") as u64, quality: r.get("quality") };
+    let mut files_by_part = HashMap::new();
+    for r in sqlx::query("SELECT title_id, episode_id, path, size, quality, part FROM media_files WHERE present = 1").fetch_all(&state.db).await? {
+        let f = File { title_id: r.get("title_id"), episode_id: r.get("episode_id"), path: r.get("path"), size: r.get::<i64, _>("size") as u64, quality: r.get("quality"), part: r.get("part") };
         files_by_path.insert(f.path.clone(), f.clone());
+        if let (Some(e), Some(p)) = (f.episode_id, f.part.clone()) {
+            files_by_part.insert((e, p), f.clone());
+        }
         match (f.episode_id, f.title_id) {
             (Some(e), _) => {
                 files_by_episode.insert(e, f);
@@ -197,12 +214,47 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
             _ => {}
         }
     }
-    Ok(Catalog { titles, episodes, by_title, files_by_episode, files_by_path, files_by_title, names, setup, rules })
+    Ok(Catalog { titles, episodes, by_title, files_by_episode, files_by_path, files_by_part, files_by_title, names, setup, rules })
 }
 
 impl Catalog {
     pub fn profile(&self, t: &Title) -> Option<&QualityProfile> {
-        t.profile_id.and_then(|id| self.setup.profiles.iter().find(|p| p.id == id)).or_else(|| super::default_profile(&self.setup, if t.kind == "movie" { "movie" } else { "series" }))
+        t.profile_id.and_then(|id| self.setup.profiles.iter().find(|p| p.id == id)).or_else(|| super::default_profile(&self.setup, &t.kind))
+    }
+
+    /// Sports: the card parts wanted for an event ("" = the whole event).
+    pub fn wanted_parts(&self, e: &Episode) -> Vec<String> {
+        let ty = e.event_type.clone().unwrap_or_else(|| super::sports::event_type(&e.name).to_owned());
+        if super::sports::parts_of(&ty).is_empty() {
+            return vec![String::new()];
+        }
+        let league = self.titles.get(&e.title_id).and_then(|t| t.monitored_parts.clone());
+        let list = e.monitored_parts.clone().filter(|p| !p.trim().is_empty()).or(league).unwrap_or_else(|| "Main Card".into());
+        list.split(',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(|p| if p.eq_ignore_ascii_case("Full Event") { String::new() } else { p.to_owned() })
+            .collect()
+    }
+
+    /// The file holding one part of an event (or the whole event).
+    pub fn part_file(&self, e: &Episode, part: &str) -> Option<&File> {
+        if part.is_empty() {
+            return self.episode_file(e).filter(|f| f.part.as_deref().unwrap_or("").is_empty());
+        }
+        self.files_by_part.get(&(e.id, part.to_owned()))
+    }
+
+    /// Is this part of an event wanted?
+    pub fn sports_want(&self, e: &Episode, part: &str, any_better: bool) -> Option<Want> {
+        let t = self.titles.get(&e.title_id)?;
+        if !t.monitored || !e.monitored || !e.aired || !self.wanted_parts(e).iter().any(|p| p == part) {
+            return None;
+        }
+        match self.part_file(e, part) {
+            None => Some(Want::Missing),
+            Some(f) => self.upgrade(t, f, e.runtime.or(t.runtime), any_better),
+        }
     }
 
     pub fn episodes_of(&self, title_id: i64) -> Vec<&Episode> {
@@ -247,6 +299,9 @@ impl Catalog {
     /// Is this episode wanted, and why? (See `upgrade` for `any_better`.)
     pub fn episode_want_with(&self, e: &Episode, any_better: bool) -> Option<Want> {
         let t = self.titles.get(&e.title_id)?;
+        if t.kind == "sports" {
+            return self.wanted_parts(e).iter().find_map(|p| self.sports_want(e, p, any_better));
+        }
         if !t.monitored || !e.monitored || !e.aired {
             return None;
         }
@@ -325,6 +380,14 @@ impl Catalog {
 
     /// Which title (and episodes) a release name is for.
     pub fn match_release(&self, release_title: &str) -> Option<(i64, Vec<i64>)> {
+        // Sports first: their names have no SxxEyy.
+        for t in self.titles.values().filter(|t| t.kind == "sports") {
+            let eps = self.episodes_of(t.id);
+            let events: Vec<super::sports::Event> = eps.iter().map(|e| super::sports::Event { id: e.id, title: &e.name, date: e.air_date.as_deref() }).collect();
+            if let Some(ev) = super::sports::match_event(release_title, &t.title, &events) {
+                return Some((t.id, vec![ev.id]));
+            }
+        }
         let p = release::parse(release_title);
         let mut ids: Vec<i64> = self.names.get(&p.name).cloned().unwrap_or_default();
         if let Some(y) = p.year
@@ -334,7 +397,7 @@ impl Catalog {
         ids.sort();
         ids.dedup();
         let is_tv = p.season.is_some() || !p.episodes.is_empty() || p.absolute.is_some() || DAILY.is_match(release_title);
-        let mut found: Vec<&Title> = ids.iter().filter_map(|i| self.titles.get(i)).filter(|t| (t.kind == "movie") != is_tv).collect();
+        let mut found: Vec<&Title> = ids.iter().filter_map(|i| self.titles.get(i)).filter(|t| t.kind != "sports" && (t.kind == "movie") != is_tv).collect();
         if found.len() > 1
             && let Some(y) = p.year {
                 found.sort_by_key(|t| t.year.map(|ty| (ty - y).abs()).unwrap_or(99));

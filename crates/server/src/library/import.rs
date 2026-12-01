@@ -90,6 +90,15 @@ impl Arr {
         Ok(res.json().await.unwrap_or(Value::Null))
     }
 
+    /// An app's own API outside /api/v3 (Sportarr's native "api/leagues").
+    pub async fn get_raw(&self, path: &str) -> anyhow::Result<Value> {
+        let res = self.http.get(format!("{}/{}", self.base, path.trim_start_matches('/'))).header("X-Api-Key", &self.key).send().await.map_err(|e| anyhow::anyhow!("can't reach {} ({})", self.base, e.without_url()))?;
+        if !res.status().is_success() {
+            anyhow::bail!("{} answered HTTP {} for {path}", self.base, res.status().as_u16());
+        }
+        Ok(res.json().await?)
+    }
+
     pub async fn get(&self, path: &str) -> anyhow::Result<Value> {
         let res = self
             .http
@@ -733,6 +742,10 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
         if let Err(e) = import_series_app(state, app, kind, &mut report).await {
             report.problems.push(format!("{app}: {e:#}"));
         }
+    }
+    // Sportarr's own data: event ids, card parts, which part each file is.
+    if let Err(e) = crate::acquire::sports::enrich_from_sportarr(state).await {
+        report.problems.push(format!("sportarr events: {e:#}"));
     }
     if let Err(e) = import_radarr(state, &mut report).await {
         report.problems.push(format!("radarr: {e:#}"));

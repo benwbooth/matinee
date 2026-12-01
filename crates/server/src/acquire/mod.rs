@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod naming;
 pub mod quality;
 pub mod queue;
+pub mod sports;
 pub mod store;
 pub mod sync;
 
@@ -346,6 +347,10 @@ async fn delete_release_profile(State(state): State<AppState>, _: Owner, Path(id
 
 /// The profile used for a kind of title when none is picked.
 pub fn default_profile<'a>(setup: &'a QualitySetup, kind: &str) -> Option<&'a QualityProfile> {
+    if kind == "sports"
+        && let Some(p) = setup.profiles.iter().find(|p| p.kind == "sports") {
+            return Some(p);
+        }
     let k = if kind == "movie" { "movie" } else { "series" };
     setup.profiles.iter().find(|p| p.kind == k).or_else(|| setup.profiles.iter().find(|p| p.kind == "any")).or(setup.profiles.first())
 }
@@ -602,8 +607,8 @@ pub async fn naming_check_report(state: &AppState) -> anyhow::Result<NamingCheck
     use sqlx::Row;
     let n = naming::Naming::from_settings(state);
     let files = sqlx::query(
-        "SELECT f.path, f.quality, f.release_group, t.id AS tid, t.kind, t.title, t.year, t.path AS tpath, t.series_type
-         FROM media_files f JOIN titles t ON t.id = f.title_id WHERE f.present = 1 AND t.kind IN ('series', 'movie') AND t.path IS NOT NULL",
+        "SELECT f.path, f.quality, f.release_group, f.part_number, f.episode_id, t.id AS tid, t.kind, t.title, t.year, t.path AS tpath, t.series_type
+         FROM media_files f JOIN titles t ON t.id = f.title_id WHERE f.present = 1 AND t.kind IN ('series', 'movie', 'sports') AND t.path IS NOT NULL",
     )
     .fetch_all(&state.db)
     .await?;
@@ -618,7 +623,13 @@ pub async fn naming_check_report(state: &AppState) -> anyhow::Result<NamingCheck
         let qf = naming::quality_full(&quality, &kind, proper, repack);
         let tpath: String = f.get("tpath");
         let (title, year): (String, Option<i64>) = (f.get("title"), f.get("year"));
-        let expected = if kind == "movie" {
+        let expected = if kind == "sports" {
+            let Some(eid) = f.get::<Option<i64>, _>("episode_id") else { continue };
+            let Some((season, number, name, event_id)) = sqlx::query_as::<_, (i64, i64, String, Option<String>)>("SELECT season, number, name, event_id FROM episodes WHERE id = ?").bind(eid).fetch_optional(&state.db).await? else { continue };
+            let sn = sports::SportsNaming::from_settings(state);
+            let e = sports::EventName { league: &title, season, episode: number, part_number: f.get("part_number"), event_title: &name, quality_full: qf, event_id: event_id.as_deref() };
+            format!("{tpath}/{}/{}", sports::season_folder(&sn, season), sports::event_file(&sn, &e))
+        } else if kind == "movie" {
             let m = naming::MovieName { title: &title, year, quality_full: qf, release_group: "", imdb: None, tmdb: None, edition: "" };
             let root = tpath.rsplit_once('/').map(|(r, _)| r).unwrap_or("");
             format!("{root}/{}/{}", naming::movie_folder(&n, &m), naming::movie_file(&n, &m))

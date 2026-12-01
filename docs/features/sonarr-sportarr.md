@@ -421,7 +421,7 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | "Monitor those special events from": Every season / Future / Current / Latest / Next / Recent | How far back specials reach | **Later** |
 | Show all events (Keep every game in the library) + "Remove them" cleanup | Store non-followed games unmonitored; remove when turned off (keeps monitored, with file, downloading, recording, delayed, manually added) | **Should**: maps to Stream-mode catalog entries |
 | Fighting event types (UFC: PPV, Fight Night, DWCS; fetched per league) with per-type quality profile | Choose which card types | **Must**: household sets `SPORTARR_UFC_EVENT_TYPES` |
-| Monitored parts (fighting sports): Early Prelims, Prelims, Main Card, Post Show; "Full Event" (whole card as one file); apply to existing events toggle | Card part selection | **Must**: Main Card default |
+| Monitored parts (fighting sports): Early Prelims, Prelims, Main Card, Post Show; "Full Event" (whole card as one file); apply to existing events toggle | Card part selection | **Must** ✅: Main Card default |
 | Promotion-specific segments: WWE/AEW PLE (Countdown/Kickoff/Pre-Show, Main Show; AEW Zero Hour), ONE (Lead Card/Prelims, Main Card) | Other part vocabularies | **Later**: only if wrestling or ONE gets followed |
 | Session types (motorsport and other session-based leagues; e.g. practice/qualifying/race; list comes from metadata) with per-session quality profile; "No sessions selected = none monitored" | Choose sessions | **Should**: F1 is a likely future add |
 | Event facet picker (dimensions from a league schema) | Generic event filters for leagues with other structure | **Later** |
@@ -449,12 +449,12 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Wanted: Missing Events and Cutoff Unmet (league, sport, date, quality filters) | Wanted lists | **Must**: merge with Sonarr Wanted |
+| Wanted: Missing Events and Cutoff Unmet (league, sport, date, quality filters) | Wanted lists | **Must** ✅: merge with Sonarr Wanted |
 | Calendar: month/agenda, All Sports filter, Monitored Only / All Events filter, TV Only, "Live Now", "TV Schedule Available", legend (Downloaded/Missed/Monitored/LIVE) | Sports calendar | **Must**: one calendar plus the Hearth widget. "Live now" is a nice extra |
 | Activity > Queue (progress, client, protocol, quality, size; remove from client, blocklist, change category, ignore) | Download queue | **Must**: one queue |
 | Activity > Pack import: "Import Pack" scans multi-event packs and matches files to monitored events with confidence; Choose Video; Import Anyway; Retry Import | Handle event packs (e.g. a whole UFC weekend) | **Must**: sports packs are common |
 | Activity > History (grabbed/imported/failed, matched event, confidence, decision) | History | **Must**: one history |
-| Activity > Blocklist (Blocklist Only / Blocklist and Search / Do not Blocklist) | Blocklist | **Must**: one blocklist |
+| Activity > Blocklist (Blocklist Only / Blocklist and Search / Do not Blocklist) | Blocklist | **Must** ✅: one blocklist |
 | Show Unknown Events Items | Show unmatched client items | **Should** |
 | Column chooser / page size | Table options | **Later** |
 
@@ -470,16 +470,16 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Root Folders (with default quality profile and download client category override per root) | Library roots | **Must** |
-| Rename Events toggle (off = keep source filename) | Rename on import | **Must** |
+| Rename Events toggle (off = keep source filename) | Rename on import | **Must** ✅ |
 | Standard Event Format + Event Folder Format; presets incl. "Original Filename"; "Custom format" when edited; Available Tokens | Naming templates | **Must**: keep the current layout so Jellyfin-era files stay valid |
-| `{Sportarr Id}` token (`sportarr-ev-2338110`) and `{Season}{Episode}` (`s2024e12`, season = year) | Reliable matching IDs | **Must**: keep writing them for portability |
-| Create League Folders / Create Season Folders / Create Event Folders | Folder structure (`UFC/Season 2024/`, optional `UFC 310/`) | **Must** |
+| `{Sportarr Id}` token (`sportarr-ev-2338110`) and `{Season}{Episode}` (`s2024e12`, season = year) | Reliable matching IDs | **Must** ✅: keep writing them for portability |
+| Create League Folders / Create Season Folders / Create Event Folders | Folder structure (`UFC/Season 2024/`, optional `UFC 310/`) | **Must** ✅ |
 | Group Events by Type or Session (e.g. `WWE/Season 2026/RAW/`, `PLE/`; unknown → `Other`) | Subfolders per event type | **Later** |
-| Enable Multi-Part Episodes (pt1/pt2/pt3 suffix for card parts) | Part files share an episode number | **Must**: Main Card file naming today |
+| Enable Multi-Part Episodes (pt1/pt2/pt3 suffix for card parts) | Part files share an episode number | **Must** ✅: Main Card file naming today |
 | Reorganize Folders on Rename; Rename Files with path preview | Bulk rename/move existing | **Should** |
-| Replace Illegal Characters | Filename safety | **Must** |
+| Replace Illegal Characters | Filename safety | **Must** ✅ |
 | Import Extra Files + Extra File Extensions; User-Rejected Extensions | Sidecars and blocked types | **Must**: merge with the subtitle/extras importer and safety rules |
-| Use Hardlinks instead of Copy | Hardlink import | **Must** |
+| Use Hardlinks instead of Copy | Hardlink import | **Must** ✅ |
 | Minimum Free Space / Skip Free Space Check | Disk guard | **Must**: one disk budget |
 | Minimum Import Duration | Reject too-short files (samples, highlights) | **Must**: good guard for sports fakes |
 | Missing File Deletion Grace Period | Wait before treating vanished files as deleted | **Should** |

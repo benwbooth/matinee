@@ -69,7 +69,15 @@ async fn consider(state: &AppState, cat: &Catalog, releases: Vec<Release>) -> Ve
         if mode(state, &t.kind) == "off" {
             continue;
         }
-        let wants: Vec<Option<Want>> = if eps.is_empty() { vec![cat.movie_want(t)] } else { eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want(e)).collect() };
+        let wants: Vec<Option<Want>> = if eps.is_empty() {
+            vec![cat.movie_want(t)]
+        } else if t.kind == "sports" {
+            // The card part this release is, and whether that part is wanted.
+            let part = super::sports::part_of_release(&r.title);
+            eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.sports_want(e, part, true)).collect()
+        } else {
+            eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want(e)).collect()
+        };
         if !wants.iter().any(Option::is_some) {
             continue;
         }
@@ -302,6 +310,15 @@ fn queries_for(cat: &Catalog, t: &catalog::Title, eps: &[&catalog::Episode], sea
     if t.kind == "movie" {
         return vec![Query { keywords: t.year.map(|y| format!("{words} {y}")).unwrap_or(words), mode: "movie-search".into(), imdb: t.imdb.clone(), tmdb: t.tmdb, year: t.year, categories: vec![2000], ..Default::default() }];
     }
+    if t.kind == "sports" {
+        let mut out = Vec::new();
+        for e in eps.iter().take(3) {
+            for term in super::sports::search_terms(&e.name) {
+                out.push(Query { keywords: term, mode: "search".into(), categories: vec![5060, 5000], ..Default::default() });
+            }
+        }
+        return out;
+    }
     let anime = t.series_type == "anime";
     let base = Query { keywords: words.clone(), mode: "tv-search".into(), imdb: t.imdb.clone(), tvdb: t.tvdb, categories: if anime { vec![5000, 5070] } else { vec![5000] }, ..Default::default() };
     let mut out = Vec::new();
@@ -417,11 +434,16 @@ pub async fn compare(state: &AppState) -> anyhow::Result<String> {
                 continue;
             }
             let (parent, ep) = if app == "radarr" { ("movieId", None) } else { ("seriesId", r.get("episodeId").and_then(Value::as_i64)) };
-            let Some(pid) = r.get(parent).and_then(Value::as_i64) else { continue };
             if r.get("date").and_then(Value::as_str).unwrap_or_default() < since.as_str() {
                 continue;
             }
-            let title_id: Option<i64> = sqlx::query_scalar("SELECT id FROM titles WHERE source = ? AND source_id = ?").bind(app).bind(pid).fetch_optional(&state.db).await?;
+            // Sportarr leaves seriesId at 0: find the league through the event.
+            let pid = r.get(parent).and_then(Value::as_i64).filter(|p| *p > 0);
+            let title_id: Option<i64> = match (pid, ep) {
+                (Some(pid), _) => sqlx::query_scalar("SELECT id FROM titles WHERE source = ? AND source_id = ?").bind(app).bind(pid).fetch_optional(&state.db).await?,
+                (None, Some(e)) => sqlx::query_scalar("SELECT t.id FROM episodes x JOIN titles t ON t.id = x.title_id WHERE t.source = ? AND x.source_id = ?").bind(app).bind(e).fetch_optional(&state.db).await?,
+                _ => None,
+            };
             let Some(title_id) = title_id else { continue };
             let episode_ids: Vec<i64> = match ep {
                 Some(e) => sqlx::query_scalar("SELECT id FROM episodes WHERE title_id = ? AND source_id = ?").bind(title_id).bind(e).fetch_all(&state.db).await?,

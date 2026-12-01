@@ -63,6 +63,9 @@ pub struct Planned {
     pub size: u64,
     /// Files on disk it replaces.
     pub replaces: Vec<String>,
+    /// Sports: the card part ("Main Card") and its number (pt3).
+    pub part: Option<String>,
+    pub part_number: Option<i64>,
 }
 
 fn ext(p: &Path) -> String {
@@ -182,7 +185,40 @@ pub fn plan(state: &AppState, cat: &Catalog, title_id: i64, grabbed: &[i64], rel
         } else {
             p.file_name().unwrap_or_default().to_string_lossy().into_owned()
         };
-        out.push(Planned { dest: PathBuf::from(&base).join(name), src: p, title_id, episode_ids: Vec::new(), quality: q, size, replaces });
+        out.push(Planned { dest: PathBuf::from(&base).join(name), src: p, title_id, episode_ids: Vec::new(), quality: q, size, replaces, part: None, part_number: None });
+        return Ok(out);
+    }
+    if t.kind == "sports" {
+        // One event (the one grabbed), one part: the biggest video.
+        let e = grabbed.first().and_then(|id| cat.episodes.get(id)).ok_or_else(|| Problem::Unmatched("No event for this download".into()))?;
+        let (p, size) = videos.iter().max_by_key(|(_, s)| *s).cloned().ok_or_else(|| Problem::NoVideo("no video files".into()))?;
+        let part = super::sports::part_of_release(release_title);
+        let ty = e.event_type.clone().unwrap_or_else(|| super::sports::event_type(&e.name).to_owned());
+        let part_number = super::sports::part_number(&ty, part);
+        let q = if q_release.name == "Unknown" { quality::parse_for(&p.to_string_lossy(), "series").name } else { q_release.name.clone() };
+        let existing = cat.part_file(e, part);
+        if let Some(d) = existing.and_then(|f| cat.file_decision(t, f, e.runtime.or(t.runtime)))
+            && !is_upgrade(cat, t, profile, release_title, &q, size, &d) {
+                return Err(Problem::NotUpgrade(format!("The {} on disk is as good or better now", if part.is_empty() { "event" } else { part })));
+            }
+        let sn = super::sports::SportsNaming::from_settings(state);
+        let name = if rename {
+            let n = super::sports::EventName { league: &t.title, season: e.season, episode: e.number, part_number, event_title: &e.name, quality_full: naming::quality_full(&q, "series", proper, repack), event_id: e.event_id.as_deref() };
+            format!("{}.{}", super::sports::event_file(&sn, &n), ext(&p))
+        } else {
+            p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        };
+        out.push(Planned {
+            dest: PathBuf::from(&base).join(super::sports::season_folder(&sn, e.season)).join(name),
+            src: p,
+            title_id,
+            episode_ids: vec![e.id],
+            quality: q,
+            size,
+            replaces: existing.map(|f| f.path.clone()).into_iter().collect(),
+            part: (!part.is_empty()).then(|| part.to_owned()),
+            part_number,
+        });
         return Ok(out);
     }
     let only_file = videos.len() == 1;
@@ -229,6 +265,8 @@ pub fn plan(state: &AppState, cat: &Catalog, title_id: i64, grabbed: &[i64], rel
             quality: q,
             size: *size,
             replaces,
+            part: None,
+            part_number: None,
         });
     }
     if out.is_empty() {
@@ -277,9 +315,9 @@ pub async fn apply(state: &AppState, plans: &[Planned], release_title: &str) -> 
         }
         let dest = p.dest.to_string_lossy().into_owned();
         sqlx::query(
-            "INSERT INTO media_files (title_id, episode_id, path, size, quality, release_group, added_at, present) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            "INSERT INTO media_files (title_id, episode_id, path, size, quality, release_group, added_at, present, part, part_number) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
              ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size, quality = excluded.quality,
-                release_group = excluded.release_group, added_at = excluded.added_at, present = 1, probe = NULL, duration_secs = NULL",
+                release_group = excluded.release_group, added_at = excluded.added_at, present = 1, probe = NULL, duration_secs = NULL, part = excluded.part, part_number = excluded.part_number",
         )
         .bind(p.title_id)
         .bind(p.episode_ids.first())
@@ -288,9 +326,12 @@ pub async fn apply(state: &AppState, plans: &[Planned], release_title: &str) -> 
         .bind(&p.quality)
         .bind(&group)
         .bind(&now)
+        .bind(&p.part)
+        .bind(p.part_number)
         .execute(&state.db)
         .await?;
-        for e in &p.episode_ids {
+        // A card part is one of several files for the event: no single file_path.
+        for e in p.episode_ids.iter().filter(|_| p.part.is_none()) {
             sqlx::query("UPDATE episodes SET file_path = ? WHERE id = ?").bind(&dest).bind(e).execute(&state.db).await?;
         }
     }

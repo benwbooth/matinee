@@ -118,3 +118,41 @@ async fn imports_like_sonarr_and_radarr() {
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].dest, mdir.join("Star Trek - Insurrection (1998) Remux-2160p.mkv"));
 }
+
+#[tokio::test]
+async fn sports_parts_like_sportarr() {
+    let app = app().await;
+    let state = &app.state;
+    store::seed(state).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let lib = root.path().join("Media/Sports/UFC");
+    let dl = root.path().join("Downloads");
+    let ufc = title(state, "sports", "UFC", 1993, &lib).await;
+    sqlx::query("UPDATE titles SET monitored_parts = 'Main Card' WHERE id = ?").bind(ufc).execute(&state.db).await.unwrap();
+    let ppv = episode(state, ufc, 2026, 26, "UFC 329 McGregor vs Holloway 2").await;
+    let fnight = episode(state, ufc, 2026, 34, "UFC Fight Night 285 Hernandez vs Rodrigues").await;
+    sqlx::query("UPDATE episodes SET event_id = 'ev-1662647', event_type = 'ppv' WHERE id = ?").bind(ppv).execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE episodes SET event_id = 'ev-2291638', event_type = 'fightnight' WHERE id = ?").bind(fnight).execute(&state.db).await.unwrap();
+    let cat = catalog::load(state).await.unwrap();
+
+    // Main Card is wanted, Prelims aren't; releases match by number.
+    assert_eq!(cat.match_release("UFC.329.McGregor.vs.Holloway.2.Main.Card.1080p.WEB-DL.H264-nVa"), Some((ufc, vec![ppv])));
+    let e = &cat.episodes[&ppv];
+    assert!(cat.sports_want(e, "Main Card", true).is_some());
+    assert!(cat.sports_want(e, "Prelims", true).is_none());
+
+    let rel = "UFC.329.McGregor.vs.Holloway.2.Main.Card.1080p.WEB-DL.H264-nVa";
+    write(&dl.join(rel).join(format!("{rel}.mkv")), 9000);
+    let plans = importer::plan(state, &cat, ufc, &[ppv], rel, &dl.join(rel)).unwrap();
+    assert_eq!(plans[0].dest, lib.join("Season 2026/UFC - S2026E26 - pt3 - UFC 329 McGregor vs Holloway 2 - WEBDL-1080p - {sportarr-ev-1662647}.mkv"));
+    importer::apply(state, &plans, rel).await.unwrap();
+    let cat = catalog::load(state).await.unwrap();
+    // On disk now: no longer missing (a 1080p file is below the WEB 2160p cutoff, so still upgradable).
+    assert!(matches!(cat.sports_want(&cat.episodes[&ppv], "Main Card", false), Some(catalog::Want::Upgrade(_))), "now on disk");
+
+    // A Fight Night's main card is part 2.
+    let rel = "UFC.Fight.Night.285.Main.Card.720p.WEB.h264-VERUM";
+    write(&dl.join(rel).join(format!("{rel}.mkv")), 5000);
+    let plans = importer::plan(state, &cat, ufc, &[fnight], rel, &dl.join(rel)).unwrap();
+    assert_eq!(plans[0].dest.file_name().unwrap().to_string_lossy(), "UFC - S2026E34 - pt2 - UFC Fight Night 285 Hernandez vs Rodrigues - WEBDL-720p - {sportarr-ev-2291638}.mkv");
+}

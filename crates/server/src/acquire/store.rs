@@ -133,11 +133,47 @@ pub fn any_profile(kind: &str, format_ids: &[(String, i64)]) -> QualityProfile {
     }
 }
 
+/// Sportarr's "WEB-2160p (Alternative)": WEB above Blu-ray above HDTV at each
+/// resolution, upgrades until WEB 2160p; plus Matinee's "on Premiumize" as the
+/// tie-breaker within a rung (Sportarr had no debrid ranking).
+pub fn sports_profile(format_ids: &[(String, i64)]) -> QualityProfile {
+    let one = |q: &str| ProfileItem { name: q.into(), qualities: vec![q.into()], allowed: true };
+    let web = |r: &str| ProfileItem { name: format!("WEB {r}"), qualities: vec![format!("WEBDL-{r}"), format!("WEBRip-{r}")], allowed: true };
+    let mut items = vec![
+        one("SDTV"), one("DVD"), one("Bluray-480p"), one("Bluray-576p"), web("480p"),
+        one("HDTV-720p"), one("Bluray-720p"), web("720p"),
+        one("HDTV-1080p"), one("Bluray-1080p"), web("1080p"),
+        one("HDTV-2160p"), one("Bluray-2160p"), web("2160p"),
+    ];
+    let used: Vec<String> = items.iter().flat_map(|i| i.qualities.clone()).collect();
+    let mut rest: Vec<ProfileItem> = quality::builtin().into_iter().filter(|q| !used.contains(&q.name)).map(|q| ProfileItem { name: q.name.clone(), qualities: vec![q.name], allowed: false }).collect();
+    rest.append(&mut items);
+    let cached = format_ids.iter().find(|(n, _)| n == "Cached on Premiumize").map(|(_, id)| (*id, 100_000));
+    QualityProfile {
+        id: 0,
+        name: "Sports (WEB-2160p)".into(),
+        kind: "sports".into(),
+        upgrade_allowed: true,
+        cutoff: "WEB 2160p".into(),
+        min_format_score: -10_000_000,
+        cutoff_format_score: 0,
+        min_upgrade_format_score: 1,
+        items: rest,
+        scores: cached.into_iter().collect(),
+    }
+}
+
 /// First run: the built-in qualities, today's formats and profiles, and the
-/// executable-release rejection.
+/// executable-release rejection. (Later additions, like the sports profile,
+/// are added when missing.)
 pub async fn seed(state: &AppState) -> anyhow::Result<()> {
     let have: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quality_defs").fetch_one(&state.db).await?;
     if have > 0 {
+        let sports: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM quality_profiles WHERE kind = 'sports')").fetch_one(&state.db).await?;
+        if !sports {
+            let ids: Vec<(String, i64)> = sqlx::query_as("SELECT name, id FROM custom_formats").fetch_all(&state.db).await?;
+            save_profile(state, &sports_profile(&ids)).await?;
+        }
         return Ok(());
     }
     for q in quality::builtin() {
@@ -161,6 +197,7 @@ pub async fn seed(state: &AppState) -> anyhow::Result<()> {
     for kind in ["series", "movie"] {
         save_profile(state, &any_profile(kind, &ids)).await?;
     }
+    save_profile(state, &sports_profile(&ids)).await?;
     sqlx::query("INSERT INTO release_profiles (name, required, ignored) VALUES (?, '[]', ?)")
         .bind("Reject executable releases")
         .bind(serde_json::to_string(&vec![format!("/{DANGEROUS_TITLE}/")])?)
