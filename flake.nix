@@ -24,15 +24,73 @@
             if [ -w /var/tmp/cargo-nix ]; then
               workDir=/var/tmp/cargo-nix/${name}
             fi
+            # The store vendor copy only changes with Cargo.lock; the per-build
+            # copy gets new mtimes, which would rebuild every dependency.
             sed -i "s|^directory = .*|directory = \"${cargoDeps}\"|" "$NIX_BUILD_TOP/.cargo/config.toml"
             (
-              # Writable by every nixbld user; kept to this subshell.
+              # Writable by everyone: each build may run as a different nixbld
+              # user. Kept to this subshell so the outputs get normal modes.
               umask 000
               mkdir -p "$workDir/src" "$workDir/target"
               touch "$workDir"
+              # One build at a time in this directory: devloop's builds of the
+              # working tree (home-services devloop/nix-dev-build) run these
+              # same steps, and two syncs into src/ would mix their files.
+              exec {lock}>>"$workDir/.lock"
+              flock "$lock"
+              # Nix seeds GCC with the output's hash (-frandom-seed), which
+              # differs per commit and in devloop's builds; bindgen reruns on
+              # any change to its clang flags, and everything above it with
+              # it. A fixed seed keeps builds deterministic and reusable.
+              for v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*-frandom-seed=.*/\1/p'); do
+                case ''${!v} in *-frandom-seed=*)
+                  export "$v=$(sed 's/-frandom-seed=[^ ]*/-frandom-seed=${name}/g' <<<"''${!v}")" ;;
+                esac
+              done
+              # Only rewrite files whose content changed (cargo checks mtimes).
               rsync -rc --no-times --no-perms --chmod=a+rwX --delete ./ "$workDir/src/"
+              # mold links several times faster than the default linker.
+              # (Not for the web app: wasm has its own linker.)
+              case "${cargoArgs}" in *wasm32*) ;; *)
+                export RUSTFLAGS="''${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold" ;;
+              esac
+              # The linker wrapper rejects output paths outside the build dir.
               export NIX_ENFORCE_PURITY=0
               cd "$workDir/src"
+              # cxx-qt copies its QML exports with fs::copy, which also
+              # chmods the destination: that fails on a file left by another
+              # nixbld user. The exports are regenerated every build anyway.
+              rm -rf "$workDir/target/cxxqt"
+              # Build scripts that copy files out of the read-only store
+              # (fs::copy keeps the mode): libsqlite3-sys its bindings,
+              # libssh2-sys and lzfse-sys their headers. A copy left by
+              # another nixbld user is read-only to this one and the script
+              # panics (lzfse.h, 2026-11-25). Any build-script run whose out/
+              # holds a file this user can't write goes, fingerprint
+              # included: with only out/ removed cargo still thinks the
+              # script ran and the crate then fails to find its outputs.
+              for d in "$workDir"/target/*/build/*; do
+                [ -d "$d/out" ] || continue
+                if [ -n "$(find "$d/out" -type f ! -writable -print -quit 2>/dev/null)" ]; then
+                  rm -rf "$d" "$(dirname "$(dirname "$d")")/.fingerprint/$(basename "$d")"
+                  continue
+                fi
+              done
+              # fs::copy also chmods its destination, which only the owner
+              # may: a writable file another nixbld user left in a build
+              # script's out/ still fails (tree-sitter's stdlib-symbols.txt,
+              # 2026-11-30). Copy such files over themselves (mode and times
+              # kept) so this user owns them; cheaper than rerunning scripts.
+              find "$workDir"/target -path '*/build/*/out/*' -type f ! -user "$(id -u)" -print0 2>/dev/null |
+                while IFS= read -r -d "" f; do
+                  cp -p "$f" "$f.own" 2>/dev/null && mv -f "$f.own" "$f" || rm -f "$f.own"
+                done
+              # The dev profile for incremental builds, but optimized as for
+              # everyday use (it's the installed app): -O3, no debug info, no
+              # debug assertions or overflow checks, whatever Cargo.toml's
+              # dev profile says (it's for quick test builds).
+              CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_DEV_DEBUG=false \
+              CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false \
               CARGO_HOME="$NIX_BUILD_TOP/.cargo" CARGO_TARGET_DIR="$workDir/target" \
                 cargo build ${cargoArgs} --offline --locked -j "$NIX_BUILD_CORES"
               find "$workDir/target" -mindepth 1 -user "$(id -u)" ! -perm -o+w -exec chmod a+rwX {} + 2>/dev/null || true
@@ -42,12 +100,18 @@
           '';
         in
         rec {
+          # wasm-bindgen-cli at the version Cargo.lock's wasm-bindgen is (they must
+          # match; the system's nixpkgs has an older one).
+          wasmBindgenCli = pkgs.buildWasmBindgenCli rec {
+            src = pkgs.fetchCrate { pname = "wasm-bindgen-cli"; version = "0.2.129"; hash = "sha256-pcecKQd7E8Opw6bkFoE569epUi7gh5qpQF1e5PJY6V8="; };
+            cargoDeps = pkgs.rustPlatform.fetchCargoVendor { inherit src; inherit (src) pname version; hash = "sha256-vmUrWVU7kPJJxO5qIVeAkwQyWDELO1Z4Z5gitz2kco8="; };
+          };
           web = pkgs.rustPlatform.buildRustPackage {
             pname = "matinee-web";
             version = "0.1.0";
             src = pkgs.lib.cleanSource ./.;
             inherit cargoDeps;
-            nativeBuildInputs = [ pkgs.wasm-bindgen-cli pkgs.lld pkgs.rsync ];
+            nativeBuildInputs = [ wasmBindgenCli pkgs.lld pkgs.rsync pkgs.flock ];
             buildPhase = persistentCargo "matinee-web"
               "--profile wasm-release --target wasm32-unknown-unknown -p matinee-web";
             installPhase = ''
@@ -66,12 +130,12 @@
             version = "0.1.0";
             src = pkgs.lib.cleanSource ./.;
             inherit cargoDeps;
-            nativeBuildInputs = [ pkgs.mold pkgs.rsync ];
+            nativeBuildInputs = [ pkgs.mold pkgs.flock pkgs.rsync ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
-            buildPhase = persistentCargo "matinee" "--release -p matinee-server";
+            buildPhase = persistentCargo "matinee" "--profile dev -p matinee-server";
             installPhase = ''
               runHook preInstall
-              install -Dm755 -t $out/bin target/release/matinee-server
+              install -Dm755 -t $out/bin target/debug/matinee-server
               mkdir -p $out/share/matinee
               ln -s ${web} $out/share/matinee/web
               runHook postInstall
