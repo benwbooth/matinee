@@ -161,7 +161,7 @@ fn RequestRow(q: MediaRequest, show_who: bool, on_change: Callback<()>) -> impl 
                 <div class="muted small">
                     {show_who.then(|| format!("{} · ", q.user_name))}
                     {if q.certification.is_empty() { "Not rated".to_owned() } else { q.certification.clone() }}
-                    {(!q.seasons.is_empty()).then(|| format!(" · seasons {}", q.seasons.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")))}
+                    {(!q.seasons.is_empty()).then(|| format!(" · season{} {}", if q.seasons.len() == 1 { "" } else { "s" }, q.seasons.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")))}
                 </div>
                 {(!q.note.is_empty()).then(|| view! { <div class="small">{format!("“{}”", q.note)}</div> })}
                 {(!q.reason.is_empty()).then(|| view! { <div class="small muted">{q.reason.clone()}</div> })}
@@ -213,7 +213,7 @@ fn InboxRow(q: MediaRequest, on_change: Callback<()>) -> impl IntoView {
                 <div class="small"><strong>{q.user_name.clone()}</strong>{if for_kid { " wants to watch this" } else { " wants this downloaded" }}</div>
                 <div class="muted small">
                     {if q.certification.is_empty() { "Not rated".to_owned() } else { format!("Rated {}", q.certification) }}
-                    {(!q.seasons.is_empty()).then(|| format!(" · seasons {}", q.seasons.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")))}
+                    {(!q.seasons.is_empty()).then(|| format!(" · season{} {}", if q.seasons.len() == 1 { "" } else { "s" }, q.seasons.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")))}
                     {q.title_id.is_none().then_some(" · not in the library yet")}
                 </div>
                 {(!q.note.is_empty()).then(|| view! { <div class="small">{format!("“{}”", q.note)}</div> })}
