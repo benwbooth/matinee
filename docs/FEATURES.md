@@ -249,7 +249,10 @@ Each line is one Matinee subsystem and the features it absorbs.
   and HLS streams, playback start/progress/stopped reporting, played and
   favorite state, subtitles. Matinee's accounts, PINs and family rules apply.
   Scheduled as phase 4c, after streaming (it reuses the playback decisions
-  and transcode sessions).
+  and transcode sessions). Done 2026-11-30 at /jellyfin (+ jellyfin-web at
+  /jellyfin/web, which the official iOS app loads); tested end to end with
+  jellyfin-web. Not yet: debrid/torrent sources inside the Jellyfin apps,
+  image-subtitle burn-in, trickplay, SyncPlay, kids (family rules, phase 5).
 - **A great phone experience in the web app itself** (Ben, 2026-11-30), not
   only through the Jellyfin apps: every screen designed for the phone layout
   too (player with touch controls: tap to show/hide, double-tap sides to skip,
