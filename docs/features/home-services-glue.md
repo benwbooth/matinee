@@ -103,52 +103,60 @@ Source files: `media-stack/README.md`, `media-stack/media_stack/{janitor,janitor
 
 ## Janitor: failed / stalled download cleanup (Sonarr + Radarr queues)
 
+> Decided 2026-12-01 (Ben): the janitor's queue clean-up is not ported. It patches over the *arr queue, which Matinee doesn't have: Matinee's own downloads never wait for a person (phase 7c), so the Arr-specific mechanics below are **Skip**. The rules themselves (dangerous files at once, grace periods, dead-mount guard, no unpacker, blocklist + one re-search) stay **Must** as built-in behaviour of 7c. Retention and emergency clean-up are phase 8.
+
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| `MEDIA_CLEANER_FAILED_IMPORTS_ENABLED` (default true) | Master switch. | **Must** |
-| Queue scan | `GET queue?pageSize=1000`, including unknown series/movie items. Sonarr also includes series and episode. | **Must** (Matinee's own download queue) |
-| Terminal reasons (completed + warning/error status) | Message fragments matched: "found potentially dangerous file", "found executable file", "found archive file", "automatic import is not possible", "unable to determine if file is a sample", "no files found are eligible for import", "one or more episodes expected in this release were not imported or missing from the release" (partial pack), "was not found in the grabbed release" (grab mismatch). | **Must**. Matinee's import engine should produce these states natively: dangerous, archive, sample-unknown, nothing importable, partial pack, wrong episode. |
-| Dangerous payload is immediate | Dangerous or executable files skip the grace period **and** the TBA exemption. | **Must** |
-| Grace period | Other reasons must be older than `MEDIA_CLEANER_FAILED_IMPORTS_GRACE_MINUTES` (default 15), measured from the queue item's `added`. No reliable age means no action. | **Must** |
-| Stalled downloads | `trackedDownloadState=downloading` with "stalled with no connections". The janitor tracks first-seen time per (service, download id) and acts after `MEDIA_CLEANER_STALLED_DOWNLOAD_GRACE_MINUTES` (default 10). The timer resets when the stall clears. | **Must**. Also covers uncached debrid / swarm-less torrents (an uncached 4K that never arrives). |
-| Empty-import classification | For "nothing eligible", partial/mismatch and archive reasons, it inspects the download path: **has video** / **no video** / **empty** / **missing** / **unknown** / **unreadable**. No video (only junk files) is removed **immediately**. Has video, empty or unknown waits out the grace. | **Must** |
-| Dead-mount guard | If the path is missing **and** its parent is missing or empty (or there is an OSError), the mount is treated as broken. The janitor logs an error and does **not** touch the item, so an outage never blocklists the whole queue. | **Must** |
-| Archive handling | An archive ("found archive file") counts as junk, but **keeps** the TBA hold. There is no unpacker by design. | **Must**. Never add an unpacker. |
-| TBA exemption | A non-dangerous failure with "episode has a tba title and recently aired" is left alone (the TBA refresh handles it). | **Must** |
-| Deduplication | Items are grouped by download id (season packs, multi-file). Search ids are merged across the group. | **Must** |
-| Remove + blocklist | `DELETE queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false&changeCategory=false`. | **Must** (Matinee blocklist) |
+| `MEDIA_CLEANER_FAILED_IMPORTS_ENABLED` (default true) | Master switch. | **Skip** (replaced by Matinee's own queue, 7c) |
+| Queue scan | `GET queue?pageSize=1000`, including unknown series/movie items. Sonarr also includes series and episode. | **Skip** (replaced by Matinee's own queue, 7c) (Matinee's own download queue) |
+| Terminal reasons (completed + warning/error status) | Message fragments matched: "found potentially dangerous file", "found executable file", "found archive file", "automatic import is not possible", "unable to determine if file is a sample", "no files found are eligible for import", "one or more episodes expected in this release were not imported or missing from the release" (partial pack), "was not found in the grabbed release" (grab mismatch). | **Must** (7c, built in). Matinee's import engine should produce these states natively: dangerous, archive, sample-unknown, nothing importable, partial pack, wrong episode. |
+| Dangerous payload is immediate | Dangerous or executable files skip the grace period **and** the TBA exemption. | **Must** (7c, built in) |
+| Grace period | Other reasons must be older than `MEDIA_CLEANER_FAILED_IMPORTS_GRACE_MINUTES` (default 15), measured from the queue item's `added`. No reliable age means no action. | **Must** (7c, built in) |
+| Stalled downloads | `trackedDownloadState=downloading` with "stalled with no connections". The janitor tracks first-seen time per (service, download id) and acts after `MEDIA_CLEANER_STALLED_DOWNLOAD_GRACE_MINUTES` (default 10). The timer resets when the stall clears. | **Must** (7c, built in). Also covers uncached debrid / swarm-less torrents (an uncached 4K that never arrives). |
+| Empty-import classification | For "nothing eligible", partial/mismatch and archive reasons, it inspects the download path: **has video** / **no video** / **empty** / **missing** / **unknown** / **unreadable**. No video (only junk files) is removed **immediately**. Has video, empty or unknown waits out the grace. | **Must** (7c, built in) |
+| Dead-mount guard | If the path is missing **and** its parent is missing or empty (or there is an OSError), the mount is treated as broken. The janitor logs an error and does **not** touch the item, so an outage never blocklists the whole queue. | **Must** (7c, built in) |
+| Archive handling | An archive ("found archive file") counts as junk, but **keeps** the TBA hold. There is no unpacker by design. | **Must** (7c, built in). Never add an unpacker. |
+| TBA exemption | A non-dangerous failure with "episode has a tba title and recently aired" is left alone (the TBA refresh handles it). | **Must** (7c, built in) |
+| Deduplication | Items are grouped by download id (season packs, multi-file). Search ids are merged across the group. | **Must** (7c, built in) |
+| Remove + blocklist | `DELETE queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false&changeCategory=false`. | **Must** (7c, built in) (Matinee blocklist) |
 | Stale client fallback | On HTTP 400/500 (Arr can't reach the saved client), it retries with `removeFromClient=false` and then removes the torrent directly from the matching client by name and hash. | **Should** (internal in Matinee, but keep "blocklist even if the client is down") |
-| RDTClient double-delete | After a successful Arr removal of an RDTClient item, it also calls the native RDTClient delete, because the qBit-compat delete follows the finished action. | **Must** (native debrid delete) |
-| Replacement search | After cleanup, starts **one** deduplicated `EpisodeSearch` (episode ids) or `MoviesSearch` (movie ids) per service. If there are no ids, it logs a warning and leaves normal monitoring in place. | **Must** |
-| Partial-pack search scope | For partial or mismatch reasons, episodes that already have a file are dropped from the re-search. | **Must** |
-| Other warnings left alone | Non-terminal warnings, active non-stalled downloads and items without a reliable age are not touched. | **Must** |
+| RDTClient double-delete | After a successful Arr removal of an RDTClient item, it also calls the native RDTClient delete, because the qBit-compat delete follows the finished action. | **Skip** (replaced by Matinee's own queue, 7c) (native debrid delete) |
+| Replacement search | After cleanup, starts **one** deduplicated `EpisodeSearch` (episode ids) or `MoviesSearch` (movie ids) per service. If there are no ids, it logs a warning and leaves normal monitoring in place. | **Must** (7c, built in) |
+| Partial-pack search scope | For partial or mismatch reasons, episodes that already have a file are dropped from the re-search. | **Must** (7c, built in) |
+| Other warnings left alone | Non-terminal warnings, active non-stalled downloads and items without a reliable age are not touched. | **Must** (7c, built in) |
 | Sports not covered | The failed-import loop handles Sonarr and Radarr only, **not Sportarr**. | **Should**. Matinee's unified queue covers sports too (an improvement). |
 
 ## Janitor: Sonarr blocked-pack recovery
 
+> Decided 2026-12-01 (Ben): the janitor's queue clean-up is not ported. It patches over the *arr queue, which Matinee doesn't have: Matinee's own downloads never wait for a person (phase 7c), so the Arr-specific mechanics below are **Skip**. The rules themselves (dangerous files at once, grace periods, dead-mount guard, no unpacker, blocklist + one re-search) stay **Must** as built-in behaviour of 7c. Retention and emergency clean-up are phase 8.
+
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Trigger | Queue groups whose reason is partial pack or grab mismatch, not dangerous, and older than the grace period. | **Must** |
-| Fully-imported check | If every queued episode already has an on-disk file of non-zero size, the stale queue entry is dismissed (`removeFromClient=false, blocklist=false, skipRedownload=true`). No blocklist, no delete, no search. | **Must** |
-| Manual-import recovery | Calls `manualimport?folder=…&downloadId=…&filterExistingFiles=true`. A file is accepted only if: its only rejection is "not found in grabbed release"; it maps to exactly one episode, in this queue, with no file yet; the series and download id match; the filename has an exact `SxxEyy` matching the episode; it is inside the download folder; it has a video extension; size >0; and it has quality and languages. Ambiguous (duplicate) matches are dropped. | **Must**. Matinee's importer should do this natively: trust exact SxxEyy over the grabbed-release episode list. |
-| Copy mode | `ManualImport` with `importMode=copy` (hardlink/copy, keeps the download seeding). | **Must** |
-| Command tracking | Remembers the command id per download. While it is queued or started, cleanup is deferred ("never delete files underneath a running import"). Each download is tried at most once. | **Must** |
-| Unreadable or API error means preserve | An unreadable path or API/OS errors defer the item instead of cleaning it. | **Must** |
+| Trigger | Queue groups whose reason is partial pack or grab mismatch, not dangerous, and older than the grace period. | **Skip** (replaced by Matinee's own queue, 7c) |
+| Fully-imported check | If every queued episode already has an on-disk file of non-zero size, the stale queue entry is dismissed (`removeFromClient=false, blocklist=false, skipRedownload=true`). No blocklist, no delete, no search. | **Skip** (replaced by Matinee's own queue, 7c) |
+| Manual-import recovery | Calls `manualimport?folder=…&downloadId=…&filterExistingFiles=true`. A file is accepted only if: its only rejection is "not found in grabbed release"; it maps to exactly one episode, in this queue, with no file yet; the series and download id match; the filename has an exact `SxxEyy` matching the episode; it is inside the download folder; it has a video extension; size >0; and it has quality and languages. Ambiguous (duplicate) matches are dropped. | **Skip** (replaced by Matinee's own queue, 7c). Matinee's importer should do this natively: trust exact SxxEyy over the grabbed-release episode list. |
+| Copy mode | `ManualImport` with `importMode=copy` (hardlink/copy, keeps the download seeding). | **Skip** (replaced by Matinee's own queue, 7c) |
+| Command tracking | Remembers the command id per download. While it is queued or started, cleanup is deferred ("never delete files underneath a running import"). Each download is tried at most once. | **Skip** (replaced by Matinee's own queue, 7c) |
+| Unreadable or API error means preserve | An unreadable path or API/OS errors defer the item instead of cleaning it. | **Must** (7c, built in) |
 | Dry-run suppression | Failed-import dry-run also suppresses recovery imports and dismissals. | **Should** |
 
 ## Janitor: TBA-title refresh
 
+> Decided 2026-12-01 (Ben): the janitor's queue clean-up is not ported. It patches over the *arr queue, which Matinee doesn't have: Matinee's own downloads never wait for a person (phase 7c), so the Arr-specific mechanics below are **Skip**. The rules themselves (dangerous files at once, grace periods, dead-mount guard, no unpacker, blocklist + one re-search) stay **Must** as built-in behaviour of 7c. Retention and emergency clean-up are phase 8.
+
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| `MEDIA_CLEANER_TBA_REFRESH_ENABLED` (default true) | Turns the refresh on or off. | **Must** |
-| Behaviour | For completed Sonarr queue items held with "episode has a TBA title and recently aired", it sends `RefreshSeries` for that series. Sonarr's 1-minute completed-download check then imports once the real title appears (worst case ~6 min instead of the 12 h metadata refresh). | **Must**. Matinee: refresh episode metadata on demand when an import is waiting on a TBA title, or allow import with a placeholder title and rename later. |
-| Cooldown | One refresh per series per `MEDIA_CLEANER_TBA_REFRESH_COOLDOWN_MINUTES` (default 15). Several held items for one series cause one refresh. | **Must** |
+| `MEDIA_CLEANER_TBA_REFRESH_ENABLED` (default true) | Turns the refresh on or off. | **Skip** (replaced by Matinee's own queue, 7c) |
+| Behaviour | For completed Sonarr queue items held with "episode has a TBA title and recently aired", it sends `RefreshSeries` for that series. Sonarr's 1-minute completed-download check then imports once the real title appears (worst case ~6 min instead of the 12 h metadata refresh). | **Skip** (replaced by Matinee's own queue, 7c). Matinee: refresh episode metadata on demand when an import is waiting on a TBA title, or allow import with a placeholder title and rename later. |
+| Cooldown | One refresh per series per `MEDIA_CLEANER_TBA_REFRESH_COOLDOWN_MINUTES` (default 15). Several held items for one series cause one refresh. | **Skip** (replaced by Matinee's own queue, 7c) |
 
 ## Janitor: download path mapping
 
+> Decided 2026-12-01 (Ben): the janitor's queue clean-up is not ported. It patches over the *arr queue, which Matinee doesn't have: Matinee's own downloads never wait for a person (phase 7c), so the Arr-specific mechanics below are **Skip**. The rules themselves (dangerous files at once, grace periods, dead-mount guard, no unpacker, blocklist + one re-search) stay **Must** as built-in behaviour of 7c. Retention and emergency clean-up are phase 8.
+
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| qBittorrent `/downloads` mapping | Each pass makes sure Sonarr and Radarr have a remote path mapping from `QBITTORRENT_REMOTE_DOWNLOAD_PATH` (`/downloads/`) to `QBITTORRENT_LOCAL_DOWNLOAD_PATH` (`/data/Downloads/`) for the host of the client named "qBittorrent via PIA". This covers grabs saved outside category paths. In dry-run it only logs `WOULD_MAP`. | **Must**. Matinee needs remote→local path mapping for qBittorrent (its container sees `/downloads` and `/data`). |
+| qBittorrent `/downloads` mapping | Each pass makes sure Sonarr and Radarr have a remote path mapping from `QBITTORRENT_REMOTE_DOWNLOAD_PATH` (`/downloads/`) to `QBITTORRENT_LOCAL_DOWNLOAD_PATH` (`/data/Downloads/`) for the host of the client named "qBittorrent via PIA". This covers grabs saved outside category paths. In dry-run it only logs `WOULD_MAP`. | **Skip** (replaced by Matinee's own queue, 7c). Matinee needs remote→local path mapping for qBittorrent (its container sees `/downloads` and `/data`). |
 
 ## Janitor: debrid cloud storage cleanup (RDTClient)
 
