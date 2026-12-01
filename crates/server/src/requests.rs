@@ -230,7 +230,7 @@ fn rating_line(cert: &str) -> String {
 async fn notify_approvers(state: &AppState, id: i64, token: &str) {
     let Ok(q) = one(state, id).await else { return };
     let Ok(to) = approvers(state, q.user_id).await else { return };
-    let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+    let base = state.settings.text("general.public_url").trim_end_matches('/').to_owned();
     let act = |a: &str| format!("{base}/api/requests/act/{id}/{token}/{a}");
     let title = format!("{} wants to watch {}", q.user_name, q.name);
     let mut body = format!("{}{} · {}", q.name, q.year.map(|y| format!(" ({y})")).unwrap_or_default(), rating_line(&q.certification));
@@ -295,7 +295,7 @@ pub async fn decide(state: &AppState, id: i64, by: i64, approve: bool, d: &Decis
                     status = "failed";
                 }
                 if let Ok(to) = approvers(state, -1).await {
-                    let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+                    let base = state.settings.text("general.public_url").trim_end_matches('/').to_owned();
                     notify::send(state, &to, "request_failed", &Payload { title: format!("{}: download didn't start", q.name), body: reason.clone(), url: format!("{base}/#requests"), ..Default::default() }).await;
                 }
             }
@@ -325,7 +325,7 @@ pub async fn decide(state: &AppState, id: i64, by: i64, approve: bool, d: &Decis
             (true, "available") => "It's ready to watch.".into(),
             (true, _) => "It's on its way; you'll get another message when it's ready.".into(),
         };
-        let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+        let base = state.settings.text("general.public_url").trim_end_matches('/').to_owned();
         notify::send(
             state,
             &[after.user_id],
@@ -515,7 +515,7 @@ pub async fn follow_up(state: &AppState) -> anyhow::Result<String> {
         if has {
             sqlx::query("UPDATE requests SET status = 'available' WHERE id = ?").bind(q.id).execute(&state.db).await?;
             ready += 1;
-            let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+            let base = state.settings.text("general.public_url").trim_end_matches('/').to_owned();
             notify::send(state, &[q.user_id], "request_available", &Payload { title: format!("{} is ready", q.name), body: "It's ready to watch.".into(), url: format!("{base}/#title/{t}"), tag: Some(format!("request-{}", q.id)), ..Default::default() }).await;
         }
     }

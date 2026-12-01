@@ -102,7 +102,7 @@ async fn one_issue(State(state): State<AppState>, user: User, Path(id): Path<i64
 }
 
 async fn tell(state: &AppState, users: &[i64], event: &str, title: String, body: String, id: i64) {
-    let base = state.settings.text("server.public_url").trim_end_matches('/').to_owned();
+    let base = state.settings.text("general.public_url").trim_end_matches('/').to_owned();
     notify::send(state, users, event, &Payload { title, body, url: format!("{base}/#issues"), tag: Some(format!("issue-{id}")), ..Default::default() }).await;
 }
 

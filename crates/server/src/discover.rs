@@ -58,7 +58,7 @@ async fn fetch(state: &AppState, url: &str) -> anyhow::Result<Value> {
 }
 
 fn tmdb_key(state: &AppState) -> String {
-    state.settings.text("discover.tmdb_api_key")
+    state.settings.text("tmdb.api_key")
 }
 
 fn s(v: &Value, k: &str) -> String {

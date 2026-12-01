@@ -82,7 +82,7 @@ pub struct PayloadAction {
 }
 
 fn public_url(state: &AppState) -> String {
-    state.settings.text("server.public_url").trim_end_matches('/').to_owned()
+    state.settings.text("general.public_url").trim_end_matches('/').to_owned()
 }
 
 /// Web Push for an event, to those of these people who want that event.
