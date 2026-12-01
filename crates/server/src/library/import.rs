@@ -21,7 +21,7 @@ fn int(v: &Value, k: &str) -> i64 {
 }
 
 /// The API key from an *arr config.xml.
-fn arr_key(path: &str) -> anyhow::Result<String> {
+pub fn arr_key(path: &str) -> anyhow::Result<String> {
     let xml = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let start = xml.find("<ApiKey>").context("no ApiKey in config.xml")? + 8;
     let end = xml[start..].find("</ApiKey>").context("no ApiKey in config.xml")?;
@@ -67,6 +67,10 @@ impl Arr {
 
     pub async fn put(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
         self.send(reqwest::Method::PUT, path, body).await
+    }
+
+    pub async fn delete(&self, path: &str) -> anyhow::Result<Value> {
+        self.send(reqwest::Method::DELETE, path, &Value::Null).await
     }
 
     async fn send(&self, method: reqwest::Method, path: &str, body: &Value) -> anyhow::Result<Value> {

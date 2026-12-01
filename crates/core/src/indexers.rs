@@ -20,6 +20,111 @@ pub struct IndexerInfo {
     pub disabled_until: Option<String>,
     /// The definition file is missing (removed upstream).
     pub missing: bool,
+    /// public / semi-private / private
+    pub kind: String,
+    pub language: String,
+    /// The site's addresses (first is the default) and old ones it moved from.
+    pub links: Vec<String>,
+    /// Top-level Newznab categories it has (2000 movies, 5000 TV, ...).
+    pub categories: Vec<u32>,
+    pub options: IndexerOptions,
+    /// Matinee signed in to the site at this time (sites with a sign-in).
+    pub signed_in_at: Option<String>,
+    pub has_login: bool,
+    pub failing_since: Option<String>,
+    /// The Torznab feed address other apps can use.
+    pub feed_url: String,
+}
+
+/// Per-indexer switches, limits and seeding goals (Prowlarr's per-indexer
+/// settings and sync profiles).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexerOptions {
+    /// Checked for new releases every few minutes.
+    pub rss: bool,
+    /// Used when Matinee (or Sonarr/Radarr) searches by itself.
+    pub auto_search: bool,
+    /// Used when someone searches (Stream now, the Search page).
+    pub interactive: bool,
+    pub min_seeders: i64,
+    pub seed_ratio: Option<f64>,
+    /// Minutes.
+    pub seed_time: Option<i64>,
+    pub pack_seed_time: Option<i64>,
+    pub query_limit: Option<i64>,
+    pub grab_limit: Option<i64>,
+    /// "day" or "hour"
+    pub limit_unit: String,
+    /// When a site has both, take the magnet rather than the .torrent.
+    pub prefer_magnet: bool,
+    pub tags: Vec<String>,
+}
+
+impl Default for IndexerOptions {
+    fn default() -> Self {
+        IndexerOptions {
+            rss: true,
+            auto_search: true,
+            interactive: true,
+            min_seeders: 1,
+            seed_ratio: None,
+            seed_time: None,
+            pack_seed_time: None,
+            query_limit: None,
+            grab_limit: None,
+            limit_unit: "day".into(),
+            prefer_magnet: true,
+            tags: Vec::new(),
+        }
+    }
+}
+
+/// One indexer's numbers over a period.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexerStats {
+    pub indexer_id: i64,
+    pub name: String,
+    pub queries: i64,
+    pub failed: i64,
+    pub rss: i64,
+    pub grabs: i64,
+    pub failed_grabs: i64,
+    pub avg_ms: i64,
+    pub results: i64,
+    /// Queries per source (stream, manual, sonarr, radarr, ...).
+    pub by_source: Vec<(String, i64)>,
+}
+
+/// One logged query, grab, test or sign-in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueryLog {
+    pub id: i64,
+    pub at: String,
+    pub indexer_id: i64,
+    pub indexer: String,
+    pub kind: String,
+    pub source: String,
+    pub query: String,
+    /// JSON of what was sent.
+    pub params: String,
+    pub results: i64,
+    pub ms: i64,
+    pub error: Option<String>,
+    pub title: Option<String>,
+}
+
+/// What Switch over did (or would do) in one app.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArrSwitch {
+    pub app: String,
+    pub changed: Vec<String>,
+    pub added: Vec<String>,
+    pub left: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// A definition in the catalog (Prowlarr's files).
@@ -33,8 +138,13 @@ pub struct DefinitionInfo {
     pub kind: String,
     pub links: Vec<String>,
     pub settings: Vec<SettingInfo>,
-    /// Needs a sign-in Matinee can't do yet.
+    /// Signs in with a picture puzzle (captcha) Matinee can't solve: paste a cookie instead.
     pub needs_login: bool,
+    /// Signs in with a user name and password, which Matinee does itself.
+    pub has_login: bool,
+    pub legacylinks: Vec<String>,
+    /// Top-level Newznab categories (2000 movies, 5000 TV, ...).
+    pub categories: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +165,9 @@ pub struct IndexerSave {
     pub enabled: bool,
     pub priority: i64,
     pub settings: Vec<(String, String)>,
+    /// None leaves them as they are (the on/off switch sends none).
+    #[serde(default)]
+    pub options: Option<IndexerOptions>,
 }
 
 /// A release that can be streamed or downloaded.
@@ -86,6 +199,8 @@ pub struct Source {
     pub group: String,
     /// Higher is better; the list comes sorted by it.
     pub score: i64,
+    /// Newznab categories the site gave it.
+    pub categories: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

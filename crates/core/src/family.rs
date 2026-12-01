@@ -260,6 +260,7 @@ pub const NOTIFY_EVENTS: &[(&str, &str)] = &[
     ("issue_created", "Someone reported a problem (approvers)"),
     ("issue_comment", "A reply on a problem report"),
     ("issue_resolved", "A problem you reported was fixed"),
+    ("health", "Something on the server stopped (or started) working (owner)"),
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

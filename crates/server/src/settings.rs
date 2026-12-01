@@ -304,6 +304,22 @@ const DEFS: &[Def] = &[
         default: || json!("/prowlarr"),
     },
     Def {
+        key: "indexers.cache_minutes",
+        section: "Indexers",
+        label: "Keep results for",
+        help: "The same search within this time is answered from memory instead of asking the site again (fewer bans and limits). RSS checks keep results 10 minutes at most. 0 turns it off.",
+        kind: || number(0, 240, "minutes"),
+        default: || json!(30),
+    },
+    Def {
+        key: "indexers.feed_base",
+        section: "Indexers",
+        label: "Address other apps use",
+        help: "How Sonarr, Radarr and Sportarr reach Matinee's Torznab feeds (inside Docker: http://matinee:8797).",
+        kind: || SettingKind::Text,
+        default: || json!("http://matinee:8797"),
+    },
+    Def {
         key: "premiumize.api_key",
         section: "Premiumize",
         label: "API key",

@@ -233,6 +233,57 @@ async fn check_proxy(state: &AppState) -> (Outcome, Option<String>) {
     }
 }
 
+/// Is the VPN proxy working right now? (Rechecked at most every 2 minutes.)
+pub async fn proxy_works(state: &AppState) -> bool {
+    let previous = state.health.inner.lock().unwrap().proxy_checked.clone();
+    match previous {
+        Some((at, r)) if Utc::now() - at < TimeDelta::minutes(2) => r.is_ok(),
+        _ => {
+            let r = proxy_exit_ip(&state.settings.text("vpn.proxy_url")).await;
+            let ok = r.is_ok();
+            state.health.inner.lock().unwrap().proxy_checked = Some((Utc::now(), r));
+            ok
+        }
+    }
+}
+
+/// Indexers: none on, some resting after failures, some failing for hours.
+async fn check_indexers(state: &AppState) -> Vec<Outcome> {
+    let rows: Vec<(String, bool, Option<String>, Option<String>, i64)> =
+        sqlx::query_as("SELECT name, enabled, disabled_until, failing_since, long_fail_told FROM indexers ORDER BY name").fetch_all(&state.db).await.unwrap_or_default();
+    let now = Utc::now();
+    let on: Vec<_> = rows.iter().filter(|r| r.1).collect();
+    let mut out = Vec::new();
+    if on.is_empty() {
+        out.push(err("indexers", "Indexers", "No indexers are switched on: nothing can be searched (System › Indexers)"));
+        return out;
+    }
+    let since = |t: &Option<String>| t.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| now - t.with_timezone(&Utc));
+    let long: Vec<&String> = on.iter().filter(|r| since(&r.3).is_some_and(|d| d > TimeDelta::hours(6))).map(|r| &r.0).collect();
+    let resting: Vec<&String> = on.iter().filter(|r| r.2.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t.with_timezone(&Utc) > now)).map(|r| &r.0).collect();
+    let join = |v: &[&String]| v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+    out.push(if !long.is_empty() {
+        err("indexers", "Indexers", format!("Not working for more than 6 hours: {}", join(&long)))
+    } else if !resting.is_empty() {
+        warn("indexers", "Indexers", format!("Resting after failures: {} ({} of {} working)", join(&resting), on.len() - resting.len(), on.len()))
+    } else {
+        ok("indexers", "Indexers", format!("{} switched on, all working", on.len()))
+    });
+    // Tell the owner once per long outage.
+    for r in on.iter().filter(|r| r.4 == 0 && since(&r.3).is_some_and(|d| d > TimeDelta::hours(6))) {
+        let _ = sqlx::query("UPDATE indexers SET long_fail_told = 1 WHERE name = ?").bind(&r.0).execute(&state.db).await;
+        let owners: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all(&state.db).await.unwrap_or_default();
+        crate::notify::send(
+            state,
+            &owners,
+            "health",
+            &crate::notify::Payload { title: format!("{} isn't working", r.0), body: "It has failed for more than 6 hours. Matinee keeps trying; check it in System › Indexers.".into(), tag: Some(format!("indexer-{}", r.0)), ..Default::default() },
+        )
+        .await;
+    }
+    out
+}
+
 async fn proxy_exit_ip(proxy: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(proxy).map_err(|e| e.to_string())?)
@@ -428,6 +479,7 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
     if let Some(g) = state.downloads.control.lock().unwrap().guard.clone() {
         outcomes.push(err("space_guard", "Downloads", g));
     }
+    outcomes.extend(check_indexers(state).await);
     outcomes.push(check_backups(state));
     outcomes.push(check_tasks(state));
 
@@ -465,6 +517,11 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
                 (_, Level::Info) => format!("{label} is fine again: {message}"),
                 _ => format!("{label}: {message}"),
             };
+            // Problems and their fixes reach the owner's devices (not the startup report of fine checks).
+            if after >= Level::Error || (after == Level::Info && before.is_some_and(|b| b >= Level::Error)) {
+                let owners: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all(&state.db).await.unwrap_or_default();
+                crate::notify::send(state, &owners, "health", &crate::notify::Payload { title: format!("Matinee: {label}"), body: text.clone(), tag: Some(format!("health-{name}")), ..Default::default() }).await;
+            }
             state
                 .events
                 .emit(

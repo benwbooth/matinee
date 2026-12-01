@@ -21,6 +21,9 @@ pub struct Definition {
     pub caps: Caps,
     pub settings: Vec<Setting>,
     pub login: Option<Y>,
+    /// Seconds to wait between requests to the site.
+    #[serde(rename = "requestDelay")]
+    pub request_delay: Option<f64>,
     pub search: Search,
     pub download: Option<Download>,
 }
@@ -129,6 +132,40 @@ pub struct Field {
     pub case: Option<serde_yaml::Mapping>,
 }
 
+/// How to sign in to a site (Cardigann's `login:` block).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Login {
+    pub path: String,
+    pub submitpath: String,
+    /// post, form, get, cookie or oneurl (no method: form).
+    pub method: String,
+    pub form: String,
+    pub inputs: serde_yaml::Mapping,
+    pub selectorinputs: HashMap<String, Field>,
+    pub getselectorinputs: HashMap<String, Field>,
+    #[serde(deserialize_with = "string_list")]
+    pub cookies: Vec<String>,
+    pub headers: serde_yaml::Mapping,
+    pub error: Vec<LoginError>,
+    pub test: LoginTest,
+    pub captcha: Option<Y>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LoginError {
+    pub selector: String,
+    pub message: Option<Field>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LoginTest {
+    pub path: String,
+    pub selector: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Download {
@@ -149,6 +186,28 @@ fn string_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 impl Definition {
     pub fn parse(yaml: &str) -> anyhow::Result<Definition> {
         Ok(serde_yaml::from_str(yaml.trim_start_matches('\u{feff}'))?)
+    }
+
+    /// The sign-in block, if the site has one.
+    pub fn login_block(&self) -> Option<Login> {
+        let mut l: Login = serde_yaml::from_value(self.login.clone()?).ok()?;
+        if l.method.is_empty() {
+            l.method = "form".into();
+        }
+        Some(l)
+    }
+
+    /// Matinee signs in itself (user name and password), rather than taking a pasted cookie.
+    pub fn signs_in(&self) -> bool {
+        self.login_block().is_some_and(|l| l.method != "cookie" && l.captcha.is_none())
+    }
+
+    /// Top-level Newznab categories the site has (2000, 5000, ...).
+    pub fn top_categories(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.category_map().iter().filter_map(|(_, name)| newznab_id(name)).map(|c| c / 1000 * 1000).collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Search paths, including the old single `path:` form.

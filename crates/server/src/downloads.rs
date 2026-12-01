@@ -359,7 +359,7 @@ async fn add(State(state): State<AppState>, Owner(owner): Owner, Json(req): Json
     Ok(Json(out))
 }
 
-async fn add_qbit(state: &AppState, link: &str, category: &str) -> anyhow::Result<String> {
+pub(crate) async fn add_qbit(state: &AppState, link: &str, category: &str) -> anyhow::Result<String> {
     state.qbit.post_form(state, "torrents/add", &[("urls", link), ("category", category)]).await?;
     Ok("Added to qBittorrent".into())
 }
@@ -371,7 +371,7 @@ fn display_name(link: &str) -> String {
         .unwrap_or_else(|| link.rsplit('/').next().unwrap_or(link).chars().take(80).collect())
 }
 
-async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: Option<String>, category: &str, cloud_only: bool) -> anyhow::Result<String> {
+pub(crate) async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: Option<String>, category: &str, cloud_only: bool) -> anyhow::Result<String> {
     let key = debrid::key(state);
     let (transfer, name) = state.debrid.api.create(&key, link).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let name = if name.is_empty() { display_name(link) } else { name };

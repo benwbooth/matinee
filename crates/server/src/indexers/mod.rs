@@ -2,9 +2,12 @@
 //! natively, the indexer list imported from Jackett, and the search behind
 //! "Stream now / Download" on title and episode pages.
 
+pub mod arrs;
 pub mod definition;
 pub mod engine;
+pub mod feed;
 pub mod filters;
+pub mod login;
 pub mod release;
 pub mod template;
 pub mod torznab;
@@ -31,13 +34,38 @@ use std::time::{Duration, Instant};
 /// Sites see a current desktop browser.
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
-/// The loaded definition files, by id.
+/// The loaded definition files, by id, plus each site's request pacing and a
+/// short-lived result cache (so several asks for the same thing hit the site once).
 #[derive(Clone, Default)]
 pub struct Indexers {
     defs: Arc<RwLock<HashMap<String, Arc<Definition>>>>,
+    pacers: Arc<std::sync::Mutex<HashMap<i64, Arc<engine::Pacer>>>>,
+    cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<Release>)>>>,
 }
 
 impl Indexers {
+    fn pacer(&self, id: i64, def: &Definition) -> Option<Arc<engine::Pacer>> {
+        let delay = def.request_delay.filter(|d| *d > 0.0)?;
+        let mut p = self.pacers.lock().unwrap();
+        Some(p.entry(id).or_insert_with(|| Arc::new(engine::Pacer::new(Duration::from_secs_f64(delay.min(60.0))))).clone())
+    }
+
+    fn cached(&self, key: &str, ttl: Duration) -> Option<Vec<Release>> {
+        let mut c = self.cache.lock().unwrap();
+        c.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(3600));
+        c.get(key).filter(|(at, _)| at.elapsed() < ttl).map(|(_, r)| r.clone())
+    }
+
+    fn remember(&self, key: String, r: &[Release]) {
+        self.cache.lock().unwrap().insert(key, (Instant::now(), r.to_vec()));
+    }
+
+    /// Forget cached results (after an indexer is edited).
+    pub fn forget(&self, id: i64) {
+        let prefix = format!("{id}|");
+        self.cache.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<Definition>> {
         self.defs.read().unwrap().get(id).cloned()
     }
@@ -145,6 +173,12 @@ pub enum Ix {
 }
 
 impl Ix {
+    pub fn def(&self) -> Option<&Definition> {
+        match self {
+            Ix::Cardigann(i) => Some(&i.def),
+            Ix::Torznab(_) => None,
+        }
+    }
     pub fn id(&self) -> i64 {
         match self {
             Ix::Cardigann(i) => i.id,
@@ -157,10 +191,45 @@ impl Ix {
             Ix::Torznab(t) => t.name.clone(),
         }
     }
-    pub async fn search(&self, http: &reqwest::Client, q: &Query) -> anyhow::Result<Vec<Release>> {
+    /// Searches, signing in first (and again if the site signed us out).
+    pub async fn search(&mut self, state: &AppState, http: &reqwest::Client, q: &Query) -> anyhow::Result<Vec<Release>> {
         match self {
-            Ix::Cardigann(i) => engine::search(http, i, q).await,
             Ix::Torznab(t) => torznab::search(http, t, q).await,
+            Ix::Cardigann(i) => {
+                if i.def.signs_in() && i.session.is_none() && i.settings.get("cookie").is_none_or(|c| c.is_empty()) {
+                    sign_in(state, i).await?;
+                }
+                match engine::search(http, i, q).await {
+                    Err(e) if e.to_string().contains(engine::SIGNED_OUT) && i.def.signs_in() => {
+                        sign_in(state, i).await?;
+                        engine::search(http, i, q).await.map_err(|e| if e.to_string().contains(engine::SIGNED_OUT) { anyhow::anyhow!("{} signs Matinee out straight after signing in", i.name) } else { e })
+                    }
+                    r => r,
+                }
+            }
+        }
+    }
+}
+
+/// Signs in to a site and keeps its cookies.
+pub async fn sign_in(state: &AppState, ix: &mut Indexer) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let client = jar_client(state, jar.clone())?;
+    let r = tokio::time::timeout(Duration::from_secs(60), login::login(&client, &jar, ix)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("signing in took too long")));
+    let log = Log { kind: "login", source: "matinee", ..Default::default() };
+    match r {
+        Ok(cookies) => {
+            let _ = sqlx::query("UPDATE indexers SET session_cookies = ?, session_at = ? WHERE id = ?").bind(&cookies).bind(Utc::now().to_rfc3339()).bind(ix.id).execute(&state.db).await;
+            ix.session = Some(cookies);
+            record(state, ix.id, &[], 0, started.elapsed(), None, &log).await;
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = sqlx::query("UPDATE indexers SET session_cookies = NULL WHERE id = ?").bind(ix.id).execute(&state.db).await;
+            record(state, ix.id, &[], 0, started.elapsed(), Some(&msg), &log).await;
+            Err(e)
         }
     }
 }
@@ -176,6 +245,29 @@ async fn load_any(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option<Ix>
         }));
     }
     load_indexer(state, row).await.map(|i| Ix::Cardigann(Box::new(i)))
+}
+
+fn proxy_url(state: &AppState) -> anyhow::Result<String> {
+    let proxy = state.settings.text("vpn.proxy_url");
+    if proxy.is_empty() {
+        anyhow::bail!("no VPN proxy set; indexer traffic only goes through the VPN");
+    }
+    Ok(proxy)
+}
+
+/// Through the VPN, with its own cookie jar (for signing in).
+fn jar_client(state: &AppState, jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().proxy(reqwest::Proxy::all(proxy_url(state)?)?).user_agent(USER_AGENT).timeout(Duration::from_secs(30)).cookie_provider(jar).build()?)
+}
+
+/// Through the VPN, not following redirects (downloads that may end at a magnet).
+pub fn http_no_redirect(state: &AppState) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy_url(state)?)?)
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 /// An HTTP client for indexer traffic: always through the VPN proxy.
@@ -372,13 +464,80 @@ async fn load_indexer(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option
     let mut settings = def.defaults();
     let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
     settings.extend(saved.into_iter().filter(|(_, v)| !v.is_empty()));
-    Some(Indexer { id: row.get("id"), name: row.get("name"), def: (*def).clone(), settings })
+    let id: i64 = row.get("id");
+    let pace = state.indexers.pacer(id, &def);
+    let session = row.try_get::<Option<String>, _>("session_cookies").ok().flatten().filter(|s| !s.is_empty());
+    Some(Indexer { id, name: row.get("name"), def: (*def).clone(), settings, session, pace })
 }
 
-/// Searches every enabled indexer at once. Failing indexers back off.
+/// Why a search runs: decides which indexers take part (their RSS /
+/// automatic / interactive switches).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    Interactive,
+    Automatic,
+    Rss,
+}
+
+/// How a search runs.
+#[derive(Clone, Copy)]
+pub struct SearchOpts<'a> {
+    pub purpose: Purpose,
+    /// Who asked: stream, manual, sonarr, radarr, sportarr, torznab ...
+    pub source: &'a str,
+    /// Only these indexers (None: every one that fits).
+    pub only: Option<&'a [i64]>,
+}
+
+impl Default for SearchOpts<'_> {
+    fn default() -> Self {
+        SearchOpts { purpose: Purpose::Interactive, source: "matinee", only: None }
+    }
+}
+
+/// What a history line records besides the query.
+#[derive(Default, Clone)]
+pub struct Log<'a> {
+    pub kind: &'a str,
+    pub source: &'a str,
+    pub title: Option<String>,
+}
+
+fn unit_start(unit: &str) -> String {
+    (Utc::now() - if unit == "hour" { TimeDelta::hours(1) } else { TimeDelta::days(1) }).to_rfc3339()
+}
+
+/// Has the indexer used up its query (or grab) allowance for the period?
+pub async fn over_limit(state: &AppState, row: &sqlx::sqlite::SqliteRow, grabs: bool) -> Option<String> {
+    let limit: Option<i64> = row.try_get(if grabs { "grab_limit" } else { "query_limit" }).ok().flatten().filter(|l: &i64| *l > 0);
+    let limit = limit?;
+    let unit: String = row.try_get("limit_unit").unwrap_or_else(|_| "day".into());
+    let kinds = if grabs { "('grab')" } else { "('search', 'rss')" };
+    let used: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM indexer_queries WHERE indexer_id = ? AND kind IN {kinds} AND at > ?"))
+        .bind(row.get::<i64, _>("id"))
+        .bind(unit_start(&unit))
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+    (used >= limit).then(|| format!("used its {limit} {} a {unit}", if grabs { "downloads" } else { "searches" }))
+}
+
+/// Searches every enabled indexer at once (Stream now and the like).
 pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, Vec<(String, String)>, Vec<String>) {
+    search_with(state, queries, SearchOpts { source: "stream", ..Default::default() }).await
+}
+
+/// Searches the indexers that fit: switched on for this purpose, not resting
+/// after failures, under their limits, and carrying the wanted categories
+/// (TV searches skip movie-only and ROM sites). Results are cached briefly.
+pub async fn search_with(state: &AppState, queries: &[Query], opts: SearchOpts<'_>) -> (Vec<Release>, Vec<(String, String)>, Vec<String>) {
     let now = Utc::now().to_rfc3339();
-    let rows = sqlx::query("SELECT * FROM indexers WHERE enabled = 1 AND (disabled_until IS NULL OR disabled_until < ?) ORDER BY priority, id")
+    let flag = match opts.purpose {
+        Purpose::Interactive => "interactive",
+        Purpose::Automatic => "auto_search",
+        Purpose::Rss => "rss",
+    };
+    let rows = sqlx::query(&format!("SELECT * FROM indexers WHERE enabled = 1 AND {flag} = 1 AND (disabled_until IS NULL OR disabled_until < ?) ORDER BY priority, id"))
         .bind(&now)
         .fetch_all(&state.db)
         .await
@@ -387,29 +546,67 @@ pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, V
         Ok(h) => h,
         Err(e) => return (Vec::new(), vec![("VPN".into(), e.to_string())], Vec::new()),
     };
+    let wanted: Vec<u32> = {
+        let mut w: Vec<u32> = queries.iter().flat_map(|q| q.categories.iter().map(|c| c / 1000 * 1000)).collect();
+        w.sort();
+        w.dedup();
+        w
+    };
+    let ttl = Duration::from_secs(60 * state.settings.number("indexers.cache_minutes").clamp(0, 240) as u64);
+    let ttl = if opts.purpose == Purpose::Rss { ttl.min(Duration::from_secs(600)) } else { ttl };
     let mut jobs = Vec::new();
     let mut searched = Vec::new();
+    let mut errors = Vec::new();
     for row in &rows {
-        let Some(ix) = load_any(state, row).await else { continue };
+        let id: i64 = row.get("id");
+        if opts.only.is_some_and(|o| !o.contains(&id)) {
+            continue;
+        }
+        let Some(mut ix) = load_any(state, row).await else { continue };
+        if !wanted.is_empty()
+            && let Some(d) = ix.def() {
+                let has = d.top_categories();
+                if !has.is_empty() && !wanted.iter().any(|w| has.contains(w)) {
+                    continue;
+                }
+            }
+        if let Some(why) = over_limit(state, row, false).await {
+            errors.push((ix.name(), why));
+            continue;
+        }
+        let min_seeders: i64 = row.try_get("min_seeders").unwrap_or(0);
         searched.push(ix.name());
-        let (http, state, queries) = (http.clone(), state.clone(), queries.to_vec());
+        let (http, state, queries, source) = (http.clone(), state.clone(), queries.to_vec(), opts.source.to_owned());
+        let kind = if opts.purpose == Purpose::Rss { "rss" } else { "search" };
         jobs.push(tokio::spawn(async move {
             let started = Instant::now();
             let mut found = Vec::new();
             let mut error = None;
+            let mut asked = Vec::new();
             for q in &queries {
-                match tokio::time::timeout(Duration::from_secs(25), ix.search(&http, q)).await {
-                    Ok(Ok(r)) => found.extend(r),
+                let key = format!("{id}|{}", serde_json::to_string(q).unwrap_or_default());
+                if !ttl.is_zero() && let Some(hit) = state.indexers.cached(&key, ttl) {
+                    found.extend(hit);
+                    continue;
+                }
+                asked.push(q.clone());
+                match tokio::time::timeout(Duration::from_secs(40), ix.search(&state, &http, q)).await {
+                    Ok(Ok(r)) => {
+                        state.indexers.remember(key, &r);
+                        found.extend(r);
+                    }
                     Ok(Err(e)) => error = Some(format!("{e:#}")),
                     Err(_) => error = Some("took too long".into()),
                 }
             }
-            record(&state, ix.id(), &queries, found.len(), started.elapsed(), error.as_deref().filter(|_| found.is_empty())).await;
+            if !asked.is_empty() {
+                record(&state, ix.id(), &asked, found.len(), started.elapsed(), error.as_deref().filter(|_| found.is_empty()), &Log { kind, source: &source, title: None }).await;
+            }
+            found.retain(|r| r.seeders.is_none_or(|s| s >= min_seeders));
             (ix.name(), found, error)
         }));
     }
     let mut releases = Vec::new();
-    let mut errors = Vec::new();
     for j in jobs {
         if let Ok((name, found, err)) = j.await {
             if found.is_empty()
@@ -422,24 +619,66 @@ pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, V
     (releases, errors, searched)
 }
 
-/// Logs a search and updates the indexer's health (backing off after repeated failures).
-async fn record(state: &AppState, id: i64, queries: &[Query], results: usize, took: Duration, error: Option<&str>) {
+fn params_of(queries: &[Query]) -> String {
+    let list: Vec<serde_json::Value> = queries
+        .iter()
+        .map(|q| {
+            let mut m = serde_json::Map::new();
+            m.insert("mode".into(), q.mode.clone().into());
+            if !q.keywords.is_empty() {
+                m.insert("q".into(), q.keywords.clone().into());
+            }
+            for (k, v) in [("season", q.season), ("ep", q.episode), ("tvdbid", q.tvdb), ("tmdbid", q.tmdb), ("year", q.year)] {
+                if let Some(v) = v {
+                    m.insert(k.into(), v.into());
+                }
+            }
+            if let Some(i) = &q.imdb {
+                m.insert("imdbid".into(), i.clone().into());
+            }
+            if !q.categories.is_empty() {
+                m.insert("cat".into(), q.categories.clone().into());
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
+}
+
+/// Logs a search (or test, grab, sign-in) and updates the indexer's health:
+/// backing off after repeated failures, except when the VPN itself is down.
+pub async fn record(state: &AppState, id: i64, queries: &[Query], results: usize, took: Duration, error: Option<&str>, log: &Log<'_>) {
     let q = queries.iter().map(engine::keywords_for).collect::<Vec<_>>().join(" | ");
-    let _ = sqlx::query("INSERT INTO indexer_queries (indexer_id, query, results, ms, error) VALUES (?, ?, ?, ?, ?)")
+    let _ = sqlx::query("INSERT INTO indexer_queries (indexer_id, query, results, ms, error, kind, source, params, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(id)
         .bind(&q)
         .bind(results as i64)
         .bind(took.as_millis() as i64)
         .bind(error)
+        .bind(if log.kind.is_empty() { "search" } else { log.kind })
+        .bind(log.source)
+        .bind(params_of(queries))
+        .bind(&log.title)
         .execute(&state.db)
         .await;
     let now = Utc::now();
     match error {
         None => {
-            let _ = sqlx::query("UPDATE indexers SET last_ok = ?, last_error = NULL, failures = 0, disabled_until = NULL WHERE id = ?").bind(now.to_rfc3339()).bind(id).execute(&state.db).await;
+            let _ = sqlx::query("UPDATE indexers SET last_ok = ?, last_error = NULL, failures = 0, disabled_until = NULL, failing_since = NULL, long_fail_told = 0 WHERE id = ?").bind(now.to_rfc3339()).bind(id).execute(&state.db).await;
         }
         Some(e) => {
-            let failures: i64 = sqlx::query_scalar("UPDATE indexers SET failures = failures + 1, last_error = ? WHERE id = ? RETURNING failures").bind(e).bind(id).fetch_one(&state.db).await.unwrap_or(1);
+            // The VPN being down isn't the site's fault: don't rest the indexer for it.
+            if e.contains("can't reach") && !crate::health::proxy_works(state).await {
+                let _ = sqlx::query("UPDATE indexers SET last_error = ? WHERE id = ?").bind(format!("{e} (the VPN proxy isn't working)")).bind(id).execute(&state.db).await;
+                return;
+            }
+            let failures: i64 = sqlx::query_scalar("UPDATE indexers SET failures = failures + 1, last_error = ?, failing_since = COALESCE(failing_since, ?) WHERE id = ? RETURNING failures")
+                .bind(e)
+                .bind(now.to_rfc3339())
+                .bind(id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(1);
             // Like Prowlarr: after a few failures in a row, rest it for 5 min, then 15, 30, 60 ... up to a day.
             if failures >= 3 {
                 let mins = [5, 15, 30, 60, 180, 360, 720, 1440][((failures - 3) as usize).min(7)];
@@ -627,6 +866,7 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
                 download: r.download,
                 details: r.details,
                 infohash: r.infohash,
+                categories: r.categories,
             }
         })
         .collect();
@@ -636,16 +876,88 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
 
 // ---------- Owner: indexer management ----------
 
+fn options_of(row: &sqlx::sqlite::SqliteRow) -> IndexerOptions {
+    let d = IndexerOptions::default();
+    IndexerOptions {
+        rss: row.try_get("rss").unwrap_or(d.rss),
+        auto_search: row.try_get("auto_search").unwrap_or(d.auto_search),
+        interactive: row.try_get("interactive").unwrap_or(d.interactive),
+        min_seeders: row.try_get("min_seeders").unwrap_or(d.min_seeders),
+        seed_ratio: row.try_get("seed_ratio").ok().flatten(),
+        seed_time: row.try_get("seed_time").ok().flatten(),
+        pack_seed_time: row.try_get("pack_seed_time").ok().flatten(),
+        query_limit: row.try_get("query_limit").ok().flatten(),
+        grab_limit: row.try_get("grab_limit").ok().flatten(),
+        limit_unit: row.try_get("limit_unit").unwrap_or(d.limit_unit),
+        prefer_magnet: row.try_get("prefer_magnet").unwrap_or(d.prefer_magnet),
+        tags: row.try_get::<String, _>("tags").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+    }
+}
+
+async fn save_options(state: &AppState, id: i64, o: &IndexerOptions) -> AppResult<()> {
+    let tags: Vec<String> = o.tags.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+    for t in &tags {
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || "-._~ ".contains(c)) {
+            return Err(bad(format!("Tag \"{t}\": use letters, numbers, spaces and - . _ ~")));
+        }
+    }
+    sqlx::query(
+        "UPDATE indexers SET rss = ?, auto_search = ?, interactive = ?, min_seeders = ?, seed_ratio = ?, seed_time = ?, pack_seed_time = ?,
+         query_limit = ?, grab_limit = ?, limit_unit = ?, prefer_magnet = ?, tags = ? WHERE id = ?",
+    )
+    .bind(o.rss)
+    .bind(o.auto_search)
+    .bind(o.interactive)
+    .bind(o.min_seeders.max(0))
+    .bind(o.seed_ratio.filter(|r| *r > 0.0))
+    .bind(o.seed_time.filter(|t| *t > 0))
+    .bind(o.pack_seed_time.filter(|t| *t > 0))
+    .bind(o.query_limit.filter(|l| *l > 0))
+    .bind(o.grab_limit.filter(|l| *l > 0))
+    .bind(if o.limit_unit == "hour" { "hour" } else { "day" })
+    .bind(o.prefer_magnet)
+    .bind(serde_json::to_string(&tags).map_err(anyhow::Error::from)?)
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+    // New tags join the one tag list.
+    for t in &tags {
+        let _ = sqlx::query("INSERT OR IGNORE INTO tags (name, created_at) VALUES (?, ?)").bind(t).bind(Utc::now().to_rfc3339()).execute(&state.db).await;
+    }
+    Ok(())
+}
+
+/// The key other apps put in their Torznab address (made on first use).
+pub fn feed_key(state: &AppState) -> String {
+    let path = state.config.data_dir.join("feed.key");
+    if let Ok(k) = std::fs::read_to_string(&path)
+        && k.trim().len() >= 24 {
+            return k.trim().to_owned();
+        }
+    let k = crate::auth::new_token()[..32].to_lowercase();
+    let _ = std::fs::write(&path, &k);
+    k
+}
+
+async fn feed_key_api(State(state): State<AppState>, _: Owner) -> Json<String> {
+    Json(feed_key(&state))
+}
+
+pub fn feed_base(state: &AppState) -> String {
+    state.settings.text("indexers.feed_base").trim_end_matches('/').to_owned()
+}
+
 fn info(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> IndexerInfo {
     let def = state.indexers.get(&row.get::<String, _>("definition"));
     let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
-    let secret = |k: &str| def.as_ref().is_some_and(|d| d.settings.iter().any(|s| s.name == k && s.kind == "password")) || k == "cookie";
+    let secret = |k: &str| def.as_ref().is_some_and(|d| d.settings.iter().any(|s| s.name == k && s.kind == "password")) || k == "cookie" || k == "apikey";
     let is_torznab = row.get::<String, _>("definition") == TORZNAB;
     let mut settings: Vec<(String, String)> = saved.into_iter().map(|(k, v)| (k.clone(), if secret(&k) && !v.is_empty() { "set".into() } else { v })).collect();
     settings.sort();
-    let site = settings.iter().find(|(k, _)| k == if is_torznab { "url" } else { "sitelink" }).map(|(_, v)| v.clone()).or_else(|| def.as_ref().and_then(|d| d.links.first().cloned())).unwrap_or_default();
+    let site = settings.iter().find(|(k, _)| k == if is_torznab { "url" } else { "sitelink" }).map(|(_, v)| v.clone()).filter(|v| !v.is_empty()).or_else(|| def.as_ref().and_then(|d| d.links.first().cloned())).unwrap_or_default();
+    let id: i64 = row.get("id");
     IndexerInfo {
-        id: row.get("id"),
+        id,
         definition: row.get("definition"),
         name: row.get("name"),
         description: def.as_ref().map(|d| d.description.clone()).unwrap_or_default(),
@@ -657,6 +969,15 @@ fn info(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> IndexerInfo {
         last_error: row.get("last_error"),
         disabled_until: row.get("disabled_until"),
         missing: def.is_none(),
+        kind: def.as_ref().map(|d| d.kind.clone()).unwrap_or_default(),
+        language: def.as_ref().map(|d| d.language.clone()).unwrap_or_default(),
+        links: def.as_ref().map(|d| d.links.iter().chain(d.legacylinks.iter()).cloned().collect()).unwrap_or_default(),
+        categories: def.as_ref().map(|d| d.top_categories()).unwrap_or_default(),
+        options: options_of(row),
+        signed_in_at: row.try_get::<Option<String>, _>("session_at").ok().flatten().filter(|_| row.try_get::<Option<String>, _>("session_cookies").ok().flatten().is_some()),
+        has_login: def.as_ref().is_some_and(|d| d.signs_in()),
+        failing_since: row.try_get("failing_since").ok().flatten(),
+        feed_url: format!("{}/torznab/{id}/api", feed_base(state)),
     }
 }
 
@@ -667,8 +988,10 @@ async fn list(State(state): State<AppState>, _: Owner) -> AppResult<Json<Vec<Ind
 
 async fn catalog(State(state): State<AppState>, _: Owner) -> AppResult<Json<Vec<DefinitionInfo>>> {
     let defs: Vec<Arc<Definition>> = state.indexers.defs.read().unwrap().values().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<DefinitionInfo> = defs
         .iter()
+        .filter(|d| seen.insert(d.id.clone()))
         .map(|d| DefinitionInfo {
             id: d.id.clone(),
             name: d.name.clone(),
@@ -676,7 +999,10 @@ async fn catalog(State(state): State<AppState>, _: Owner) -> AppResult<Json<Vec<
             language: d.language.clone(),
             kind: d.kind.clone(),
             links: d.links.clone(),
-            needs_login: d.login.is_some(),
+            legacylinks: d.legacylinks.clone(),
+            categories: d.top_categories(),
+            needs_login: d.login.is_some() && !d.signs_in(),
+            has_login: d.signs_in(),
             settings: d
                 .settings
                 .iter()
@@ -704,7 +1030,7 @@ async fn save_settings(state: &AppState, id: Option<i64>, s: &IndexerSave) -> Ap
         None => HashMap::new(),
     };
     for (k, v) in &s.settings {
-        let secret = k == "cookie" || def.settings.iter().any(|x| x.name == *k && x.kind == "password");
+        let secret = k == "cookie" || k == "apikey" || def.settings.iter().any(|x| x.name == *k && x.kind == "password");
         if secret && (v.is_empty() || v == "set") {
             continue; // unchanged
         }
@@ -720,49 +1046,204 @@ async fn create(State(state): State<AppState>, _: Owner, Json(s): Json<IndexerSa
         .bind(&s.definition)
         .bind(name)
         .bind(s.enabled)
-        .bind(if s.priority == 0 { 25 } else { s.priority })
+        .bind(if s.priority == 0 { 25 } else { s.priority.clamp(1, 50) })
         .bind(settings)
         .fetch_one(&state.db)
         .await?;
+    if let Some(o) = &s.options {
+        save_options(&state, id, o).await?;
+    }
     Ok(Json(id))
 }
 
 async fn update(State(state): State<AppState>, _: Owner, Path(id): Path<i64>, Json(s): Json<IndexerSave>) -> AppResult<StatusCode> {
     let settings = save_settings(&state, Some(id), &s).await?;
-    sqlx::query("UPDATE indexers SET name = ?, enabled = ?, priority = ?, settings = ?, failures = 0, disabled_until = NULL WHERE id = ?")
+    // New credentials or a new address: sign in again.
+    let before: String = sqlx::query_scalar("SELECT settings FROM indexers WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+    let relogin = before != settings;
+    sqlx::query("UPDATE indexers SET name = ?, enabled = ?, priority = ?, settings = ?, failures = 0, disabled_until = NULL, session_cookies = CASE WHEN ? THEN NULL ELSE session_cookies END WHERE id = ?")
         .bind(s.name.trim())
         .bind(s.enabled)
-        .bind(s.priority)
+        .bind(s.priority.clamp(1, 50))
         .bind(settings)
+        .bind(relogin)
         .bind(id)
         .execute(&state.db)
         .await?;
+    if let Some(o) = &s.options {
+        save_options(&state, id, o).await?;
+    }
+    state.indexers.forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> AppResult<StatusCode> {
     sqlx::query("DELETE FROM indexers WHERE id = ?").bind(id).execute(&state.db).await?;
+    state.indexers.forget(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends the rest after failures now.
+async fn retry(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> AppResult<StatusCode> {
+    sqlx::query("UPDATE indexers SET failures = 0, disabled_until = NULL WHERE id = ?").bind(id).execute(&state.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// A test search (what the site lists without keywords, like Prowlarr's Test).
-async fn test(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> AppResult<Json<String>> {
-    let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
-    let ix = load_any(&state, &row).await.ok_or_else(|| bad("This indexer's definition is gone."))?;
-    let http = http(&state)?;
+async fn test_one(state: &AppState, id: i64) -> Result<String, String> {
+    let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(id).fetch_optional(&state.db).await.map_err(|e| e.to_string())?.ok_or("gone")?;
+    let mut ix = load_any(state, &row).await.ok_or("This indexer's definition is gone.")?;
+    let http = http(state).map_err(|e| e.to_string())?;
     let q = Query { keywords: String::new(), mode: "search".into(), ..Default::default() };
     let started = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(40), ix.search(&http, &q)).await;
+    let r = tokio::time::timeout(Duration::from_secs(60), ix.search(state, &http, &q)).await;
     let (n, err) = match r {
         Ok(Ok(rows)) => (rows.len(), None),
         Ok(Err(e)) => (0, Some(format!("{e:#}"))),
         Err(_) => (0, Some("took too long".to_owned())),
     };
-    record(&state, id, &[q], n, started.elapsed(), err.as_deref()).await;
+    record(state, id, std::slice::from_ref(&q), n, started.elapsed(), err.as_deref(), &Log { kind: "test", source: "manual", title: None }).await;
     match err {
-        None => Ok(Json(format!("Works: {n} results in {:.1} s", started.elapsed().as_secs_f64()))),
-        Some(e) => Err(bad(format!("{}: {e}", ix.name()))),
+        None if n == 0 => Err("answered, but listed nothing".into()),
+        None => Ok(format!("Works: {n} results in {:.1} s", started.elapsed().as_secs_f64())),
+        Some(e) => Err(e),
     }
+}
+
+async fn test(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> AppResult<Json<String>> {
+    let name: String = sqlx::query_scalar("SELECT name FROM indexers WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    test_one(&state, id).await.map(Json).map_err(|e| bad(format!("{name}: {e}")))
+}
+
+/// Tests every switched-on indexer at once: (id, worked, message).
+async fn test_all(State(state): State<AppState>, _: Owner) -> AppResult<Json<Vec<(i64, bool, String)>>> {
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM indexers WHERE enabled = 1").fetch_all(&state.db).await?;
+    let jobs: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let state = state.clone();
+            tokio::spawn(async move { (id, test_one(&state, id).await) })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for j in jobs {
+        if let Ok((id, r)) = j.await {
+            out.push(match r {
+                Ok(m) => (id, true, m),
+                Err(e) => (id, false, e),
+            });
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    #[serde(default = "thirty")]
+    days: i64,
+}
+
+fn thirty() -> i64 {
+    30
+}
+
+/// Per-indexer numbers (Prowlarr's Stats page): queries, failures, grabs, speed.
+async fn stats(State(state): State<AppState>, _: Owner, q: Q<StatsQuery>) -> AppResult<Json<Vec<IndexerStats>>> {
+    let since = (Utc::now() - TimeDelta::days(q.days.clamp(1, 365))).to_rfc3339();
+    let rows = sqlx::query(
+        "SELECT i.id, i.name,
+            SUM(q.kind IN ('search', 'rss', 'test')) AS queries,
+            SUM(q.kind IN ('search', 'rss', 'test') AND q.error IS NOT NULL) AS failed,
+            SUM(q.kind = 'rss') AS rss,
+            SUM(q.kind = 'grab') AS grabs,
+            SUM(q.kind = 'grab' AND q.error IS NOT NULL) AS failed_grabs,
+            CAST(AVG(CASE WHEN q.kind IN ('search', 'rss', 'test') AND q.error IS NULL THEN q.ms END) AS INTEGER) AS avg_ms,
+            SUM(CASE WHEN q.kind IN ('search', 'rss') THEN q.results ELSE 0 END) AS results
+         FROM indexers i LEFT JOIN indexer_queries q ON q.indexer_id = i.id AND q.at > ?
+         GROUP BY i.id ORDER BY i.name",
+    )
+    .bind(&since)
+    .fetch_all(&state.db)
+    .await?;
+    let sources: Vec<(i64, String, i64)> = sqlx::query_as("SELECT indexer_id, source, COUNT(*) FROM indexer_queries WHERE at > ? AND kind IN ('search', 'rss') GROUP BY indexer_id, source")
+        .bind(&since)
+        .fetch_all(&state.db)
+        .await?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let id: i64 = r.get("id");
+                IndexerStats {
+                    indexer_id: id,
+                    name: r.get("name"),
+                    queries: r.try_get::<Option<i64>, _>("queries").ok().flatten().unwrap_or(0),
+                    failed: r.try_get::<Option<i64>, _>("failed").ok().flatten().unwrap_or(0),
+                    rss: r.try_get::<Option<i64>, _>("rss").ok().flatten().unwrap_or(0),
+                    grabs: r.try_get::<Option<i64>, _>("grabs").ok().flatten().unwrap_or(0),
+                    failed_grabs: r.try_get::<Option<i64>, _>("failed_grabs").ok().flatten().unwrap_or(0),
+                    avg_ms: r.try_get::<Option<i64>, _>("avg_ms").ok().flatten().unwrap_or(0),
+                    results: r.try_get::<Option<i64>, _>("results").ok().flatten().unwrap_or(0),
+                    by_source: sources.iter().filter(|(i, _, _)| *i == id).map(|(_, s, n)| (if s.is_empty() { "matinee".into() } else { s.clone() }, *n)).collect(),
+                }
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    indexer: Option<i64>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    failed: bool,
+    #[serde(default)]
+    before: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// Every query, grab, test and sign-in, newest first.
+async fn history(State(state): State<AppState>, _: Owner, q: Q<HistoryQuery>) -> AppResult<Json<Vec<QueryLog>>> {
+    let mut filter = vec!["1 = 1".to_owned()];
+    if let Some(i) = q.indexer {
+        filter.push(format!("q.indexer_id = {i}"));
+    }
+    if matches!(q.kind.as_str(), "search" | "rss" | "test" | "grab" | "login") {
+        filter.push(format!("q.kind = '{}'", q.kind));
+    }
+    if q.failed {
+        filter.push("q.error IS NOT NULL".into());
+    }
+    if let Some(b) = q.before {
+        filter.push(format!("q.id < {b}"));
+    }
+    let rows = sqlx::query(&format!(
+        "SELECT q.*, i.name FROM indexer_queries q JOIN indexers i ON i.id = q.indexer_id WHERE {} ORDER BY q.id DESC LIMIT {}",
+        filter.join(" AND "),
+        q.limit.unwrap_or(100).clamp(1, 500)
+    ))
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| QueryLog {
+                id: r.get("id"),
+                at: r.get("at"),
+                indexer_id: r.get("indexer_id"),
+                indexer: r.get("name"),
+                kind: r.get("kind"),
+                source: r.get("source"),
+                query: r.get("query"),
+                params: r.get("params"),
+                results: r.get("results"),
+                ms: r.get("ms"),
+                error: r.get("error"),
+                title: r.get("title"),
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -872,24 +1353,217 @@ async fn sync(State(state): State<AppState>, _: Owner) -> AppResult<Json<String>
 
 #[derive(Deserialize)]
 struct ManualSearch {
-    q: String,
     #[serde(default)]
-    cat: Option<u32>,
+    q: String,
+    /// search, tv or movie
+    #[serde(default)]
+    kind: String,
+    /// Comma-separated Newznab categories.
+    #[serde(default)]
+    cats: String,
+    /// Comma-separated indexer ids (empty: all).
+    #[serde(default)]
+    indexers: String,
+    #[serde(default)]
+    season: Option<i64>,
+    #[serde(default)]
+    ep: Option<i64>,
+    #[serde(default)]
+    imdb: Option<String>,
+    #[serde(default)]
+    tvdb: Option<i64>,
+    #[serde(default)]
+    tmdb: Option<i64>,
 }
 
-/// Search every indexer, unfiltered (the owner's manual search).
+/// Prowlarr-style ids typed into the box: {ImdbId:tt123} {TvdbId:71663} {Season:3} {Episode:2}.
+fn id_tokens(q: &mut ManualSearch) {
+    let re = regex::Regex::new(r"\{(\w+):([^}]*)\}").unwrap();
+    let text = q.q.clone();
+    for c in re.captures_iter(&text) {
+        let v = c[2].trim().to_owned();
+        match c[1].to_lowercase().as_str() {
+            "imdbid" => q.imdb = Some(if v.starts_with("tt") { v } else { format!("tt{v}") }),
+            "tvdbid" => q.tvdb = v.parse().ok(),
+            "tmdbid" => q.tmdb = v.parse().ok(),
+            "season" => q.season = v.parse().ok(),
+            "episode" | "ep" => q.ep = v.parse().ok(),
+            _ => {}
+        }
+    }
+    q.q = re.replace_all(&text, "").split_whitespace().collect::<Vec<_>>().join(" ");
+}
+
+/// Marks the sources Premiumize has.
+pub async fn mark_cached(state: &AppState, list: &mut [Source]) {
+    let key = crate::debrid::key(state);
+    let hashes: Vec<String> = list.iter().filter_map(|s| s.infohash.clone()).collect();
+    if key.is_empty() || hashes.is_empty() {
+        return;
+    }
+    let mut cached = HashMap::new();
+    for chunk in hashes.chunks(100) {
+        match state.debrid.api.cached(&key, chunk).await {
+            Ok(c) => cached.extend(chunk.iter().cloned().zip(c)),
+            Err(e) => tracing::warn!("Premiumize cache check failed: {e}"),
+        }
+    }
+    for s in list {
+        s.cached = s.infohash.as_ref().and_then(|h| cached.get(h)).copied().unwrap_or(false);
+    }
+}
+
+pub fn to_source(r: Release) -> Source {
+    let p = release::parse(&r.title);
+    Source {
+        score: release::score(&p, false, r.seeders, r.size, p.pack),
+        resolution: p.resolution,
+        source: p.source,
+        codec: p.codec,
+        hdr: p.hdr,
+        audio: p.audio,
+        languages: p.languages,
+        pack: p.pack,
+        group: p.group,
+        title: r.title,
+        indexer: r.indexer,
+        indexer_id: r.indexer_id,
+        size: r.size,
+        seeders: r.seeders,
+        leechers: r.leechers,
+        date: r.date,
+        magnet: r.magnet,
+        download: r.download,
+        details: r.details,
+        infohash: r.infohash,
+        cached: false,
+        categories: r.categories,
+    }
+}
+
+/// The Search page: every indexer (or the ones picked), by words, ids and category.
 async fn manual_search(State(state): State<AppState>, _: Owner, q: Q<ManualSearch>) -> AppResult<Json<SourcesReply>> {
-    let query = Query { keywords: q.q.clone(), mode: "search".into(), categories: q.cat.into_iter().collect(), ..Default::default() };
-    let (found, errors, searched) = search_all(&state, &[query]).await;
-    let mut sources: Vec<Source> = found
-        .into_iter()
-        .map(|r| {
-            let p = release::parse(&r.title);
-            Source { score: release::score(&p, false, r.seeders, r.size, p.pack), resolution: p.resolution, source: p.source, codec: p.codec, hdr: p.hdr, audio: p.audio, languages: p.languages, pack: p.pack, group: p.group, title: r.title, indexer: r.indexer, indexer_id: r.indexer_id, size: r.size, seeders: r.seeders, leechers: r.leechers, date: r.date, magnet: r.magnet, download: r.download, details: r.details, infohash: r.infohash, cached: false }
-        })
-        .collect();
+    let mut q = q.0;
+    id_tokens(&mut q);
+    let cats: Vec<u32> = q.cats.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+    let only: Vec<i64> = q.indexers.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+    let mode = match q.kind.as_str() {
+        "tv" => "tv-search",
+        "movie" => "movie-search",
+        _ => "search",
+    };
+    if q.q.trim().is_empty() && q.imdb.is_none() && q.tvdb.is_none() && q.tmdb.is_none() {
+        return Err(bad("Type what to look for."));
+    }
+    let query = Query {
+        keywords: q.q.clone(),
+        mode: mode.into(),
+        season: q.season,
+        episode: q.ep,
+        imdb: q.imdb.clone(),
+        tvdb: q.tvdb,
+        tmdb: q.tmdb,
+        categories: if cats.is_empty() {
+            match mode {
+                "tv-search" => vec![5000],
+                "movie-search" => vec![2000],
+                _ => Vec::new(),
+            }
+        } else {
+            cats
+        },
+        ..Default::default()
+    };
+    let opts = SearchOpts { purpose: Purpose::Interactive, source: "manual", only: (!only.is_empty()).then_some(only.as_slice()) };
+    let (found, errors, searched) = search_with(&state, &[query], opts).await;
+    let mut sources: Vec<Source> = found.into_iter().map(to_source).collect();
+    mark_cached(&state, &mut sources).await;
     sources.sort_by_key(|s| -s.seeders.unwrap_or(0));
     Ok(Json(SourcesReply { sources, errors, searched }))
+}
+
+#[derive(Deserialize)]
+struct GrabRequest {
+    source: SourceRef,
+    /// auto, premiumize or qbittorrent
+    #[serde(default)]
+    route: String,
+    #[serde(default)]
+    category: String,
+}
+
+/// Fetches what a release links to (through the VPN, with the site's
+/// cookies): a magnet link, or a .torrent file and its hash. Logged as a grab.
+pub async fn fetch_release(state: &AppState, s: &SourceRef, source: &str) -> anyhow::Result<(Option<String>, Option<Vec<u8>>, Option<String>)> {
+    let started = Instant::now();
+    let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(s.indexer_id).fetch_optional(&state.db).await?;
+    if let Some(row) = &row
+        && let Some(why) = over_limit(state, row, true).await {
+            anyhow::bail!("{} has {why}", row.get::<String, _>("name"));
+        }
+    let prefer_magnet = row.as_ref().map(|r| r.try_get::<bool, _>("prefer_magnet").unwrap_or(true)).unwrap_or(true);
+    let r = async {
+        let s = resolve_source(state, s).await?;
+        if let Some(m) = s.magnet.clone().filter(|_| prefer_magnet || s.download.is_none()) {
+            return Ok((Some(m), None, s.infohash.clone()));
+        }
+        let link = s.download.clone().or(s.magnet.clone()).ok_or_else(|| anyhow::anyhow!("that release has no link"))?;
+        let ix = match &row {
+            Some(r) => load_indexer(state, r).await,
+            None => None,
+        };
+        match engine::grab(&http_no_redirect(state)?, ix.as_ref(), &link).await? {
+            engine::Grabbed::Magnet(m) => {
+                let h = crate::premiumize::magnet_hash(&m);
+                Ok((Some(m), None, h))
+            }
+            engine::Grabbed::Torrent(b) => {
+                let h = crate::torrent_stream::info_hash(&b);
+                Ok((None, Some(b), h))
+            }
+        }
+    }
+    .await;
+    if row.is_some() {
+        let err = r.as_ref().err().map(|e: &anyhow::Error| format!("{e:#}"));
+        record(state, s.indexer_id, &[], 1, started.elapsed(), err.as_deref(), &Log { kind: "grab", source, title: Some(s.title.clone()) }).await;
+    }
+    r
+}
+
+/// Sends a release from the Search page to Premiumize or qBittorrent.
+async fn grab(State(state): State<AppState>, Owner(owner): Owner, Json(g): Json<GrabRequest>) -> AppResult<Json<String>> {
+    let (magnet, file, hash) = fetch_release(&state, &g.source, "manual").await.map_err(|e| bad(format!("{e:#}")))?;
+    let key = crate::debrid::key(&state);
+    let cached = match (&hash, g.route.as_str(), key.is_empty()) {
+        (Some(h), "auto", false) => state.debrid.api.cached(&key, std::slice::from_ref(h)).await.ok().and_then(|v| v.first().copied()).unwrap_or(false),
+        _ => false,
+    };
+    let to_debrid = g.route == "premiumize" || (g.route == "auto" && cached);
+    if to_debrid {
+        if key.is_empty() {
+            return Err(bad("Set the Premiumize API key first (System › Settings)."));
+        }
+        let link = match (&magnet, &hash) {
+            (Some(m), _) => m.clone(),
+            (None, Some(h)) => format!("magnet:?xt=urn:btih:{h}&dn={}", url::form_urlencoded::byte_serialize(g.source.title.as_bytes()).collect::<String>()),
+            _ => return Err(bad("Couldn't read that .torrent's hash for Premiumize.")),
+        };
+        let msg = crate::downloads::add_debrid(&state, owner.id, &link, hash.clone(), &g.category, false).await.map_err(|e| bad(format!("{e:#}")))?;
+        return Ok(Json(msg));
+    }
+    match (&file, &magnet) {
+        (Some(bytes), _) => {
+            let mut fields = Vec::new();
+            if !g.category.is_empty() {
+                fields.push(("category", g.category.as_str()));
+            }
+            crate::torrent_stream::add_torrent_file(&state, bytes, &fields).await.map_err(|e| bad(format!("qBittorrent wouldn't take it: {e:#}")))?;
+            Ok(Json("Added to qBittorrent".into()))
+        }
+        (None, Some(m)) => Ok(Json(crate::downloads::add_qbit(&state, m, &g.category).await.map_err(|e| bad(format!("{e:#}")))?)),
+        _ => Err(bad("That release has no link.")),
+    }
 }
 
 /// Turns a source that still points at a details page into a magnet / .torrent link.
@@ -911,10 +1585,18 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/sources", get(sources))
         .route("/api/search", get(manual_search))
+        .route("/api/search/grab", post(grab))
         .route("/api/indexers", get(list).post(create))
         .route("/api/indexers/definitions", get(catalog))
         .route("/api/indexers/import", post(import))
         .route("/api/indexers/sync", post(sync))
+        .route("/api/indexers/test", post(test_all))
+        .route("/api/indexers/stats", get(stats))
+        .route("/api/indexers/history", get(history))
+        .route("/api/indexers/feed-key", get(feed_key_api))
         .route("/api/indexers/{id}", put(update).delete(remove))
         .route("/api/indexers/{id}/test", post(test))
+        .route("/api/indexers/{id}/retry", post(retry))
+        .merge(feed::routes())
+        .merge(arrs::routes())
 }

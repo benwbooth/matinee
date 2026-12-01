@@ -57,15 +57,89 @@ pub struct Indexer {
     pub name: String,
     pub def: Definition,
     pub settings: HashMap<String, String>,
+    /// Cookies from Matinee's own sign-in.
+    pub session: Option<String>,
+    /// Keeps the site's `requestDelay` between requests.
+    pub pace: Option<std::sync::Arc<Pacer>>,
+}
+
+/// The error text for "the site signed us out" (the caller signs in again).
+pub const SIGNED_OUT: &str = "signed out of the site";
+
+/// Waits so requests to one site are at least `delay` apart.
+pub struct Pacer {
+    pub delay: std::time::Duration,
+    last: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl Pacer {
+    pub fn new(delay: std::time::Duration) -> Self {
+        Pacer { delay, last: tokio::sync::Mutex::new(None) }
+    }
+
+    pub async fn wait(&self) {
+        let mut last = self.last.lock().await;
+        if let Some(t) = *last {
+            let since = t.elapsed();
+            if since < self.delay {
+                tokio::time::sleep(self.delay - since).await;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
 }
 
 impl Indexer {
+    /// The Cookie header: a pasted cookie and/or the sign-in's cookies.
+    pub fn cookie_header(&self) -> Option<String> {
+        let parts: Vec<String> = [self.settings.get("cookie").cloned(), self.session.clone()].into_iter().flatten().map(|c| c.trim().trim_end_matches(';').to_owned()).filter(|c| !c.is_empty()).collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Adds cookies and a pasted user agent to a request.
+    pub fn prepare(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(c) = self.cookie_header() {
+            req = req.header("cookie", c);
+        }
+        if let Some(ua) = self.settings.get("useragent").filter(|u| !u.trim().is_empty()) {
+            req = req.header("user-agent", ua.trim());
+        }
+        req
+    }
+
+    /// Sends a request (after the site's delay); the final address and the decoded page.
+    pub async fn page(&self, req: reqwest::RequestBuilder) -> Result<(url::Url, String)> {
+        if let Some(p) = &self.pace {
+            p.wait().await;
+        }
+        fetch_page(self.prepare(req), &self.def.encoding).await
+    }
+
+    /// The page shows we're not signed in (sent to the sign-in page, or the test mark is missing).
+    fn signed_out(&self, final_url: &url::Url, body: &str, json: bool, vars: &Vars) -> bool {
+        let Some(l) = self.def.login_block().filter(|_| self.def.signs_in()) else { return false };
+        let base = url::Url::parse(&self.base_url()).ok();
+        let login_path = render(&l.path, vars);
+        if !login_path.is_empty()
+            && let Some(lp) = base.as_ref().and_then(|b| b.join(login_path.trim_start_matches('/')).ok())
+            && lp.path().trim_end_matches('/') == final_url.path().trim_end_matches('/')
+            && lp.path() != "/"
+        {
+            return true;
+        }
+        if json || l.test.selector.is_empty() {
+            return false;
+        }
+        let doc = Html::parse_document(body);
+        select_first(doc.root_element(), &render(&l.test.selector, vars)).ok().flatten().is_none()
+    }
+
     pub fn base_url(&self) -> String {
         let s = self.settings.get("sitelink").filter(|s| !s.is_empty()).cloned().or_else(|| self.def.links.first().cloned()).unwrap_or_default();
         if s.ends_with('/') { s } else { format!("{s}/") }
     }
 
-    fn vars(&self, keywords: &str, q: &Query, site_cats: &[String]) -> Vars {
+    pub(super) fn vars(&self, keywords: &str, q: &Query, site_cats: &[String]) -> Vars {
         let mut config = self.settings.clone();
         config.insert("sitelink".into(), self.base_url());
         let mut query = HashMap::new();
@@ -145,8 +219,11 @@ fn apply_filters(list: &[Filter], mut s: String, vars: &Vars) -> String {
 }
 
 pub async fn search(http: &reqwest::Client, ix: &Indexer, q: &Query) -> Result<Vec<Release>> {
-    if ix.def.login.is_some() && !ix.settings.contains_key("cookie") {
-        bail!("{} needs a sign-in, which Matinee can't do for this site yet", ix.def.name);
+    if ix.def.login.is_some() && ix.cookie_header().is_none() {
+        if ix.def.signs_in() {
+            bail!(SIGNED_OUT);
+        }
+        bail!("{} needs a cookie from your browser (Edit › Cookie): Matinee can't sign in to it by itself", ix.def.name);
     }
     let raw_keywords = keywords_for(q);
     let site_cats = ix.site_categories(&q.categories);
@@ -209,10 +286,10 @@ pub async fn search(http: &reqwest::Client, ix: &Indexer, q: &Query) -> Result<V
             };
             req = req.header(scalar(k), render(&v, &vars));
         }
-        if let Some(c) = ix.settings.get("cookie").filter(|c| !c.is_empty()) {
-            req = req.header("cookie", c);
+        let (final_url, body) = ix.page(req).await?;
+        if ix.signed_out(&final_url, &body, path.response.kind == "json", &vars) {
+            bail!(SIGNED_OUT);
         }
-        let body = fetch_text(req, &ix.def.encoding).await?;
         if !path.response.no_results_message.is_empty() && body.contains(&path.response.no_results_message) {
             continue;
         }
@@ -268,7 +345,13 @@ fn fix_links(r: &mut Release, base: &url::Url) {
 
 /// Fetches a page, decoding it with the site's encoding; Cloudflare walls are named as such.
 pub async fn fetch_text(req: reqwest::RequestBuilder, encoding: &str) -> Result<String> {
+    Ok(fetch_page(req, encoding).await?.1)
+}
+
+/// Like fetch_text, with the address it ended up at.
+pub async fn fetch_page(req: reqwest::RequestBuilder, encoding: &str) -> Result<(url::Url, String)> {
     let res = req.send().await.map_err(|e| anyhow!("can't reach the site ({})", e.without_url()))?;
+    let final_url = res.url().clone();
     let status = res.status();
     let cf = res.headers().get("cf-mitigated").is_some() || res.headers().get("server").and_then(|s| s.to_str().ok()).is_some_and(|s| s.contains("cloudflare"));
     let bytes = res.bytes().await?;
@@ -283,7 +366,55 @@ pub async fn fetch_text(req: reqwest::RequestBuilder, encoding: &str) -> Result<
     if text.contains("<title>Just a moment...</title>") {
         bail!("the site is behind a Cloudflare check");
     }
-    Ok(text.into_owned())
+    Ok((final_url, text.into_owned()))
+}
+
+/// What a download link gives: a .torrent file or a magnet link.
+pub enum Grabbed {
+    Torrent(Vec<u8>),
+    Magnet(String),
+}
+
+/// Fetches a .torrent (through the VPN, with the site's cookies), following
+/// redirects by hand so one that ends at a magnet link is caught.
+pub async fn grab(http_no_redirect: &reqwest::Client, ix: Option<&Indexer>, link: &str) -> Result<Grabbed> {
+    let mut url = link.to_owned();
+    for _ in 0..6 {
+        if url.starts_with("magnet:") {
+            return Ok(Grabbed::Magnet(url));
+        }
+        let mut req = http_no_redirect.get(&url);
+        if let Some(ix) = ix {
+            if let Some(p) = &ix.pace {
+                p.wait().await;
+            }
+            req = ix.prepare(req);
+        }
+        let res = req.send().await.map_err(|e| anyhow!("can't reach the site ({})", e.without_url()))?;
+        if res.status().is_redirection() {
+            let loc = res.headers().get("location").and_then(|l| l.to_str().ok()).context("redirect without an address")?;
+            url = if loc.starts_with("magnet:") { loc.to_owned() } else { res.url().join(loc)?.to_string() };
+            continue;
+        }
+        if !res.status().is_success() {
+            bail!("the site answered HTTP {}", res.status().as_u16());
+        }
+        let bytes = res.bytes().await?;
+        if bytes.first() != Some(&b'd') {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).to_string();
+            if let Some(m) = text.find("magnet:?") {
+                let end = text[m..].find(['"', '\'', '<', ' ']).map(|e| m + e).unwrap_or(text.len());
+                return Ok(Grabbed::Magnet(html_escape_amp(&text[m..end])));
+            }
+            bail!("the site didn't send a .torrent file (maybe the sign-in ran out)");
+        }
+        return Ok(Grabbed::Torrent(bytes.to_vec()));
+    }
+    bail!("too many redirects")
+}
+
+fn html_escape_amp(s: &str) -> String {
+    s.replace("&amp;", "&")
 }
 
 // ---------- HTML ----------
@@ -312,17 +443,17 @@ fn sel(s: &str) -> Result<Sel> {
     Ok(Sel { css: Some(parsed), contains })
 }
 
-fn text_of(el: ElementRef) -> String {
+pub(super) fn text_of(el: ElementRef) -> String {
     el.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn select_all<'a>(root: ElementRef<'a>, s: &str) -> Result<Vec<ElementRef<'a>>> {
+pub(super) fn select_all<'a>(root: ElementRef<'a>, s: &str) -> Result<Vec<ElementRef<'a>>> {
     let sel = sel(s)?;
     let Some(css) = &sel.css else { return Ok(vec![root]) };
     Ok(root.select(css).filter(|e| sel.contains.iter().all(|c| text_of(*e).contains(c.as_str()))).collect())
 }
 
-fn select_first<'a>(root: ElementRef<'a>, s: &str) -> Result<Option<ElementRef<'a>>> {
+pub(super) fn select_first<'a>(root: ElementRef<'a>, s: &str) -> Result<Option<ElementRef<'a>>> {
     Ok(select_all(root, s)?.into_iter().next())
 }
 
@@ -371,7 +502,7 @@ fn html_field(row: ElementRef, name: &str, f: &Field, vars: &Vars) -> Result<Opt
     finish_field(name, f, value, vars)
 }
 
-fn finish_field(name: &str, f: &Field, value: Option<String>, vars: &Vars) -> Result<Option<String>> {
+pub(super) fn finish_field(name: &str, f: &Field, value: Option<String>, vars: &Vars) -> Result<Option<String>> {
     let value = value.map(|v| apply_filters(&f.filters, v.trim().to_owned(), vars).trim().to_owned());
     match value.filter(|v| !v.is_empty()) {
         Some(v) => Ok(Some(v)),
@@ -585,7 +716,7 @@ fn to_release(ix: &Indexer, v: &HashMap<String, String>) -> Release {
 pub async fn resolve(http: &reqwest::Client, ix: &Indexer, r: &Release) -> Result<Release> {
     let Some(dl) = &ix.def.download else { return Ok(r.clone()) };
     let page = r.download.clone().or(r.details.clone()).context("no page to read the download link from")?;
-    let body = fetch_text(http.get(&page), &ix.def.encoding).await?;
+    let (_, body) = ix.page(http.get(&page)).await?;
     let doc = Html::parse_document(&body);
     let mut vars = ix.vars("", &Query::default(), &[]);
     vars.result.insert("title".into(), r.title.clone());
@@ -613,7 +744,7 @@ mod tests {
     fn indexer(yaml: &str) -> Indexer {
         let def = Definition::parse(yaml).unwrap();
         let settings = def.defaults();
-        Indexer { id: 1, name: def.name.clone(), def, settings }
+        Indexer { id: 1, name: def.name.clone(), def, settings, session: None, pace: None }
     }
 
     const HTML_DEF: &str = r#"

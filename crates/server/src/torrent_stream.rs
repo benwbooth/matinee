@@ -202,7 +202,7 @@ async fn fetch_torrent(state: &AppState, url: &str) -> Result<(String, Option<Ve
     bail!("too many redirects fetching the .torrent")
 }
 
-async fn add_torrent_file(state: &AppState, torrent: &[u8], fields: &[(&str, &str)]) -> Result<()> {
+pub(crate) async fn add_torrent_file(state: &AppState, torrent: &[u8], fields: &[(&str, &str)]) -> Result<()> {
     let boundary = format!("----matinee{}", crate::auth::new_token()[..16].to_owned());
     let mut body: Vec<u8> = Vec::new();
     for (k, v) in fields {

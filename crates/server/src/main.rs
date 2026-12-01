@@ -90,7 +90,7 @@ async fn indexer_test(def: &str, query: &str, rest: &[&str]) -> Result<()> {
     use matinee_server::indexers::{definition::Definition, engine};
     let def = Definition::parse(&std::fs::read_to_string(def)?)?;
     let settings = def.defaults();
-    let ix = engine::Indexer { id: 0, name: def.name.clone(), def, settings };
+    let ix = engine::Indexer { id: 0, name: def.name.clone(), def, settings, session: None, pace: None };
     let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).user_agent(matinee_server::indexers::USER_AGENT);
     if let Ok(p) = std::env::var("MATINEE_TEST_PROXY") {
         b = b.proxy(reqwest::Proxy::all(p)?);
