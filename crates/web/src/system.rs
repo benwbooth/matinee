@@ -123,6 +123,7 @@ fn confirm(message: &str) -> bool {
 enum Tab {
     Status,
     People,
+    Indexers,
     Tasks,
     History,
     Logs,
@@ -132,12 +133,13 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [Tab::Status, Tab::People, Tab::Tasks, Tab::History, Tab::Logs, Tab::Backups, Tab::Settings, Tab::Tags];
+    const ALL: [Tab; 9] = [Tab::Status, Tab::People, Tab::Indexers, Tab::Tasks, Tab::History, Tab::Logs, Tab::Backups, Tab::Settings, Tab::Tags];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Status => "Status",
             Tab::People => "People",
+            Tab::Indexers => "Indexers",
             Tab::Tasks => "Tasks",
             Tab::History => "History",
             Tab::Logs => "Logs",
@@ -151,6 +153,7 @@ impl Tab {
         match self {
             Tab::Status => "Is everything working: drives, VPN, containers, backups",
             Tab::People => "Family accounts, roles, passwords and PINs",
+            Tab::Indexers => "The sites Matinee searches for releases",
             Tab::Tasks => "Jobs Matinee runs on a schedule; run or cancel them",
             Tab::History => "Everything that happened, newest first",
             Tab::Logs => "The server's own log, for tracking down problems",
@@ -176,6 +179,7 @@ pub(crate) fn System() -> impl IntoView {
         {move || match tab.get() {
             Tab::Status => view! { <StatusTab/> }.into_any(),
             Tab::People => view! { <Accounts/> }.into_any(),
+            Tab::Indexers => view! { <crate::indexers::IndexersTab/> }.into_any(),
             Tab::Tasks => view! { <TasksTab/> }.into_any(),
             Tab::History => view! { <HistoryTab/> }.into_any(),
             Tab::Logs => view! { <LogsTab/> }.into_any(),

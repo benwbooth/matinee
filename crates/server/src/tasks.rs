@@ -376,8 +376,19 @@ async fn housekeeping(state: &AppState) -> anyhow::Result<String> {
         .execute(&state.db)
         .await?
         .rows_affected();
+    // Subtitles pulled from streamed (debrid) files, unused for a week; and the indexer query log.
+    let mut subs = 0;
+    if let Ok(dir) = std::fs::read_dir(state.config.data_dir.join("subtitles")) {
+        for e in dir.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 7 * 86400);
+            if old && e.file_name().to_string_lossy().starts_with("remote-") && std::fs::remove_dir_all(e.path()).is_ok() {
+                subs += 1;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM indexer_queries WHERE at < ?").bind((Utc::now() - chrono::TimeDelta::days(30)).to_rfc3339()).execute(&state.db).await?;
     sqlx::query("PRAGMA optimize").execute(&state.db).await?;
-    Ok(format!("Removed {events} old history entries and {sessions} expired sign-ins"))
+    Ok(format!("Removed {events} old history entries, {sessions} expired sign-ins and {subs} old stream subtitles"))
 }
 
 pub fn routes() -> Router<AppState> {

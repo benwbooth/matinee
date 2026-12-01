@@ -43,6 +43,8 @@ pub struct Target {
     pub title_id: Option<i64>,
     /// Seconds; None resumes.
     pub start: Option<f64>,
+    /// A release to stream (Premiumize) instead of a file on the drive.
+    pub source: Option<SourceRef>,
 }
 
 async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(url: &str, body: &B) -> Result<T, ApiError> {
@@ -127,12 +129,18 @@ pub fn Player(target: Target) -> impl IntoView {
     let crop = RwSignal::new(String::new());
     let up_next = RwSignal::new(None::<i64>);
     let hide_at = StoredValue::new(0.0f64);
+    // Touch input: the last pointer was a finger; last tap (time, x fraction); the skip ripple.
+    let touch = StoredValue::new(false);
+    let last_tap = StoredValue::new((0.0f64, 0.5f64));
+    let skip_flash = RwSignal::new(None::<(&'static str, f64)>);
     let alive = StoredValue::new(true);
     let current = StoredValue::new(target.clone());
     // Each stream request gets a number; replies to older ones are dropped.
     let seq = StoredValue::new(0u32);
     // While a new stream starts after a far seek, the clock shows where it's going.
     let hold = StoredValue::new(None::<f64>);
+    // Automatic restarts after a stream error (reset once playback runs again).
+    let recoveries = StoredValue::new(0u32);
 
     let close = move || {
         alive.set_value(false);
@@ -177,6 +185,7 @@ pub fn Player(target: Target) -> impl IntoView {
             burn_subtitle: burn,
             crop: false,
             force_transcode: false,
+            source: t.source.clone(),
         };
         seq.update_value(|n| *n += 1);
         let mine = seq.get_value();
@@ -398,24 +407,63 @@ pub fn Player(target: Target) -> impl IntoView {
             <video node_ref=video class="player-video" playsinline=true autoplay=true
                 on:ended=on_ended
                 on:waiting=move |_| loading.set(true)
-                on:playing=move |_| loading.set(false)
+                on:playing=move |_| { loading.set(false); recoveries.set_value(0); }
                 on:canplay=move |_| loading.set(false)
                 on:error=move |_| if let Some(v) = video.get_untracked() {
                     let e = play_error(&v);
                     // Detaching clears src and fires an error with nothing set: ignore that.
                     if !e.is_empty() && alive.get_value() {
+                        // The stream went away (server restarted, session expired, link
+                        // timed out): quietly ask for a new one where we were, twice.
+                        if recoveries.get_value() < 2 {
+                            recoveries.update_value(|n| *n += 1);
+                            let i = info.get_untracked();
+                            let audio = i.as_ref().map(|i| i.audio_selected);
+                            let burn = subtitle.get_untracked().filter(|s| i.as_ref().is_some_and(|i| i.subtitles.iter().any(|x| x.index == *s && x.image)));
+                            load(current.get_value(), audio, burn, Some(now.get_untracked()));
+                            return;
+                        }
                         loading.set(false);
                         error.set(Some(format!("Playback stopped ({e}).")));
                     }
                 }
                 on:loadeddata=move |_| if crop.get_untracked() == "auto" { run_crop(None) }
-                on:click=move |ev| { ev.stop_propagation(); play_pause(); }
-                on:dblclick=move |_| if let Some(s) = stage.get_untracked() { toggle_fullscreen(&s) }>
+                on:pointerdown=move |ev: web_sys::PointerEvent| touch.set_value(ev.pointer_type() == "touch")
+                on:click=move |ev| {
+                    ev.stop_propagation();
+                    if !touch.get_value() {
+                        play_pause();
+                        return;
+                    }
+                    // Touch: a tap shows/hides the controls; a double tap on either side skips 10 s.
+                    let now_ms = js_sys::Date::now();
+                    let width = stage.get_untracked().map(|s| s.client_width() as f64).unwrap_or(1.0);
+                    let x = ev.client_x() as f64 / width.max(1.0);
+                    let (last_t, last_x) = last_tap.get_value();
+                    if now_ms - last_t < 320.0 && (x < 0.35 || x > 0.65) && (last_x < 0.35) == (x < 0.35) {
+                        let step = if x < 0.35 { -10.0 } else { 10.0 };
+                        seek(now.get_untracked() + step);
+                        skip_flash.set(Some((if step < 0.0 { "left" } else { "right" }, js_sys::Date::now())));
+                        last_tap.set_value((0.0, x));
+                        return;
+                    }
+                    last_tap.set_value((now_ms, x));
+                    if controls.get_untracked() && !paused.get_untracked() { controls.set(false) } else { poke() }
+                }
+                on:dblclick=move |_| if !touch.get_value() && let Some(s) = stage.get_untracked() { toggle_fullscreen(&s) }>
                 {move || info.get().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| view! {
                     <track kind="subtitles" id=format!("sub-{}", s.index) src=s.url.clone().unwrap_or_default() srclang=s.language.clone() label=track_name(s)/>
                 }).collect_view())}
             </video>
             {move || (loading.get() && error.get().is_none()).then(|| view! { <div class="player-spinner" aria-label="Loading"></div> })}
+            {move || skip_flash.get().map(|(side, at)| {
+                set_timeout(move || if skip_flash.get_untracked().is_some_and(|(_, a)| a == at) { skip_flash.set(None) }, std::time::Duration::from_millis(600));
+                view! { <div class=format!("skip-flash {side}")>{if side == "left" { "−10 s" } else { "+10 s" }}</div> }
+            })}
+            // Big centre play button on phones when paused.
+            {move || (paused.get() && !loading.get() && error.get().is_none() && ctx.mobile()).then(|| view! {
+                <button class="center-play" aria-label="Play" on:click=move |ev| { ev.stop_propagation(); play_pause(); }>{icon("play")}</button>
+            })}
             {move || error.get().map(|e| view! {
                 <div class="player-error card"><p>{e}</p><button class="primary" on:click=move |_| close()>"Close"</button></div>
             })}
@@ -435,7 +483,7 @@ pub fn Player(target: Target) -> impl IntoView {
                     <div class="muted small ellipsis">{move || info.get().and_then(|i| i.subtitle).unwrap_or_default()}</div>
                 </div>
                 <span class="player-method muted small" title=move || info.get().map(|i| i.reason).unwrap_or_default()>
-                    {move || info.get().map(|i| match i.method.as_str() { "direct" => "Direct".to_owned(), "remux" => "Repackaged".into(), _ => "Converted".into() })}
+                    {move || info.get().map(|i| format!("{}{}", if current.get_value().source.is_some() { "Premiumize · " } else { "" }, match i.method.as_str() { "direct" => "Direct", "remux" => "Repackaged", _ => "Converted" }))}
                 </span>
             </div>
             <div class="player-controls" on:click=|ev| ev.stop_propagation()>

@@ -473,10 +473,10 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
                 )
                 .await;
         }
-        return Ok(match (worst, problems) {
+        Ok(match (worst, problems) {
             (Level::Info, _) => "Everything is fine".into(),
             (_, n) => format!("{n} problem{}", if n == 1 { "" } else { "s" }),
-        });
+        })
     }
 }
 

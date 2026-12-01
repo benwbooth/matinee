@@ -74,11 +74,10 @@ impl Indexers {
     pub fn start(state: AppState) {
         tokio::spawn(async move {
             state.indexers.load(&state);
-            if std::fs::read_dir(own_dir(&state)).map(|d| d.count()).unwrap_or(0) == 0 {
-                if let Err(e) = sync_definitions(&state).await {
+            if std::fs::read_dir(own_dir(&state)).map(|d| d.count()).unwrap_or(0) == 0
+                && let Err(e) = sync_definitions(&state).await {
                     tracing::warn!("couldn't download indexer definitions: {e:#}");
                 }
-            }
             let none: bool = sqlx::query_scalar("SELECT COUNT(*) = 0 FROM indexers").fetch_one(&state.db).await.unwrap_or(false);
             if none {
                 match import_jackett(&state).await {
@@ -189,11 +188,10 @@ pub async fn import_jackett(state: &AppState) -> anyhow::Result<usize> {
             settings.insert("cookie".into(), c.clone());
         }
         for s in &def.settings {
-            if let Some(v) = jackett.get(&squash(&s.label)).or(jackett.get(&s.name)) {
-                if !v.is_empty() && s.kind != "info" {
+            if let Some(v) = jackett.get(&squash(&s.label)).or(jackett.get(&s.name))
+                && !v.is_empty() && s.kind != "info" {
                     settings.insert(s.name.clone(), v.clone());
                 }
-            }
         }
         sqlx::query("INSERT INTO indexers (definition, name, settings) VALUES (?, ?, ?)")
             .bind(&def.id)
@@ -255,11 +253,10 @@ pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, V
     let mut errors = Vec::new();
     for j in jobs {
         if let Ok((name, found, err)) = j.await {
-            if found.is_empty() {
-                if let Some(e) = err {
+            if found.is_empty()
+                && let Some(e) = err {
                     errors.push((name, e));
                 }
-            }
             releases.extend(found);
         }
     }

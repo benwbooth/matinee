@@ -259,12 +259,11 @@ fn fix_links(r: &mut Release, base: &url::Url) {
     if r.infohash.is_none() {
         r.infohash = [r.download.as_deref(), r.details.as_deref()].into_iter().flatten().find_map(|u| HASH_IN_URL.captures(u).map(|c| c[1].to_lowercase()));
     }
-    if r.magnet.is_none() {
-        if let Some(h) = &r.infohash {
+    if r.magnet.is_none()
+        && let Some(h) = &r.infohash {
             let name: String = url::form_urlencoded::byte_serialize(r.title.as_bytes()).collect();
             r.magnet = Some(format!("magnet:?xt=urn:btih:{h}&dn={name}"));
         }
-    }
 }
 
 /// Fetches a page, decoding it with the site's encoding; Cloudflare walls are named as such.
@@ -338,11 +337,10 @@ fn text_without(el: ElementRef, remove: Option<&str>) -> String {
     let removed: Vec<_> = el.select(&css).map(|e| e.id()).collect();
     let mut parts = Vec::new();
     for node in el.descendants() {
-        if let Some(t) = node.value().as_text() {
-            if !node.ancestors().any(|a| removed.contains(&a.id())) {
+        if let Some(t) = node.value().as_text()
+            && !node.ancestors().any(|a| removed.contains(&a.id())) {
                 parts.push(t.to_string());
             }
-        }
     }
     parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -399,12 +397,11 @@ fn html_rows(ix: &Indexer, body: &str, vars: &Vars) -> Result<Vec<Release>> {
     let doc = Html::parse_document(body);
     let root = doc.root_element();
     for e in &ix.def.search.error {
-        if let Some(s) = e.get("selector").map(scalar) {
-            if let Some(el) = select_first(root, &s)? {
+        if let Some(s) = e.get("selector").map(scalar)
+            && let Some(el) = select_first(root, &s)? {
                 let msg = e.get("message").and_then(|m| m.get("text").or(m.get("selector"))).map(scalar).unwrap_or_else(|| text_of(el));
                 bail!("the site says: {}", if msg.is_empty() { text_of(el) } else { msg });
             }
-        }
     }
     let rows_sel = render(&ix.def.search.rows.selector, vars);
     let rows = select_all(root, &rows_sel)?;

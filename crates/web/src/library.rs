@@ -210,6 +210,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
     let ctx = ctx();
     let detail = RwSignal::new(None::<TitleDetail>);
     let season = RwSignal::new(None::<i64>);
+    // The Stream / Download sheet, when open.
+    let sheet = RwSignal::new(None::<crate::sources::SourcesFor>);
     spawn_local(async move {
         match get::<TitleDetail>(&format!("/api/titles/{id}")).await {
             Ok(d) => {
@@ -239,6 +241,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             if !d.status.is_empty() && c.kind != "movie" { facts.push(d.status.clone()); }
             let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.sort(); s.dedup(); s };
             let episodes = d.episodes.clone();
+            let series_name = c.title.clone();
+            let today = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()[..10].to_owned();
             // Play: the movie, or the episode in progress, else the first unwatched one on the drive.
             let play_target: Option<(crate::player::Target, String)> = if c.kind == "movie" {
                 (c.files > 0).then(|| (crate::player::Target { title_id: Some(c.id), ..Default::default() }, if d.position > 30 && !d.played { "▶ Resume".to_owned() } else { "▶ Play".to_owned() }))
@@ -272,6 +276,17 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <p class="overview">{d.overview.clone()}</p>
                             <div class="row wrap">
                                 {play_target.clone().map(|(t, label)| view! { <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button> })}
+                                {(c.kind == "movie").then(|| {
+                                    let (id, label) = (c.id, format!("{}{}", c.title, c.year.map(|y| format!(" ({y})")).unwrap_or_default()));
+                                    let none_here = c.files == 0;
+                                    view! {
+                                        <button class=if none_here { "primary" } else { "ghost" }
+                                            title="Releases from your indexers: stream one now (Premiumize) or download it"
+                                            on:click=move |_| sheet.set(Some(crate::sources::SourcesFor { title_id: Some(id), episode_id: None, label: label.clone() }))>
+                                            {if none_here { "▶ Stream" } else { "More sources" }}
+                                        </button>
+                                    }
+                                })}
                                 {d.trailer.clone().map(|t| view! { <a class="button-like" href=format!("https://www.youtube.com/watch?v={t}") target="_blank" rel="noopener noreferrer">"Trailer"</a> })}
                                 {links.into_iter().map(|(l, u)| view! { <a class="button-like ghost" href=u target="_blank" rel="noopener noreferrer">{l}</a> }).collect_view()}
                             </div>
@@ -311,7 +326,16 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                         </div>
                                         {match e.file.is_some() {
                                             true => { let ep = e.id; view! { <button class="ghost ep-play" title="Play this episode" on:click=move |_| ctx.player.set(Some(crate::player::Target { episode_id: Some(ep), ..Default::default() }))>"▶"</button> }.into_any() }
-                                            false => view! { <span class="pill">"Missing"</span> }.into_any(),
+                                            false => {
+                                                let (ep, label) = (e.id, format!("{} · S{:02}E{:02} · {}", series_name, e.season, e.number, e.name));
+                                                let aired = e.air_date.as_deref().is_none_or(|d| d <= today.as_str());
+                                                if aired {
+                                                    view! { <button class="ghost ep-stream" title="Stream or download this episode"
+                                                        on:click=move |_| sheet.set(Some(crate::sources::SourcesFor { title_id: None, episode_id: Some(ep), label: label.clone() }))>"Stream"</button> }.into_any()
+                                                } else {
+                                                    view! { <span class="pill">"Coming"</span> }.into_any()
+                                                }
+                                            }
                                         }}
                                     </li>
                                 }).collect_view()}
@@ -359,5 +383,6 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                 </div>
             }
         })}
+        {move || sheet.get().map(|t| view! { <crate::sources::SourcesSheet target=t on_close=Callback::new(move |_| sheet.set(None))/> })}
     }
 }

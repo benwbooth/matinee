@@ -238,7 +238,7 @@ fn eval(expr: &str, v: &Vars) -> Val {
 /// Go-style regex replace: $1 groups, (?i) etc. Bad patterns leave the text alone.
 pub fn re_replace(s: &str, pattern: &str, with: &str) -> String {
     match Regex::new(&dotnet_regex(pattern)) {
-        Ok(re) => re.replace_all(s, with.replace("${", "${").as_str()).into_owned(),
+        Ok(re) => re.replace_all(s, with).into_owned(),
         Err(_) => s.to_owned(),
     }
 }

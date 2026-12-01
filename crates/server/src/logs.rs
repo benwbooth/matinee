@@ -28,7 +28,8 @@ static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
 /// Library crates stay quiet unless something is wrong.
 fn filter(level: &str) -> EnvFilter {
-    EnvFilter::new(format!("warn,matinee_server={level},matinee_core={level}"))
+    // html5ever warns about every odd table on indexer pages: harmless noise.
+    EnvFilter::new(format!("warn,html5ever=error,matinee_server={level},matinee_core={level}"))
 }
 
 impl Logs {

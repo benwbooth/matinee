@@ -5,8 +5,10 @@
 mod alldownloads;
 mod api;
 mod downloads;
+mod indexers;
 mod library;
 mod player;
+mod sources;
 mod system;
 mod torrents;
 
@@ -254,6 +256,10 @@ impl Ctx {
             ApiError::Unauthorized => self.signed_out(),
             e => self.say(e.to_string(), false),
         }
+    }
+
+    pub(crate) fn is_owner(self) -> bool {
+        self.me.with_untracked(|m| m.as_ref().is_some_and(|m| m.role == Role::Owner))
     }
 
     pub(crate) fn mobile(self) -> bool {

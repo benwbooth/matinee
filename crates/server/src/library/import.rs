@@ -561,7 +561,7 @@ async fn read_stores(db: &std::path::Path) -> anyhow::Result<Vec<String>> {
     use sqlx::ConnectOptions;
     {
         {
-            let mut conn = sqlx::sqlite::SqliteConnectOptions::new().filename(&db).read_only(true).immutable(true).connect().await?;
+            let mut conn = sqlx::sqlite::SqliteConnectOptions::new().filename(db).read_only(true).immutable(true).connect().await?;
             let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT CAST(value AS BLOB) FROM ItemTable WHERE key IN ('library', 'library_recent')").fetch_all(&mut conn).await?;
             Ok(rows
                 .into_iter()

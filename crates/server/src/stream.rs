@@ -178,7 +178,6 @@ impl Sessions {
                 let _ = c.start_kill();
             }
             let _ = std::fs::remove_dir_all(&s.dir);
-            let _ = std::fs::remove_dir_all(s.dir.with_extension("subs"));
         }
     }
 
@@ -492,7 +491,7 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
         .collect();
     if remote {
         let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
-        extract_remote_subs(path.clone(), state.config.data_dir.join("transcode").join(&session_id).with_extension("subs"), text);
+        extract_remote_subs(path.clone(), remote_subs_dir(&state, &path), text);
     }
     let t = match title_id {
         Some(t) => sqlx::query("SELECT title, poster, fanart FROM titles WHERE id = ?").bind(t).fetch_optional(&state.db).await?,
@@ -644,11 +643,12 @@ async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<S
 async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(String, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
     let (s, url) = remote_session(&state, &user, &id)?;
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
-    let cache = s.dir.with_extension("subs").join(format!("{n}.vtt"));
-    // The session's background job reads them all in one pass; wait for it.
+    let dir = remote_subs_dir(&state, &url);
+    let cache = dir.join(format!("{n}.vtt"));
+    // The file's background job reads them all in one pass; wait for it.
     let deadline = Instant::now() + Duration::from_secs(240);
     while tokio::fs::metadata(&cache).await.is_err() && Instant::now() < deadline {
-        if tokio::fs::metadata(s.dir.with_extension("subs").join("failed")).await.is_ok() {
+        if tokio::fs::metadata(dir.join("failed")).await.is_ok() {
             break;
         }
         s.touch();
@@ -657,12 +657,24 @@ async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)
     vtt_response(&url, n, &cache, q.offset).await
 }
 
+/// Where a remote file's subtitles go: by file (the link without its query), so
+/// they outlive the session (seeks and track changes start new ones).
+fn remote_subs_dir(state: &AppState, url: &str) -> PathBuf {
+    use sha2::Digest;
+    let key = url.split('?').next().unwrap_or(url);
+    let hash = hex::encode(&sha2::Sha256::digest(key.as_bytes())[..10]);
+    state.config.data_dir.join("subtitles").join(format!("remote-{hash}"))
+}
+
+static SUB_JOBS: std::sync::LazyLock<Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(Default::default);
+
 /// Pulls every text subtitle of a remote file in one read (they're spread through the whole file).
 fn extract_remote_subs(url: String, dir: PathBuf, subs: Vec<usize>) {
-    if subs.is_empty() {
+    if subs.is_empty() || dir.join(format!("{}.vtt", subs[0])).exists() || !SUB_JOBS.lock().unwrap().insert(dir.clone()) {
         return;
     }
     tokio::spawn(async move {
+        let _ = tokio::fs::remove_file(dir.join("failed")).await;
         let _ = tokio::fs::create_dir_all(&dir).await;
         let mut cmd = tokio::process::Command::new(ffmpeg());
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-reconnect", "1", "-rw_timeout", "20000000", "-i", &url]);
@@ -677,6 +689,7 @@ fn extract_remote_subs(url: String, dir: PathBuf, subs: Vec<usize>) {
         } else {
             let _ = tokio::fs::write(dir.join("failed"), b"").await;
         }
+        SUB_JOBS.lock().unwrap().remove(&dir);
     });
 }
 

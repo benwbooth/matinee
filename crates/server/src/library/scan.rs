@@ -48,7 +48,7 @@ pub fn episode_number(name: &str) -> Option<(i64, i64)> {
             }
         }
     }
-    let x = lower.find(|c: char| c == 'x')?;
+    let x = lower.find('x')?;
     let before: String = lower[..x].chars().rev().take_while(char::is_ascii_digit).collect::<String>().chars().rev().collect();
     let after: String = lower[x + 1..].chars().take_while(char::is_ascii_digit).collect();
     (!before.is_empty() && !after.is_empty() && before.len() <= 2).then(|| Some((before.parse().ok()?, after.parse().ok()?))).flatten()

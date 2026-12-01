@@ -75,6 +75,7 @@ async fn send<B: Serialize>(method: &str, url: &str, body: &B) -> ApiResult<Resp
     let builder = match method {
         "PATCH" => Request::patch(url),
         "DELETE" => Request::delete(url),
+        "PUT" => Request::put(url),
         _ => Request::post(url),
     };
     let req = builder.json(body).map_err(|e| ApiError::Message(e.to_string()))?;
@@ -243,4 +244,50 @@ pub async fn create_token(name: &str) -> ApiResult<CreatedToken> {
 
 pub async fn revoke_token(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/me/tokens/{id}"), &()).await.map(drop)
+}
+
+// ---------- Sources and indexers ----------
+
+pub async fn sources(title_id: Option<i64>, episode_id: Option<i64>) -> ApiResult<SourcesReply> {
+    let q = match (episode_id, title_id) {
+        (Some(e), _) => format!("episode_id={e}"),
+        (None, Some(t)) => format!("title_id={t}"),
+        _ => String::new(),
+    };
+    get(&format!("/api/sources?{q}")).await
+}
+
+pub async fn download_links(links: Vec<String>) -> ApiResult<Vec<serde_json::Value>> {
+    json(send("POST", "/api/downloads/add", &serde_json::json!({ "links": links, "route": "auto", "category": "" })).await?).await
+}
+
+pub async fn indexers() -> ApiResult<Vec<IndexerInfo>> {
+    get("/api/indexers").await
+}
+
+pub async fn indexer_catalog() -> ApiResult<Vec<DefinitionInfo>> {
+    get("/api/indexers/definitions").await
+}
+
+pub async fn save_indexer(id: Option<i64>, s: &IndexerSave) -> ApiResult<()> {
+    match id {
+        Some(id) => send("PUT", &format!("/api/indexers/{id}"), s).await.map(drop),
+        None => send("POST", "/api/indexers", s).await.map(drop),
+    }
+}
+
+pub async fn delete_indexer(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/indexers/{id}"), &()).await.map(drop)
+}
+
+pub async fn test_indexer(id: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/indexers/{id}/test"), &()).await?).await
+}
+
+pub async fn import_indexers() -> ApiResult<String> {
+    json(send("POST", "/api/indexers/import", &()).await?).await
+}
+
+pub async fn sync_definitions() -> ApiResult<String> {
+    json(send("POST", "/api/indexers/sync", &()).await?).await
 }
