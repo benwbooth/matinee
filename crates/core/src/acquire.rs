@@ -180,3 +180,76 @@ pub struct MetaEpisode {
     pub air_date_utc: Option<String>,
     pub runtime: Option<i64>,
 }
+
+/// Something Matinee wants: a missing episode or movie, or a file below the cutoff.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WantedItem {
+    pub title_id: i64,
+    pub episode_id: Option<i64>,
+    /// series, movie or sports
+    pub kind: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub poster: Option<String>,
+    pub season: Option<i64>,
+    pub number: Option<i64>,
+    pub episode_title: String,
+    pub air_date: Option<String>,
+    /// missing or upgrade
+    pub reason: String,
+    /// The file on disk now (upgrades).
+    pub file_quality: Option<String>,
+    pub last_search: Option<String>,
+    /// A movie that isn't released yet: listed, not searched.
+    pub not_out_yet: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WantedReply {
+    pub items: Vec<WantedItem>,
+    pub missing: i64,
+    pub upgrades: i64,
+}
+
+/// One row of the shadow comparison: Matinee's pick next to the app's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShadowDecision {
+    pub id: i64,
+    pub at: String,
+    pub title_id: i64,
+    pub title: String,
+    pub poster: Option<String>,
+    /// "S02E03", "S02" (pack) or "" (movie)
+    pub what: String,
+    pub via: String,
+    pub action: String,
+    pub reason: String,
+    pub release_title: String,
+    pub indexer: String,
+    pub quality: String,
+    pub score: i64,
+    pub cached: bool,
+    pub size: u64,
+    pub candidates: i64,
+    pub arr_title: Option<String>,
+    pub arr_quality: Option<String>,
+    pub arr_score: Option<i64>,
+    pub arr_at: Option<String>,
+    /// same, better, worse, equal, matinee_only, arr_only
+    pub verdict: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShadowSummary {
+    /// (verdict, count) over the period.
+    pub verdicts: Vec<(String, i64)>,
+    /// Grabs the app made that Matinee didn't pick anything for.
+    pub arr_only: i64,
+    pub modes: Vec<(String, String)>,
+    pub last_rss: Option<String>,
+}

@@ -138,6 +138,21 @@ impl Report {
     }
 }
 
+/// The app's alternate titles (for matching release names).
+async fn save_aliases(state: &AppState, id: i64, v: &Value) -> anyhow::Result<()> {
+    let Some(list) = v.get("alternateTitles").and_then(Value::as_array) else { return Ok(()) };
+    for a in list {
+        let name = s(a, "title");
+        let norm = crate::indexers::release::normalize(&name);
+        if norm.is_empty() {
+            continue;
+        }
+        let season = a.get("sceneSeasonNumber").or(a.get("seasonNumber")).and_then(Value::as_i64).filter(|n| *n >= 0);
+        sqlx::query("INSERT OR IGNORE INTO title_aliases (title_id, name, norm, season) VALUES (?, ?, ?, ?)").bind(id).bind(&name).bind(&norm).bind(season).execute(&state.db).await?;
+    }
+    Ok(())
+}
+
 /// Insert or update a title; returns its id.
 #[allow(clippy::too_many_arguments)]
 async fn upsert_title(state: &AppState, source: &str, source_id: i64, kind: &str, v: &Value, extra: &HashMap<&str, Option<String>>) -> anyhow::Result<i64> {
@@ -261,10 +276,11 @@ async fn import_series_app(state: &AppState, app: &str, kind: &str, report: &mut
         let path = opt(sr, "path").map(|p| map_path(state, &p));
         let id = upsert_title(state, app, sid, kind, sr, &HashMap::from([("path", path)])).await?;
         sqlx::query("UPDATE titles SET series_type = ? WHERE id = ?").bind(s(sr, "seriesType")).bind(id).execute(&state.db).await?;
+        save_aliases(state, id, sr).await?;
         ids.push(id);
         report.titles += 1;
         let episodes = arr.get(&format!("episode?seriesId={sid}")).await?;
-        let mut ep_ids: HashMap<i64, i64> = HashMap::new();
+        let mut ep_ids: HashMap<i64, Vec<i64>> = HashMap::new();
         for e in episodes.as_array().into_iter().flatten() {
             let eid: i64 = sqlx::query_scalar(
                 "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, absolute)
@@ -289,7 +305,7 @@ async fn import_series_app(state: &AppState, app: &str, kind: &str, report: &mut
             .await?;
             report.episodes += 1;
             if let Some(file) = e.get("episodeFileId").and_then(Value::as_i64).filter(|f| *f > 0) {
-                ep_ids.insert(file, eid);
+                ep_ids.entry(file).or_default().push(eid);
             }
         }
         // Episodes the app no longer has.
@@ -304,8 +320,15 @@ async fn import_series_app(state: &AppState, app: &str, kind: &str, report: &mut
         if has_files {
             let mut seen = HashSet::new();
             if let Ok(files) = arr.get(&format!("episodefile?seriesId={sid}")).await {
+                sqlx::query("UPDATE episodes SET file_path = NULL WHERE title_id = ?").bind(id).execute(&state.db).await?;
                 for f in files.as_array().into_iter().flatten() {
-                    upsert_file(state, id, ep_ids.get(&int(f, "id")).copied(), f, &mut seen).await?;
+                    let eids = ep_ids.get(&int(f, "id")).cloned().unwrap_or_default();
+                    upsert_file(state, id, eids.first().copied(), f, &mut seen).await?;
+                    // Every episode the file holds (a double episode shares one file).
+                    let path = map_path(state, &s(f, "path"));
+                    for eid in eids {
+                        sqlx::query("UPDATE episodes SET file_path = ? WHERE id = ?").bind(&path).bind(eid).execute(&state.db).await?;
+                    }
                     report.files += 1;
                 }
             }
@@ -322,6 +345,8 @@ async fn import_radarr(state: &AppState, report: &mut Report) -> anyhow::Result<
     for m in movies.as_array().into_iter().flatten() {
         let path = opt(m, "path").map(|p| map_path(state, &p));
         let id = upsert_title(state, "radarr", int(m, "id"), "movie", m, &HashMap::from([("path", path)])).await?;
+        save_aliases(state, id, m).await?;
+        sqlx::query("UPDATE titles SET min_availability = ? WHERE id = ?").bind(opt(m, "minimumAvailability").unwrap_or_else(|| "released".into())).bind(id).execute(&state.db).await?;
         ids.push(id);
         report.titles += 1;
         if let Some(f) = m.get("movieFile") {

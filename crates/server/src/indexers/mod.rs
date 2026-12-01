@@ -750,7 +750,7 @@ pub async fn record(state: &AppState, id: i64, queries: &[Query], results: usize
 }
 
 /// Names a release may go by for a catalog title.
-fn title_names(title: &str, original: Option<&str>, year: Option<i64>) -> Vec<String> {
+pub fn title_names(title: &str, original: Option<&str>, year: Option<i64>) -> Vec<String> {
     let mut out = Vec::new();
     let paren = regex::Regex::new(r"\s*\((\d{4}|[A-Z]{2})\)\s*$").unwrap();
     for t in [Some(title), original].into_iter().flatten() {
@@ -773,7 +773,7 @@ fn title_names(title: &str, original: Option<&str>, year: Option<i64>) -> Vec<St
 }
 
 /// Search words for a title: punctuation out, "(2024)" kept only as the year.
-fn search_words(title: &str) -> String {
+pub fn search_words(title: &str) -> String {
     let paren = regex::Regex::new(r"\s*\((\d{4}|[A-Z]{2})\)\s*$").unwrap();
     let t = paren.replace(title, "").replace(['\'', '’'], "");
     t.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")

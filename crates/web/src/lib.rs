@@ -15,6 +15,7 @@ mod requests;
 mod sources;
 mod system;
 mod torrents;
+mod wanted;
 
 use api::ApiError;
 use leptos::prelude::*;

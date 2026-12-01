@@ -1,10 +1,12 @@
 //! Acquisition (phase 7): the decision engine, its rules (qualities, custom
 //! formats, quality profiles, release profiles) and the Quality tab's API.
 
+pub mod catalog;
 pub mod engine;
 pub mod metadata;
 pub mod quality;
 pub mod store;
+pub mod sync;
 
 use crate::auth::Owner;
 use crate::error::{bad, AppError, AppResult};
@@ -29,6 +31,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/quality/release-profiles", post(create_release_profile))
         .route("/api/quality/release-profiles/{id}", put(update_release_profile).delete(delete_release_profile))
         .route("/api/quality/try", post(try_release))
+        .route("/api/acquire/wanted", get(wanted))
+        .route("/api/acquire/shadow", get(shadow))
+        .route("/api/acquire/summary", get(summary))
+        .route("/api/acquire/run/{job}", post(run_now))
         .merge(metadata::routes())
 }
 
@@ -418,4 +424,169 @@ mod tests {
         assert_eq!(quality_ok, total, "quality agreement {quality_ok}/{total}");
         assert_eq!(score_ok, total, "score agreement {score_ok}/{total}");
     }
+}
+
+#[derive(Deserialize)]
+struct WantedQuery {
+    /// missing or upgrade (empty: both)
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Sonarr's and Radarr's Wanted pages: missing, and below the cutoff.
+async fn wanted(State(state): State<AppState>, _: Owner, q: Query<WantedQuery>) -> AppResult<Json<WantedReply>> {
+    let cat = catalog::load(&state).await?;
+    let searched: std::collections::HashMap<String, String> = sqlx::query_as("SELECT target, last_search FROM acquire_searched").fetch_all(&state.db).await?.into_iter().collect();
+    let all = cat.wanted_list(true);
+    let missing = all.iter().filter(|w| w.2 == catalog::Want::Missing).count() as i64;
+    let upgrades = all.len() as i64 - missing;
+    let mut items: Vec<WantedItem> = all
+        .into_iter()
+        .filter(|(t, _, w)| {
+            (q.kind.is_empty() || t.kind == q.kind)
+                && match q.reason.as_str() {
+                    "missing" => *w == catalog::Want::Missing,
+                    "upgrade" => *w != catalog::Want::Missing,
+                    _ => true,
+                }
+        })
+        .map(|(t, e, w)| WantedItem {
+            title_id: t.id,
+            episode_id: e.map(|e| e.id),
+            kind: t.kind.clone(),
+            title: t.title.clone(),
+            year: t.year,
+            poster: t.poster.clone(),
+            season: e.map(|e| e.season),
+            number: e.map(|e| e.number),
+            episode_title: e.map(|e| e.name.clone()).unwrap_or_default(),
+            air_date: e.and_then(|e| e.air_date.clone()),
+            reason: if w == catalog::Want::Missing { "missing".into() } else { "upgrade".into() },
+            file_quality: match w {
+                catalog::Want::Upgrade(d) => Some(d.quality),
+                catalog::Want::Missing => None,
+            },
+            last_search: searched.get(&match e { Some(e) => format!("e:{}", e.id), None => format!("t:{}", t.id) }).cloned(),
+            not_out_yet: e.is_none() && !t.available,
+        })
+        .collect();
+    items.sort_by(|a, b| b.air_date.cmp(&a.air_date).then(a.title.cmp(&b.title)));
+    items.truncate(q.limit.unwrap_or(300).min(2000));
+    Ok(Json(WantedReply { items, missing, upgrades }))
+}
+
+#[derive(Deserialize)]
+struct ShadowQuery {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn what_of(eps: &[(i64, i64)]) -> String {
+    match eps {
+        [] => String::new(),
+        [(s, e)] => format!("S{s:02}E{e:02}"),
+        many if many.len() > 3 => {
+            let (first, last) = (many[0].0, many[many.len() - 1].0);
+            if first == last { format!("S{first:02} (pack)") } else { format!("S{first:02}–S{last:02} (pack)") }
+        }
+        many => many.iter().map(|(s, e)| format!("S{s:02}E{e:02}")).collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// Matinee's picks next to what the apps grabbed (and grabs Matinee had no pick for).
+async fn shadow(State(state): State<AppState>, _: Owner, q: Query<ShadowQuery>) -> AppResult<Json<Vec<ShadowDecision>>> {
+    use sqlx::Row;
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let mut out = Vec::new();
+    let eps_of = |json: &str| -> Vec<i64> { serde_json::from_str(json).unwrap_or_default() };
+    let numbers = |ids: Vec<i64>, state: AppState| async move {
+        let mut v = Vec::new();
+        for id in ids {
+            if let Ok(Some(r)) = sqlx::query_as::<_, (i64, i64)>("SELECT season, number FROM episodes WHERE id = ?").bind(id).fetch_optional(&state.db).await {
+                v.push(r);
+            }
+        }
+        v.sort();
+        v
+    };
+    if q.verdict != "arr_only" {
+        let filter = if q.verdict.is_empty() { String::new() } else { format!("WHERE d.verdict = '{}'", q.verdict.replace('\'', "")) };
+        let rows = sqlx::query(&format!("SELECT d.*, t.title, t.poster FROM acquire_decisions d JOIN titles t ON t.id = d.title_id {filter} ORDER BY d.at DESC LIMIT {limit}")).fetch_all(&state.db).await?;
+        for r in rows {
+            let nums = numbers(eps_of(&r.get::<String, _>("episode_ids")), state.clone()).await;
+            out.push(ShadowDecision {
+                id: r.get("id"),
+                at: r.get("at"),
+                title_id: r.get("title_id"),
+                title: r.get("title"),
+                poster: r.get("poster"),
+                what: what_of(&nums),
+                via: r.get("via"),
+                action: r.get("action"),
+                reason: r.get("reason"),
+                release_title: r.get("release_title"),
+                indexer: r.get("indexer"),
+                quality: r.get("quality"),
+                score: r.get("score"),
+                cached: r.get("cached"),
+                size: r.get::<i64, _>("size") as u64,
+                candidates: r.get("candidates"),
+                arr_title: r.get("arr_title"),
+                arr_quality: r.get("arr_quality"),
+                arr_score: r.get("arr_score"),
+                arr_at: r.get("arr_at"),
+                verdict: r.get("verdict"),
+                message: r.get("message"),
+            });
+        }
+    }
+    if q.verdict.is_empty() || q.verdict == "arr_only" {
+        let rows = sqlx::query(&format!("SELECT g.*, t.title, t.poster FROM arr_grabs g JOIN titles t ON t.id = g.title_id WHERE g.decision_id IS NULL ORDER BY g.at DESC LIMIT {limit}")).fetch_all(&state.db).await?;
+        for r in rows {
+            let nums = numbers(eps_of(&r.get::<String, _>("episode_ids")), state.clone()).await;
+            out.push(ShadowDecision {
+                id: -r.get::<i64, _>("id"),
+                at: r.get("at"),
+                title_id: r.get("title_id"),
+                title: r.get("title"),
+                poster: r.get("poster"),
+                what: what_of(&nums),
+                via: r.get("app"),
+                arr_title: Some(r.get("release_title")),
+                arr_quality: Some(r.get("quality")),
+                arr_score: r.get("score"),
+                arr_at: Some(r.get("at")),
+                verdict: "arr_only".into(),
+                ..Default::default()
+            });
+        }
+        out.sort_by(|a, b| b.at.cmp(&a.at));
+        out.truncate(limit as usize);
+    }
+    Ok(Json(out))
+}
+
+async fn summary(State(state): State<AppState>, _: Owner) -> AppResult<Json<ShadowSummary>> {
+    let since = (chrono::Utc::now() - chrono::TimeDelta::days(14)).to_rfc3339();
+    let verdicts: Vec<(String, i64)> = sqlx::query_as("SELECT verdict, COUNT(*) FROM acquire_decisions WHERE at > ? GROUP BY verdict ORDER BY 2 DESC").bind(&since).fetch_all(&state.db).await?;
+    let arr_only: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_grabs WHERE decision_id IS NULL AND at > ?").bind(&since).fetch_one(&state.db).await?;
+    let modes = ["series", "movie", "sports"].iter().map(|k| ((*k).to_owned(), sync::mode(&state, k))).collect();
+    Ok(Json(ShadowSummary { verdicts, arr_only, modes, last_rss: sync::LAST_RSS.lock().unwrap().clone() }))
+}
+
+/// Runs the RSS check, the search or the comparison now.
+async fn run_now(State(state): State<AppState>, _: Owner, Path(job): Path<String>) -> AppResult<Json<String>> {
+    let r = match job.as_str() {
+        "rss" => sync::rss(&state).await,
+        "search" => sync::search(&state).await,
+        "compare" => sync::compare(&state).await,
+        _ => return Err(AppError::NotFound),
+    };
+    r.map(Json).map_err(|e| bad(format!("{e:#}")))
 }

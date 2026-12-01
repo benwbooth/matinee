@@ -1,0 +1,216 @@
+//! Downloads › Wanted (missing, and files that could be better) and
+//! Downloads › Shadow (Matinee's picks next to what Sonarr, Radarr and
+//! Sportarr downloaded, until Matinee takes over).
+
+use crate::api;
+use crate::ctx;
+use crate::sources::{size_text, SourcesFor, SourcesSheet};
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use matinee_core::*;
+
+fn score_text(n: i64) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{}{out}", if n < 0 { "−" } else { "" })
+}
+
+#[component]
+pub fn Wanted() -> impl IntoView {
+    let ctx = ctx();
+    let reason = RwSignal::new("missing".to_owned());
+    let kind = RwSignal::new(String::new());
+    let reply = RwSignal::new(None::<WantedReply>);
+    let picking = RwSignal::new(None::<SourcesFor>);
+    let busy = RwSignal::new(false);
+    let load = move || {
+        let (r, k) = (reason.get_untracked(), kind.get_untracked());
+        spawn_local(async move {
+            match api::wanted(&r, &k).await {
+                Ok(w) => reply.set(Some(w)),
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    Effect::new(move |_| {
+        reason.track();
+        kind.track();
+        load();
+    });
+    let search_now = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            match api::acquire_run("search").await {
+                Ok(m) => ctx.say(m, true),
+                Err(e) => ctx.fail(e),
+            }
+            busy.set(false);
+            load();
+        });
+    };
+    view! {
+        <div class="row wrap">
+            <div class="chips">
+                <button class="chip" class:active=move || reason.get() == "missing" on:click=move |_| reason.set("missing".into())>
+                    {move || format!("Missing{}", reply.get().map(|r| format!(" {}", r.missing)).unwrap_or_default())}
+                </button>
+                <button class="chip" class:active=move || reason.get() == "upgrade" title="On disk, but below the profile's cutoff" on:click=move |_| reason.set("upgrade".into())>
+                    {move || format!("Could be better{}", reply.get().map(|r| format!(" {}", r.upgrades)).unwrap_or_default())}
+                </button>
+            </div>
+            <select on:change=move |ev| kind.set(event_target_value(&ev))>
+                <option value="">"Shows and movies"</option>
+                <option value="series">"Shows"</option>
+                <option value="movie">"Movies"</option>
+                <option value="sports">"Sports"</option>
+            </select>
+            <span class="grow"></span>
+            <button class="ghost" disabled=move || busy.get() title="Search for the next few wanted ones now (they're also searched a few each hour)" on:click=search_now>
+                {move || if busy.get() { "Searching\u{2026}" } else { "Search some now" }}
+            </button>
+        </div>
+        <p class="muted small">"Monitored episodes that have aired and movies that are out, with no file, or a file below the profile's cutoff. Monitoring comes from Sonarr, Radarr and Sportarr until Matinee takes over."</p>
+        <ul class="wanted-list">
+            {move || reply.get().map(|r| if r.items.is_empty() {
+                view! { <li class="muted">"Nothing wanted."</li> }.into_any()
+            } else {
+                r.items.into_iter().map(|w| {
+                    let what = match (w.season, w.number) { (Some(s), Some(e)) => format!("S{s:02}E{e:02}{}", if w.episode_title.is_empty() { String::new() } else { format!(" · {}", w.episode_title) }), _ => w.year.map(|y| y.to_string()).unwrap_or_default() };
+                    let label = format!("{} · {what}", w.title);
+                    let target = SourcesFor { title_id: Some(w.title_id), episode_id: w.episode_id, label };
+                    view! {
+                        <li class="card wanted-row">
+                            {w.poster.clone().map(|p| view! { <img class="mini-poster" src=crate::library::img(&p, 92) alt="" loading="lazy"/> })}
+                            <div class="grow min0">
+                                <a class="strong ellipsis" href=format!("#title/{}", w.title_id)>{w.title.clone()}</a>
+                                <div class="small ellipsis">{what}</div>
+                                <div class="muted small">
+                                    {w.air_date.clone().map(|d| format!("Aired {d}")).unwrap_or_default()}
+                                    {w.file_quality.clone().map(|q| format!(" · has {q}")).unwrap_or_default()}
+                                    {if w.not_out_yet { " · not out yet: searched once it's released".to_owned() } else { w.last_search.clone().map(|t| format!(" · searched {}", crate::when(&t))).unwrap_or_else(|| " · not searched yet".into()) }}
+                                </div>
+                            </div>
+                            <button class="ghost small" title="Search now and pick a release yourself" on:click=move |_| picking.set(Some(target.clone()))>"Find"</button>
+                        </li>
+                    }
+                }).collect_view().into_any()
+            })}
+        </ul>
+        {move || picking.get().map(|t| view! { <SourcesSheet target=t on_close=Callback::new(move |_| picking.set(None))/> })}
+    }
+}
+
+fn verdict_label(v: &str) -> (&'static str, &'static str) {
+    match v {
+        "same" => ("Same pick", "ok"),
+        "better" => ("Matinee's is better", "ok"),
+        "equal" => ("Different, as good", "ok"),
+        "worse" => ("App's is better", "bad"),
+        "different" => ("Different", "warn"),
+        "arr_only" => ("Only the app grabbed", "warn"),
+        _ => ("Only Matinee", "off"),
+    }
+}
+
+#[component]
+pub fn Shadow() -> impl IntoView {
+    let ctx = ctx();
+    let verdict = RwSignal::new(String::new());
+    let rows = RwSignal::new(None::<Vec<ShadowDecision>>);
+    let summary = RwSignal::new(None::<ShadowSummary>);
+    let busy = RwSignal::new(None::<&'static str>);
+    let load = move || {
+        let v = verdict.get_untracked();
+        spawn_local(async move {
+            match api::shadow(&v).await {
+                Ok(r) => rows.set(Some(r)),
+                Err(e) => ctx.fail(e),
+            }
+            if let Ok(s) = api::shadow_summary().await {
+                summary.set(Some(s));
+            }
+        });
+    };
+    Effect::new(move |_| {
+        verdict.track();
+        load();
+    });
+    let run = move |job: &'static str| {
+        busy.set(Some(job));
+        spawn_local(async move {
+            match api::acquire_run(job).await {
+                Ok(m) => ctx.say(m, true),
+                Err(e) => ctx.fail(e),
+            }
+            busy.set(None);
+            load();
+        });
+    };
+    view! {
+        <p class="muted small">"Until Matinee takes over, it only decides what it would download and writes it down. Here each pick sits next to what Sonarr, Radarr or Sportarr grabbed for the same episode or movie."</p>
+        {move || summary.get().map(|s| view! {
+            <div class="card shadow-summary">
+                <div class="row wrap tight">
+                    {s.modes.iter().map(|(k, m)| view! { <span class="chip">{format!("{}: {}", match k.as_str() { "series" => "Shows", "movie" => "Movies", _ => "Sports" }, m)}</span> }).collect_view()}
+                    <span class="muted small">{s.last_rss.clone().map(|t| format!("Last check for new releases {}", crate::when(&t))).unwrap_or_else(|| "No check for new releases yet since Matinee started".into())}</span>
+                </div>
+                <div class="row wrap tight">
+                    {s.verdicts.iter().map(|(v, n)| { let (l, c) = verdict_label(v); view! { <span class=format!("pill verdict {c}")>{format!("{l}: {n}")}</span> } }).collect_view()}
+                    {(s.arr_only > 0).then(|| view! { <span class="pill verdict warn">{format!("Only the app grabbed: {}", s.arr_only)}</span> })}
+                </div>
+            </div>
+        })}
+        <div class="row wrap">
+            <select on:change=move |ev| verdict.set(event_target_value(&ev))>
+                <option value="">"Everything"</option>
+                <option value="same">"Same pick"</option>
+                <option value="better">"Matinee's is better"</option>
+                <option value="worse">"App's is better"</option>
+                <option value="equal">"Different, as good"</option>
+                <option value="arr_only">"Only the app grabbed"</option>
+                <option value="matinee_only">"Only Matinee"</option>
+            </select>
+            <span class="grow"></span>
+            <button class="ghost small" disabled=move || busy.get().is_some() on:click=move |_| run("rss")>{move || if busy.get() == Some("rss") { "Checking\u{2026}" } else { "Check new releases" }}</button>
+            <button class="ghost small" disabled=move || busy.get().is_some() on:click=move |_| run("compare")>{move || if busy.get() == Some("compare") { "Comparing\u{2026}" } else { "Compare now" }}</button>
+        </div>
+        <ul class="shadow-list">
+            {move || rows.get().map(|r| if r.is_empty() {
+                view! { <li class="muted">"Nothing yet. Picks appear after the next check for new releases."</li> }.into_any()
+            } else {
+                r.into_iter().map(|d| {
+                    let (vl, vc) = verdict_label(&d.verdict);
+                    view! {
+                        <li class="card shadow-row">
+                            <div class="row wrap tight">
+                                <a class="strong grow min0 ellipsis" href=format!("#title/{}", d.title_id)>{format!("{}{}", d.title, if d.what.is_empty() { String::new() } else { format!(" · {}", d.what) })}</a>
+                                <span class=format!("pill verdict {vc}")>{vl}</span>
+                            </div>
+                            {(!d.release_title.is_empty()).then(|| view! {
+                                <div class="pick">
+                                    <span class="who">"Matinee"</span>
+                                    <span class="min0 rel" title=d.release_title.clone()>{d.release_title.clone()}</span>
+                                    <span class="muted small">{format!("{} · {} · {}{} · {} · {} of {} releases · {}", d.quality, score_text(d.score), if d.cached { "on Premiumize · " } else { "" }, size_text(d.size), d.indexer, d.reason, d.candidates, crate::when(&d.at))}</span>
+                                </div>
+                            })}
+                            {d.arr_title.clone().map(|t| view! {
+                                <div class="pick">
+                                    <span class="who">"App"</span>
+                                    <span class="min0 rel" title=t.clone()>{t.clone()}</span>
+                                    <span class="muted small">{format!("{} · {}{}", d.arr_quality.clone().unwrap_or_default(), d.arr_score.map(score_text).unwrap_or_else(|| "?".into()), d.arr_at.clone().map(|a| format!(" · {}", crate::when(&a))).unwrap_or_default())}</span>
+                                </div>
+                            })}
+                            {d.message.clone().map(|m| view! { <p class="muted small">{m}</p> })}
+                        </li>
+                    }
+                }).collect_view().into_any()
+            })}
+        </ul>
+    }
+}

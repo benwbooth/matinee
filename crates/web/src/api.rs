@@ -543,3 +543,21 @@ pub async fn delete_release_profile(id: i64) -> ApiResult<()> {
 pub async fn try_release(t: &TryRelease) -> ApiResult<ReleaseDecision> {
     json(send("POST", "/api/quality/try", t).await?).await
 }
+
+// ---------- Acquisition ----------
+
+pub async fn wanted(reason: &str, kind: &str) -> ApiResult<WantedReply> {
+    get(&format!("/api/acquire/wanted?reason={reason}&kind={kind}")).await
+}
+
+pub async fn shadow(verdict: &str) -> ApiResult<Vec<ShadowDecision>> {
+    get(&format!("/api/acquire/shadow?verdict={verdict}")).await
+}
+
+pub async fn shadow_summary() -> ApiResult<ShadowSummary> {
+    get("/api/acquire/summary").await
+}
+
+pub async fn acquire_run(job: &str) -> ApiResult<String> {
+    json(send("POST", &format!("/api/acquire/run/{job}"), &()).await?).await
+}

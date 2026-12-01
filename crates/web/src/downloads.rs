@@ -11,6 +11,8 @@ use leptos::prelude::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     All,
+    Wanted,
+    Shadow,
     Torrents,
     Search,
     Rss,
@@ -21,8 +23,10 @@ enum Tab {
     Options,
 }
 
-const TABS: [(Tab, &str, &str); 9] = [
+const TABS: [(Tab, &str, &str); 11] = [
     (Tab::All, "All", "qBittorrent and Premiumize together; add, speed and space"),
+    (Tab::Wanted, "Wanted", "Missing episodes and movies, and files that could be better"),
+    (Tab::Shadow, "Shadow", "What Matinee would download, next to what Sonarr, Radarr and Sportarr did"),
     (Tab::Torrents, "Torrents", "Everything qBittorrent is downloading and seeding"),
     (Tab::Search, "Search", "Search every indexer and send a release to Premiumize or qBittorrent"),
     (Tab::Rss, "RSS", "Feeds, and rules that download from them automatically"),
@@ -56,6 +60,8 @@ pub fn Downloads() -> impl IntoView {
             <div class="downloads-body">
                 {move || match tab.get() {
                     Tab::All => view! { <AllDownloads prefill=incoming.clone().unwrap_or_default()/> }.into_any(),
+                    Tab::Wanted => view! { <crate::wanted::Wanted/> }.into_any(),
+                    Tab::Shadow => view! { <crate::wanted::Shadow/> }.into_any(),
                     Tab::Torrents => view! { <TorrentsPage/> }.into_any(),
                     Tab::Search => view! { <crate::indexers::SearchSites/> }.into_any(),
                     Tab::Rss => view! { <Rss/> }.into_any(),

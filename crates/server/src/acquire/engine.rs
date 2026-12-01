@@ -144,8 +144,13 @@ pub fn rank(profile: &QualityProfile, quality: &str) -> i64 {
     profile.items.iter().position(|i| i.allowed && (i.name == quality || i.qualities.iter().any(|q| q == quality))).map(|p| p as i64).unwrap_or(-1)
 }
 
-fn cutoff_rank(profile: &QualityProfile) -> i64 {
+pub fn cutoff_rank(profile: &QualityProfile) -> i64 {
     profile.items.iter().position(|i| i.name == profile.cutoff || i.qualities.iter().any(|q| *q == profile.cutoff)).map(|p| p as i64).unwrap_or(i64::MAX)
+}
+
+/// Good enough: no upgrade wanted after this.
+pub fn meets_cutoff(profile: &QualityProfile, d: &ReleaseDecision) -> bool {
+    d.rank >= cutoff_rank(profile) && d.score >= profile.cutoff_format_score
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -172,7 +177,7 @@ pub fn decide(rules: &Rules, profile: &QualityProfile, c: &Candidate, existing: 
         }
     }
     d.rank = rank(profile, &d.quality);
-    d.meets_cutoff = d.rank >= cutoff_rank(profile) && d.score >= profile.cutoff_format_score;
+    d.meets_cutoff = meets_cutoff(profile, &d);
 
     let r = &mut d.rejections;
     if DANGEROUS.is_match(&c.title) {
