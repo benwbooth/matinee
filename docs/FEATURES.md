@@ -244,6 +244,12 @@ Each line is one Matinee subsystem and the features it absorbs.
   favorite state, subtitles. Matinee's accounts, PINs and family rules apply.
   Scheduled as phase 4c, after streaming (it reuses the playback decisions
   and transcode sessions).
+- **A great phone experience in the web app itself** (Ben, 2026-11-30), not
+  only through the Jellyfin apps: every screen designed for the phone layout
+  too (player with touch controls: tap to show/hide, double-tap sides to skip,
+  big targets, safe areas, rotation; title pages and the sources list stacked
+  for phones with a bottom sheet for Stream now / Download), and checked at
+  phone size before a phase counts as done.
 - **Import from Stremio**: its library becomes Favorites, its watch progress
   carries over, titles not yet in the library are added (phase 3). Its add-ons
   come across in phase 4.
