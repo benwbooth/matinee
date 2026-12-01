@@ -7,6 +7,7 @@ pub mod engine;
 pub mod filters;
 pub mod release;
 pub mod template;
+pub mod torznab;
 
 use crate::auth::{Owner, User};
 use crate::error::{bad, AppError, AppResult};
@@ -50,7 +51,8 @@ impl Indexers {
         let own = own_dir(state);
         let fallback = PathBuf::from(state.settings.text("indexers.prowlarr_definitions"));
         let mut map = HashMap::new();
-        for dir in [fallback, own] {
+        // Lowest first: Jackett's (only for sites Prowlarr lacks), Prowlarr's folder, our own copy.
+        for dir in [jackett_defs_dir(state), fallback, own] {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for e in entries.flatten() {
                 let path = e.path();
@@ -65,6 +67,7 @@ impl Indexers {
                 }
             }
         }
+        map.insert(TORZNAB.into(), Arc::new(torznab_definition()));
         tracing::info!("{} indexer definitions loaded", map.len());
         *self.defs.write().unwrap() = map;
     }
@@ -74,7 +77,7 @@ impl Indexers {
     pub fn start(state: AppState) {
         tokio::spawn(async move {
             state.indexers.load(&state);
-            if std::fs::read_dir(own_dir(&state)).map(|d| d.count()).unwrap_or(0) == 0
+            if (std::fs::read_dir(own_dir(&state)).map(|d| d.count()).unwrap_or(0) == 0 || std::fs::read_dir(jackett_defs_dir(&state)).map(|d| d.count()).unwrap_or(0) < 10)
                 && let Err(e) = sync_definitions(&state).await {
                     tracing::warn!("couldn't download indexer definitions: {e:#}");
                 }
@@ -85,6 +88,10 @@ impl Indexers {
                     Ok(_) => {}
                     Err(e) => tracing::info!("no Jackett indexers to import: {e:#}"),
                 }
+                match import_prowlarr(&state).await {
+                    Ok(summary) => tracing::info!("{summary}"),
+                    Err(e) => tracing::info!("no Prowlarr indexers to import: {e:#}"),
+                }
             }
         });
     }
@@ -92,6 +99,83 @@ impl Indexers {
 
 fn own_dir(state: &AppState) -> PathBuf {
     state.config.data_dir.join("definitions")
+}
+
+/// Jackett's definition files for sites Prowlarr's set doesn't have.
+fn jackett_defs_dir(state: &AppState) -> PathBuf {
+    state.config.data_dir.join("definitions-jackett")
+}
+
+/// The pseudo-definition behind a plain Torznab feed (URL + API key).
+pub const TORZNAB: &str = "torznab";
+
+fn torznab_definition() -> Definition {
+    let setting = |name: &str, label: &str, kind: &str| definition::Setting { name: name.into(), kind: kind.into(), label: label.into(), ..Default::default() };
+    Definition {
+        id: TORZNAB.into(),
+        name: "Torznab feed".into(),
+        description: "Any Torznab indexer by its address and API key (Jackett, another Prowlarr, a tracker's own feed).".into(),
+        language: "en-US".into(),
+        kind: "private".into(),
+        settings: vec![setting("url", "Torznab address (…/api)", "text"), setting("apikey", "API key", "password")],
+        ..Default::default()
+    }
+}
+
+/// Fetches Jackett's definition for a site (through the VPN) into our Jackett folder.
+async fn fetch_jackett_definition(state: &AppState, id: &str) -> anyhow::Result<Arc<Definition>> {
+    let url = format!("https://raw.githubusercontent.com/Jackett/Jackett/master/src/Jackett.Common/Definitions/{}.yml", id.to_lowercase());
+    let text = http(state)?.get(&url).send().await?.error_for_status()?.text().await?;
+    let def = Definition::parse(&text)?;
+    let dir = jackett_defs_dir(state);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{}.yml", id.to_lowercase())), &text)?;
+    let def = Arc::new(def);
+    state.indexers.defs.write().unwrap().insert(def.id.clone(), def.clone());
+    if def.id != id {
+        state.indexers.defs.write().unwrap().insert(id.to_owned(), def.clone());
+    }
+    Ok(def)
+}
+
+/// One indexer, ready to search.
+pub enum Ix {
+    Cardigann(Box<Indexer>),
+    Torznab(torznab::Torznab),
+}
+
+impl Ix {
+    pub fn id(&self) -> i64 {
+        match self {
+            Ix::Cardigann(i) => i.id,
+            Ix::Torznab(t) => t.id,
+        }
+    }
+    pub fn name(&self) -> String {
+        match self {
+            Ix::Cardigann(i) => i.name.clone(),
+            Ix::Torznab(t) => t.name.clone(),
+        }
+    }
+    pub async fn search(&self, http: &reqwest::Client, q: &Query) -> anyhow::Result<Vec<Release>> {
+        match self {
+            Ix::Cardigann(i) => engine::search(http, i, q).await,
+            Ix::Torznab(t) => torznab::search(http, t, q).await,
+        }
+    }
+}
+
+async fn load_any(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option<Ix> {
+    if row.get::<String, _>("definition") == TORZNAB {
+        let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
+        return Some(Ix::Torznab(torznab::Torznab {
+            id: row.get("id"),
+            name: row.get("name"),
+            url: saved.get("url").cloned().unwrap_or_default(),
+            api_key: saved.get("apikey").cloned().unwrap_or_default(),
+        }));
+    }
+    load_indexer(state, row).await.map(|i| Ix::Cardigann(Box::new(i)))
 }
 
 /// An HTTP client for indexer traffic: always through the VPN proxy.
@@ -138,8 +222,76 @@ pub async fn sync_definitions(state: &AppState) -> anyhow::Result<String> {
     }
     std::fs::rename(&tmp, &dir)?;
     let _ = std::fs::remove_dir_all(&old);
+    // Jackett's whole set too (sites Prowlarr lacks); Prowlarr's version wins where both have one.
+    let jackett = match sync_jackett_definitions(state).await {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!("couldn't update Jackett's definitions: {e:#}");
+            String::from("Jackett's not updated")
+        }
+    };
     state.indexers.load(state);
-    Ok(format!("{n} definitions"))
+    Ok(format!("{n} Prowlarr definitions; {jackett}"))
+}
+
+/// Mirrors Jackett's definition folder from its GitHub source tree: one listing
+/// call, then only the files whose content hash changed.
+pub async fn sync_jackett_definitions(state: &AppState) -> anyhow::Result<String> {
+    let http = http(state)?;
+    let list: Vec<serde_json::Value> = http
+        .get("https://api.github.com/repos/Jackett/Jackett/contents/src/Jackett.Common/Definitions")
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let dir = jackett_defs_dir(state);
+    std::fs::create_dir_all(&dir)?;
+    let manifest_path = dir.join(".shas.json");
+    let mut manifest: HashMap<String, String> = std::fs::read(&manifest_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let wanted: Vec<(String, String, String)> = list
+        .iter()
+        .filter_map(|f| {
+            let name = f.get("name")?.as_str()?;
+            if !name.ends_with(".yml") {
+                return None;
+            }
+            Some((name.to_owned(), f.get("sha")?.as_str()?.to_owned(), f.get("download_url")?.as_str()?.to_owned()))
+        })
+        .collect();
+    let changed: Vec<(String, String, String)> = wanted.iter().filter(|(n, sha, _)| manifest.get(n) != Some(sha) || !dir.join(n).exists()).cloned().collect();
+    let mut fetched = 0;
+    for batch in changed.chunks(8) {
+        let jobs: Vec<_> = batch
+            .iter()
+            .map(|(name, sha, url)| {
+                let (http, url, name, sha) = (http.clone(), url.clone(), name.clone(), sha.clone());
+                tokio::spawn(async move { (name, sha, async { http.get(&url).send().await?.error_for_status()?.text().await }.await) })
+            })
+            .collect();
+        for j in jobs {
+            if let Ok((name, sha, Ok(text))) = j.await {
+                if std::fs::write(dir.join(&name), text).is_ok() {
+                    manifest.insert(name, sha);
+                    fetched += 1;
+                }
+            }
+        }
+    }
+    // Files Jackett removed go too.
+    let names: std::collections::HashSet<&String> = wanted.iter().map(|(n, _, _)| n).collect();
+    manifest.retain(|n, _| names.contains(n));
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.ends_with(".yml") && !names.contains(&n) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    Ok(format!("{} Jackett definitions ({fetched} updated)", wanted.len()))
 }
 
 /// Jackett's setting ids are its labels squashed ("Sort requested from site" → "sortrequestedfromsite").
@@ -157,9 +309,16 @@ pub async fn import_jackett(state: &AppState) -> anyhow::Result<usize> {
             continue;
         }
         let id = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let Some(def) = state.indexers.get(&id).or_else(|| state.indexers.get(&id.to_lowercase())) else {
-            tracing::info!("Jackett indexer {id} has no definition here; skipped");
-            continue;
+        let def = match state.indexers.get(&id).or_else(|| state.indexers.get(&id.to_lowercase())) {
+            Some(d) => d,
+            // Not in Prowlarr's set: use Jackett's own definition for it.
+            None => match fetch_jackett_definition(state, &id).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::info!("Jackett indexer {id} has no definition here or at Jackett ({e:#}); skipped");
+                    continue;
+                }
+            },
         };
         let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM indexers WHERE definition = ?").bind(&def.id).fetch_one(&state.db).await?;
         if exists {
@@ -209,7 +368,7 @@ pub async fn import_jackett(state: &AppState) -> anyhow::Result<usize> {
 
 /// A configured indexer, ready to search (None when its definition is gone).
 async fn load_indexer(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option<Indexer> {
-    let def = state.indexers.get(&row.get::<String, _>("definition"))?;
+    let def = state.indexers.get(&row.get::<String, _>("definition")).filter(|d| d.id != TORZNAB)?;
     let mut settings = def.defaults();
     let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
     settings.extend(saved.into_iter().filter(|(_, v)| !v.is_empty()));
@@ -231,22 +390,22 @@ pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, V
     let mut jobs = Vec::new();
     let mut searched = Vec::new();
     for row in &rows {
-        let Some(ix) = load_indexer(state, row).await else { continue };
-        searched.push(ix.name.clone());
+        let Some(ix) = load_any(state, row).await else { continue };
+        searched.push(ix.name());
         let (http, state, queries) = (http.clone(), state.clone(), queries.to_vec());
         jobs.push(tokio::spawn(async move {
             let started = Instant::now();
             let mut found = Vec::new();
             let mut error = None;
             for q in &queries {
-                match tokio::time::timeout(Duration::from_secs(25), engine::search(&http, &ix, q)).await {
+                match tokio::time::timeout(Duration::from_secs(25), ix.search(&http, q)).await {
                     Ok(Ok(r)) => found.extend(r),
                     Ok(Err(e)) => error = Some(format!("{e:#}")),
                     Err(_) => error = Some("took too long".into()),
                 }
             }
-            record(&state, ix.id, &queries, found.len(), started.elapsed(), error.as_deref().filter(|_| found.is_empty())).await;
-            (ix.name, found, error.filter(|_| true))
+            record(&state, ix.id(), &queries, found.len(), started.elapsed(), error.as_deref().filter(|_| found.is_empty())).await;
+            (ix.name(), found, error)
         }));
     }
     let mut releases = Vec::new();
@@ -481,9 +640,10 @@ fn info(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> IndexerInfo {
     let def = state.indexers.get(&row.get::<String, _>("definition"));
     let saved: HashMap<String, String> = serde_json::from_str(&row.get::<String, _>("settings")).unwrap_or_default();
     let secret = |k: &str| def.as_ref().is_some_and(|d| d.settings.iter().any(|s| s.name == k && s.kind == "password")) || k == "cookie";
+    let is_torznab = row.get::<String, _>("definition") == TORZNAB;
     let mut settings: Vec<(String, String)> = saved.into_iter().map(|(k, v)| (k.clone(), if secret(&k) && !v.is_empty() { "set".into() } else { v })).collect();
     settings.sort();
-    let site = settings.iter().find(|(k, _)| k == "sitelink").map(|(_, v)| v.clone()).or_else(|| def.as_ref().and_then(|d| d.links.first().cloned())).unwrap_or_default();
+    let site = settings.iter().find(|(k, _)| k == if is_torznab { "url" } else { "sitelink" }).map(|(_, v)| v.clone()).or_else(|| def.as_ref().and_then(|d| d.links.first().cloned())).unwrap_or_default();
     IndexerInfo {
         id: row.get("id"),
         definition: row.get("definition"),
@@ -588,11 +748,11 @@ async fn remove(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) ->
 /// A test search (what the site lists without keywords, like Prowlarr's Test).
 async fn test(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> AppResult<Json<String>> {
     let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
-    let ix = load_indexer(&state, &row).await.ok_or_else(|| bad("This indexer's definition is gone."))?;
+    let ix = load_any(&state, &row).await.ok_or_else(|| bad("This indexer's definition is gone."))?;
     let http = http(&state)?;
     let q = Query { keywords: String::new(), mode: "search".into(), ..Default::default() };
     let started = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(40), engine::search(&http, &ix, &q)).await;
+    let r = tokio::time::timeout(Duration::from_secs(40), ix.search(&http, &q)).await;
     let (n, err) = match r {
         Ok(Ok(rows)) => (rows.len(), None),
         Ok(Err(e)) => (0, Some(format!("{e:#}"))),
@@ -601,13 +761,109 @@ async fn test(State(state): State<AppState>, _: Owner, Path(id): Path<i64>) -> A
     record(&state, id, &[q], n, started.elapsed(), err.as_deref()).await;
     match err {
         None => Ok(Json(format!("Works: {n} results in {:.1} s", started.elapsed().as_secs_f64()))),
-        Some(e) => Err(bad(format!("{}: {e}", ix.name))),
+        Some(e) => Err(bad(format!("{}: {e}", ix.name()))),
     }
 }
 
-async fn import(State(state): State<AppState>, _: Owner) -> AppResult<Json<String>> {
+#[derive(Deserialize)]
+struct ImportFrom {
+    #[serde(default)]
+    from: String,
+}
+
+async fn import(State(state): State<AppState>, _: Owner, q: Q<ImportFrom>) -> AppResult<Json<String>> {
+    if q.from == "prowlarr" {
+        return Ok(Json(import_prowlarr(&state).await.map_err(|e| bad(format!("Couldn't read Prowlarr's indexers: {e:#}")))?));
+    }
     let n = import_jackett(&state).await.map_err(|e| bad(format!("Couldn't read Jackett's indexers: {e:#}")))?;
-    Ok(Json(if n == 0 { "Nothing new to import".into() } else { format!("Imported {n} indexers") }))
+    Ok(Json(if n == 0 { "Nothing new to import from Jackett".into() } else { format!("Imported {n} indexers from Jackett") }))
+}
+
+/// Brings across Prowlarr's indexers: its Cardigann ones with their settings, and
+/// Torznab feeds (except ones that are just Jackett, which Import from Jackett covers).
+pub async fn import_prowlarr(state: &AppState) -> anyhow::Result<String> {
+    let db = PathBuf::from(state.settings.text("indexers.prowlarr_dir")).join("prowlarr.db");
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&db).read_only(true).immutable(true);
+    let mut conn = sqlx::ConnectOptions::connect(&opts).await?;
+    let rows: Vec<(String, String, Option<String>, bool, i64)> = sqlx::query_as("SELECT Name, Implementation, Settings, Enable, Priority FROM Indexers").fetch_all(&mut conn).await?;
+    let (mut added, mut jackett, mut unsupported, mut present) = (0, 0, Vec::new(), 0);
+    for (name, implementation, settings, enabled, priority) in rows {
+        let v: serde_json::Value = settings.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let str_of = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+        let (definition, mut map): (String, HashMap<String, String>) = match implementation.as_str() {
+            "Cardigann" => {
+                let file = str_of("definitionFile");
+                let Some(def) = state.indexers.get(&file) else {
+                    unsupported.push(name);
+                    continue;
+                };
+                let mut map: HashMap<String, String> = HashMap::new();
+                if let Some(extra) = v.get("extraFieldData").and_then(|x| x.as_object()) {
+                    for (k, val) in extra {
+                        let text = match val {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            serde_json::Value::Number(n) => {
+                                // Prowlarr stores selects as option positions.
+                                let options = def.settings.iter().find(|s| s.name == *k).and_then(|s| s.options.as_mapping().cloned());
+                                match (options, n.as_u64()) {
+                                    (Some(o), Some(i)) => o.keys().nth(i as usize).map(filters::scalar).unwrap_or_else(|| n.to_string()),
+                                    _ => n.to_string(),
+                                }
+                            }
+                            _ => continue,
+                        };
+                        map.insert(k.clone(), text);
+                    }
+                }
+                (def.id.clone(), map)
+            }
+            "Torznab" => {
+                let url = format!("{}{}", str_of("baseUrl").trim_end_matches('/'), str_of("apiPath"));
+                if url.contains("/api/v2.0/indexers/") {
+                    jackett += 1;
+                    continue;
+                }
+                (TORZNAB.to_owned(), HashMap::from([("url".to_owned(), url), ("apikey".to_owned(), str_of("apiKey"))]))
+            }
+            _ => {
+                unsupported.push(name);
+                continue;
+            }
+        };
+        if let Some(base) = v.get("baseUrl").and_then(|x| x.as_str()).filter(|b| !b.is_empty() && definition != TORZNAB) {
+            map.insert("sitelink".into(), base.to_owned());
+        }
+        let exists: bool = if definition == TORZNAB {
+            sqlx::query_scalar("SELECT COUNT(*) > 0 FROM indexers WHERE definition = ? AND json_extract(settings, '$.url') = ?").bind(&definition).bind(map.get("url")).fetch_one(&state.db).await?
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) > 0 FROM indexers WHERE definition = ?").bind(&definition).fetch_one(&state.db).await?
+        };
+        if exists {
+            present += 1;
+            continue;
+        }
+        sqlx::query("INSERT INTO indexers (definition, name, enabled, priority, settings) VALUES (?, ?, ?, ?, ?)")
+            .bind(&definition)
+            .bind(&name)
+            .bind(enabled)
+            .bind(priority)
+            .bind(serde_json::to_string(&map)?)
+            .execute(&state.db)
+            .await?;
+        added += 1;
+    }
+    let mut parts = vec![if added == 0 { "Nothing new to import from Prowlarr".to_owned() } else { format!("Imported {added} indexers from Prowlarr") }];
+    if present > 0 {
+        parts.push(format!("{present} already here"));
+    }
+    if jackett > 0 {
+        parts.push(format!("{jackett} are Jackett's (use Import from Jackett)"));
+    }
+    if !unsupported.is_empty() {
+        parts.push(format!("not supported yet: {}", unsupported.join(", ")));
+    }
+    Ok(parts.join("; "))
 }
 
 async fn sync(State(state): State<AppState>, _: Owner) -> AppResult<Json<String>> {

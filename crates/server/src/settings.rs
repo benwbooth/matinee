@@ -173,7 +173,15 @@ const DEFS: &[Def] = &[
         label: "Prowlarr's definitions folder",
         help: "Used until Matinee's own copy has been downloaded (optional).",
         kind: || SettingKind::Text,
-        default: || json!("/prowlarr-definitions"),
+        default: || json!("/prowlarr/Definitions"),
+    },
+    Def {
+        key: "indexers.prowlarr_dir",
+        section: "Indexers",
+        label: "Prowlarr's folder",
+        help: "Prowlarr's data folder (with prowlarr.db), mounted read-only: Import from Prowlarr brings its indexers across.",
+        kind: || SettingKind::Text,
+        default: || json!("/prowlarr"),
     },
     Def {
         key: "premiumize.api_key",

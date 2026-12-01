@@ -74,7 +74,9 @@ pub fn IndexersTab() -> impl IntoView {
             <div class="row wrap">
                 <button class="primary" on:click=move |_| { need_catalog(); adding.set(true); }>"Add indexer"</button>
                 <button class="ghost" title="Bring across the indexers set up in Jackett, with their settings"
-                    on:click=move |_| spawn_local(async move { say(api::import_indexers().await); load(); })>"Import from Jackett"</button>
+                    on:click=move |_| spawn_local(async move { say(api::import_indexers("jackett").await); load(); })>"Import from Jackett"</button>
+                <button class="ghost" title="Bring across the indexers set up in Prowlarr, with their settings"
+                    on:click=move |_| spawn_local(async move { say(api::import_indexers("prowlarr").await); load(); })>"Import from Prowlarr"</button>
                 <button class="ghost" title="Download the newest definition files now"
                     on:click=move |_| spawn_local(async move { say(api::sync_definitions().await); })>"Update definitions"</button>
             </div>
@@ -210,6 +212,7 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, on_done:
                 <h2>{if id.is_some() { format!("Edit {}", def.name) } else { format!("Add {}", def.name) }}</h2>
                 <p class="muted small">{def.description.clone()}</p>
                 <label>"Name"<input prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
+                {(!site_options.is_empty()).then(|| view! {
                 <label>"Site address"
                     <select on:change=move |ev| field("sitelink").set(event_target_value(&ev))>
                         <option value="" selected=move || field("sitelink").get().is_empty()>{format!("Default ({})", site_options.first().cloned().unwrap_or_default())}</option>
@@ -217,6 +220,7 @@ fn EditIndexer(id: Option<i64>, def: DefinitionInfo, save: IndexerSave, on_done:
                     </select>
                 </label>
                 <p class="hint">"Pick another mirror if the main site is blocked or down."</p>
+                })}
                 {def.settings.iter().map(|s| {
                     let sig = if s.kind == "info" { None } else { Some(field(&s.name)) };
                     match (s.kind.as_str(), sig) {

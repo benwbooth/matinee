@@ -284,8 +284,8 @@ pub async fn test_indexer(id: i64) -> ApiResult<String> {
     json(send("POST", &format!("/api/indexers/{id}/test"), &()).await?).await
 }
 
-pub async fn import_indexers() -> ApiResult<String> {
-    json(send("POST", "/api/indexers/import", &()).await?).await
+pub async fn import_indexers(from: &str) -> ApiResult<String> {
+    json(send("POST", &format!("/api/indexers/import?from={from}"), &()).await?).await
 }
 
 pub async fn sync_definitions() -> ApiResult<String> {
