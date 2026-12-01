@@ -2,6 +2,7 @@
 //! requests and the rest arrive phase by phase (docs/DESIGN.md).
 
 pub mod accounts;
+pub mod acquire;
 pub mod auth;
 pub mod backup;
 pub mod config;
@@ -133,6 +134,7 @@ pub fn router(state: AppState) -> Router {
         .merge(library::routes())
         .merge(stream::routes())
         .merge(indexers::routes())
+        .merge(acquire::routes())
         .merge(subtitles::routes())
         .merge(family::routes())
         .merge(requests::routes())

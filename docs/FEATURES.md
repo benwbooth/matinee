@@ -312,5 +312,9 @@ playback parity with Jellyfin and Stremio is the first thing everyone uses.
    title's followers?
 2. How should Matinee restart pia-vpn: a second docker-socket proxy that may
    only restart that container, or a small host helper?
-3. 4K as a separate quality tier per title (Seerr's 4K requests), or just one
-   profile?
+3. ~~4K as a separate quality tier per title, or just one profile?~~
+   Decided 2026-12-01: one profile (today's `Any`: one file per title, cached
+   WEB 2160p is the goal). Also decided for phase 7: Matinee first runs in
+   shadow (decides what it would grab while the apps keep working), then takes
+   over one app at a time (Radarr first); metadata comes from the same public
+   services Sonarr and Radarr use (Skyhook/TVDB, Radarr's TMDB proxy).

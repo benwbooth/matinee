@@ -3,11 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
+mod acquire;
 mod library;
 mod family;
 mod indexers;
 mod playback;
 mod system;
+pub use acquire::*;
 pub use library::*;
 pub use family::*;
 pub use indexers::*;

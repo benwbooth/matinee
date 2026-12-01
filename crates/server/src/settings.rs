@@ -312,6 +312,22 @@ const DEFS: &[Def] = &[
         default: || json!(30),
     },
     Def {
+        key: "metadata.skyhook_url",
+        section: "Metadata",
+        label: "Show details",
+        help: "Sonarr's metadata service (TVDB order, so episode numbers match the library).",
+        kind: || SettingKind::Text,
+        default: || json!("https://skyhook.sonarr.tv"),
+    },
+    Def {
+        key: "metadata.radarr_url",
+        section: "Metadata",
+        label: "Movie details",
+        help: "Radarr's metadata service (TMDB).",
+        kind: || SettingKind::Text,
+        default: || json!("https://api.radarr.video"),
+    },
+    Def {
         key: "indexers.flaresolverr_url",
         section: "Indexers",
         label: "FlareSolverr",
