@@ -190,8 +190,9 @@ Each line is one Matinee subsystem and the features it absorbs.
 
 ### What gets dropped
 
-- **Jellyfin:** Live TV/DVR, music, DLNA, the plugin framework, a
-  Jellyfin-compatible API and built-in TLS.
+- **Jellyfin:** Live TV/DVR, music, DLNA, the plugin framework and built-in
+  TLS. (The Jellyfin-compatible API stays: Ben wants the Jellyfin iOS apps
+  to keep working, see below.)
 - **Seerr:** media-server, Plex and Tautulli connections; *arr connection
   settings; Helm/Terraform.
 - **Indexers and download clients:** Prowlarr app sync, rdtclient's
@@ -235,6 +236,14 @@ Each line is one Matinee subsystem and the features it absorbs.
   running Prowlarr's definition files (kept up to date from Prowlarr's
   Indexers repo), with the indexer list imported from Jackett/Prowlarr.
   This pulls phase 6's indexer core into phase 4b.
+- **Jellyfin-compatible API** (Ben, 2026-11-30): keep the Jellyfin iOS apps
+  working against Matinee: auth (`/Users/AuthenticateByName`, `/System/Info`,
+  quick connect optional), libraries/views, items/seasons/episodes, images,
+  resume/next up, `PlaybackInfo` driven by the app's device profile, static
+  and HLS streams, playback start/progress/stopped reporting, played and
+  favorite state, subtitles. Matinee's accounts, PINs and family rules apply.
+  Scheduled as phase 4c, after streaming (it reuses the playback decisions
+  and transcode sessions).
 - **Import from Stremio**: its library becomes Favorites, its watch progress
   carries over, titles not yet in the library are added (phase 3). Its add-ons
   come across in phase 4.

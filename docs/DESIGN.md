@@ -359,8 +359,9 @@ Deletions go through the sandboxed test setup in tests (never real mounts).
 
 ### Chromecast
 
-The family watches on a Chromecast, not TV apps, so no Jellyfin-compatible
-API is needed. Casting works from the web app (Cast SDK in Chrome/Android)
+The family watches on a Chromecast, not TV apps. Phones and tablets can also
+use the Jellyfin iOS apps against Matinee's Jellyfin-compatible API (§17).
+Casting works from the web app (Cast SDK in Chrome/Android)
 and the desktop client (Cast protocol over the LAN, e.g. `rust_cast`):
 
 - The Chromecast loads a Matinee URL with a short-lived signed token, so
@@ -411,8 +412,12 @@ its Must features matched and the old app switched off.
 
 ## 17. Decided
 
-- No TV apps; the family uses a **Chromecast** (§13), so no
-  Jellyfin-compatible API.
+- No TV apps; the family uses a **Chromecast** (§13).
+- **Jellyfin-compatible API** (Ben, 2026-11-30, reversing the earlier "no"):
+  Matinee answers the Jellyfin REST API well enough that the Jellyfin iOS
+  apps (Jellyfin Mobile, Swiftfin, and Infuse's Jellyfin mode) sign in and
+  browse, play, resume and mark watched, with Matinee's accounts, family
+  rules and playback decisions behind it.
 - **Usenet**: maybe later, low priority; debrid is the main source.
 - **Remote access**: DuckDNS name to a private IP, home VPN required.
 - **screentime**: stays a separate app; no account link.
