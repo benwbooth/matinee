@@ -17,6 +17,7 @@ pub mod premiumize;
 pub mod qbit;
 pub mod settings;
 pub mod stream;
+pub mod subtitles;
 pub mod tags;
 pub mod tasks;
 pub mod torrent_stream;
@@ -124,6 +125,7 @@ pub fn router(state: AppState) -> Router {
         .merge(library::routes())
         .merge(stream::routes())
         .merge(indexers::routes())
+        .merge(subtitles::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

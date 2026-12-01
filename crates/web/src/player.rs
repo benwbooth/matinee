@@ -143,6 +143,9 @@ pub fn Player(target: Target) -> impl IntoView {
     let recoveries = StoredValue::new(0u32);
     // A torrent starting up: peers, speed, progress (from qBittorrent).
     let torrent = RwSignal::new(None::<serde_json::Value>);
+    // Subtitles from online sites for what's playing (searched once per title/episode/release).
+    let online = RwSignal::new(Vec::<MediaTrack>::new());
+    let online_for = StoredValue::new(String::new());
 
     let close = move || {
         alive.set_value(false);
@@ -217,6 +220,26 @@ pub fn Player(target: Target) -> impl IntoView {
                         error.set(Some(e.as_string().unwrap_or_else(|| "Couldn't start the video.".into())));
                     }
                     hold.set_value(None);
+                    // Online subtitles: once per thing being played (seeks keep them).
+                    let key = format!("{:?}|{:?}|{:?}", t.episode_id, t.title_id, t.source.as_ref().map(|s| s.title.clone()));
+                    if online_for.get_value() != key {
+                        online_for.set_value(key);
+                        online.set(Vec::new());
+                        let q = match info.get_untracked() {
+                            Some(i) if i.method == "direct" && t.source.is_none() => format!("file_id={}", i.file_id),
+                            Some(i) => format!("session={}", i.session),
+                            None => String::new(),
+                        };
+                        spawn_local(async move {
+                            if let Ok(r) = Request::get(&format!("/api/subtitles/search?{q}")).send().await {
+                                if r.ok() {
+                                    if let Ok(list) = r.json::<Vec<MediaTrack>>().await {
+                                        online.set(list);
+                                    }
+                                }
+                            }
+                        });
+                    }
                     // The subtitle <track>s were rebuilt for this stream: show the chosen one again.
                     if !burned.get_untracked() {
                         show_text_track(&v, &subtitle.get_untracked().map(|c| format!("sub-{c}")).unwrap_or_default());
@@ -416,7 +439,8 @@ pub fn Player(target: Target) -> impl IntoView {
             "n" => if let Some(n) = info.get_untracked().and_then(|i| i.next_episode) { go_episode(n); },
             "p" => if let Some(p) = info.get_untracked().and_then(|i| i.previous_episode) { go_episode(p); },
             "c" => {
-                let subs: Vec<usize> = info.get_untracked().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| s.index).collect()).unwrap_or_default();
+                let mut subs: Vec<usize> = info.get_untracked().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| s.index).collect()).unwrap_or_default();
+                subs.extend(online.get_untracked().iter().map(|s| s.index));
                 let next = match subtitle.get_untracked() { None => subs.first().copied(), Some(c) => subs.iter().skip_while(|x| **x != c).nth(1).copied() };
                 set_subtitle(next);
             }
@@ -479,6 +503,13 @@ pub fn Player(target: Target) -> impl IntoView {
                 {move || info.get().map(|i| i.subtitles.iter().filter(|s| !s.image).map(|s| view! {
                     <track kind="subtitles" id=format!("sub-{}", s.index) src=s.url.clone().unwrap_or_default() srclang=s.language.clone() label=track_name(s)/>
                 }).collect_view())}
+                {move || {
+                    // Online ones are timed from the start of the video: shift them like the stream.
+                    let shift = info.get().filter(|i| i.hls && i.start > 0.0).map(|i| format!("?offset={:.3}", i.start)).unwrap_or_default();
+                    online.get().into_iter().map(|s| view! {
+                        <track kind="subtitles" id=format!("sub-{}", s.index) src=format!("{}{shift}", s.url.clone().unwrap_or_default()) srclang=s.language.clone() label=s.title.clone()/>
+                    }).collect_view()
+                }}
             </video>
             {move || (loading.get() && error.get().is_none()).then(|| view! { <div class="player-spinner" aria-label="Loading"></div> })}
             {move || (loading.get() && error.get().is_none()).then(|| torrent.get()).flatten().map(|t| {
@@ -552,6 +583,18 @@ pub fn Player(target: Target) -> impl IntoView {
                                         {track_name(&s)}{s.image.then_some(" (burned in)")}
                                     </button>
                                 } }).collect_view())}
+                                {move || {
+                                    let list = online.get();
+                                    (!list.is_empty()).then(|| view! {
+                                        <div class="menu-heading">"Online"</div>
+                                        {list.into_iter().map(|s| { let idx = s.index; let exact = s.codec == "exact match"; view! {
+                                            <button class="menu-item" class:selected=move || subtitle.get() == Some(idx) on:click=move |_| set_subtitle(Some(idx)) title=s.title.clone()>
+                                                <span class="ellipsis">{s.title.clone()}</span>
+                                                {exact.then(|| view! { <span class="exact-badge" title="Made for this exact file">"exact"</span> })}
+                                            </button>
+                                        } }).collect_view()}
+                                    })
+                                }}
                             </div>
                         })}
                     </div>

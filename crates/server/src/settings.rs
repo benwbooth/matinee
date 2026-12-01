@@ -144,6 +144,14 @@ const DEFS: &[Def] = &[
         default: || json!(env_or("MATINEE_QBIT_PASSWORD", "")),
     },
     Def {
+        key: "subtitles.languages",
+        section: "Subtitles",
+        label: "Languages",
+        help: "Which languages to offer from online subtitle sites, one per line as 3-letter codes (eng, spa, fre, ger ...). Empty offers every language.",
+        kind: || SettingKind::List,
+        default: || json!(["eng"]),
+    },
+    Def {
         key: "indexers.definitions_url",
         section: "Indexers",
         label: "Definitions package",
