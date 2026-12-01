@@ -56,7 +56,7 @@ impl Reply {
         Ok(serde_json::from_slice(&self.body)?)
     }
 
-    fn ok(self, what: &str) -> anyhow::Result<Reply> {
+    pub fn ok(self, what: &str) -> anyhow::Result<Reply> {
         if self.status.is_success() {
             Ok(self)
         } else {

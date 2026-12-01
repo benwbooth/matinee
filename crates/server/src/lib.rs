@@ -19,6 +19,7 @@ pub mod settings;
 pub mod stream;
 pub mod tags;
 pub mod tasks;
+pub mod torrent_stream;
 
 use axum::Router;
 use axum::http::{HeaderValue, header};

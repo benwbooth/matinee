@@ -141,6 +141,8 @@ pub fn Player(target: Target) -> impl IntoView {
     let hold = StoredValue::new(None::<f64>);
     // Automatic restarts after a stream error (reset once playback runs again).
     let recoveries = StoredValue::new(0u32);
+    // A torrent starting up: peers, speed, progress (from qBittorrent).
+    let torrent = RwSignal::new(None::<serde_json::Value>);
 
     let close = move || {
         alive.set_value(false);
@@ -248,6 +250,26 @@ pub fn Player(target: Target) -> impl IntoView {
         std::time::Duration::from_millis(250),
     )
     .ok();
+    let torrent_poll = set_interval_with_handle(
+        move || {
+            let hash = current.get_value().source.and_then(|s| s.infohash);
+            let Some(hash) = hash.filter(|_| loading.get_untracked() && alive.get_value()) else {
+                if torrent.get_untracked().is_some() && !loading.get_untracked() {
+                    torrent.set(None);
+                }
+                return;
+            };
+            spawn_local(async move {
+                if let Ok(r) = Request::get(&format!("/api/stream/torrent/{hash}/status")).send().await {
+                    if let Ok(v) = r.json::<serde_json::Value>().await {
+                        torrent.set(v.get("found").and_then(|f| f.as_bool()).unwrap_or(false).then_some(v));
+                    }
+                }
+            });
+        },
+        std::time::Duration::from_millis(1000),
+    )
+    .ok();
     let reporter = set_interval_with_handle(move || if !paused.get_untracked() { report(false) }, std::time::Duration::from_secs(10)).ok();
     on_cleanup(move || {
         if let Some(t) = tick {
@@ -255,6 +277,9 @@ pub fn Player(target: Target) -> impl IntoView {
         }
         if let Some(r) = reporter {
             r.clear();
+        }
+        if let Some(t) = torrent_poll {
+            t.clear();
         }
     });
 
@@ -456,6 +481,15 @@ pub fn Player(target: Target) -> impl IntoView {
                 }).collect_view())}
             </video>
             {move || (loading.get() && error.get().is_none()).then(|| view! { <div class="player-spinner" aria-label="Loading"></div> })}
+            {move || (loading.get() && error.get().is_none()).then(|| torrent.get()).flatten().map(|t| {
+                let num = |k: &str| t.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let text = if !t.get("metadata").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    format!("Finding peers… {} so far", num("peers") as i64)
+                } else {
+                    format!("Downloading from {} peers · {:.1} MB/s · {:.0}%", num("peers") as i64, num("speed") / 1_048_576.0, num("progress") * 100.0)
+                };
+                view! { <div class="torrent-status">{text}</div> }
+            })}
             {move || skip_flash.get().map(|(side, at)| {
                 set_timeout(move || if skip_flash.get_untracked().is_some_and(|(_, a)| a == at) { skip_flash.set(None) }, std::time::Duration::from_millis(600));
                 view! { <div class=format!("skip-flash {side}")>{if side == "left" { "−10 s" } else { "+10 s" }}</div> }

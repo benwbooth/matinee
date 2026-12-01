@@ -339,9 +339,9 @@ const DEFS: &[Def] = &[
         key: "library.path_map",
         section: "Library import",
         label: "Path mapping",
-        help: "How the other apps' paths look inside Matinee, one per line: their path => Matinee's path.",
+        help: "How the other apps' paths look inside Matinee, one per line: their path => Matinee's path. qBittorrent's are here too (for streaming torrents).",
         kind: || SettingKind::List,
-        default: || json!(["/data => /mnt/stuff"]),
+        default: || json!(["/data => /mnt/stuff", "/downloads => /mnt/stuff/Downloads"]),
     },
     Def {
         key: "library.stremio_storage",

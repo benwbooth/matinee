@@ -149,6 +149,10 @@ pub struct Session {
     pub remote: Option<String>,
     pub title_id: Option<i64>,
     pub episode_id: Option<i64>,
+    /// A torrent being streamed while qBittorrent downloads it.
+    pub torrent: Option<Arc<crate::torrent_stream::TorrentFile>>,
+    /// Secret for ffmpeg's own reads of the torrent (it can't sign in).
+    pub feed: Option<String>,
 }
 
 impl Session {
@@ -165,6 +169,10 @@ pub struct Sessions {
 impl Sessions {
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
         self.map.lock().unwrap().get(id).cloned()
+    }
+
+    fn by_feed(&self, secret: &str) -> Option<Arc<Session>> {
+        self.map.lock().unwrap().values().find(|s| s.feed.as_deref() == Some(secret)).cloned()
     }
 
     fn insert(&self, s: Arc<Session>) {
@@ -210,6 +218,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/stream/file/{id}", get(direct))
         .route("/api/stream/file/{id}/sub/{n}", get(subtitle))
         .route("/api/stream/remote/{session}", get(remote_file))
+        .route("/api/stream/feed/{secret}", get(feed_file))
+        .route("/api/stream/torrent/{hash}/status", get(torrent_status))
         .route("/api/stream/remote/{session}/sub/{n}", get(remote_subtitle))
         .route("/api/hls/{session}/{name}", get(hls_file))
         .route("/api/progress", post(progress))
@@ -270,7 +280,9 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
         a.extend(["-ss".into(), format!("{start:.3}")]);
     }
     if path.starts_with("http") {
-        a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10", "-rw_timeout", "20000000"].map(String::from));
+        // A torrent feed may wait minutes for pieces; a debrid link shouldn't stall long.
+        let wait = if path.contains("/api/stream/feed/") { "300000000" } else { "20000000" };
+        a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10", "-rw_timeout", wait].map(String::from));
     }
     a.extend(["-i".into(), path.into()]);
     a.extend(["-map".into(), "0:v:0".into(), "-map".into(), format!("0:a:{audio}?")]);
@@ -349,7 +361,10 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
             .spawn()
             .map_err(|e| anyhow::anyhow!("can't run ffmpeg: {e}"))?;
         let playlist = dir.join("index.m3u8");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // A torrent may still be fetching the opening pieces: give it time, and a
+        // slow start there isn't the encoder's fault (no falling back for it).
+        let torrent = path.contains("/api/stream/feed/");
+        let deadline = Instant::now() + Duration::from_secs(if torrent { 240 } else { 30 });
         loop {
             if tokio::fs::metadata(&playlist).await.is_ok() {
                 let how = match (mode, attempt) {
@@ -372,6 +387,9 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
             }
             if Instant::now() > deadline {
                 let _ = child.start_kill();
+                if torrent {
+                    return Err(bad("The torrent is coming in too slowly to play. Try another release (more seeders), or Download it."));
+                }
                 last_err = "ffmpeg took too long to start".into();
                 break;
             }
@@ -384,11 +402,37 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
 async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayRequest>) -> AppResult<Json<PlayInfo>> {
     grown_up(&user)?;
     let remote = req.source.is_some();
-    let (file_id, path, title_id, episode_id) = match &req.source {
-        Some(src) => resolve_remote(&state, &req, src).await?,
-        None => resolve(&state, &req).await?,
+    let session_id = crate::auth::new_token()[..20].to_owned();
+    let feed = crate::auth::new_token();
+    let (file_id, path, title_id, episode_id, torrent) = match &req.source {
+        Some(src) => resolve_remote(&state, &req, src, &feed).await?,
+        None => {
+            let (f, p, t, e) = resolve(&state, &req).await?;
+            (f, p, t, e, None)
+        }
     };
-    let p = if remote { probe_url(&path).await? } else { probe(&state, file_id, &path).await? };
+    if torrent.is_some() {
+        // ffprobe reads the torrent through the feed, which finds it by this session.
+        state.sessions.insert(Arc::new(Session {
+            id: session_id.clone(),
+            user: user.id,
+            dir: state.config.data_dir.join("transcode").join(&session_id),
+            child: Mutex::new(None),
+            last_access: Mutex::new(Instant::now()),
+            remote: Some(path.clone()),
+            title_id,
+            episode_id,
+            torrent: torrent.clone(),
+            feed: Some(feed.clone()),
+        }));
+    }
+    let p = match if remote { probe_url(&path, if torrent.is_some() { 240 } else { 45 }).await } else { probe(&state, file_id, &path).await } {
+        Ok(p) => p,
+        Err(e) => {
+            state.sessions.stop(&session_id);
+            return Err(e);
+        }
+    };
     let start = match req.start {
         Some(s) => s.max(0.0),
         None => {
@@ -421,7 +465,6 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
     } else {
         ("direct", "Playing the file as it is".to_owned())
     };
-    let session_id = crate::auth::new_token()[..20].to_owned();
     let (url, hls, how, stream_start) = if mode == "direct" && remote {
         state.sessions.insert(Arc::new(Session {
             id: session_id.clone(),
@@ -432,6 +475,8 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
             remote: Some(path.clone()),
             title_id,
             episode_id,
+            torrent: torrent.clone(),
+            feed: Some(feed.clone()),
         }));
         (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
     } else if mode == "direct" {
@@ -448,6 +493,8 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
             remote: remote.then(|| path.clone()),
             title_id,
             episode_id,
+            torrent: torrent.clone(),
+            feed: Some(feed.clone()),
         }));
         (format!("/api/hls/{session_id}/index.m3u8"), true, how, start)
     };
@@ -551,37 +598,51 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"];
 
 /// A release on Premiumize: the file in it to play, as a direct link.
-async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef) -> AppResult<(i64, String, Option<i64>, Option<i64>)> {
-    let key = crate::debrid::key(state);
-    if key.is_empty() {
-        return Err(bad("Streaming needs Premiumize: set its API key in System › Settings."));
-    }
-    let src = crate::indexers::resolve_source(state, src).await.map_err(|e| bad(format!("Couldn't get the link for that release: {e:#}")))?;
-    let link = src.magnet.clone().or(src.download.clone()).ok_or_else(|| bad("That release has no link."))?;
-    let files = state.debrid.api.directdl(&key, &link).await.map_err(|e| bad(format!("Premiumize can't stream that one ({e}). Try another, or Download it.")))?;
-    let videos: Vec<&crate::premiumize::RemoteFile> = files
-        .iter()
-        .filter(|f| f.path.rsplit('.').next().is_some_and(|x| VIDEO_EXT.contains(&x.to_lowercase().as_str())))
-        .filter(|f| !f.path.to_lowercase().contains("sample") || files.len() == 1)
-        .collect();
+type Resolved = (i64, String, Option<i64>, Option<i64>, Option<Arc<crate::torrent_stream::TorrentFile>>);
+
+/// A release to stream: from Premiumize when it has it, else as a torrent through qBittorrent.
+async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str) -> AppResult<Resolved> {
     let (title_id, episode_id) = match (req.episode_id, req.title_id) {
         (Some(e), _) => (sqlx::query_scalar("SELECT title_id FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?, Some(e)),
         (None, t) => (t, None),
     };
-    let pick = match episode_id {
-        Some(e) => {
-            let (season, number): (i64, i64) = sqlx::query_as("SELECT season, number FROM episodes WHERE id = ?").bind(e).fetch_one(&state.db).await?;
-            videos
-                .iter()
-                .find(|f| crate::library::scan::episode_number(f.path.rsplit('/').next().unwrap_or(&f.path)) == Some((season, number)))
-                .or_else(|| if videos.len() == 1 { videos.first() } else { None })
-                .copied()
-                .ok_or_else(|| bad(format!("S{season:02}E{number:02} isn't in that release.")))?
-        }
-        None => videos.iter().max_by_key(|f| f.size).copied().ok_or_else(|| bad("No video in that release."))?,
+    let episode: Option<(i64, i64)> = match episode_id {
+        Some(e) => Some(sqlx::query_as("SELECT season, number FROM episodes WHERE id = ?").bind(e).fetch_one(&state.db).await?),
+        None => None,
     };
-    tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
-    Ok((0, pick.link.clone(), title_id, episode_id))
+    let src = crate::indexers::resolve_source(state, src).await.map_err(|e| bad(format!("Couldn't get the link for that release: {e:#}")))?;
+    let link = src.magnet.clone().or(src.download.clone()).ok_or_else(|| bad("That release has no link."))?;
+    let key = crate::debrid::key(state);
+    let mut why_not_debrid = String::new();
+    if !key.is_empty() {
+        match state.debrid.api.directdl(&key, &link).await {
+            Ok(files) => {
+                let videos: Vec<&crate::premiumize::RemoteFile> = files
+                    .iter()
+                    .filter(|f| f.path.rsplit('.').next().is_some_and(|x| VIDEO_EXT.contains(&x.to_lowercase().as_str())))
+                    .filter(|f| !f.path.to_lowercase().contains("sample") || files.len() == 1)
+                    .collect();
+                let pick = match episode {
+                    Some((season, number)) => videos
+                        .iter()
+                        .find(|f| crate::library::scan::episode_number(f.path.rsplit('/').next().unwrap_or(&f.path)) == Some((season, number)))
+                        .or_else(|| if videos.len() == 1 { videos.first() } else { None })
+                        .copied()
+                        .ok_or_else(|| bad(format!("S{season:02}E{number:02} isn't in that release.")))?,
+                    None => videos.iter().max_by_key(|f| f.size).copied().ok_or_else(|| bad("No video in that release."))?,
+                };
+                tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
+                return Ok((0, pick.link.clone(), title_id, episode_id, None));
+            }
+            Err(e) => why_not_debrid = e.to_string(),
+        }
+    }
+    // Not on Premiumize: stream the torrent while qBittorrent downloads it in order.
+    let file = crate::torrent_stream::start(state, &src, episode)
+        .await
+        .map_err(|e| bad(format!("Couldn't stream that torrent: {e:#}{}", if why_not_debrid.is_empty() { String::new() } else { format!(" (Premiumize: {why_not_debrid})") })))?;
+    let port = state.config.listen.rsplit(':').next().unwrap_or("8797").to_owned();
+    Ok((0, format!("http://127.0.0.1:{port}/api/stream/feed/{feed}"), title_id, episode_id, Some(file)))
 }
 
 /// For passing debrid files through: no overall timeout (a film takes hours), only to connect.
@@ -590,13 +651,13 @@ static STREAM_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::
 static REMOTE_PROBES: std::sync::LazyLock<Mutex<HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
 
 /// ffprobe over HTTP (remembered for the session's life of the server).
-async fn probe_url(url: &str) -> AppResult<Probe> {
+async fn probe_url(url: &str, timeout_secs: u64) -> AppResult<Probe> {
     if let Some(v) = REMOTE_PROBES.lock().unwrap().get(url) {
         return Ok(parse_probe(v));
     }
     let out = tokio::time::timeout(
-        Duration::from_secs(45),
-        tokio::process::Command::new(ffprobe()).args(["-v", "error", "-rw_timeout", "20000000", "-print_format", "json", "-show_format", "-show_streams", url]).kill_on_drop(true).output(),
+        Duration::from_secs(timeout_secs),
+        tokio::process::Command::new(ffprobe()).args(["-v", "error", "-rw_timeout", &(timeout_secs * 1_000_000).to_string(), "-print_format", "json", "-show_format", "-show_streams", url]).kill_on_drop(true).output(),
     )
     .await
     .map_err(|_| bad("The stream took too long to open."))?
@@ -625,7 +686,11 @@ fn remote_session(state: &AppState, user: &User, id: &str) -> AppResult<(Arc<Ses
 
 /// The debrid file, passed through with byte ranges (so the browser can seek, and canvas crop works).
 async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<String>, req: Request) -> AppResult<Response> {
-    let (_, url) = remote_session(&state, &user, &id)?;
+    let (s, url) = remote_session(&state, &user, &id)?;
+    if let Some(t) = s.torrent.clone() {
+        let s2 = s.clone();
+        return Ok(crate::torrent_stream::serve(state, t, req.headers(), move || s2.touch()));
+    }
     let mut up = STREAM_HTTP.get(&url);
     if let Some(r) = req.headers().get(header::RANGE) {
         up = up.header(header::RANGE, r.clone());
@@ -638,6 +703,23 @@ async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<S
         }
     }
     Ok(out.body(Body::from_stream(res.bytes_stream())).map_err(anyhow::Error::from)?)
+}
+
+/// ffmpeg's reads of a streaming torrent (by the session's secret; ffmpeg can't sign in).
+async fn feed_file(State(state): State<AppState>, Path(secret): Path<String>, req: Request) -> AppResult<Response> {
+    let s = state.sessions.by_feed(&secret).ok_or(AppError::NotFound)?;
+    let t = s.torrent.clone().ok_or(AppError::NotFound)?;
+    let s2 = s.clone();
+    Ok(crate::torrent_stream::serve(state, t, req.headers(), move || s2.touch()))
+}
+
+/// How a streaming torrent is coming along (the player shows it while it starts).
+async fn torrent_status(State(state): State<AppState>, user: User, Path(hash): Path<String>) -> AppResult<Json<Value>> {
+    grown_up(&user)?;
+    if !(hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(crate::torrent_stream::status(&state, &hash.to_lowercase()).await?))
 }
 
 async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(String, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
@@ -653,6 +735,10 @@ async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)
         }
         s.touch();
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if tokio::fs::metadata(&cache).await.is_err() {
+        // Still coming (a torrent has to finish first); try again next time.
+        return Err(AppError::NotFound);
     }
     vtt_response(&url, n, &cache, q.offset).await
 }

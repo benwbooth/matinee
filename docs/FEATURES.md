@@ -236,6 +236,12 @@ Each line is one Matinee subsystem and the features it absorbs.
   running Prowlarr's definition files (kept up to date from Prowlarr's
   Indexers repo), with the indexer list imported from Jackett/Prowlarr.
   This pulls phase 6's indexer core into phase 4b.
+  Torrent streaming (done 2026-11-30) goes through qBittorrent: sequential +
+  first/last pieces, force-started past the queue, only the chosen file,
+  reads gated on qBittorrent's piece map. Limits of using qBittorrent as the
+  engine (its API has no per-piece deadlines): a healthy torrent takes about
+  a minute to start, and seeking past what's downloaded waits. The torrent
+  keeps downloading afterwards in the "Matinee streams" category.
 - **Jellyfin-compatible API** (Ben, 2026-11-30): keep the Jellyfin iOS apps
   working against Matinee: auth (`/Users/AuthenticateByName`, `/System/Info`,
   quick connect optional), libraries/views, items/seasons/episodes, images,

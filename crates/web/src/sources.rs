@@ -213,9 +213,14 @@ pub fn SourcesSheet(target: SourcesFor, on_close: Callback<()>) -> impl IntoView
                                                     </div>
                                                 </div>
                                                 <div class="source-actions">
-                                                    <button class="primary" disabled=!cached
-                                                        title=if cached { "Play it now" } else { "Not on Premiumize yet. Download it instead." }
-                                                        on:click=move |_| stream(s1.clone())>"▶ Stream"</button>
+                                                    {
+                                                        let seeded = s.seeders.unwrap_or(0) > 0 && (s.magnet.is_some() || s.download.is_some());
+                                                        view! {
+                                                            <button class=if cached { "primary" } else { "secondary" } disabled=!cached && !seeded
+                                                                title=if cached { "Plays right away from Premiumize" } else if seeded { "Not on Premiumize: qBittorrent downloads it in order while you watch (starts in a minute or so; seeking ahead waits for it)" } else { "Nobody is sharing it right now" }
+                                                                on:click=move |_| stream(s1.clone())>{if cached { "▶ Stream" } else { "▶ Stream (torrent)" }}</button>
+                                                        }
+                                                    }
                                                     {can_dl.then(|| view! {
                                                         <button class="ghost" disabled=move || busy.get() == Some(i)
                                                             title="Download it to the drive (Premiumize if it has it, else qBittorrent)"
