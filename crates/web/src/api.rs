@@ -581,3 +581,15 @@ pub async fn release_unblock(id: i64) -> ApiResult<()> {
 pub async fn naming_check() -> ApiResult<NamingCheck> {
     get("/api/acquire/naming-check").await
 }
+
+pub async fn title_acquire(id: i64) -> ApiResult<TitleAcquire> {
+    get(&format!("/api/acquire/title/{id}")).await
+}
+
+pub async fn set_title_acquire(id: i64, update: &serde_json::Value) -> ApiResult<TitleAcquire> {
+    json(send("PATCH", &format!("/api/acquire/title/{id}"), update).await?).await
+}
+
+pub async fn search_title(id: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/acquire/title/{id}/search"), &()).await?).await
+}

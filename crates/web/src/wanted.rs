@@ -291,3 +291,76 @@ pub fn Queue() -> impl IntoView {
         </ul>
     }
 }
+
+/// The owner's download settings on a title page: monitored, profile, when a
+/// movie counts as out, and Search now.
+#[component]
+pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
+    let ctx = ctx();
+    let info = RwSignal::new(None::<TitleAcquire>);
+    let profiles = RwSignal::new(Vec::<QualityProfile>::new());
+    let busy = RwSignal::new(false);
+    spawn_local(async move {
+        if let Ok(i) = api::title_acquire(title_id).await {
+            info.set(Some(i));
+        }
+        if let Ok(s) = api::quality_setup().await {
+            profiles.set(s.profiles);
+        }
+    });
+    let save = move |v: serde_json::Value| {
+        spawn_local(async move {
+            match api::set_title_acquire(title_id, &v).await {
+                Ok(i) => info.set(Some(i)),
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    let search = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            match api::search_title(title_id).await {
+                Ok(m) => ctx.say(m, true),
+                Err(e) => ctx.fail(e),
+            }
+            busy.set(false);
+        });
+    };
+    let movie = kind == "movie";
+    let for_kind = kind.clone();
+    view! {
+        {move || info.get().map(|i| {
+            let for_kind = for_kind.clone();
+            view! {
+                <details class="card title-downloads">
+                    <summary>
+                        <strong>"Downloading"</strong>
+                        <span class="muted small">{format!("  {}{}", if i.monitored { "monitored" } else { "not monitored" }, match i.mode.as_str() { "matinee" => " · Matinee downloads it", "shadow" => " · shadow mode (the old app still downloads)", _ => " · off" })}</span>
+                    </summary>
+                    <label class="check" title="Monitored: Matinee looks for it (and for better copies) by itself">
+                        <input type="checkbox" prop:checked=i.monitored on:change=move |ev| save(serde_json::json!({ "monitored": event_target_checked(&ev) }))/>
+                        "Monitored"
+                    </label>
+                    <div class="grid-2">
+                        <label>"Profile"
+                            <select on:change=move |ev| save(serde_json::json!({ "profile_id": event_target_value(&ev).parse::<i64>().unwrap_or(0) }))>
+                                <option value="0" selected=i.profile_id.is_none()>"The default"</option>
+                                {move || profiles.get().into_iter().filter(|p| p.kind == "any" || p.kind == for_kind || (for_kind == "sports" && p.kind == "series")).map(|p| { let sel = i.profile_id == Some(p.id); view! { <option value=p.id.to_string() selected=sel>{p.name.clone()}</option> } }).collect_view()}
+                            </select>
+                        </label>
+                        {movie.then(|| { let m = i.min_availability.clone(); view! {
+                            <label title="When Matinee starts looking for it">"Counts as out"
+                                <select on:change=move |ev| save(serde_json::json!({ "min_availability": event_target_value(&ev) }))>
+                                    {[("announced", "Once announced"), ("inCinemas", "In cinemas"), ("released", "Released (digital or disc)")].into_iter().map(|(v, l)| { let sel = m == v; view! { <option value=v selected=sel>{l}</option> } }).collect_view()}
+                                </select>
+                            </label>
+                        } })}
+                    </div>
+                    <div class="row end">
+                        <button class="ghost" disabled=move || busy.get() title="Search every indexer for what's wanted of this now" on:click=search>{move || if busy.get() { "Searching\u{2026}" } else { "Search now" }}</button>
+                    </div>
+                </details>
+            }
+        })}
+    }
+}

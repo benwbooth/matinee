@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod engine;
 pub mod importer;
 pub mod metadata;
+pub mod movies;
 pub mod naming;
 pub mod quality;
 pub mod queue;
@@ -42,6 +43,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/acquire/naming-check", get(naming_check))
         .merge(metadata::routes())
         .merge(queue::routes())
+        .merge(movies::routes())
 }
 
 /// Called at startup.

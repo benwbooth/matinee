@@ -851,7 +851,8 @@ impl Settings {
     }
 
     /// Validates every change first, then stores them all. Returns the keys that changed.
-    pub async fn update(&self, db: &SqlitePool, update: SettingsUpdate, by: i64) -> Result<Vec<String>, String> {
+    pub async fn update(&self, db: &SqlitePool, update: SettingsUpdate, by: impl Into<Option<i64>>) -> Result<Vec<String>, String> {
+        let by: Option<i64> = by.into();
         let mut clean = Vec::new();
         for (key, value) in update {
             let d = def(&key).ok_or_else(|| format!("Unknown setting {key}"))?;

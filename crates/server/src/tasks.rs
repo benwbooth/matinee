@@ -126,6 +126,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "movie_refresh",
+            label: "Refresh movie details",
+            help: "Fetches fresh details (release dates, posters, runtime) for the movies Matinee looks after itself.",
+            interval: |_| 6 * 3600,
+            run: |s| Box::pin(async move { crate::acquire::movies::refresh(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "acquire_compare",
             label: "Compare with Sonarr and Radarr",
             help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).",

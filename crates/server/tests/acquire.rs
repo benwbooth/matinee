@@ -156,3 +156,64 @@ async fn sports_parts_like_sportarr() {
     let plans = importer::plan(state, &cat, ufc, &[fnight], rel, &dl.join(rel)).unwrap();
     assert_eq!(plans[0].dest.file_name().unwrap().to_string_lossy(), "UFC - S2026E34 - pt2 - UFC Fight Night 285 Hernandez vs Rodrigues - WEBDL-720p - {sportarr-ev-2291638}.mkv");
 }
+
+#[tokio::test]
+async fn takes_over_from_radarr() {
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    let media = tempfile::tempdir().unwrap();
+    let busy = Arc::new(AtomicI64::new(1));
+    let b2 = busy.clone();
+    let radarr = Router::new()
+        .route("/api/v3/movie", get(|| async { Json(json!([{
+            "id": 3, "title": "A Film", "sortTitle": "a film", "year": 2024, "tmdbId": 333, "path": "/data/Media/Movies/A Film (2024)",
+            "monitored": true, "minimumAvailability": "released", "hasFile": false
+        }])) }))
+        .route("/api/v3/queue", get(move || { let b = b2.load(Ordering::SeqCst); async move { Json(json!({"totalRecords": b, "records": []})) } }))
+        .route("/api/v3/blocklist", get(|| async { Json(json!({"records": [{"movieId": 3, "sourceTitle": "A.Film.2024.1080p.WEB-DL-BAD", "date": "2026-11-01T00:00:00Z", "message": "stalled"}]})) }))
+        .route("/api/v3/history", get(|| async { Json(json!({"records": [{"eventType": "grabbed", "sourceTitle": "A.Film.2024.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "movieId": 3}]})) }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, radarr).await.unwrap() });
+    let config = media.path().join("config.xml");
+    std::fs::write(&config, "<Config><ApiKey>k</ApiKey></Config>").unwrap();
+
+    let app = app().await;
+    let state = &app.state;
+    let m = media.path().to_string_lossy().to_string();
+    let mut set = matinee_core::SettingsUpdate::new();
+    for (k, v) in [
+        ("library.radarr_url", json!(url)),
+        ("library.radarr_config", json!(config.to_string_lossy())),
+        ("library.sonarr_url", json!("")),
+        ("library.sportarr_url", json!("")),
+        ("library.jellyfin_url", json!("")),
+        ("library.path_map", json!([format!("/data => {m}")])),
+    ] {
+        set.insert(k.into(), v);
+    }
+    state.settings.update(&state.db, set, None).await.unwrap();
+    matinee_server::library::import::run(state).await.unwrap();
+
+    // Radarr still downloading: refused.
+    let err = matinee_server::acquire::movies::takeover_radarr(state).await.unwrap_err();
+    assert!(err.to_string().contains("still downloading"), "{err}");
+
+    busy.store(0, Ordering::SeqCst);
+    let msg = matinee_server::acquire::movies::takeover_radarr(state).await.unwrap();
+    assert!(msg.contains("Took over 1 movies, 1 blocklisted releases and 1 history entries"), "{msg}");
+    let (source, sid): (String, i64) = sqlx::query_as("SELECT source, source_id FROM titles WHERE title = 'A Film'").fetch_one(&state.db).await.unwrap();
+    assert_eq!((source.as_str(), sid), ("matinee", 333), "keyed by TMDB from now on");
+    assert_eq!(state.settings.text("acquire.movie_mode"), "matinee");
+    assert_eq!(state.settings.text("library.radarr_url"), "");
+    let blocked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM release_blocklist WHERE release_title = 'A.Film.2024.1080p.WEB-DL-BAD' AND title_id IS NOT NULL").fetch_one(&state.db).await.unwrap();
+    assert_eq!(blocked, 1);
+    // The library import no longer touches movies (and keeps them).
+    matinee_server::library::import::run(state).await.ok();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM titles WHERE kind = 'movie'").fetch_one(&state.db).await.unwrap();
+    assert_eq!(n, 1);
+}

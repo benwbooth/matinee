@@ -11,7 +11,9 @@ const USAGE: &str = "usage:
                                       parse every definition file in DIR and report failures
   matinee-server indexers ACTION      import-jackett, import-prowlarr, test-all,
                                       preview-arrs, switch-arrs, switch-back
-                                      (the System › Indexers buttons, run against the database)";
+                                      (the System › Indexers buttons, run against the database)
+  matinee-server acquire takeover-radarr
+                                      Matinee takes over movies from Radarr (needs Radarr's queue empty)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,6 +38,14 @@ async fn main() -> Result<()> {
         }
         ["indexer-test", def, query, rest @ ..] => indexer_test(def, query, rest).await,
         ["indexers", action] => indexers_cli(logs, action).await,
+        ["acquire", "takeover-radarr"] => {
+            let config = Config::from_env();
+            let pool = open_db(&config.db_url).await?;
+            let state = AppState::new(pool, config, logs).await?;
+            println!("{}", matinee_server::acquire::movies::takeover_radarr(&state).await?);
+            println!("Restart Matinee so the running server picks up the change.");
+            Ok(())
+        }
         ["check-definitions", dir] => {
             let (mut ok, mut bad) = (0, 0);
             for e in std::fs::read_dir(dir)? {

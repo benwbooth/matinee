@@ -385,6 +385,18 @@ async fn act(State(state): State<AppState>, Path((id, token, action)): Path<(i64
 // ---------- Getting it (Sonarr / Radarr until phase 7) ----------
 
 async fn acquire(state: &AppState, q: &MediaRequest) -> anyhow::Result<()> {
+    // After the cutover, Matinee adds and finds movies itself.
+    if q.kind == "movie" && crate::acquire::sync::mode(state, "movie") == "matinee" {
+        let from_request: Option<i64> = sqlx::query_scalar("SELECT tmdb_id FROM requests WHERE id = ?").bind(q.id).fetch_one(&state.db).await?;
+        let from_title: Option<i64> = match q.title_id {
+            Some(t) => sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind(t).fetch_optional(&state.db).await?,
+            None => None,
+        };
+        let tmdb = from_title.or(from_request).ok_or_else(|| anyhow::anyhow!("no TMDB id for {}", q.name))?;
+        let id = crate::acquire::movies::add_movie(state, &crate::acquire::movies::AddMovie { tmdb, monitored: Some(true), search: true, ..Default::default() }).await?;
+        sqlx::query("UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind(id).bind(q.id).execute(&state.db).await?;
+        return Ok(());
+    }
     let app = if q.kind == "movie" { "radarr" } else { "sonarr" };
     let arr = Arr::new(state, app)?.ok_or_else(|| anyhow::anyhow!("{app} isn't set up"))?;
     // Already in the app: monitor it (and the asked-for seasons) and search.

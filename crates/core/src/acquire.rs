@@ -295,3 +295,17 @@ pub struct BlocklistEntry {
     pub reason: String,
     pub at: String,
 }
+
+/// A title's acquisition settings (title page, owner).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TitleAcquire {
+    pub monitored: bool,
+    pub profile_id: Option<i64>,
+    /// Movies: announced, inCinemas or released.
+    pub min_availability: String,
+    /// Matinee downloads this kind itself (after the cutover).
+    pub managed: bool,
+    /// off, shadow or matinee
+    pub mode: String,
+}
