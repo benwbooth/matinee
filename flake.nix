@@ -102,7 +102,6 @@
                 "LIBVA_DRIVERS_PATH=${pkgs.mesa}/lib/dri"
                 "LIBVA_DRIVER_NAME=radeonsi"
                 "MESA_SHADER_CACHE_DIR=/data/cache/mesa"
-                "MATINEE_JELLYFIN_WEB_DIR=${pkgs.jellyfin-web}/share/jellyfin-web"
               ];
               ExposedPorts."8797/tcp" = { };
               Volumes."/data" = { };

@@ -190,9 +190,8 @@ Each line is one Matinee subsystem and the features it absorbs.
 
 ### What gets dropped
 
-- **Jellyfin:** Live TV/DVR, music, DLNA, the plugin framework and built-in
-  TLS. (The Jellyfin-compatible API stays: Ben wants the Jellyfin iOS apps
-  to keep working, see below.)
+- **Jellyfin:** Live TV/DVR, music, DLNA, the plugin framework, a
+  Jellyfin-compatible API and built-in TLS.
 - **Seerr:** media-server, Plex and Tautulli connections; *arr connection
   settings; Helm/Terraform.
 - **Indexers and download clients:** Prowlarr app sync, rdtclient's
@@ -242,17 +241,9 @@ Each line is one Matinee subsystem and the features it absorbs.
   engine (its API has no per-piece deadlines): a healthy torrent takes about
   a minute to start, and seeking past what's downloaded waits. The torrent
   keeps downloading afterwards in the "Matinee streams" category.
-- **Jellyfin-compatible API** (Ben, 2026-11-30): keep the Jellyfin iOS apps
-  working against Matinee: auth (`/Users/AuthenticateByName`, `/System/Info`,
-  quick connect optional), libraries/views, items/seasons/episodes, images,
-  resume/next up, `PlaybackInfo` driven by the app's device profile, static
-  and HLS streams, playback start/progress/stopped reporting, played and
-  favorite state, subtitles. Matinee's accounts, PINs and family rules apply.
-  Scheduled as phase 4c, after streaming (it reuses the playback decisions
-  and transcode sessions). Done 2026-11-30 at /jellyfin (+ jellyfin-web at
-  /jellyfin/web, which the official iOS app loads); tested end to end with
-  jellyfin-web. Not yet: debrid/torrent sources inside the Jellyfin apps,
-  image-subtitle burn-in, trickplay, SyncPlay, kids (family rules, phase 5).
+- **No Jellyfin-compatible API** (Ben, 2026-11-30): built and tried at
+  /jellyfin for the Jellyfin iOS apps, then removed by Ben's decision. The
+  phone experience is Matinee's own web app (see the phone rule above).
 - **A great phone experience in the web app itself** (Ben, 2026-11-30), not
   only through the Jellyfin apps: every screen designed for the phone layout
   too (player with touch controls: tap to show/hide, double-tap sides to skip,
