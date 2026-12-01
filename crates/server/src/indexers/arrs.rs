@@ -60,16 +60,19 @@ struct Mine {
     id: i64,
     name: String,
     cats: Vec<u32>,
+    /// Its last search worked (only working ones are added to the apps).
+    working: bool,
 }
 
 async fn mine(state: &AppState) -> AppResult<Vec<Mine>> {
-    let rows = sqlx::query("SELECT id, name, definition FROM indexers WHERE enabled = 1").fetch_all(&state.db).await?;
+    let rows = sqlx::query("SELECT id, name, definition, last_error IS NULL AS working FROM indexers WHERE enabled = 1").fetch_all(&state.db).await?;
     Ok(rows
         .iter()
         .map(|r| Mine {
             id: r.get("id"),
             name: r.get("name"),
             cats: state.indexers.get(&r.get::<String, _>("definition")).map(|d| d.top_categories()).unwrap_or_default(),
+            working: r.get("working"),
         })
         .collect())
 }
@@ -115,7 +118,7 @@ async fn plan(state: &AppState, app: &str, label: &str, want_cat: u32, apply: bo
             continue; // already Matinee's
         }
         let Some(m) = mine.iter().find(|m| squash(&m.name) == squash(&name)) else {
-            out.left.push(name);
+            out.left.push(format!("{name} (no Matinee indexer by that name)"));
             continue;
         };
         covered.push(m.id);
@@ -147,6 +150,10 @@ async fn plan(state: &AppState, app: &str, label: &str, want_cat: u32, apply: bo
     // Matinee indexers the app doesn't have yet (with the categories it uses).
     if let Some(t) = &template {
         for m in mine.iter().filter(|m| !covered.contains(&m.id) && (m.cats.is_empty() || m.cats.contains(&want_cat))) {
+            if !m.working {
+                out.left.push(format!("{} (not added: its last search failed)", m.name));
+                continue;
+            }
             out.added.push(format!("{} (Matinee)", m.name));
             if apply {
                 let mut new = t.clone();

@@ -300,6 +300,51 @@ pub async fn sync_definitions() -> ApiResult<String> {
     json(send("POST", "/api/indexers/sync", &()).await?).await
 }
 
+pub async fn test_all_indexers() -> ApiResult<Vec<(i64, bool, String)>> {
+    json(send("POST", "/api/indexers/test", &()).await?).await
+}
+
+pub async fn retry_indexer(id: i64) -> ApiResult<()> {
+    send("POST", &format!("/api/indexers/{id}/retry"), &()).await.map(drop)
+}
+
+pub async fn indexer_stats(days: i64) -> ApiResult<Vec<IndexerStats>> {
+    get(&format!("/api/indexers/stats?days={days}")).await
+}
+
+pub async fn indexer_history(indexer: Option<i64>, kind: &str, failed: bool, before: Option<i64>) -> ApiResult<Vec<QueryLog>> {
+    let mut q = format!("kind={kind}&failed={failed}&limit=100");
+    if let Some(i) = indexer {
+        q.push_str(&format!("&indexer={i}"));
+    }
+    if let Some(b) = before {
+        q.push_str(&format!("&before={b}"));
+    }
+    get(&format!("/api/indexers/history?{q}")).await
+}
+
+pub async fn feed_key() -> ApiResult<String> {
+    get("/api/indexers/feed-key").await
+}
+
+pub async fn arrs_preview() -> ApiResult<Vec<ArrSwitch>> {
+    get("/api/indexers/arrs").await
+}
+
+pub async fn arrs_switch(back: bool) -> ApiResult<Vec<ArrSwitch>> {
+    json(send("POST", if back { "/api/indexers/arrs/switch-back" } else { "/api/indexers/arrs/switch" }, &()).await?).await
+}
+
+/// The Search page.
+pub async fn manual_search(q: &str, kind: &str, cats: &str, indexers: &str) -> ApiResult<SourcesReply> {
+    let enc = |s: &str| js_sys::encode_uri_component(s).as_string().unwrap_or_default();
+    get(&format!("/api/search?q={}&kind={kind}&cats={cats}&indexers={indexers}", enc(q))).await
+}
+
+pub async fn grab(source: &SourceRef, route: &str) -> ApiResult<String> {
+    json(send("POST", "/api/search/grab", &serde_json::json!({ "source": source, "route": route })).await?).await
+}
+
 // ---------- Family and requests ----------
 
 pub async fn requests(scope: &str) -> ApiResult<Vec<MediaRequest>> {
