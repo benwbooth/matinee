@@ -10,6 +10,7 @@ mod family;
 mod indexers;
 mod library;
 mod player;
+mod quality;
 mod requests;
 mod sources;
 mod system;

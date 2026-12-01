@@ -169,15 +169,15 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Qualities list & order | Ordered list of qualities (and groups of equal rank) allowed in the profile; drag to reorder; groups treat members as equal. | **Must** |
-| Upgrades Allowed | Toggle whether files are upgraded. | **Must** |
-| Upgrade Until (cutoff) | Quality at which upgrades stop. | **Must** |
-| Minimum Custom Format Score | Releases below this score are rejected. | **Must** |
-| Upgrade Until Custom Format Score | Upgrades by CF score stop once reached. | **Must** |
-| Minimum Custom Format Score Increment (v5+) | An upgrade must improve the score by at least N. | **Must**. Covers "upgrade but never sidegrade". |
-| Custom format scores | Per-profile score for each custom format (positive or negative). | **Must** |
+| Qualities list & order | Ordered list of qualities (and groups of equal rank) allowed in the profile; drag to reorder; groups treat members as equal. | **Must** ✅ |
+| Upgrades Allowed | Toggle whether files are upgraded. | **Must** ✅ |
+| Upgrade Until (cutoff) | Quality at which upgrades stop. | **Must** ✅ |
+| Minimum Custom Format Score | Releases below this score are rejected. | **Must** ✅ |
+| Upgrade Until Custom Format Score | Upgrades by CF score stop once reached. | **Must** ✅ |
+| Minimum Custom Format Score Increment (v5+) | An upgrade must improve the score by at least N. | **Must** ✅. Covers "upgrade but never sidegrade". |
+| Custom format scores | Per-profile score for each custom format (positive or negative). | **Must** ✅ |
 | Language (profile) | Profile language: specific language, Any, or Original (v5 moved most language preference to CFs, but the profile still has a language setting; unsure of exact v6 behaviour). | **Must**. Merge with per-user audio language preference. |
-| Clone / delete profiles | Profile management. | **Must** |
+| Clone / delete profiles | Profile management. | **Must** ✅ |
 
 ## Settings > Profiles: Delay Profiles
 
@@ -195,7 +195,7 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Must Contain | Terms or regex (`/…/i`) a release title must contain. | **Should**. Mostly superseded by custom formats. |
-| Must Not Contain | Terms or regex that reject a release. | **Must**. The executable/archive safety rules belong here or in CFs. |
+| Must Not Contain | Terms or regex that reject a release. | **Must** ✅. The executable/archive safety rules belong here or in CFs. |
 | Indexer scope | Limit the profile to one indexer. | **Later** |
 | Tags & enabled | Applies by tag; enable/disable. | **Should** |
 
@@ -203,8 +203,8 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Quality list | Built-in qualities: Unknown, WORKPRINT, CAM, TELESYNC, TELECINE, REGIONAL, DVDSCR, SDTV, DVD, DVD-R, WEBDL/WEBRip/HDTV/Bluray/Remux at 480p/576p/720p/1080p/2160p, BR-DISK, Raw-HD. | **Must**. Port into the `matinee-core` parser. |
-| Size limits | Min / Preferred / Max MB per minute of runtime per quality (slider, or "unlimited"); preferred size steers choice among similar releases. | **Must**. 10 MB/min floor for 4K. |
+| Quality list | Built-in qualities: Unknown, WORKPRINT, CAM, TELESYNC, TELECINE, REGIONAL, DVDSCR, SDTV, DVD, DVD-R, WEBDL/WEBRip/HDTV/Bluray/Remux at 480p/576p/720p/1080p/2160p, BR-DISK, Raw-HD. | **Must** ✅. Port into the `matinee-core` parser. |
+| Size limits | Min / Preferred / Max MB per minute of runtime per quality (slider, or "unlimited"); preferred size steers choice among similar releases. | **Must** ✅. 10 MB/min floor for 4K. |
 | Title | Rename how a quality is displayed. | **Later** |
 | Reset definitions | Restore defaults. | **Later** |
 
@@ -212,23 +212,23 @@ All tokens accept separators `{Movie.Title}`, `{Movie-Title}`, `{Movie_Title}` a
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Custom format editor | Named format made of conditions; a release matches when all *Required* conditions and at least one of each other condition type match. | **Must** |
-| Condition: Release Title | Regex against the release title. | **Must** |
+| Custom format editor | Named format made of conditions; a release matches when all *Required* conditions and at least one of each other condition type match. | **Must** ✅ |
+| Condition: Release Title | Regex against the release title. | **Must** ✅ |
 | Condition: Edition | Regex against the parsed edition. | **Should** |
 | Condition: Language | Language match (incl. Original, Any; with "except language" option in v5+). | **Must** |
 | Condition: Indexer Flag | Freeleech, Internal, Scene, Nuked, PTP Golden/Approved, G_DoubleUpload, etc. | **Should** |
-| Condition: Source | CAM, TS, TC, DVD, TV, WEBDL, WEBRip, Bluray, etc. | **Must** |
-| Condition: Resolution | 360p … 2160p. | **Must** |
-| Condition: Quality Modifier | REMUX, BRDISK, RAWHD, Regional, Screener. | **Must** |
+| Condition: Source | CAM, TS, TC, DVD, TV, WEBDL, WEBRip, Bluray, etc. | **Must** ✅ |
+| Condition: Resolution | 360p … 2160p. | **Must** ✅ |
+| Condition: Quality Modifier | REMUX, BRDISK, RAWHD, Regional, Screener. | **Must** ✅ |
 | Condition: Size | Min/max size in GB. | **Should** |
-| Condition: Release Group | Regex against the parsed release group. | **Must**. Group tiers (TRaSH). |
+| Condition: Release Group | Regex against the parsed release group. | **Must** ✅. Group tiers (TRaSH). |
 | Condition: Year | Movie year range. | **Later** |
-| Negate / Required flags | Per condition: invert the match; make it mandatory. | **Must** |
+| Negate / Required flags | Per condition: invert the match; make it mandatory. | **Must** ✅ |
 | Include in renaming | Whether the CF appears in `{Custom Formats}`. | **Should** |
-| Import / Export JSON | Paste or copy a CF as JSON; this is how TRaSH Guides CFs are shared (Recyclarr/Notifiarr sync them). | **Must**. Import TRaSH JSON directly. Matinee can ship its own built-in CF set too. |
-| Scores in profiles | Scores are assigned per quality profile (see Profiles). | **Must** |
+| Import / Export JSON | Paste or copy a CF as JSON; this is how TRaSH Guides CFs are shared (Recyclarr/Notifiarr sync them). | **Must** ✅. Import TRaSH JSON directly. Matinee can ship its own built-in CF set too. |
+| Scores in profiles | Scores are assigned per quality profile (see Profiles). | **Must** ✅ |
 | CF on existing files | CFs are evaluated on imported files too (filename, media info), so upgrades compare scores. | **Must**. "Already downloaded scores as cached." |
-| Synthetic "cached on debrid" | Not in Radarr; Matinee extension. | **Must**. Matinee-specific, keep. |
+| Synthetic "cached on debrid" | Not in Radarr; Matinee extension. | **Must** ✅. Matinee-specific, keep. |
 
 ## Settings > Indexers
 

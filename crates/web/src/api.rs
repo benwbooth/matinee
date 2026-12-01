@@ -501,3 +501,45 @@ pub async fn push_devices() -> ApiResult<Vec<PushDevice>> {
 pub async fn remove_push_device(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/push/devices/{id}"), &()).await.map(drop)
 }
+
+// ---------- Quality ----------
+
+pub async fn quality_setup() -> ApiResult<QualitySetup> {
+    get("/api/quality").await
+}
+
+pub async fn save_qualities(list: &[QualityDef]) -> ApiResult<()> {
+    send("PUT", "/api/quality/qualities", &list).await.map(drop)
+}
+
+pub async fn save_format(f: &CustomFormat) -> ApiResult<()> {
+    if f.id > 0 { send("PUT", &format!("/api/quality/formats/{}", f.id), f).await.map(drop) } else { send("POST", "/api/quality/formats", f).await.map(drop) }
+}
+
+pub async fn delete_format(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/quality/formats/{id}"), &()).await.map(drop)
+}
+
+pub async fn import_formats(app: &str, json: &serde_json::Value) -> ApiResult<String> {
+    self::json(send("POST", &format!("/api/quality/formats/import?app={app}"), json).await?).await
+}
+
+pub async fn save_profile(p: &QualityProfile) -> ApiResult<()> {
+    if p.id > 0 { send("PUT", &format!("/api/quality/profiles/{}", p.id), p).await.map(drop) } else { send("POST", "/api/quality/profiles", p).await.map(drop) }
+}
+
+pub async fn delete_profile(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/quality/profiles/{id}"), &()).await.map(drop)
+}
+
+pub async fn save_release_profile(p: &ReleaseProfile) -> ApiResult<()> {
+    if p.id > 0 { send("PUT", &format!("/api/quality/release-profiles/{}", p.id), p).await.map(drop) } else { send("POST", "/api/quality/release-profiles", p).await.map(drop) }
+}
+
+pub async fn delete_release_profile(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/quality/release-profiles/{id}"), &()).await.map(drop)
+}
+
+pub async fn try_release(t: &TryRelease) -> ApiResult<ReleaseDecision> {
+    json(send("POST", "/api/quality/try", t).await?).await
+}

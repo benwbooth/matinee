@@ -170,14 +170,14 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Name | Unique name | **Must** |
-| Upgrades Allowed | Allow upgrades after the first grab | **Must** |
-| Upgrade Until (quality cutoff) | Stop upgrading at this quality | **Must** |
-| Qualities list: ordered, checked = allowed, groups = equal rank, Edit Groups | Ranking | **Must**: the `Any` profile folds everything into one group and ranks by CF |
-| Minimum Custom Format Score | Reject below this total score | **Must** |
-| Upgrade Until Custom Format Score | Stop score-based upgrades at this score | **Must** |
+| Name | Unique name | **Must** ✅ |
+| Upgrades Allowed | Allow upgrades after the first grab | **Must** ✅ |
+| Upgrade Until (quality cutoff) | Stop upgrading at this quality | **Must** ✅ |
+| Qualities list: ordered, checked = allowed, groups = equal rank, Edit Groups | Ranking | **Must** ✅: the `Any` profile folds everything into one group and ranks by CF |
+| Minimum Custom Format Score | Reject below this total score | **Must** ✅ |
+| Upgrade Until Custom Format Score | Stop score-based upgrades at this score | **Must** ✅ |
 | Minimum Custom Format Score Increment *(v4.0.x; unverified name)* | Upgrade only if the score rises by at least N | **Should**: prevents sidegrades (the current "Already downloaded" trick) |
-| Custom format score table per profile | Score each CF | **Must** |
+| Custom format score table per profile | Score each CF | **Must** ✅ |
 | Language (profile language) *(Sonarr v4 replaced Language Profiles with CFs; a profile-level language field exists in Radarr; unverified for Sonarr)* | Preferred audio language | **Should**: per-user language preference (design §9) |
 | Size limits per quality inside the profile (**v5**) | Min/preferred/max MiB/min | **Skip**: v5 only; Matinee may use it anyway |
 
@@ -185,16 +185,16 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Custom format: name, Include when Renaming | Named rule set | **Must** |
-| Condition: Release Title (regex, also matched against the filename after import) | Regex on title | **Must** |
+| Custom format: name, Include when Renaming | Named rule set | **Must** ✅ |
+| Condition: Release Title (regex, also matched against the filename after import) | Regex on title | **Must** ✅ |
 | Condition: Language (incl. Original, Except Language) | Parsed audio languages | **Must** |
-| Condition: Source (WEB, BluRay, HDTV, etc.) | Source match | **Must** |
-| Condition: Resolution | 480/576/720/1080/2160 | **Must**: the `Any` profile ranks on this |
-| Condition: Size (GB min/max) | Size window | **Must**: per-minute size is better (design §6) |
-| Condition: Release Group | Group match | **Must** |
-| Condition: Indexer Flag (Freeleech, Internal, etc.) | Indexer flags | **Must**: today "Internal" is the cached-on-Premiumize hack. In Matinee "Cached on debrid" is a native condition |
-| Condition: Release Type (Single Episode / Multi-Episode / Season Pack) | Pack detection | **Must** |
-| Modifiers: Negate, Required | Same-type conditions OR, different types AND; Required forces one | **Must** |
+| Condition: Source (WEB, BluRay, HDTV, etc.) | Source match | **Must** ✅ |
+| Condition: Resolution | 480/576/720/1080/2160 | **Must** ✅: the `Any` profile ranks on this |
+| Condition: Size (GB min/max) | Size window | **Must** ✅: per-minute size is better (design §6) |
+| Condition: Release Group | Group match | **Must** ✅ |
+| Condition: Indexer Flag (Freeleech, Internal, etc.) | Indexer flags | **Must** ✅: today "Internal" is the cached-on-Premiumize hack. In Matinee "Cached on debrid" is a native condition |
+| Condition: Release Type (Single Episode / Multi-Episode / Season Pack) | Pack detection | **Must** ✅ |
+| Modifiers: Negate, Required | Same-type conditions OR, different types AND; Required forces one | **Must** ✅ |
 | Import/Export CF as JSON | Share TRaSH formats | **Should**: lets TRaSH CFs be imported |
 | TRaSH Guides collection (external) | Standard CFs (BR-DISK, DV WEB-DL, LQ groups, etc.) | **Should**: seed defaults |
 
@@ -213,7 +213,7 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Must Contain / Must Not Contain (terms or `/regex/i`) | Hard filters | **Must**: the current executable/archive title rejection rules live here; merge with the design §6 safety rules |
+| Must Contain / Must Not Contain (terms or `/regex/i`) | Hard filters | **Must** ✅: the current executable/archive title rejection rules live here; merge with the design §6 safety rules |
 | Enable Profile, Indexer scope, Tags | Scope | **Should** |
 | Reject Unaired Releases + Air Date Grace Period (**v5**) | Drop fakes posted before air | **Should**: fake early releases are common on public trackers |
 | Allow Season Pack Before All Episodes Have Aired (**v5**) | Allow early packs | **Later** |
@@ -223,9 +223,9 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Quality list: Unknown, SDTV, WEBDL/WEBRip-480p, DVD, Bluray-480p/576p, HDTV-720p/1080p/2160p, Raw-HD, WEBDL/WEBRip-720p/1080p/2160p, Bluray-720p/1080p/2160p, Bluray-1080p/2160p Remux | Built-in qualities (source × resolution) | **Must**: parser output |
+| Quality list: Unknown, SDTV, WEBDL/WEBRip-480p, DVD, Bluray-480p/576p, HDTV-720p/1080p/2160p, Raw-HD, WEBDL/WEBRip-720p/1080p/2160p, Bluray-720p/1080p/2160p, Bluray-1080p/2160p Remux | Built-in qualities (source × resolution) | **Must** ✅: parser output |
 | Title (rename the quality label) | Display name | **Later** |
-| Min / Preferred / Max size (MB per minute) sliders | Size limits per quality | **Must**: the 10 MB/min 4K minimum ports over |
+| Min / Preferred / Max size (MB per minute) sliders | Size limits per quality | **Must** ✅: the 10 MB/min 4K minimum ports over |
 
 ## Settings > Indexers
 
@@ -495,10 +495,10 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Quality Profiles (built-in 1080p and 4K; clone; qualities list with groups; Upgrade Until quality or group; Upgrade Until CF Score; Minimum Score Increment) | Same model as Sonarr | **Must**: one profile engine, with the `Any` profile shared |
-| Qualities list (Unknown, SDTV, DVD, HDTV/WEBDL/WEBRip/WEB/Bluray 480p–2160p, Remux, Raw-HD) | Same quality set as Sonarr, plus "WEB 1080p/2160p" groups | **Must** |
-| Quality Definitions (min / preferred / max size per quality) | Size limits | **Must**: per-minute sizes need event runtimes, so use the card length estimate |
-| Custom Formats: conditions with Negate/Required; Release Type (Pack vs Single Event); Size; import CF from JSON; presets; Included in renaming | CF engine | **Must**: one CF engine; add the sports release types |
+| Quality Profiles (built-in 1080p and 4K; clone; qualities list with groups; Upgrade Until quality or group; Upgrade Until CF Score; Minimum Score Increment) | Same model as Sonarr | **Must** ✅: one profile engine, with the `Any` profile shared |
+| Qualities list (Unknown, SDTV, DVD, HDTV/WEBDL/WEBRip/WEB/Bluray 480p–2160p, Remux, Raw-HD) | Same quality set as Sonarr, plus "WEB 1080p/2160p" groups | **Must** ✅ |
+| Quality Definitions (min / preferred / max size per quality) | Size limits | **Must** ✅: per-minute sizes need event runtimes, so use the card length estimate |
+| Custom Formats: conditions with Negate/Required; Release Type (Pack vs Single Event); Size; import CF from JSON; presets; Included in renaming | CF engine | **Must** ✅: one CF engine; add the sports release types |
 | TRaSH Guides integration: Recommended vs Standard setup, sync CFs and size limits, auto-sync, auto-apply scores, profile templates, language score sets (French Multi/VOSTFR, German) | Pull TRaSH data | **Should**: TRaSH import as an optional seed for all media types |
 | Delay Profiles (Preferred Protocol, Usenet/Torrent Delay, Bypass if Highest Quality, Bypass if Above CF Score, tags) | Same as Sonarr | **Should**: one delay engine |
 | Release Profiles (Required / Ignored / Preferred keywords with scores, tags, indexer) | Sonarr v3-style keyword rules | **Must** (required/ignored); preferred words **Skip** (CFs cover it) |

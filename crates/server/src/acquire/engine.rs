@@ -208,7 +208,10 @@ pub fn decide(rules: &Rules, profile: &QualityProfile, c: &Candidate, existing: 
             r.push(format!("Doesn't contain a term {} requires", p.name));
         }
         if let Some(t) = p.ignored.iter().find(|t| term_hit(t)) {
-            r.push(format!("Contains a term {} refuses ({})", p.name, t.chars().take(40).collect::<String>()));
+            r.push(match term_regex(t) {
+                Some(_) => format!("Refused by the rule {}", p.name),
+                None => format!("Contains \"{}\", which {} refuses", t.trim(), p.name),
+            });
         }
     }
     if let (Some(s), Some(min)) = (c.seeders, c.min_seeders)
