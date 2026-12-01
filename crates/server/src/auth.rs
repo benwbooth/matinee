@@ -137,6 +137,14 @@ impl FromRequestParts<AppState> for User {
             return Ok(user);
         }
         let token = cookie_value(parts, SESSION_COOKIE).ok_or(AppError::Unauthorized)?;
+        session_user(state, &token).await
+    }
+}
+
+/// The account behind a session token (web cookie or a Jellyfin app's token),
+/// keeping the session alive while it's used.
+pub async fn session_user(state: &AppState, token: &str) -> AppResult<User> {
+    {
         let now = Utc::now();
         let row: Option<(i64, i64, String, String)> = sqlx::query_as(
             "SELECT s.id, u.id, u.role, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id

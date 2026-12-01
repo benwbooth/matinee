@@ -45,13 +45,13 @@ pub struct Probe {
     pub subs: Vec<(usize, Value)>,
 }
 
-fn sv(v: &Value, k: &str) -> String {
+pub fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
-fn tag(v: &Value, k: &str) -> String {
+pub fn tag(v: &Value, k: &str) -> String {
     v.get("tags").and_then(|t| t.get(k)).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
-fn disposition(v: &Value, k: &str) -> bool {
+pub fn disposition(v: &Value, k: &str) -> bool {
     v.get("disposition").and_then(|d| d.get(k)).and_then(Value::as_i64).unwrap_or(0) == 1
 }
 
@@ -76,7 +76,7 @@ pub fn parse_probe(v: &Value) -> Probe {
     }
 }
 
-async fn probe(state: &AppState, file_id: i64, path: &str) -> AppResult<Probe> {
+pub async fn probe(state: &AppState, file_id: i64, path: &str) -> AppResult<Probe> {
     let cached: Option<String> = sqlx::query_scalar("SELECT probe FROM media_files WHERE id = ?").bind(file_id).fetch_one(&state.db).await?;
     if let Some(json) = cached.and_then(|c| serde_json::from_str::<Value>(&c).ok()) {
         return Ok(parse_probe(&json));
@@ -119,7 +119,7 @@ pub fn video_ok(c: &ClientCaps, p: &Probe) -> Option<String> {
     None
 }
 
-fn audio_ok(c: &ClientCaps, codec: &str, channels: u32) -> bool {
+pub fn audio_ok(c: &ClientCaps, codec: &str, channels: u32) -> bool {
     let codec_ok = match codec {
         "aac" | "mp3" => true,
         "ac3" => c.ac3,
@@ -156,7 +156,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn touch(&self) {
+    pub fn touch(&self) {
         *self.last_access.lock().unwrap() = Instant::now();
     }
 }
@@ -400,6 +400,12 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
 }
 
 async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayRequest>) -> AppResult<Json<PlayInfo>> {
+    Ok(Json(start(state, user, req).await?))
+}
+
+/// Decides how to play something for a device and starts the stream (shared
+/// with the Jellyfin API).
+pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<PlayInfo> {
     grown_up(&user)?;
     let remote = req.source.is_some();
     let session_id = crate::auth::new_token()[..20].to_owned();
@@ -568,7 +574,7 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
         None => false,
     };
     tracing::info!(file = file_id, mode, how = %how, "playing {path}: {reason}");
-    Ok(Json(PlayInfo {
+    Ok(PlayInfo {
         session: session_id,
         method: mode.into(),
         reason: if mode == "direct" { reason } else { format!("{reason} ({how})") },
@@ -591,7 +597,7 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
         auto_crop,
         width: p.width,
         height: p.height,
-    }))
+    })
 }
 
 
@@ -814,7 +820,7 @@ async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path
 }
 
 /// Extracts subtitle stream `n` as WebVTT (cached), shifted for streams starting at `offset`.
-async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset: f64) -> AppResult<Response> {
+pub async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset: f64) -> AppResult<Response> {
     if tokio::fs::metadata(cache).await.is_err() {
         tokio::fs::create_dir_all(cache.parent().unwrap()).await?;
         // Write beside it and rename, so a second request never reads half a file.
@@ -883,12 +889,17 @@ async fn hls_file(State(state): State<AppState>, user: User, Path((session, name
     if s.user != user.id && user.role != Role::Owner {
         return Err(AppError::Forbidden);
     }
+    hls_file_of(&s, &name).await
+}
+
+/// A playlist or segment of a session; waits a little for ones still being written.
+pub async fn hls_file_of(s: &Session, name: &str) -> AppResult<Response> {
     let valid = name == "index.m3u8" || name == "init.mp4" || (name.starts_with("seg") && name.ends_with(".m4s") && name[3..name.len() - 4].chars().all(|c| c.is_ascii_digit()));
     if !valid {
         return Err(AppError::NotFound);
     }
     s.touch();
-    let file = s.dir.join(&name);
+    let file = s.dir.join(name);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(bytes) = tokio::fs::read(&file).await {
@@ -915,10 +926,19 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
             (row.get("title_id"), row.get("episode_id"))
         }
     };
+    save_progress(&state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Records how far someone got: watched at 90% (or the end), else the
+/// position once past 10 seconds.
+pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>, episode_id: Option<i64>, position: f64, duration: f64, ended: bool) -> AppResult<()> {
+    let user = User { id: user_id, role: Role::Adult, session_id: 0 };
+    let r = ProgressReport { file_id: 0, position, duration, ended, session: None };
     let watched = r.ended || (r.duration > 0.0 && r.position / r.duration >= 0.9);
     let (t, e) = if episode_id.is_some() { (None, episode_id) } else { (title_id, None) };
     if t.is_none() && e.is_none() {
-        return Ok(StatusCode::NO_CONTENT);
+        return Ok(());
     }
     let conflict = if t.is_some() { "(user_id, title_id) WHERE title_id IS NOT NULL" } else { "(user_id, episode_id) WHERE episode_id IS NOT NULL" };
     let now = Utc::now().to_rfc3339();
@@ -947,7 +967,7 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
         .execute(&state.db)
         .await?;
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 //! Matinee server: accounts and the web UI for now; streaming, downloads,
 //! requests and the rest arrive phase by phase (docs/DESIGN.md).
 
@@ -11,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod indexers;
+pub mod jellyfin;
 pub mod library;
 pub mod logs;
 pub mod premiumize;
@@ -126,6 +128,7 @@ pub fn router(state: AppState) -> Router {
         .merge(stream::routes())
         .merge(indexers::routes())
         .merge(subtitles::routes())
+        .nest_service("/jellyfin", jellyfin::service(state.clone()))
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

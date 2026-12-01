@@ -46,12 +46,17 @@ async fn fetch(state: &AppState, src: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 pub async fn image(State(state): State<AppState>, _user: User, Query(q): Query<ImgQuery>) -> AppResult<Response> {
-    if !allowed(&q.src) {
+    serve(&state, &q.src, q.w).await
+}
+
+/// An artwork image, resized to about `w` pixels wide and cached.
+pub async fn serve(state: &AppState, src: &str, w: u32) -> AppResult<Response> {
+    if !allowed(src) {
         return Err(AppError::NotFound);
     }
     // Snap to a few sizes so the cache stays small.
-    let width = WIDTHS.iter().copied().find(|w| *w >= q.w).unwrap_or(0);
-    let hash = hex::encode(Sha256::digest(q.src.as_bytes()));
+    let width = WIDTHS.iter().copied().find(|x| *x >= w).unwrap_or(0);
+    let hash = hex::encode(Sha256::digest(src.as_bytes()));
     let dir = state.config.data_dir.join("images").join(&hash[..2]);
     let file = dir.join(format!("{hash}-{width}.jpg"));
     let bytes = match tokio::fs::read(&file).await {
@@ -61,7 +66,7 @@ pub async fn image(State(state): State<AppState>, _user: User, Query(q): Query<I
             let raw = match tokio::fs::read(&original).await {
                 Ok(b) => b,
                 Err(_) => {
-                    let b = fetch(&state, &q.src).await.map_err(|e| AppError::BadRequest(format!("couldn't get the image: {e:#}")))?;
+                    let b = fetch(state, src).await.map_err(|e| AppError::BadRequest(format!("couldn't get the image: {e:#}")))?;
                     tokio::fs::create_dir_all(&dir).await?;
                     tokio::fs::write(&original, &b).await?;
                     b

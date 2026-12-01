@@ -144,6 +144,14 @@ const DEFS: &[Def] = &[
         default: || json!(env_or("MATINEE_QBIT_PASSWORD", "")),
     },
     Def {
+        key: "jellyfin.web_dir",
+        section: "Jellyfin apps",
+        label: "Jellyfin web client",
+        help: "Folder with Jellyfin's web client, served at /jellyfin/web (the official Jellyfin iOS app loads it).",
+        kind: || SettingKind::Text,
+        default: || json!(env_or("MATINEE_JELLYFIN_WEB_DIR", "")),
+    },
+    Def {
         key: "subtitles.languages",
         section: "Subtitles",
         label: "Languages",
