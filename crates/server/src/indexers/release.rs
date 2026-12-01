@@ -1,0 +1,284 @@
+//! Reading a release name: what it is (show/episode or movie/year) and its
+//! quality, so search results can be matched to a title and ranked.
+
+use regex::Regex;
+use std::sync::LazyLock;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Parsed {
+    /// The title part, normalized (lowercase letters and digits, single spaces).
+    pub name: String,
+    pub year: Option<i64>,
+    pub season: Option<i64>,
+    /// Last season of a multi-season pack (S01-S03).
+    pub season_to: Option<i64>,
+    pub episodes: Vec<i64>,
+    /// Season pack / complete series.
+    pub pack: bool,
+    pub resolution: u32,
+    pub source: String,
+    pub codec: String,
+    pub hdr: Vec<String>,
+    pub audio: String,
+    pub languages: Vec<String>,
+    pub group: String,
+    pub proper: bool,
+    /// CAM, TS, screener: almost never wanted.
+    pub low_quality: bool,
+}
+
+macro_rules! re {
+    ($name:ident, $pat:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
+    };
+}
+
+re!(SXXEYY, r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})(?:[ ._-]?-?[ ._-]?E?(\d{1,3}))?\b");
+re!(XNOTATION, r"(?i)\b(\d{1,2})x(\d{2,3})\b");
+re!(SEASON_RANGE, r"(?i)\bS(\d{1,2})[ ._-]?-[ ._-]?S?(\d{1,2})\b");
+re!(SEASON_ONLY, r"(?i)\b(?:S(\d{1,2})|Season[ ._]?(\d{1,2}))\b");
+re!(COMPLETE, r"(?i)\b(complete[ ._]series|complete|all[ ._]seasons)\b");
+re!(YEAR, r"\b(19[2-9]\d|20[0-4]\d)\b");
+re!(RES, r"(?i)\b(2160p|4k|uhd|1080[pi]|720p|576p|480p|360p)\b");
+re!(GROUP, r"-([A-Za-z0-9]+)(?:\.[a-z0-9]{2,4})?(?:\[[^\]]*\])?$");
+re!(LOW, r"(?i)\b(cam|camrip|hdcam|ts|telesync|hdts|tc|telecine|scr|screener|dvdscr|workprint)\b");
+
+fn has(title: &str, pat: &str) -> bool {
+    Regex::new(&format!(r"(?i)(?:^|[^a-z0-9]){pat}(?:[^a-z0-9]|$)")).map(|r| r.is_match(title)).unwrap_or(false)
+}
+
+/// Lowercase letters/digits with single spaces ("Marvel's Agents of S.H.I.E.L.D." → "marvels agents of shield").
+pub fn normalize(s: &str) -> String {
+    let s = s.to_lowercase().replace('&', " and ").replace(['\'', '’', '`'], "");
+    let mut out = String::new();
+    let mut last_space = true;
+    let chars: Vec<char> = s.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_alphanumeric() {
+            out.push(*c);
+            last_space = false;
+        } else if *c == '.' && i > 0 && i + 1 < chars.len() && chars[i - 1].is_alphabetic() && chars[i + 1].is_alphabetic() && (i < 2 || !chars[i - 2].is_alphanumeric()) {
+            // single letters joined by dots stay together
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub fn parse(title: &str) -> Parsed {
+    let mut p = Parsed::default();
+    // Where the name ends: the first of episode/season/year/resolution markers.
+    let mut cut = title.len();
+    let mut mark = |m: Option<regex::Match>| {
+        if let Some(m) = m {
+            cut = cut.min(m.start());
+        }
+    };
+    if let Some(c) = SXXEYY.captures(title) {
+        p.season = c[1].parse().ok();
+        let a: i64 = c[2].parse().unwrap_or(0);
+        p.episodes.push(a);
+        if let Some(b) = c.get(3).and_then(|b| b.as_str().parse::<i64>().ok()).filter(|b| *b > a && b - a < 50) {
+            p.episodes.extend(a + 1..=b);
+        }
+        mark(c.get(0));
+    } else if let Some(c) = SEASON_RANGE.captures(title) {
+        p.season = c[1].parse().ok();
+        p.season_to = c[2].parse().ok();
+        p.pack = true;
+        mark(c.get(0));
+    } else if let Some(c) = SEASON_ONLY.captures(title) {
+        p.season = c.get(1).or(c.get(2)).and_then(|m| m.as_str().parse().ok());
+        p.pack = true;
+        mark(c.get(0));
+    } else if let Some(c) = XNOTATION.captures(title) {
+        p.season = c[1].parse().ok();
+        p.episodes.push(c[2].parse().unwrap_or(0));
+        mark(c.get(0));
+    }
+    if let Some(m) = COMPLETE.find(title) {
+        p.pack = p.episodes.is_empty();
+        mark(Some(m));
+    }
+    // The year: the last plausible one (titles like "2001 A Space Odyssey 1968").
+    if let Some(m) = YEAR.find_iter(title).filter(|m| m.start() > 0).last() {
+        p.year = m.as_str().parse().ok();
+        mark(Some(m));
+    }
+    if let Some(m) = RES.find(title) {
+        p.resolution = match m.as_str().to_lowercase().as_str() {
+            "2160p" | "4k" | "uhd" => 2160,
+            "1080p" | "1080i" => 1080,
+            "720p" => 720,
+            "576p" => 576,
+            "480p" => 480,
+            _ => 360,
+        };
+        mark(Some(m));
+    }
+    let name = &title[..cut];
+    p.name = normalize(name.trim_end_matches(['(', '[', ' ', '.', '-', '_']));
+
+    p.source = if has(title, "remux") {
+        "Remux"
+    } else if has(title, "blu-?ray") || has(title, "bd(?:rip)?") || has(title, "brrip") {
+        "BluRay"
+    } else if has(title, "web-?dl") || has(title, "web") && !has(title, "webrip") {
+        "WEB-DL"
+    } else if has(title, "web-?rip") {
+        "WEBRip"
+    } else if has(title, "hdtv") {
+        "HDTV"
+    } else if has(title, "dvd(?:rip|r|5|9)?") {
+        "DVD"
+    } else {
+        ""
+    }
+    .to_owned();
+    p.codec = if has(title, "(?:x|h)[ .]?265|hevc") {
+        "HEVC"
+    } else if has(title, "av1") {
+        "AV1"
+    } else if has(title, "(?:x|h)[ .]?264|avc") {
+        "H.264"
+    } else if has(title, "xvid|divx") {
+        "XviD"
+    } else {
+        ""
+    }
+    .to_owned();
+    if has(title, "dv|dovi|dolby[ .]?vision") {
+        p.hdr.push("DV".into());
+    }
+    if has(title, "hdr10(?:\\+|p|plus)") {
+        p.hdr.push("HDR10+".into());
+    } else if has(title, "hdr(?:10)?") {
+        p.hdr.push("HDR".into());
+    }
+    p.audio = [("atmos", "Atmos"), ("truehd", "TrueHD"), ("dts[ .-]?hd(?:[ .-]?ma)?", "DTS-HD"), ("dts[ .-]?x", "DTS:X"), ("dts", "DTS"), ("ddp?(?:5[ .]1|7[ .]1|2[ .]0)?|e-?ac-?3|dd\\+", "Dolby Digital"), ("aac(?:2[ .]0)?", "AAC"), ("opus", "Opus"), ("flac", "FLAC")]
+        .iter()
+        .find(|(pat, _)| has(title, pat))
+        .map(|(_, n)| (*n).to_owned())
+        .unwrap_or_default();
+    for (pat, lang) in [("multi", "Multi"), ("french|vff|vf2|truefrench", "French"), ("ita|italian", "Italian"), ("german|deutsch", "German"), ("spanish|español|castellano|latino", "Spanish"), ("rus|russian", "Russian"), ("hindi", "Hindi"), ("korean", "Korean"), ("japanese|jpn", "Japanese")] {
+        if has(title, pat) {
+            p.languages.push(lang.into());
+        }
+    }
+    p.group = GROUP.captures(title.trim()).map(|c| c[1].to_owned()).unwrap_or_default();
+    p.proper = has(title, "proper|repack");
+    p.low_quality = LOW.is_match(title);
+    p
+}
+
+/// Does this release belong to the title (and episode)?
+pub fn matches(p: &Parsed, names: &[String], year: Option<i64>, season: Option<i64>, episode: Option<i64>) -> bool {
+    if !names.iter().any(|n| !n.is_empty() && (p.name == *n || p.name.strip_prefix(n.as_str()).is_some_and(|rest| rest.trim().chars().all(|c| c.is_ascii_digit()) && !rest.trim().is_empty() && year.is_some_and(|y| rest.trim() == y.to_string())))) {
+        return false;
+    }
+    match (season, episode) {
+        (Some(s), Some(e)) => match p.season {
+            Some(ps) if p.pack => ps <= s && s <= p.season_to.unwrap_or(ps),
+            Some(ps) => ps == s && p.episodes.contains(&e),
+            None => p.pack, // "Complete series"
+        },
+        _ => {
+            // A movie: no episode markers, and the year within one of the title's.
+            p.season.is_none() && p.episodes.is_empty() && match (p.year, year) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1,
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Ranking for streaming: instant first, then picture quality, then health.
+pub fn score(p: &Parsed, cached: bool, seeders: Option<i64>, size: u64, pack: bool) -> i64 {
+    let mut s = 0i64;
+    if cached {
+        s += 1_000_000;
+    }
+    s += match p.resolution {
+        2160 => 40_000,
+        1080 => 30_000,
+        720 => 20_000,
+        576 | 480 => 10_000,
+        0 => 15_000,
+        _ => 5_000,
+    };
+    s += match p.source.as_str() {
+        "Remux" => 3_000,
+        "BluRay" => 2_500,
+        "WEB-DL" => 2_000,
+        "WEBRip" => 1_500,
+        "HDTV" => 800,
+        _ => 0,
+    };
+    if !p.hdr.is_empty() {
+        s += 500;
+    }
+    if p.proper {
+        s += 100;
+    }
+    if p.low_quality {
+        s -= 200_000;
+    }
+    if size == 0 {
+        s -= 1_000;
+    }
+    // Single episodes beat packs a little (smaller, starts sooner).
+    if pack {
+        s -= 300;
+    }
+    // Seeders matter most when it isn't cached.
+    let seeds = seeders.unwrap_or(0).clamp(0, 10_000);
+    s += if cached { seeds.min(50) } else { (seeds as f64).sqrt() as i64 * 20 };
+    if !cached && seeds == 0 {
+        s -= 50_000;
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episodes_and_quality() {
+        let p = parse("Severance.S02E03.Who.Is.Alive.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX");
+        assert_eq!(p.name, "severance");
+        assert_eq!((p.season, p.episodes.clone()), (Some(2), vec![3]));
+        assert_eq!(p.resolution, 2160);
+        assert_eq!(p.source, "WEB-DL");
+        assert_eq!(p.codec, "HEVC");
+        assert_eq!(p.hdr, vec!["DV".to_owned(), "HDR".to_owned()]);
+        assert_eq!(p.audio, "Atmos");
+        assert_eq!(p.group, "FLUX");
+        assert!(matches(&p, &["severance".into()], Some(2022), Some(2), Some(3)));
+        assert!(!matches(&p, &["severance".into()], Some(2022), Some(2), Some(4)));
+    }
+
+    #[test]
+    fn packs_and_movies() {
+        let pack = parse("Severance S01 PROPER MULTI 2160p DV HDR10P WEBRip DDP5 1 Atmos x265 ESPER");
+        assert!(pack.pack && pack.season == Some(1));
+        assert!(matches(&pack, &["severance".into()], None, Some(1), Some(5)));
+        assert_eq!(pack.hdr, vec!["DV".to_owned(), "HDR10+".to_owned()]);
+        assert!(pack.languages.contains(&"Multi".to_owned()));
+        let range = parse("The.Office.US.S01-S09.1080p.BluRay.x264");
+        assert!(matches(&range, &["the office us".into()], None, Some(4), Some(2)));
+        let m = parse("Dune.Part.Two.2024.1080p.BluRay.REMUX.AVC.TrueHD.7.1-FGT");
+        assert_eq!(m.name, "dune part two");
+        assert_eq!(m.year, Some(2024));
+        assert_eq!(m.source, "Remux");
+        assert!(matches(&m, &["dune part two".into()], Some(2024), None, None));
+        assert!(!matches(&m, &["dune".into()], Some(2021), None, None));
+        let cam = parse("Dune Part Two 2024 HDCAM x264");
+        assert!(cam.low_quality);
+        let x = parse("Show 3x07 720p HDTV");
+        assert_eq!((x.season, x.episodes.clone()), (Some(3), vec![7]));
+        assert_eq!(parse("Marvel's Agents of S.H.I.E.L.D. S01E01 720p").name, "marvels agents of shield");
+    }
+}

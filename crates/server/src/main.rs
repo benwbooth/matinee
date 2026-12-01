@@ -4,7 +4,11 @@ use std::io::{BufRead, IsTerminal};
 
 const USAGE: &str = "usage:
   matinee-server [serve]              run the server (configured by MATINEE_* variables)
-  matinee-server reset-password USER  set an account's password (read from the terminal or stdin)";
+  matinee-server reset-password USER  set an account's password (read from the terminal or stdin)
+  matinee-server indexer-test DEF.yml QUERY [movie|tv SEASON EPISODE]
+                                      run one search with a definition file (proxy: MATINEE_TEST_PROXY)
+  matinee-server check-definitions DIR
+                                      parse every definition file in DIR and report failures";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,6 +29,24 @@ async fn main() -> Result<()> {
             let pool = open_db(&Config::from_env().db_url).await?;
             accounts::reset_password(&pool, user, &password).await?;
             println!("{user}: password set; their devices are signed out");
+            Ok(())
+        }
+        ["indexer-test", def, query, rest @ ..] => indexer_test(def, query, rest).await,
+        ["check-definitions", dir] => {
+            let (mut ok, mut bad) = (0, 0);
+            for e in std::fs::read_dir(dir)? {
+                let path = e?.path();
+                if path.extension().is_some_and(|x| x == "yml") {
+                    match matinee_server::indexers::definition::Definition::parse(&std::fs::read_to_string(&path)?) {
+                        Ok(_) => ok += 1,
+                        Err(e) => {
+                            bad += 1;
+                            println!("{}: {e}", path.display());
+                        }
+                    }
+                }
+            }
+            println!("{ok} parsed, {bad} failed");
             Ok(())
         }
         _ => {
@@ -60,4 +82,43 @@ async fn shutdown() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+async fn indexer_test(def: &str, query: &str, rest: &[&str]) -> Result<()> {
+    use matinee_server::indexers::{definition::Definition, engine};
+    let def = Definition::parse(&std::fs::read_to_string(def)?)?;
+    let settings = def.defaults();
+    let ix = engine::Indexer { id: 0, name: def.name.clone(), def, settings };
+    let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).user_agent(matinee_server::indexers::USER_AGENT);
+    if let Ok(p) = std::env::var("MATINEE_TEST_PROXY") {
+        b = b.proxy(reqwest::Proxy::all(p)?);
+    }
+    let http = b.build()?;
+    let mut q = engine::Query { keywords: query.to_owned(), mode: "search".into(), ..Default::default() };
+    match rest {
+        ["movie", ..] => {
+            q.mode = "movie-search".into();
+            q.categories = vec![2000];
+        }
+        ["tv", s, e, ..] => {
+            q.mode = "tv-search".into();
+            q.categories = vec![5000];
+            q.season = s.parse().ok();
+            q.episode = e.parse().ok();
+        }
+        _ => {}
+    }
+    let t = std::time::Instant::now();
+    let rows = engine::search(&http, &ix, &q).await?;
+    println!("{} results in {:?}", rows.len(), t.elapsed());
+    for r in rows.iter().take(8) {
+        println!("  {} | {} B | S{:?} | hash {:?} | cats {:?} | dl {:?} | resolve {}", r.title, r.size, r.seeders, r.infohash, r.categories, r.download, r.needs_resolve);
+    }
+    if let Some(r) = rows.iter().find(|r| r.needs_resolve) {
+        match engine::resolve(&http, &ix, r).await {
+            Ok(x) => println!("resolved: magnet {:?} download {:?}", x.magnet.map(|m| m.chars().take(70).collect::<String>()), x.download),
+            Err(e) => println!("resolve failed: {e}"),
+        }
+    }
+    Ok(())
 }

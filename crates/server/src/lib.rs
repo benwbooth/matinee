@@ -10,6 +10,7 @@ pub mod downloads;
 pub mod error;
 pub mod events;
 pub mod health;
+pub mod indexers;
 pub mod library;
 pub mod logs;
 pub mod premiumize;

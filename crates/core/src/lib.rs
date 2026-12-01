@@ -4,9 +4,11 @@
 use serde::{Deserialize, Serialize};
 
 mod library;
+mod indexers;
 mod playback;
 mod system;
 pub use library::*;
+pub use indexers::*;
 pub use playback::*;
 pub use system::*;
 
