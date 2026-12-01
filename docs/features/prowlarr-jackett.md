@@ -33,7 +33,7 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Name | Display name. Synced to apps with a "(Prowlarr)" suffix. | **Must** ✅ |
 | Enable | Turns the indexer on or off. | **Must** ✅ |
 | URL / base URL picker | Choose among the definition's known mirror domains; legacy domains are migrated automatically. | **Must** ✅ (trackers move domains often) |
-| Credentials (definition-defined) | Fields come from the definition: username/password, API key, RSS key/passkey, session id, cookie string, user agent, PIN, and so on. | **Must**; store encrypted, never show in the UI after saving |
+| Credentials (definition-defined) | Fields come from the definition: username/password, API key, RSS key/passkey, session id, cookie string, user agent, PIN, and so on. | **Must** ✅; store encrypted, never show in the UI after saving |
 | Definition-defined options | Checkboxes/selects such as freeleech only, sort order, category filters, "add itorrents links", "strip Russian letters". | **Must** ✅ (rendered generically from the YAML `settings:` block) |
 | Redirect | Hands the app the indexer's own grab link instead of proxying the download through Prowlarr. Forced on for Usenet; optional for torrents and only needed for a few trackers to avoid bans. | **Should** (internally Matinee always fetches itself; matters only for the exposed Torznab endpoint) |
 | Download link type / Prefer Magnet URL | Choose a magnet or .torrent link when a site offers both. | **Must** ✅: debrid wants magnets/infohashes, qBittorrent can take either |
@@ -94,8 +94,8 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 |---|---|---|
 | HTTP proxy | Host/port/user/password; applied to indexers with a matching tag. | **Must** ✅ (the vpn-proxy tinyproxy route; Matinee's design sends all indexer traffic through it) |
 | SOCKS4 / SOCKS5 proxy | Same as HTTP, SOCKS. | **Should** |
-| FlareSolverr proxy | Host and request timeout (1-180 s, default 60). Used **only** when Cloudflare is detected **and** the indexer shares a tag with it; disabled if it has no tags. | **Must** (keep FlareSolverr as an external helper per the design. It is not deployed today; adding it is a deploy task) |
-| Per-tag scoping | Each proxy applies only to indexers with the same tag. | **Must** (but Matinee's default is "everything via the VPN proxy, fail closed"; per-tag selects FlareSolverr or an alternate proxy) |
+| FlareSolverr proxy | Host and request timeout (1-180 s, default 60). Used **only** when Cloudflare is detected **and** the indexer shares a tag with it; disabled if it has no tags. | **Must** ✅ (keep FlareSolverr as an external helper per the design. It is not deployed today; adding it is a deploy task) |
+| Per-tag scoping | Each proxy applies only to indexers with the same tag. | **Must** ✅ (but Matinee's default is "everything via the VPN proxy, fail closed"; per-tag selects FlareSolverr or an alternate proxy) |
 | Proxy health check | "Indexer proxies are unavailable due to failures" health item, plus a test button. | **Must** ✅. Merge with VPN/vpn-proxy health on the status page |
 | Cookie/User-Agent hand-off | `info_cookie` / `info_useragent` explain how to copy a browser cookie and UA when a site cannot be logged into automatically (FAQ "Finding Cookies"). | **Must** ✅ (private trackers with Cloudflare or 2FA). The cookie must be used with the same UA |
 
@@ -106,7 +106,7 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Application types | LazyLibrarian, Lidarr, Mylar, Radarr, Readarr, Sonarr, Whisparr. | **Skip**: Sonarr/Radarr are inside Matinee |
 | Sync Level: Disabled / Add and Remove Only / Full Sync | Controls how indexers are mirrored into each app. Full Sync overwrites name, RSS/auto/interactive flags, priority, implementation, base URL, API path, API key, categories, seed settings, and similar fields. | **Skip** as an external sync. Internally, every indexer is available to every Matinee acquisition module (movies, TV, sports) automatically |
 | Per-app Sync Categories (advanced) | Only sync indexers that support the chosen categories (TV-only indexers never reach Radarr). | **Must** ✅ as an internal rule: TV queries go only to TV-capable indexers, movie queries to movie-capable ones, sports to sport-capable ones (Sportarr) |
-| Anime sync categories (Sonarr app) | Separate anime category list for Sonarr. I believe Prowlarr also offers "Sync Anime Standard Format Search"; not verified from the docs read. | **Must** internally: anime category routing (dmhy and bangumi-moe are in use today). Merge with Sonarr anime handling |
+| Anime sync categories (Sonarr app) | Separate anime category list for Sonarr. I believe Prowlarr also offers "Sync Anime Standard Format Search"; not verified from the docs read. | **Must** ✅ internally: anime category routing (dmhy and bangumi-moe are in use today). Merge with Sonarr anime handling |
 | Tags on apps | Only indexers with the tag sync to that app. | **Should** internally: "this indexer only for sports/anime/kids". One tag system |
 | Prowlarr Server / Application Server / API key | URLs and key for the sync. | **Skip** (internal) |
 | Sync Profiles | Name, Enable RSS, Interactive, Automatic, Minimum Seeders. | **Must** ✅ as per-indexer flags (see the per-indexer table) |
@@ -134,7 +134,7 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Usenet clients | NZBGet, NZBVortex, Pneumatic, SABnzbd, Download Station, Usenet Blackhole. | **Later**, Usenet low priority |
 | Settings | Name, enable, host, port, SSL, URL base, user/pass/API key, category, item priority, initial state (qBittorrent "Forced"), client priority with round-robin between equals. | **Must** ✅ (merge into the single Matinee download-client system with debrid providers, in Premiumize > AllDebrid > qBittorrent order) |
 | Not synced to apps | Prowlarr's download clients are separate from the apps' clients. | **Skip**: Matinee has one download system |
-| Health: clients unavailable due to failures; indexers pointing at an invalid/disabled client | Health items. | **Must** (merge with the global health system) |
+| Health: clients unavailable due to failures; indexers pointing at an invalid/disabled client | Health items. | **Must** ✅ (merge with the global health system) |
 
 ## History
 
@@ -168,8 +168,8 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Login session reuse / re-login on expiry | Cardigann keeps cookies and logs in again when the `test` check fails. | **Must** ✅ (persist cookies across restarts) |
 | No indexers enabled | Health error. | **Must** ✅ |
 | VIP expiring/expired | Health warning/error. | **Should** |
-| System health checks | New update available, update folder not writable, signalR (websocket) unreachable, proxy fails to resolve/test, system time off by more than 1 day, API key too short, Allowed Hosts not configured. | Merge with the global Matinee health page. **Must** for proxy and time checks; the rest **Skip** (Docker updates, own websocket) |
-| Notifications failing | Notification providers back off on failure, with a health item. | **Must**, merged with the global notifications |
+| System health checks | New update available, update folder not writable, signalR (websocket) unreachable, proxy fails to resolve/test, system time off by more than 1 day, API key too short, Allowed Hosts not configured. | Merge with the global Matinee health page. **Must** ✅ for proxy and time checks; the rest **Skip** (Docker updates, own websocket) |
+| Notifications failing | Notification providers back off on failure, with a health item. | **Must** ✅, merged with the global notifications |
 
 ## Settings > Notifications (Connect)
 
@@ -190,7 +190,7 @@ Prowlarr is the Servarr indexer manager. It holds the indexer configuration once
 | Feature | What it does | Matinee relevance |
 |---|---|---|
 | Host: bind address, port, URL base, allowed hosts, instance name, application URL, SSL | Server binding and reverse-proxy settings. | Merge with Matinee's global server config (DuckDNS + DNS-01 cert); **Must** ✅ once globally |
-| Security: auth method (None/Forms/External), auth required (all / disabled for local), API key, certificate validation (enabled / disabled for local / disabled), trusted networks, CGNAT trust | Access control. | Merge with Matinee accounts. **Must**: API key for the exposed Torznab endpoint, and a TLS validation setting for indexers with bad certs (also the definition `certificates` pins) |
+| Security: auth method (None/Forms/External), auth required (all / disabled for local), API key, certificate validation (enabled / disabled for local / disabled), trusted networks, CGNAT trust | Access control. | Merge with Matinee accounts. **Must** ✅: API key for the exposed Torznab endpoint, and a TLS validation setting for indexers with bad certs (also the definition `certificates` pins) |
 | Proxy (global): type HTTP/SOCKS4/SOCKS5, host, port, user/pass, ignored addresses, bypass for local | Global outbound proxy for all of Prowlarr's traffic. | **Must** ✅ (the vpn-proxy route; Matinee scopes it to indexers and torrent sites, with debrid and metadata direct, and fails closed) |
 | Logging: level (Info/Debug/Trace), size limit | Rotating logs. | Merge with global logging. **Must** ✅ |
 | Analytics | Anonymous telemetry. | **Skip**, no telemetry |
@@ -299,11 +299,11 @@ Jackett is the older indexer proxy (C#/.NET). It translates Torznab (and Torrent
 | Base path override / base URL override | Reverse proxy path and the URL used in generated links. | Merge with global config. **Must** ✅ once |
 | Blackhole directory | See above. | **Skip** |
 | Proxy: type (disabled/HTTP/SOCKS4/SOCKS5), URL, port, username, password | One global proxy for all indexer traffic (proxy-warning banner when misconfigured). | **Must** ✅ (the vpn-proxy route). Merge with the Prowlarr proxies into one proxy model |
-| FlareSolverr API URL + max timeout (ms, default 55000) | One global FlareSolverr, used when a Cloudflare challenge is detected. | **Must** (single FlareSolverr; tag-scoping as in Prowlarr is a refinement) |
+| FlareSolverr API URL + max timeout (ms, default 55000) | One global FlareSolverr, used when a Cloudflare challenge is detected. | **Must** ✅ (single FlareSolverr; tag-scoping as in Prowlarr is a refinement) |
 | OMDb API key + URL | Resolves an IMDb id to a title for aggregate searches on indexers that cannot search by id. | **Must** ✅ in effect: Matinee has its own metadata (TMDB/TVDB), so id->title->text-query fallback comes from the catalog, not OMDb. Merge with the metadata providers |
 | Cache enabled / TTL (2100 s) / max results per indexer (1000) | Caches results to cut repeated queries and avoid bans. | **Must** ✅ (short-TTL result cache per indexer+query; needed when several Matinee features ask the same thing) |
 | Updates: disable auto update, update to pre-release, check now (trigger updater) | App self-update; definitions arrive only with new Jackett releases. | **Skip** self-update; definitions refresh **Must** ✅ (see Prowlarr) |
-| Enhanced logging + view logs | Toggle verbose logging; log viewer in the UI; `log.txt`; `-l` logs raw requests/responses, `-t` tracing. | **Must**: per-indexer debug logging of raw requests/responses (with secrets redacted) is how broken definitions get fixed |
+| Enhanced logging + view logs | Toggle verbose logging; log viewer in the UI; `log.txt`; `-l` logs raw requests/responses, `-t` tracing. | **Must** ✅: per-indexer debug logging of raw requests/responses (with secrets redacted) is how broken definitions get fixed |
 | Ignore SSL errors (`-n`) | CLI flag. | Merge with the certificate validation setting |
 | Web client choice (`-c` automatic/httpclient/httpclient2) | HTTP stack selection. | **Skip** |
 | Windows service / tray, Mono, platform installers | Platform packaging. | **Skip** |
