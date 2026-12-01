@@ -97,11 +97,53 @@ async fn import_scan_and_browse() {
     let (_, genres, _) = app.call("GET", "/api/library/genres", Some(&owner), None).await;
     assert_eq!(genres, json!(["Comedy", "Drama"]));
 
-    // Kids wait for family rules.
-    app.call("POST", "/api/users", Some(&owner), Some(json!({"username": "kid", "display_name": "Kid", "role": "kid", "password": "kidpassword"}))).await;
+    // Family mode: a kid with no rules sees everything locked.
+    let (_, kid_user, _) = app.call("POST", "/api/users", Some(&owner), Some(json!({"username": "kid", "display_name": "Kid", "role": "kid", "password": "kidpassword"}))).await;
+    let kid_id = kid_user["id"].as_i64().unwrap();
     let (_, _, kid) = app.call("POST", "/api/login", None, Some(json!({"username": "kid", "password": "kidpassword"}))).await;
-    let (s, _, _) = app.call("GET", "/api/library", Some(&kid.unwrap()), None).await;
+    let kid = kid.unwrap();
+    let (s, page, _) = app.call("GET", "/api/library", Some(&kid), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(page["total"], 2);
+    assert!(page["items"].as_array().unwrap().iter().all(|c| c["locked"] == true), "{page}");
+    let (_, home, _) = app.call("GET", "/api/library/home", Some(&kid), None).await;
+    assert_eq!(home, json!([]), "home rows only show what's allowed");
+
+    // Up to age 13, locked titles hidden: the PG-13 film shows, the TV-14 show doesn't.
+    let rules = json!({"max_age": 13, "show_locked": false});
+    let (s, _, _) = app.call("PUT", &format!("/api/family/{kid_id}/rules"), Some(&owner), Some(rules)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, page, _) = app.call("GET", "/api/library", Some(&kid), None).await;
+    let names: Vec<&str> = page["items"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(names, ["A Film"]);
+    let (s, _, _) = app.call("GET", &format!("/api/titles/{id}"), Some(&kid), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "hidden titles stay hidden");
+
+    // The kid asks for the show; the parent approves; now it shows.
+    let (s, req, _) = app.call("POST", "/api/requests", Some(&kid), Some(json!({"title_id": id, "note": "please"}))).await;
+    assert_eq!(s, StatusCode::OK, "{req}");
+    assert_eq!(req["status"], "pending");
+    assert_eq!(req["for_kid"], true);
+    let (_, again, _) = app.call("POST", "/api/requests", Some(&kid), Some(json!({"title_id": id}))).await;
+    assert_eq!(again["id"], req["id"], "asking twice is the same request");
+    let (_, pending, _) = app.call("GET", "/api/requests?scope=pending", Some(&owner), None).await;
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    let (s, _, _) = app.call("POST", "/api/requests/act/1/wrong-token/approve", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "notification buttons need the request's secret");
+    let rid = req["id"].as_i64().unwrap();
+    let (s, done, _) = app.call("POST", &format!("/api/requests/{rid}/approve"), Some(&owner), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["status"], "available", "on the drive already: ready right away");
+    let (_, page, _) = app.call("GET", "/api/library", Some(&kid), None).await;
+    assert_eq!(page["total"], 2);
+    let (_, grants, _) = app.call("GET", &format!("/api/family/{kid_id}/grants"), Some(&owner), None).await;
+    assert_eq!(grants[0]["title"], "Some Show");
+    // Kids can't approve, and the weekly quota holds.
+    let (s, _, _) = app.call("POST", &format!("/api/requests/{rid}/deny"), Some(&kid), Some(json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    app.call("PUT", &format!("/api/family/{kid_id}/rules"), Some(&owner), Some(json!({"max_age": 13, "weekly_requests": 1}))).await;
+    let (s, _, _) = app.call("POST", "/api/requests", Some(&kid), Some(json!({"kind": "movie", "name": "Another Film", "tmdb_id": 999}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "one request a week, already used");
 
     // A missing drive never marks files gone.
     let roots = json!({"library.roots": ["/nonexistent/TV"]});

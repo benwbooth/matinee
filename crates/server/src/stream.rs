@@ -233,7 +233,7 @@ struct AutoCrop {
 
 /// "Always auto crop" for this title, for this person.
 async fn set_auto_crop(State(state): State<AppState>, user: User, Path(id): Path<i64>, Json(req): Json<AutoCrop>) -> AppResult<StatusCode> {
-    grown_up(&user)?;
+    crate::family::viewer(&state, &user).await?;
     sqlx::query(
         "INSERT INTO watch_state (user_id, title_id, auto_crop) VALUES (?, ?, ?)
          ON CONFLICT (user_id, title_id) WHERE title_id IS NOT NULL DO UPDATE SET auto_crop = excluded.auto_crop",
@@ -244,6 +244,15 @@ async fn set_auto_crop(State(state): State<AppState>, user: User, Path(id): Path
     .execute(&state.db)
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A file on the drive this person may play (kids: by their family rules).
+async fn file_allowed(state: &AppState, user: &User, file_id: i64) -> AppResult<()> {
+    if !matches!(user.role, Role::Kid | Role::Guest) {
+        return Ok(());
+    }
+    let r = sqlx::query("SELECT title_id, episode_id FROM media_files WHERE id = ?").bind(file_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    crate::family::check_play(state, user, r.get("title_id"), r.get("episode_id")).await
 }
 
 fn grown_up(user: &User) -> AppResult<()> {
@@ -406,7 +415,9 @@ async fn play(State(state): State<AppState>, user: User, Json(req): Json<PlayReq
 /// Decides how to play something for a device and starts the stream (shared
 /// with the Jellyfin API).
 pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<PlayInfo> {
-    grown_up(&user)?;
+    if req.source.is_some() {
+        grown_up(&user)?;
+    }
     let remote = req.source.is_some();
     let session_id = crate::auth::new_token()[..20].to_owned();
     let feed = crate::auth::new_token();
@@ -431,6 +442,11 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
         }));
+    }
+    crate::family::check_play(&state, &user, title_id, episode_id).await?;
+    if req.start.is_none() || req.start == Some(0.0) {
+        let device: String = sqlx::query_scalar("SELECT device FROM sessions WHERE id = ?").bind(user.session_id).fetch_optional(&state.db).await?.unwrap_or_default();
+        crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, &device, 0.0).await;
     }
     let p = match if remote { probe_url(&path, if torrent.is_some() { 240 } else { 45 }).await } else { probe(&state, file_id, &path).await } {
         Ok(p) => p,
@@ -798,7 +814,7 @@ async fn file_path(state: &AppState, id: i64) -> AppResult<String> {
 
 /// The file itself, with byte ranges (direct play).
 async fn direct(State(state): State<AppState>, user: User, Path(id): Path<i64>, req: Request) -> AppResult<Response> {
-    grown_up(&user)?;
+    file_allowed(&state, &user, id).await?;
     let path = file_path(&state, id).await?;
     let res = tower_http::services::ServeFile::new(path).oneshot(req).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(res.map(Body::new).into_response())
@@ -812,7 +828,7 @@ struct SubQuery {
 }
 
 async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(i64, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
-    grown_up(&user)?;
+    file_allowed(&state, &user, id).await?;
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
     let path = file_path(&state, id).await?;
     let cache = state.config.data_dir.join("subtitles").join(format!("{id}-{n}.vtt"));
@@ -927,6 +943,7 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
         }
     };
     save_progress(&state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;
+    crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, "", r.position).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

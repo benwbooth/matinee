@@ -1,5 +1,5 @@
-//! The library: what's in the catalog, for browsing. Until family rules
-//! arrive (phase 5) only owner and adult accounts can see it.
+//! The library: what's in the catalog, for browsing. Kids see what their
+//! family rules allow (and, if their parent chose, the rest locked).
 
 pub mod images;
 pub mod import;
@@ -23,11 +23,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/library/unmatched", get(unmatched))
         .route("/api/titles/{id}", get(detail))
         .route("/api/img", get(images::image))
-}
-
-/// Phase 5 adds per-kid rules; until then kids and guests see nothing here.
-fn grown_up(user: &User) -> AppResult<()> {
-    if matches!(user.role, Role::Kid | Role::Guest) { Err(AppError::Forbidden) } else { Ok(()) }
 }
 
 /// The SELECT for cards; `?` = the viewer's user id.
@@ -58,6 +53,7 @@ fn card(r: &sqlx::sqlite::SqliteRow) -> TitleCard {
         subtitle: None,
         episode_id: None,
         playable: false,
+        locked: r.try_get::<bool, _>("locked").unwrap_or(false),
     }
 }
 
@@ -75,7 +71,7 @@ struct BrowseQuery {
 }
 
 async fn browse(State(state): State<AppState>, user: User, Query(q): Query<BrowseQuery>) -> AppResult<Json<LibraryPage>> {
-    grown_up(&user)?;
+    let v = crate::family::viewer(&state, &user).await?;
     let mut where_ = vec!["1 = 1".to_owned()];
     let mut binds: Vec<String> = Vec::new();
     // ?1 is the viewer; the filters take ?2, ?3...
@@ -92,7 +88,11 @@ async fn browse(State(state): State<AppState>, user: User, Query(q): Query<Brows
         where_.push(format!("EXISTS (SELECT 1 FROM json_each(t.genres) WHERE value = ?{})", binds.len() + 2));
         binds.push(g.into());
     }
-    let mut sql = format!("SELECT * FROM ({CARD}) c WHERE c.id IN (SELECT t.id FROM titles t WHERE {})", where_.join(" AND "));
+    let locked = v.locked_expr();
+    let mut sql = format!("SELECT c.*, {locked} AS locked FROM ({CARD}) c WHERE c.id IN (SELECT t.id FROM titles t WHERE {})", where_.join(" AND "));
+    if v.kid && !v.show_locked {
+        sql.push_str(&format!(" AND NOT {locked}"));
+    }
     if q.on_disk {
         sql.push_str(" AND c.files > 0");
     }
@@ -116,17 +116,21 @@ async fn browse(State(state): State<AppState>, user: User, Query(q): Query<Brows
 }
 
 async fn genres(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<String>>> {
-    grown_up(&user)?;
+    crate::family::viewer(&state, &user).await?;
     Ok(Json(sqlx::query_scalar("SELECT DISTINCT value FROM titles, json_each(titles.genres) ORDER BY value").fetch_all(&state.db).await?))
 }
 
-async fn cards_where(state: &AppState, user: i64, filter: &str, order: &str, limit: i64) -> AppResult<Vec<TitleCard>> {
-    let sql = format!("SELECT * FROM ({CARD}) c WHERE {filter} ORDER BY {order} LIMIT {limit}");
-    Ok(sqlx::query(&sql).bind(user).fetch_all(&state.db).await?.iter().map(card).collect())
+/// Cards matching `filter`, as this viewer may see them (kids: locked ones
+/// only when `with_locked` and their parent shows locked titles).
+async fn cards_where(state: &AppState, v: &crate::family::Viewer, filter: &str, order: &str, limit: i64, with_locked: bool) -> AppResult<Vec<TitleCard>> {
+    let locked = v.locked_expr();
+    let hide = if v.kid && !(with_locked && v.show_locked) { format!(" AND NOT {locked}") } else { String::new() };
+    let sql = format!("SELECT c.*, {locked} AS locked FROM ({CARD}) c WHERE {filter}{hide} ORDER BY {order} LIMIT {limit}");
+    Ok(sqlx::query(&sql).bind(v.id).fetch_all(&state.db).await?.iter().map(card).collect())
 }
 
 async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<HomeRow>>> {
-    grown_up(&user)?;
+    let v = crate::family::viewer(&state, &user).await?;
     let uid = user.id;
     let mut rows = Vec::new();
 
@@ -146,7 +150,7 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
         let tid: Option<i64> = r.get("title_id");
         let sid: Option<i64> = r.get("series_id");
         let Some(id) = tid.or(sid) else { continue };
-        if let Some(mut c) = cards_where(&state, uid, &format!("c.id = {id}"), "c.id", 1).await?.pop() {
+        if let Some(mut c) = cards_where(&state, &v, &format!("c.id = {id}"), "c.id", 1, false).await?.pop() {
             c.position = Some(r.get("position"));
             c.episode_id = r.get("episode_id");
             c.playable = r.get("playable");
@@ -179,7 +183,7 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
     let mut items = Vec::new();
     for r in next {
         let id: i64 = r.get("title_id");
-        if let Some(mut c) = cards_where(&state, uid, &format!("c.id = {id}"), "c.id", 1).await?.pop() {
+        if let Some(mut c) = cards_where(&state, &v, &format!("c.id = {id}"), "c.id", 1, false).await?.pop() {
             c.episode_id = Some(r.get("episode_id"));
             c.playable = true;
             c.subtitle = Some(format!("S{:02}E{:02} · {}", r.get::<i64, _>("season"), r.get::<i64, _>("number"), r.get::<String, _>("name")));
@@ -190,23 +194,22 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
         rows.push(HomeRow { key: "next".into(), title: "Up next".into(), items });
     }
 
-    let recent = cards_where(
-        &state,
-        uid,
+    let recent = cards_where(&state, &v,
         "c.files > 0",
         "(SELECT MAX(f.added_at) FROM media_files f WHERE f.title_id = c.id AND f.present = 1) DESC",
         24,
+        false,
     )
     .await?;
     if !recent.is_empty() {
         rows.push(HomeRow { key: "recent".into(), title: "Recently added".into(), items: recent });
     }
-    let favorites = cards_where(&state, uid, &format!("c.id IN (SELECT title_id FROM watch_state WHERE user_id = {uid} AND favorite = 1 AND title_id IS NOT NULL)"), "c.title", 30).await?;
+    let favorites = cards_where(&state, &v, &format!("c.id IN (SELECT title_id FROM watch_state WHERE user_id = {uid} AND favorite = 1 AND title_id IS NOT NULL)"), "c.title", 30, false).await?;
     if !favorites.is_empty() {
         rows.push(HomeRow { key: "favorites".into(), title: "Favorites".into(), items: favorites });
     }
     for (kind, label) in [("series", "Shows"), ("movie", "Movies"), ("sports", "Sports")] {
-        let items = cards_where(&state, uid, &format!("c.kind = '{kind}' AND c.files > 0"), "c.rating DESC NULLS LAST", 24).await?;
+        let items = cards_where(&state, &v, &format!("c.kind = '{kind}' AND c.files > 0"), "c.rating DESC NULLS LAST", 24, false).await?;
         if !items.is_empty() {
             rows.push(HomeRow { key: kind.into(), title: label.into(), items });
         }
@@ -234,9 +237,9 @@ fn file_info(r: &sqlx::sqlite::SqliteRow) -> FileInfo {
 }
 
 async fn detail(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<Json<TitleDetail>> {
-    grown_up(&user)?;
+    let v = crate::family::viewer(&state, &user).await?;
     let uid = user.id;
-    let card = cards_where(&state, uid, &format!("c.id = {id}"), "c.id", 1).await?.pop().ok_or(AppError::NotFound)?;
+    let card = cards_where(&state, &v, &format!("c.id = {id}"), "c.id", 1, true).await?.pop().ok_or(AppError::NotFound)?;
     let t = sqlx::query("SELECT * FROM titles WHERE id = ?").bind(id).fetch_one(&state.db).await?;
     let ids: Vec<(String, String)> = sqlx::query_as("SELECT kind, value FROM external_ids WHERE title_id = ? ORDER BY kind").bind(id).fetch_all(&state.db).await?;
     let files: Vec<FileInfo> = sqlx::query("SELECT * FROM media_files WHERE title_id = ? ORDER BY path").bind(id).fetch_all(&state.db).await?.iter().map(file_info).collect();
@@ -290,7 +293,7 @@ async fn detail(State(state): State<AppState>, user: User, Path(id): Path<i64>) 
         .fetch_all(&state.db)
         .await?;
     for (cid, name) in cols {
-        let titles = cards_where(&state, uid, &format!("c.id IN (SELECT title_id FROM collection_titles WHERE collection_id = {cid})"), "c.year", 50).await?;
+        let titles = cards_where(&state, &v, &format!("c.id IN (SELECT title_id FROM collection_titles WHERE collection_id = {cid})"), "c.year", 50, false).await?;
         collections.push(CollectionRef { id: cid, name, titles });
     }
     let ws = sqlx::query("SELECT played, position, favorite FROM watch_state WHERE user_id = ? AND title_id = ?").bind(uid).bind(id).fetch_optional(&state.db).await?;

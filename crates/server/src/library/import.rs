@@ -41,14 +41,14 @@ pub fn map_path(state: &AppState, path: &str) -> String {
     path.to_owned()
 }
 
-struct Arr {
+pub struct Arr {
     http: reqwest::Client,
     base: String,
     key: String,
 }
 
 impl Arr {
-    fn new(state: &AppState, name: &str) -> anyhow::Result<Option<Arr>> {
+    pub fn new(state: &AppState, name: &str) -> anyhow::Result<Option<Arr>> {
         let base = state.settings.text(&format!("library.{name}_url"));
         let config = state.settings.text(&format!("library.{name}_config"));
         if base.is_empty() || config.is_empty() {
@@ -61,7 +61,32 @@ impl Arr {
         }))
     }
 
-    async fn get(&self, path: &str) -> anyhow::Result<Value> {
+    pub async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
+        self.send(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn put(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
+        self.send(reqwest::Method::PUT, path, body).await
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: &Value) -> anyhow::Result<Value> {
+        let res = self
+            .http
+            .request(method, format!("{}/api/v3/{path}", self.base))
+            .header("X-Api-Key", &self.key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("can't reach {} ({})", self.base, e.without_url()))?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            anyhow::bail!("{} answered HTTP {} for {path}: {}", self.base, status.as_u16(), text.chars().take(300).collect::<String>());
+        }
+        Ok(res.json().await.unwrap_or(Value::Null))
+    }
+
+    pub async fn get(&self, path: &str) -> anyhow::Result<Value> {
         let res = self
             .http
             .get(format!("{}/api/v3/{path}", self.base))

@@ -24,6 +24,9 @@ pub struct TitleCard {
     /// Continue watching / Up next: the card plays straight away (its file is on the drive).
     #[serde(default)]
     pub playable: bool,
+    /// Kids: not allowed yet (shown with a Request button).
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

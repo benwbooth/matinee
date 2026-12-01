@@ -9,12 +9,15 @@ pub mod debrid;
 pub mod downloads;
 pub mod error;
 pub mod events;
+pub mod family;
 pub mod health;
 pub mod indexers;
 pub mod library;
 pub mod logs;
+pub mod notify;
 pub mod premiumize;
 pub mod qbit;
+pub mod requests;
 pub mod settings;
 pub mod stream;
 pub mod subtitles;
@@ -126,6 +129,9 @@ pub fn router(state: AppState) -> Router {
         .merge(stream::routes())
         .merge(indexers::routes())
         .merge(subtitles::routes())
+        .merge(family::routes())
+        .merge(requests::routes())
+        .merge(notify::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

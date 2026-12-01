@@ -94,6 +94,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: true,
         },
         TaskDef {
+            name: "requests",
+            label: "Follow up requests",
+            help: "Links approved requests to the library as titles arrive (allowing them for the kid who asked) and says when they're ready.",
+            interval: |_| 5 * 60,
+            run: |s| Box::pin(async move { crate::requests::follow_up(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "housekeeping",
             label: "Housekeeping",
             help: "Removes old history and expired sign-ins, and tidies the database.",
