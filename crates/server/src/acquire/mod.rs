@@ -3,8 +3,11 @@
 
 pub mod catalog;
 pub mod engine;
+pub mod importer;
 pub mod metadata;
+pub mod naming;
 pub mod quality;
+pub mod queue;
 pub mod store;
 pub mod sync;
 
@@ -35,7 +38,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/acquire/shadow", get(shadow))
         .route("/api/acquire/summary", get(summary))
         .route("/api/acquire/run/{job}", post(run_now))
+        .route("/api/acquire/naming-check", get(naming_check))
         .merge(metadata::routes())
+        .merge(queue::routes())
 }
 
 /// Called at startup.
@@ -487,7 +492,7 @@ struct ShadowQuery {
     limit: Option<i64>,
 }
 
-fn what_of(eps: &[(i64, i64)]) -> String {
+pub(crate) fn what_of(eps: &[(i64, i64)]) -> String {
     match eps {
         [] => String::new(),
         [(s, e)] => format!("S{s:02}E{e:02}"),
@@ -589,4 +594,64 @@ async fn run_now(State(state): State<AppState>, _: Owner, Path(job): Path<String
         _ => return Err(AppError::NotFound),
     };
     r.map(Json).map_err(|e| bad(format!("{e:#}")))
+}
+
+/// Would Matinee's naming give every file in the library the name it has now?
+/// (Read-only: it only compares names.)
+pub async fn naming_check_report(state: &AppState) -> anyhow::Result<NamingCheck> {
+    use sqlx::Row;
+    let n = naming::Naming::from_settings(state);
+    let files = sqlx::query(
+        "SELECT f.path, f.quality, f.release_group, t.id AS tid, t.kind, t.title, t.year, t.path AS tpath, t.series_type
+         FROM media_files f JOIN titles t ON t.id = f.title_id WHERE f.present = 1 AND t.kind IN ('series', 'movie') AND t.path IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = NamingCheck::default();
+    for f in files {
+        let path: String = f.get("path");
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", &path));
+        let stem = file.rsplit_once('.').map(|(a, _)| a).unwrap_or(file);
+        let (proper, repack) = (stem.ends_with(" Proper"), stem.ends_with(" REPACK"));
+        let kind: String = f.get("kind");
+        let quality = quality::from_app_name(&f.get::<String, _>("quality"));
+        let qf = naming::quality_full(&quality, &kind, proper, repack);
+        let tpath: String = f.get("tpath");
+        let (title, year): (String, Option<i64>) = (f.get("title"), f.get("year"));
+        let expected = if kind == "movie" {
+            let m = naming::MovieName { title: &title, year, quality_full: qf, release_group: "", imdb: None, tmdb: None, edition: "" };
+            let root = tpath.rsplit_once('/').map(|(r, _)| r).unwrap_or("");
+            format!("{root}/{}/{}", naming::movie_folder(&n, &m), naming::movie_file(&n, &m))
+        } else {
+            let eps: Vec<(i64, i64, String, Option<String>, Option<i64>)> = sqlx::query_as("SELECT season, number, name, air_date, absolute FROM episodes WHERE file_path = ? ORDER BY season, number")
+                .bind(&path)
+                .fetch_all(&state.db)
+                .await?;
+            if eps.is_empty() {
+                continue;
+            }
+            let root = tpath.rsplit_once('/').map(|(r, _)| r).unwrap_or("");
+            let e = naming::EpisodeName {
+                series_title: &title,
+                series_year: year,
+                series_type: &f.get::<String, _>("series_type"),
+                episodes: eps.iter().map(|(s, n, t, a, abs)| (*s, *n, t.as_str(), a.as_deref(), *abs)).collect(),
+                quality_full: qf,
+                release_group: "",
+            };
+            format!("{root}/{}/{}/{}", naming::series_folder(&n, &title, year), naming::season_folder(&n, eps[0].0), naming::episode_file(&n, &e))
+        };
+        out.total += 1;
+        let actual = format!("{dir}/{stem}");
+        if actual == expected {
+            out.same += 1;
+        } else if out.differences.len() < 100 {
+            out.differences.push((actual, expected));
+        }
+    }
+    Ok(out)
+}
+
+async fn naming_check(State(state): State<AppState>, _: Owner) -> AppResult<Json<NamingCheck>> {
+    Ok(Json(naming_check_report(&state).await?))
 }

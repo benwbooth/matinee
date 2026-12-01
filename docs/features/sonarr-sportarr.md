@@ -82,8 +82,8 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Wanted > Missing | Monitored, aired episodes with no file; Search Selected/All, Monitor/Unmonitor Selected, filter monitored/unmonitored | **Must**: one "Wanted" across TV/movies/sports |
-| Wanted > Cutoff Unmet | Files below the profile cutoff; search for upgrades | **Must**: upgrades are part of Follow |
+| Wanted > Missing | Monitored, aired episodes with no file; Search Selected/All, Monitor/Unmonitor Selected, filter monitored/unmonitored | **Must** ✅: one "Wanted" across TV/movies/sports |
+| Wanted > Cutoff Unmet | Files below the profile cutoff; search for upgrades | **Must** ✅: upgrades are part of Follow |
 | Manual Import (from Wanted): Move Automatically vs Interactive Import | Import files from any folder; review matches and override series/season/episode/quality/language/release group; choose Move or Copy/Hardlink | **Must**: Jellyfin and Sonarr library adoption on first run, plus fixes |
 | Interactive Import limit (100 files, no recursion over that) | Safety limit | **Skip**: implementation detail |
 
@@ -105,33 +105,33 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Queue: Remove (remove from client, blocklist, blocklist + search, change category *(v4)*, ignore) | Queue cleanup actions | **Must** |
 | Queue: Manual Import on warning items | Resolve "unable to import" items | **Must** |
 | Queue: Pending items (delay profile, client unavailable) with Grab now | Push delayed releases now | **Should** |
-| Queue status tooltips (e.g. "Unable to import: not an upgrade", "Episode title TBA") | Explain why an import is blocked | **Must**: show reasons in plain words |
+| Queue status tooltips (e.g. "Unable to import: not an upgrade", "Episode title TBA") | Explain why an import is blocked | **Must** ✅: show reasons in plain words |
 | History | Every grab, import, upgrade, failure, delete, rename, ignore, with details (indexer, URL, age, release group, client) | **Must**: one history across apps |
 | History filters by event type | Filter grabbed/imported/failed/deleted/renamed | **Should** |
 | Mark as Failed (from history) | Blocklist a grabbed release and search again | **Must** |
-| Blocklist | Releases that will never be auto-grabbed again (failed, user blocklisted); remove entries; details | **Must**: janitor stalled-release blocklisting merges here |
+| Blocklist | Releases that will never be auto-grabbed again (failed, user blocklisted); remove entries; details | **Must** ✅: janitor stalled-release blocklisting merges here |
 
 ## Settings > Media Management: Episode Naming
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Rename Episodes toggle | Rename on import; when off, keep the release title (single) or original filename (season pack) | **Must** |
-| Replace Illegal Characters | Replace or strip `: \ / > < ? * \| "` | **Must** |
+| Rename Episodes toggle | Rename on import; when off, keep the release title (single) or original filename (season pack) | **Must** ✅ |
+| Replace Illegal Characters | Replace or strip `: \ / > < ? * \| "` | **Must** ✅ |
 | Colon Replacement: Delete / Dash / Space Dash / Space Dash Space / Smart / Custom | Colon handling | **Should** |
-| Standard Episode Format (tokens) | Template for standard series | **Must**: keep the current Jellyfin-compatible layout |
+| Standard Episode Format (tokens) | Template for standard series | **Must** ✅: keep the current Jellyfin-compatible layout |
 | Daily Episode Format | Template for daily series (`{Air-Date}`) | **Should** |
 | Anime Episode Format (`{absolute:000}`) | Template for anime | **Should** |
-| Series Folder Format | Folder template (`{Series TitleYear} [imdb-{ImdbId}]`) | **Must** |
-| Season Folder Format (`Season {season:00}`) | Season folder template | **Must** |
+| Series Folder Format | Folder template (`{Series TitleYear} [imdb-{ImdbId}]`) | **Must** ✅ |
+| Season Folder Format (`Season {season:00}`) | Season folder template | **Must** ✅ |
 | Specials Folder Format | Name for season 0 folder | **Should** |
 | Multi-Episode Style: Extend / Duplicate / Repeat / Scene / Range / Prefixed Range | Multi-episode filename style | **Should** |
 | Token dialog: space handling (space/period/underscore/dash), case (default/upper/lower) | Token modifiers | **Later** |
 | Series tokens: Title, CleanTitle, TitleThe, TitleYear, CleanTitleYear, TitleTheYear, WithoutYear variants, TitleFirstCharacter, Series Year | Series name forms | **Must** (a useful subset) |
 | ID tokens: ImdbId, TvdbId, TmdbId, TvMazeId | IDs in names | **Must**: IDs in folder names make re-matching reliable |
-| Season/episode tokens: `{season:0}`, `{season:00}`, `{episode:0}`, `{episode:00}`, `{absolute:0/00/000}` | Numbering | **Must** |
+| Season/episode tokens: `{season:0}`, `{season:00}`, `{episode:0}`, `{episode:00}`, `{absolute:0/00/000}` | Numbering | **Must** ✅ |
 | Air-date tokens: `{Air-Date}`, `{Air Date}` | Dates | **Should** |
-| Episode title tokens: Title, CleanTitle | Titles | **Must** |
-| Quality tokens: Quality Full / Title / Proper / Real | Quality in name | **Must** |
+| Episode title tokens: Title, CleanTitle | Titles | **Must** ✅ |
+| Quality tokens: Quality Full / Title / Proper / Real | Quality in name | **Must** ✅ |
 | MediaInfo tokens: Simple, Full, Audio(Codec), AudioChannels, AudioLanguages(All) with `:EN+DE` filters, SubtitleLanguages(All), Video(Codec), VideoBitDepth, VideoDynamicRange, VideoDynamicRangeType | Media info in name | **Should** |
 | Other tokens: Release Group, Release Hash, Custom Formats (with name filter), Custom Format:Name | Group and CF in name | **Should** |
 | Original Title / Original Filename tokens | Keep the release name | **Later** |
@@ -143,10 +143,10 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 |---|---|---|
 | Create Empty Media Folders | Create series folders during disk scan | **Skip**: not needed with a catalog model |
 | Delete Empty Folders | Remove empty series/season folders on scan and delete | **Must**: retention deletes leave folders behind |
-| Episode Title Required: Always / Only for Bulk Season Releases / Never | Wait up to 48 h for a real title instead of "TBA" | **Must**: the janitor's "TBA title refresh" merges here; rename later instead of blocking playback |
+| Episode Title Required: Always / Only for Bulk Season Releases / Never | Wait up to 48 h for a real title instead of "TBA" | **Must** ✅: the janitor's "TBA title refresh" merges here; rename later instead of blocking playback |
 | Skip Free Space Check | Ignore free-space detection | **Later** |
 | Minimum Free Space | Refuse import below N MB free | **Must**: merge with the janitor's emergency floor and the disk budget |
-| Use Hardlinks instead of Copy | Hardlink from seeding torrents | **Must**: all paths are under one `/data` mount |
+| Use Hardlinks instead of Copy | Hardlink from seeding torrents | **Must** ✅: all paths are under one `/data` mount |
 | Import Using Script (+ path) | External import script | **Skip**: not needed in one app |
 | Import Extra Files (+ extension list such as `srt,nfo`) | Copy subtitles/nfo next to the video; keeps `forced`/`cc` tags | **Must**: merge with the Bazarr subtitle store |
 | Unmonitor Deleted Episodes | Deleted files become unmonitored | **Must**: interacts with retention (retention deletes must not re-trigger grabs) |
@@ -270,9 +270,9 @@ Household context for relevance: debrid (Premiumize) is the main source and Usen
 | Sequential order / First and last first *(qBittorrent options in Sonarr; unverified for v4)* | Download order | **Must**: required for torrent streaming (design §5) |
 | Client Priority (1–50, round robin at equal priority) | Choose between clients | **Must**: provider order |
 | Remove Completed (per client) | Remove from client once imported and seed goals are met | **Must**: merge with janitor seeding rules |
-| Remove Failed (per client) | Remove failed downloads from client | **Must** |
-| Global: Enable Completed Download Handling | Auto-import finished downloads | **Must** |
-| Global: Redownload Failed | Search again after a failure | **Must** |
+| Remove Failed (per client) | Remove failed downloads from client | **Must** ✅ |
+| Global: Enable Completed Download Handling | Auto-import finished downloads | **Must** ✅ |
+| Global: Redownload Failed | Search again after a failure | **Must** ✅ |
 | Global: Redownload Failed from Interactive Search | Also retry when the failed grab was manual | **Should** |
 | Failed download detection (password-protected, repair failures; Usenet only by default) | Detect failures | **Should**: for torrents/debrid the janitor's stalled rules define failure |
 | Remote Path Mappings (host, remote path, local path) | Translate client paths | **Should**: needed only while qBittorrent sits in another container; same `/data` mount today |
@@ -524,8 +524,8 @@ Sources: GitHub README and tree, wiki.sportarr.net (initial setup, following, fi
 | qBittorrent options: Category, Post-Import Category, Initial Torrent State/Add Paused, Force Start, Sequential Download, First and Last Pieces First, Save Magnet Files | Client tuning | **Must** (category, sequential, first/last). Others **Should** |
 | Recent Events / Older Events priority, Client Priority | Priority | **Should** |
 | Completed Download Handling: Enable Auto Import, Remove Completed Downloads (remove from client after import), Hardlink/Copy vs Move post-import behaviour | Import | **Must** |
-| Failed Download Handling: Redownload, Redownload Failed from Interactive Search, Remove Failed Downloads | Failures | **Must** |
-| Stalled Download Timeout (minutes) | Treat stalled downloads as failed | **Must**: same as the janitor stalled rule (merge) |
+| Failed Download Handling: Redownload, Redownload Failed from Interactive Search, Remove Failed Downloads | Failures | **Must** ✅ |
+| Stalled Download Timeout (minutes) | Treat stalled downloads as failed | **Must** ✅: same as the janitor stalled rule (merge) |
 | Remote Path Mappings | Path translation | **Should** |
 | Search Queue Management: Backlog Search (enable, interval, max age, max concurrent), Automatic Search Retry Backoff | Throttled backfill | **Must**: maps to "non-urgent work in the download window" |
 | Background Service Intervals: Disk Scan Interval, Download Monitor Poll Interval | Scheduling | **Should** |

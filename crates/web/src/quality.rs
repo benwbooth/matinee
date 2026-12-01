@@ -15,10 +15,11 @@ enum View {
     Formats,
     Sizes,
     Rules,
+    Naming,
 }
 
 impl View {
-    const ALL: [View; 5] = [View::Try, View::Profiles, View::Formats, View::Sizes, View::Rules];
+    const ALL: [View; 6] = [View::Try, View::Profiles, View::Formats, View::Sizes, View::Rules, View::Naming];
     fn label(self) -> &'static str {
         match self {
             View::Try => "Try a release",
@@ -26,6 +27,7 @@ impl View {
             View::Formats => "Custom formats",
             View::Sizes => "Sizes",
             View::Rules => "Release rules",
+            View::Naming => "Naming",
         }
     }
     fn tip(self) -> &'static str {
@@ -35,6 +37,7 @@ impl View {
             View::Formats => "Named rules that add or take away points (resolution, source, cached, group ...)",
             View::Sizes => "Smallest and largest size for each quality, per minute of running time",
             View::Rules => "Words a release must contain or must not contain",
+            View::Naming => "Checks that Matinee would name every file in the library as it's named now",
         }
     }
 }
@@ -99,6 +102,7 @@ pub fn QualityTab() -> impl IntoView {
             View::Formats => view! { <Formats setup=s reload=reload/> }.into_any(),
             View::Sizes => view! { <Sizes setup=s reload=reload/> }.into_any(),
             View::Rules => view! { <Rules setup=s reload=reload/> }.into_any(),
+            View::Naming => view! { <NamingView/> }.into_any(),
         })}
     }
 }
@@ -593,5 +597,37 @@ fn Rules(setup: QualitySetup, reload: Callback<()>) -> impl IntoView {
                 </div>
             }
         })}
+    }
+}
+
+#[component]
+fn NamingView() -> impl IntoView {
+    let ctx = ctx();
+    let check = RwSignal::new(None::<NamingCheck>);
+    spawn_local(async move {
+        match api::naming_check().await {
+            Ok(c) => check.set(Some(c)),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    view! {
+        <p class="hint">"New files are named by the formats in System › Settings › Naming (they start as Sonarr's and Radarr's). Here every file already in the library is named again, to check nothing would come out different."</p>
+        {move || match check.get() {
+            None => view! { <p class="muted">"Checking\u{2026}"</p> }.into_any(),
+            Some(c) => view! {
+                <div class="card">
+                    <strong>{format!("{} of {} files would be named exactly as they are", c.same, c.total)}</strong>
+                    <p class="muted small">"The rest were usually named before a show's title changed, or brought in without renaming; Sonarr leaves those as they are too, and so does Matinee."</p>
+                </div>
+                <ul class="plain-list">
+                    {c.differences.into_iter().map(|(is, would)| view! {
+                        <li class="card naming-diff">
+                            <div class="small rel"><span class="muted">"Now: "</span>{is.rsplit('/').next().unwrap_or_default().to_owned()}</div>
+                            <div class="small rel"><span class="muted">"Matinee: "</span>{would.rsplit('/').next().unwrap_or_default().to_owned()}</div>
+                        </li>
+                    }).collect_view()}
+                </ul>
+            }.into_any(),
+        }}
     }
 }

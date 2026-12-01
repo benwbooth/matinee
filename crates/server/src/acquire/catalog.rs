@@ -32,6 +32,22 @@ pub struct Title {
     pub tmdb: Option<i64>,
     /// Movies: available (released, like Radarr's "Released").
     pub available: bool,
+    /// The title's folder in the library.
+    pub path: Option<String>,
+}
+
+impl Title {
+    /// Its folder, or where a new one goes (root + the naming format).
+    pub fn path_or(&self, root: &str, n: &super::naming::Naming) -> String {
+        match &self.path {
+            Some(p) if !p.is_empty() => p.clone(),
+            _ if self.kind == "movie" => {
+                let m = super::naming::MovieName { title: &self.title, year: self.year, quality_full: String::new(), release_group: "", imdb: self.imdb.as_deref(), tmdb: self.tmdb, edition: "" };
+                format!("{root}/{}", super::naming::movie_folder(n, &m))
+            }
+            _ => format!("{root}/{}", super::naming::series_folder(n, &self.title, self.year)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +114,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
     let mut names: HashMap<String, Vec<i64>> = HashMap::new();
     let ids: Vec<(i64, String, String)> = sqlx::query_as("SELECT title_id, kind, value FROM external_ids").fetch_all(&state.db).await?;
     let id_of = |t: i64, k: &str| ids.iter().find(|(x, kk, _)| *x == t && kk == k).map(|(_, _, v)| v.clone());
-    for r in sqlx::query("SELECT id, kind, title, original_title, year, series_type, monitored, runtime, poster, quality_profile_id, release_digital, release_physical, in_cinemas, min_availability FROM titles").fetch_all(&state.db).await? {
+    for r in sqlx::query("SELECT id, kind, title, original_title, year, series_type, monitored, runtime, poster, quality_profile_id, release_digital, release_physical, in_cinemas, min_availability, path FROM titles").fetch_all(&state.db).await? {
         let id: i64 = r.get("id");
         let (title, original, year): (String, Option<String>, Option<i64>) = (r.get("title"), r.get("original_title"), r.get("year"));
         for n in title_names(&title, original.as_deref(), year) {
@@ -132,6 +148,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
                 tvdb: id_of(id, "tvdb").and_then(|v| v.parse().ok()),
                 tmdb: id_of(id, "tmdb").and_then(|v| v.parse().ok()),
                 available,
+                path: r.get("path"),
             },
         );
     }
@@ -255,6 +272,14 @@ impl Catalog {
             None => Some(Want::Missing),
             Some(f) => self.upgrade(t, f, t.runtime, any_better),
         }
+    }
+
+    pub fn movie_file(&self, title_id: i64) -> Option<&File> {
+        self.files_by_title.get(&title_id)
+    }
+
+    pub fn episode_path(&self, e: &Episode) -> Option<String> {
+        self.episode_file(e).map(|f| f.path.clone())
     }
 
     /// The file holding an episode, as the engine sees it (monitored or not).

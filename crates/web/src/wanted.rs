@@ -214,3 +214,80 @@ pub fn Shadow() -> impl IntoView {
         </ul>
     }
 }
+
+fn state_label(s: &str) -> (&'static str, &'static str) {
+    match s {
+        "downloading" => ("Downloading", "dl"),
+        "importing" => ("Importing", "checking"),
+        "imported" => ("In the library", "up"),
+        "failed" => ("Replaced", "error"),
+        _ => ("?", ""),
+    }
+}
+
+/// Matinee's own downloads (once it downloads by itself) and its blocklist.
+#[component]
+pub fn Queue() -> impl IntoView {
+    let ctx = ctx();
+    let rows = RwSignal::new(None::<Vec<QueueItem>>);
+    let blocked = RwSignal::new(None::<Vec<BlocklistEntry>>);
+    let load = move || {
+        spawn_local(async move {
+            match api::acquire_queue().await {
+                Ok(r) => rows.set(Some(r)),
+                Err(e) => ctx.fail(e),
+            }
+            if let Ok(b) = api::release_blocklist().await {
+                blocked.set(Some(b));
+            }
+        });
+    };
+    load();
+    let timer = set_interval_with_handle(load, std::time::Duration::from_secs(15)).ok();
+    on_cleanup(move || {
+        if let Some(t) = timer {
+            t.clear();
+        }
+    });
+    view! {
+        <p class="muted small">"What Matinee downloads by itself, once it has taken over from Sonarr, Radarr or Sportarr. Nothing here ever waits for you: a download that stalls (10 minutes), has a program or no video in it, or can't be imported (15 minutes) is put on the blocklist and the next best release is fetched."</p>
+        <ul class="shadow-list">
+            {move || rows.get().map(|r| if r.is_empty() {
+                view! { <li class="muted">"Nothing yet. Matinee only downloads by itself after the switch (System › Settings › Acquisition)."</li> }.into_any()
+            } else {
+                r.into_iter().map(|q| {
+                    let (label, class) = state_label(&q.state);
+                    view! {
+                        <li class="card shadow-row">
+                            <div class="row wrap tight">
+                                <a class="strong grow min0 ellipsis" href=format!("#title/{}", q.title_id)>{format!("{}{}", q.title, if q.what.is_empty() { String::new() } else { format!(" · {}", q.what) })}</a>
+                                <span class=format!("pill state {class}")>{label}</span>
+                            </div>
+                            <div class="small rel">{q.release_title.clone()}</div>
+                            {(q.state == "downloading").then(|| view! { <div class="bar"><span style=format!("width: {:.0}%", q.progress * 100.0)></span></div> })}
+                            <div class="muted small">{format!("{} · {} · {}{}", q.quality, if q.route == "premiumize" { "Premiumize" } else { "qBittorrent" }, crate::when(&q.added_at), q.message.clone().map(|m| format!(" · {m}")).unwrap_or_default())}</div>
+                        </li>
+                    }
+                }).collect_view().into_any()
+            })}
+        </ul>
+        <h3>"Blocklist"</h3>
+        <p class="muted small">"Releases Matinee won't take again for that title."</p>
+        <ul class="shadow-list">
+            {move || blocked.get().map(|b| if b.is_empty() {
+                view! { <li class="muted">"Empty."</li> }.into_any()
+            } else {
+                b.into_iter().map(|x| { let id = x.id; view! {
+                    <li class="card row wrap tight">
+                        <div class="grow min0">
+                            <div class="strong">{x.title.clone()}</div>
+                            <div class="small rel">{x.release_title.clone()}</div>
+                            <div class="muted small">{format!("{} · {}", x.reason, crate::when(&x.at))}</div>
+                        </div>
+                        <button class="ghost small" title="Allow this release again" on:click=move |_| spawn_local(async move { if let Err(e) = api::release_unblock(id).await { ctx.fail(e) } load(); })>"Remove"</button>
+                    </li>
+                } }).collect_view().into_any()
+            })}
+        </ul>
+    }
+}

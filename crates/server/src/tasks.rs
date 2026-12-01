@@ -118,6 +118,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "acquire_queue",
+            label: "Follow downloads",
+            help: "Follows Matinee's own downloads: imports finished ones into the library, and replaces any that stall or fail with the next best release.",
+            interval: |_| 60,
+            run: |s| Box::pin(async move { crate::acquire::queue::tick(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "acquire_compare",
             label: "Compare with Sonarr and Radarr",
             help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).",

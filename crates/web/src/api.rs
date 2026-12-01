@@ -561,3 +561,19 @@ pub async fn shadow_summary() -> ApiResult<ShadowSummary> {
 pub async fn acquire_run(job: &str) -> ApiResult<String> {
     json(send("POST", &format!("/api/acquire/run/{job}"), &()).await?).await
 }
+
+pub async fn acquire_queue() -> ApiResult<Vec<QueueItem>> {
+    get("/api/acquire/queue").await
+}
+
+pub async fn release_blocklist() -> ApiResult<Vec<BlocklistEntry>> {
+    get("/api/acquire/blocklist").await
+}
+
+pub async fn release_unblock(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/acquire/blocklist/{id}"), &()).await.map(drop)
+}
+
+pub async fn naming_check() -> ApiResult<NamingCheck> {
+    get("/api/acquire/naming-check").await
+}

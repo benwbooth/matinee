@@ -253,3 +253,45 @@ pub struct ShadowSummary {
     pub modes: Vec<(String, String)>,
     pub last_rss: Option<String>,
 }
+
+/// How many library files Matinee's naming would name exactly as they are.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NamingCheck {
+    pub total: i64,
+    pub same: i64,
+    /// (as it is, as Matinee would name it), without extensions.
+    pub differences: Vec<(String, String)>,
+}
+
+/// One of Matinee's own downloads, grab to library.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueItem {
+    pub id: i64,
+    pub title_id: i64,
+    pub title: String,
+    pub poster: Option<String>,
+    pub what: String,
+    pub release_title: String,
+    pub quality: String,
+    /// premiumize or qbittorrent
+    pub route: String,
+    /// downloading, importing, imported, failed
+    pub state: String,
+    pub progress: f64,
+    pub message: Option<String>,
+    pub added_at: String,
+    pub updated_at: String,
+}
+
+/// A release Matinee won't take again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlocklistEntry {
+    pub id: i64,
+    pub title: String,
+    pub release_title: String,
+    pub reason: String,
+    pub at: String,
+}

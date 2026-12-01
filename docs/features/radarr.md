@@ -84,8 +84,8 @@ Relevance key: **Must** (core to replacing it for this household), **Should**, *
 
 | Feature | What it does | Matinee relevance |
 |---|---|---|
-| Missing | Monitored movies that are available (by minimum availability) but have no file; search selected or all; unmonitor selected. | **Must** |
-| Cutoff Unmet | Movies whose file is below the profile's quality cutoff or custom-format score cutoff; search selected or all. | **Must**. Drives upgrades (Follow mode). |
+| Missing | Monitored movies that are available (by minimum availability) but have no file; search selected or all; unmonitor selected. | **Must** ✅ |
+| Cutoff Unmet | Movies whose file is below the profile's quality cutoff or custom-format score cutoff; search selected or all. | **Must** ✅. Drives upgrades (Follow mode). |
 
 ## Activity
 

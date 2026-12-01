@@ -1,0 +1,120 @@
+//! The importer, in a temporary library and download folder (never a real drive).
+
+mod common;
+
+use common::*;
+use matinee_server::acquire::{catalog, importer, store};
+use matinee_server::AppState;
+use std::path::Path;
+
+async fn title(state: &AppState, kind: &str, name: &str, year: i64, path: &Path) -> i64 {
+    sqlx::query_scalar("INSERT INTO titles (kind, title, sort_title, year, monitored, path, added_at, updated_at, source, source_id, runtime) VALUES (?, ?, ?, ?, 1, ?, '2026-01-01', '2026-01-01', 'test', ?, 45) RETURNING id")
+        .bind(kind)
+        .bind(name)
+        .bind(name.to_lowercase())
+        .bind(year)
+        .bind(path.to_string_lossy().to_string())
+        .bind(year)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+async fn episode(state: &AppState, t: i64, season: i64, number: i64, name: &str) -> i64 {
+    sqlx::query_scalar("INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id, runtime) VALUES (?, ?, ?, ?, '2025-01-01', '2025-01-01T00:00:00Z', 1, ?, 45) RETURNING id")
+        .bind(t)
+        .bind(season)
+        .bind(number)
+        .bind(name)
+        .bind(season * 100 + number)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+fn write(p: &Path, bytes: usize) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, vec![0u8; bytes]).unwrap();
+}
+
+#[tokio::test]
+async fn imports_like_sonarr_and_radarr() {
+    let app = app().await;
+    let state = &app.state;
+    store::seed(state).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let lib = root.path().join("Media/TV/Star Trek - Voyager");
+    let dl = root.path().join("Downloads");
+    let show = title(state, "series", "Star Trek: Voyager", 1995, &lib).await;
+    let e1 = episode(state, show, 3, 7, "Sacred Ground").await;
+    let e2 = episode(state, show, 3, 8, "Future's End (1)").await;
+    let e3 = episode(state, show, 3, 9, "Future's End (2)").await;
+
+    // One episode.
+    write(&dl.join("Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP/Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv"), 4000);
+    let cat = catalog::load(state).await.unwrap();
+    let rel = "Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP";
+    let plans = importer::plan(state, &cat, show, &[e1], rel, &dl.join(rel)).unwrap();
+    assert_eq!(plans.len(), 1);
+    let want = lib.join("Season 3/Star Trek - Voyager - S03E07 - Sacred Ground WEBDL-1080p.mkv");
+    assert_eq!(plans[0].dest, want);
+    importer::apply(state, &plans, rel).await.unwrap();
+    assert!(want.exists(), "imported");
+    assert!(dl.join(rel).join(format!("{rel}.mkv")).exists(), "the download keeps seeding (hardlink)");
+    let fp: Option<String> = sqlx::query_scalar("SELECT file_path FROM episodes WHERE id = ?").bind(e1).fetch_one(&state.db).await.unwrap();
+    assert_eq!(fp.as_deref(), Some(want.to_string_lossy().as_ref()));
+
+    // A worse release for the same episode: not an upgrade.
+    let worse = "Star.Trek.Voyager.S03E07.720p.HDTV.x264-LOL";
+    write(&dl.join(worse).join(format!("{worse}.mkv")), 3000);
+    let cat = catalog::load(state).await.unwrap();
+    assert!(matches!(importer::plan(state, &cat, show, &[e1], worse, &dl.join(worse)), Err(importer::Problem::NotUpgrade(_))));
+
+    // A better one replaces it (the old file goes).
+    let better = "Star.Trek.Voyager.S03E07.2160p.WEB-DL.DDP5.1.H.265-GRP";
+    write(&dl.join(better).join(format!("{better}.mkv")), 9000);
+    let plans = importer::plan(state, &cat, show, &[e1], better, &dl.join(better)).unwrap();
+    assert_eq!(plans[0].replaces, vec![want.to_string_lossy().to_string()]);
+    importer::apply(state, &plans, better).await.unwrap();
+    assert!(!want.exists(), "old file removed");
+    assert!(lib.join("Season 3/Star Trek - Voyager - S03E07 - Sacred Ground WEBDL-2160p.mkv").exists());
+
+    // A double episode in one file, a sample and a text file in the folder.
+    let pack = "Star.Trek.Voyager.S03E08-E09.1080p.BluRay.x264-GRP";
+    write(&dl.join(pack).join(format!("{pack}.mkv")), 8000);
+    write(&dl.join(pack).join("sample/sample.mkv"), 100);
+    write(&dl.join(pack).join("info.nfo"), 10);
+    let cat = catalog::load(state).await.unwrap();
+    let plans = importer::plan(state, &cat, show, &[e2, e3], pack, &dl.join(pack)).unwrap();
+    assert_eq!(plans.len(), 1, "sample left out");
+    assert_eq!(plans[0].episode_ids, vec![e2, e3]);
+    assert_eq!(plans[0].dest, lib.join("Season 3/Star Trek - Voyager - S03E08-E09 - Future's End Bluray-1080p.mkv"));
+
+    // A program in the download: refused at once.
+    let bad = "Star.Trek.Voyager.S03E08.1080p.WEB-DL-EVIL";
+    write(&dl.join(bad).join("video.mkv.exe"), 50);
+    write(&dl.join(bad).join("readme.txt"), 5);
+    let p = importer::plan(state, &cat, show, &[e2], bad, &dl.join(bad)).unwrap_err();
+    assert!(p.immediate() && matches!(p, importer::Problem::Dangerous(_)));
+
+    // Only an archive: no video, refused at once (there's no unpacker).
+    let arc = "Star.Trek.Voyager.S03E08.1080p.WEB-DL-RAR";
+    write(&dl.join(arc).join("part.rar"), 50);
+    let p = importer::plan(state, &cat, show, &[e2], arc, &dl.join(arc)).unwrap_err();
+    assert!(p.immediate() && matches!(p, importer::Problem::NoVideo(_)));
+
+    // The download drive gone: never blamed on the download.
+    let gone = root.path().join("Unmounted/Downloads/x");
+    assert!(matches!(importer::plan(state, &cat, show, &[e2], "x", &gone), Err(importer::Problem::DeadMount(_))));
+
+    // A movie: the biggest video, named as Radarr names it.
+    let mdir = root.path().join("Media/Movies/Star Trek - Insurrection (1998)");
+    let movie = title(state, "movie", "Star Trek: Insurrection", 1998, &mdir).await;
+    let mrel = "Star.Trek.Insurrection.1998.2160p.UHD.BluRay.REMUX.HDR.HEVC-GRP";
+    write(&dl.join(mrel).join(format!("{mrel}.mkv")), 20000);
+    write(&dl.join(mrel).join("extras.mkv"), 300);
+    let cat = catalog::load(state).await.unwrap();
+    let plans = importer::plan(state, &cat, movie, &[], mrel, &dl.join(mrel)).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].dest, mdir.join("Star Trek - Insurrection (1998) Remux-2160p.mkv"));
+}

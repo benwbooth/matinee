@@ -62,6 +62,9 @@ async fn consider(state: &AppState, cat: &Catalog, releases: Vec<Release>) -> Ve
     let mut hits = Vec::new();
     for r in releases {
         let Some((tid, eps)) = cat.match_release(&r.title) else { continue };
+        if super::queue::blocklisted(state, tid, &r).await {
+            continue;
+        }
         let Some(t) = cat.titles.get(&tid) else { continue };
         if mode(state, &t.kind) == "off" {
             continue;
@@ -183,10 +186,18 @@ async fn act(state: &AppState, cat: &Catalog, picks: Vec<Pick>, via: &str) -> (u
         }
         let kind = cat.titles.get(&p.title_id).map(|t| t.kind.clone()).unwrap_or_default();
         let link = SourceRef { title: p.release.title.clone(), magnet: p.release.magnet.clone(), download: p.release.download.clone().or(p.release.details.clone()), infohash: p.release.infohash.clone(), indexer_id: p.release.indexer_id };
-        let (action, message) = if mode(state, &kind) == "matinee" {
+        let live = mode(state, &kind) == "matinee";
+        // Already downloading something for these episodes: let that finish.
+        if live && super::queue::busy(state, p.title_id, &p.episode_ids).await {
+            continue;
+        }
+        let mut grab_info = None;
+        let (action, message) = if live {
             match grab(state, &link, p.cached, &kind).await {
-                Ok(m) => {
+                Ok(g) => {
                     grabbed += 1;
+                    let m = g.message.clone();
+                    grab_info = Some(g);
                     ("grabbed", Some(m))
                 }
                 Err(e) => ("failed", Some(format!("{e:#}"))),
@@ -194,9 +205,9 @@ async fn act(state: &AppState, cat: &Catalog, picks: Vec<Pick>, via: &str) -> (u
         } else {
             ("shadow", None)
         };
-        let r = sqlx::query(
+        let r = sqlx::query_scalar::<_, i64>(
             "INSERT OR IGNORE INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(p.title_id)
@@ -215,17 +226,28 @@ async fn act(state: &AppState, cat: &Catalog, picks: Vec<Pick>, via: &str) -> (u
         .bind(serde_json::to_string(&link).unwrap_or_default())
         .bind(p.candidates)
         .bind(message)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await;
-        if r.is_ok_and(|r| r.rows_affected() > 0) {
+        if let Ok(Some(decision_id)) = r {
             recorded += 1;
+            if let Some(g) = grab_info {
+                super::queue::track(state, decision_id, p.title_id, &p.episode_ids, &p.release.title, p.release.indexer_id, &p.decision.quality, &g).await;
+            }
         }
     }
     (recorded, grabbed)
 }
 
+/// Where a grab went.
+pub struct Grab {
+    pub message: String,
+    /// premiumize or qbittorrent
+    pub route: &'static str,
+    pub hash: Option<String>,
+}
+
 /// Sends a release to Premiumize (it has it) or qBittorrent.
-pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -> anyhow::Result<String> {
+pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -> anyhow::Result<Grab> {
     let (magnet, file, hash) = indexers::fetch_release(state, src, "matinee").await?;
     let category = match kind {
         "movie" => "matinee-movies",
@@ -235,16 +257,18 @@ pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -
     if cached && !crate::debrid::key(state).is_empty() {
         let link = magnet.clone().or_else(|| hash.as_ref().map(|h| format!("magnet:?xt=urn:btih:{h}"))).ok_or_else(|| anyhow::anyhow!("no magnet or hash for Premiumize"))?;
         let owner: i64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional(&state.db).await?.unwrap_or(0);
-        return crate::downloads::add_debrid(state, owner, &link, hash, category, false).await;
+        let message = crate::downloads::add_debrid(state, owner, &link, hash.clone(), category, false).await?;
+        return Ok(Grab { message, route: "premiumize", hash });
     }
-    match (file, magnet) {
+    let message = match (file, magnet) {
         (Some(bytes), _) => {
             crate::torrent_stream::add_torrent_file(state, &bytes, &[("category", category)]).await?;
-            Ok("Added to qBittorrent".into())
+            "Added to qBittorrent".to_owned()
         }
-        (None, Some(m)) => crate::downloads::add_qbit(state, &m, category).await,
+        (None, Some(m)) => crate::downloads::add_qbit(state, &m, category).await?,
         _ => anyhow::bail!("that release has no link"),
-    }
+    };
+    Ok(Grab { message, route: "qbittorrent", hash })
 }
 
 /// The RSS check: every indexer's newest releases, judged against what's wanted.
@@ -347,26 +371,33 @@ pub async fn search(state: &AppState) -> anyhow::Result<String> {
     groups.sort_by_key(|g| (!g.0, searched.contains_key(&g.1)));
     let (mut done, mut recorded, mut grabbed) = (0, 0, 0);
     for (_, _, tid, eps) in groups.into_iter().take(budget) {
-        let t = &cat.titles[&tid];
-        let ep_refs: Vec<&catalog::Episode> = eps.iter().filter_map(|e| cat.episodes.get(e)).collect();
-        let whole_season = ep_refs.len() > 1;
-        let queries = queries_for(&cat, t, &ep_refs, whole_season);
-        let (found, _, _) = indexers::search_with(state, &queries, SearchOpts { purpose: Purpose::Automatic, source: "matinee", only: None }).await;
-        let picks = consider(state, &cat, found).await;
-        let (r, g) = act(state, &cat, picks, "search").await;
+        let (r, g) = search_one(state, &cat, tid, &eps).await?;
         recorded += r;
         grabbed += g;
         done += 1;
-        let keys: Vec<String> = if eps.is_empty() { vec![format!("t:{tid}")] } else { eps.iter().map(|e| format!("e:{e}")).collect() };
-        for k in keys {
-            sqlx::query("INSERT INTO acquire_searched (target, last_search) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET last_search = excluded.last_search, searches = searches + 1")
-                .bind(k)
-                .bind(now.to_rfc3339())
-                .execute(&state.db)
-                .await?;
-        }
     }
     Ok(format!("Searched {done}; {recorded} picks{}", if grabbed > 0 { format!(", {grabbed} downloading") } else { String::new() }))
+}
+
+/// Searches for one title's episodes (or a movie), judges what's found and
+/// records or grabs the pick. Used by the steady search and for re-searches.
+pub async fn search_one(state: &AppState, cat: &Catalog, tid: i64, eps: &[i64]) -> anyhow::Result<(usize, usize)> {
+    let Some(t) = cat.titles.get(&tid) else { return Ok((0, 0)) };
+    let ep_refs: Vec<&catalog::Episode> = eps.iter().filter_map(|e| cat.episodes.get(e)).collect();
+    let whole_season = ep_refs.len() > 1;
+    let queries = queries_for(cat, t, &ep_refs, whole_season);
+    let (found, _, _) = indexers::search_with(state, &queries, SearchOpts { purpose: Purpose::Automatic, source: "matinee", only: None }).await;
+    let picks = consider(state, cat, found).await;
+    let out = act(state, cat, picks, "search").await;
+    let keys: Vec<String> = if eps.is_empty() { vec![format!("t:{tid}")] } else { eps.iter().map(|e| format!("e:{e}")).collect() };
+    for k in keys {
+        sqlx::query("INSERT INTO acquire_searched (target, last_search) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET last_search = excluded.last_search, searches = searches + 1")
+            .bind(k)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&state.db)
+            .await?;
+    }
+    Ok(out)
 }
 
 /// Reads what the apps grabbed and sets it next to Matinee's picks.
