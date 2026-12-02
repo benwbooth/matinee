@@ -39,28 +39,7 @@ Column {
             }
         }
         KineticWheel { flickable: list; horizontal: true; notch: Math.round(160 * Theme.pt) }
-        GButton {
-            visible: !list.atXBeginning && rowHover.hovered
-            anchors.left: parent.left
-            anchors.leftMargin: 4
-            y: Math.round(row.width > 0 ? list.height * 0.4 : 0) - height / 2
-            width: 32; height: 48
-            flat: false
-            iconName: "go-previous"
-            tip: "Scroll back"
-            onClicked: list.contentX = Math.max(list.originX - list.leftMargin, list.contentX - list.width * 0.8)
-        }
-        GButton {
-            visible: !list.atXEnd && rowHover.hovered
-            anchors.right: parent.right
-            anchors.rightMargin: 4
-            y: Math.round(list.height * 0.4) - height / 2
-            width: 32; height: 48
-            flat: false
-            iconName: "go-next"
-            tip: "Scroll on"
-            onClicked: list.contentX = Math.min(list.contentWidth - list.width + list.originX + list.rightMargin, list.contentX + list.width * 0.8)
-        }
+        RowArrows { flickable: list }
         HoverHandler { id: rowHover }
     }
 }

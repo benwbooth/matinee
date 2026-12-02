@@ -8,6 +8,7 @@ pub mod backup;
 pub mod calendar;
 pub mod config;
 pub mod crypt;
+pub mod about;
 pub mod discover;
 pub mod debrid;
 pub mod downloads;
@@ -142,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .merge(requests::routes())
         .merge(notify::routes())
         .merge(discover::routes())
+        .merge(about::routes())
         .merge(lists::routes())
         .merge(issues::routes())
         .merge(retention::routes())

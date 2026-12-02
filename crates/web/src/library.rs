@@ -101,15 +101,54 @@ pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
     }
 }
 
+/// A sideways row with page arrows: › on the right while there's more, ‹ on
+/// the left once moved; each click glides one screenful.
+#[component]
+pub fn HScroll(#[prop(optional)] class: &'static str, children: Children) -> impl IntoView {
+    let el = NodeRef::<leptos::html::Div>::new();
+    let more = RwSignal::new(false);
+    let back = RwSignal::new(false);
+    let update = move || {
+        if let Some(d) = el.get_untracked() {
+            let max = d.scroll_width() - d.client_width();
+            back.set(d.scroll_left() > 2);
+            more.set(d.scroll_left() < max - 2);
+        }
+    };
+    // Posters load in after the first layout: look again a little later.
+    Effect::new(move |_| {
+        if el.get().is_some() {
+            update();
+            set_timeout(update, std::time::Duration::from_millis(400));
+            set_timeout(update, std::time::Duration::from_millis(1500));
+        }
+    });
+    let page = move |dir: f64| {
+        if let Some(d) = el.get_untracked() {
+            let o = web_sys::ScrollToOptions::new();
+            o.set_left(dir * d.client_width() as f64 * 0.85);
+            o.set_behavior(web_sys::ScrollBehavior::Smooth);
+            d.scroll_by_with_scroll_to_options(&o);
+        }
+    };
+    view! {
+        <div class="hscroll" on:mouseenter=move |_| update()>
+            <div class=format!("row-scroll {class}") node_ref=el on:scroll=move |_| update()>{children()}</div>
+            <button class="row-arrow left" class:shown=move || back.get() title="Back" aria-label="Back" on:click=move |_| page(-1.0)>"‹"</button>
+            <button class="row-arrow right" class:shown=move || more.get() title="More" aria-label="More" on:click=move |_| page(1.0)>"›"</button>
+        </div>
+    }
+}
+
 #[component]
 fn Row(row: HomeRow) -> impl IntoView {
     let wide = matches!(row.key.as_str(), "continue" | "next");
     view! {
         <section class="lib-row">
             <h2>{row.title}</h2>
-            <div class="row-scroll">
+            <HScroll>
                 {row.items.into_iter().map(|c| view! { <Poster card=c wide=wide/> }).collect_view()}
-            </div>
+            </HScroll>
         </section>
     }
 }
@@ -422,8 +461,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                     {(!d.credits.is_empty()).then(|| view! {
                         <section class="lib-row">
                             <h2>"Cast and crew"</h2>
-                            <div class="row-scroll cast-row">
-                                {d.credits.iter().map(|p| view! {
+                            <HScroll class="cast-row">
+                                {d.credits.clone().into_iter().map(|p| view! {
                                     <div class="person">
                                         <div class="person-art"><span>{initials(&p.name)}</span>{p.image.as_ref().map(|i| view! {
                                             // A photo that won't load leaves the initials showing.
@@ -433,14 +472,14 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                         <div class="ellipsis muted small">{if p.character.is_empty() { p.role.clone() } else { p.character.clone() }}</div>
                                     </div>
                                 }).collect_view()}
-                            </div>
+                            </HScroll>
                         </section>
                     })}
 
-                    {d.collections.iter().map(|col| view! {
+                    {d.collections.clone().into_iter().map(|col| view! {
                         <section class="lib-row">
                             <h2>{col.name.clone()}</h2>
-                            <div class="row-scroll">{col.titles.iter().cloned().map(|t| view! { <Poster card=t/> }).collect_view()}</div>
+                            <HScroll>{col.titles.into_iter().map(|t| view! { <Poster card=t/> }).collect_view()}</HScroll>
                         </section>
                     }).collect_view()}
 

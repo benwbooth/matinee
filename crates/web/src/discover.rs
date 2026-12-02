@@ -266,7 +266,7 @@ pub fn Discover() -> impl IntoView {
                     None => (0..3).map(|_| view! {
                         <section class="lib-row">
                             <div class="sr-section-head"><h2 class="muted">"\u{2026}"</h2></div>
-                            <div class="row-scroll sr-row">{(0..8).map(|_| view! { <div class="sr-skeleton"></div> }).collect_view()}</div>
+                            <crate::library::HScroll class="sr-row">{(0..8).map(|_| view! { <div class="sr-skeleton"></div> }).collect_view()}</crate::library::HScroll>
                         </section>
                     }).collect_view().into_any(),
                     Some(r) if r.is_empty() => view! { <p class="muted">"Nothing to show right now."</p> }.into_any(),
@@ -278,7 +278,7 @@ pub fn Discover() -> impl IntoView {
                                     <h2>{row.title.clone()}</h2>
                                     <button class="ghost small" title="Everything in this row, with a genre filter" on:click=move |_| browsing.set(Some((key.clone(), title.clone())))>"See all ›"</button>
                                 </div>
-                                <div class="row-scroll sr-row">{row.items.into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</div>
+                                <crate::library::HScroll class="sr-row">{row.items.into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</crate::library::HScroll>
                             </section>
                         }
                     }).collect_view().into_any(),

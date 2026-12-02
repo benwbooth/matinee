@@ -7,6 +7,8 @@ Item {
     id: tv
     property int titleId: 0
     property var detail: null
+    // Cast, makers, ratings, where to watch (GET /api/titles/{id}/about).
+    property var about: null
     property int season: -1
     signal play(var req)          // {title_id} or {episode_id}, start null = resume
     signal back()
@@ -29,6 +31,8 @@ Item {
 
     function load() {
         detail = null
+        about = null
+        if (titleId) { const aid = titleId; Async.get(App.m, "/api/titles/" + aid + "/about", a => { if (aid === tv.titleId) tv.about = a }, () => {}) }
         streamEpisode = null
         if (!titleId) return
         const id = titleId
@@ -205,6 +209,147 @@ Item {
                 wrapMode: Text.Wrap
                 elide: Text.ElideNone
                 lineHeight: 1.2
+            }
+
+            // Ratings: IMDb, Rotten Tomatoes, Metacritic, TMDB.
+            Flow {
+                width: parent.width
+                spacing: 8
+                visible: tv.about !== null && tv.about.ratings.length > 0
+                Repeater {
+                    model: tv.about ? tv.about.ratings : []
+                    delegate: AbstractButton {
+                        required property var modelData
+                        height: Math.round(30 * Theme.pt)
+                        width: ratingRow.implicitWidth + 20
+                        hoverEnabled: true
+                        readonly property color tone: ({ imdb: "#f5c518", rotten_tomatoes: parseInt(modelData.value) >= 60 ? "#fa320a" : "#3fb83f", metacritic: parseInt(modelData.value) >= 61 ? "#66cc33" : parseInt(modelData.value) >= 40 ? "#ffcc33" : "#ff0000", tmdb: "#01b4e4" })[modelData.source] || Theme.blue
+                        background: Rectangle { radius: 8; color: Qt.rgba(1, 1, 1, parent.hovered ? 0.12 : 0.07); border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.1) }
+                        contentItem: Row {
+                            id: ratingRow
+                            spacing: 7
+                            Rectangle { width: 8; height: 8; radius: 4; color: parent.parent.tone; anchors.verticalCenter: parent.verticalCenter }
+                            GLabel { text: modelData.label; color: Theme.fgSecondary; font.pixelSize: Theme.small; anchors.verticalCenter: parent.verticalCenter }
+                            GLabel { text: modelData.value; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        onClicked: if (modelData.url) Qt.openUrlExternally(modelData.url)
+                        GTip { visible: parent.hovered && !!modelData.url; text: "Open on " + modelData.label }
+                    }
+                }
+            }
+            // Who made it.
+            GLabel {
+                width: Math.min(parent.width, Math.round(760 * Theme.pt))
+                visible: text !== ""
+                color: Theme.fgSecondary
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                text: {
+                    if (!tv.about) return ""
+                    const parts = []
+                    const makers = tv.about.makers.map(p => p.name)
+                    if (makers.length) parts.push((tv.about.makers[0].role === "Creator" ? "Created by " : "Directed by ") + makers.join(", "))
+                    if (tv.about.writers.length) parts.push("Written by " + tv.about.writers.slice(0, 4).join(", "))
+                    if (tv.about.awards) parts.push(tv.about.awards)
+                    return parts.join("   ·   ")
+                }
+            }
+            // Where to watch (TMDB's JustWatch data).
+            Column {
+                width: parent.width
+                spacing: 8
+                visible: tv.about !== null && tv.about.providers.length > 0
+                Row {
+                    spacing: 10
+                    GLabel { text: "Where to watch"; font.bold: true; font.pixelSize: Theme.title }
+                    GButton {
+                        visible: tv.about !== null && !!tv.about.providers_link
+                        text: "JustWatch ›"
+                        tint: Theme.blue
+                        tip: "Every service, with prices, on JustWatch"
+                        onClicked: Qt.openUrlExternally(tv.about.providers_link)
+                    }
+                }
+                Flow {
+                    width: parent.width
+                    spacing: 10
+                    Repeater {
+                        model: tv.about ? tv.about.providers : []
+                        delegate: Column {
+                            required property var modelData
+                            spacing: 4
+                            width: Math.round(64 * Theme.pt)
+                            Rectangle {
+                                width: Math.round(46 * Theme.pt); height: width; radius: 10
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                color: Theme.card
+                                clip: true
+                                layer.enabled: true
+                                Image { anchors.fill: parent; source: App.img(modelData.logo, 92); fillMode: Image.PreserveAspectFit; asynchronous: true }
+                                HoverHandler { id: provHover }
+                                GTip { visible: provHover.hovered; text: modelData.name + " · " + ({ stream: "with a subscription", free: "free", ads: "free with ads", rent: "to rent", buy: "to buy" })[modelData.kind] }
+                            }
+                            GLabel { width: parent.width; text: ({ stream: "Stream", free: "Free", ads: "Ads", rent: "Rent", buy: "Buy" })[modelData.kind] || ""; color: Theme.fgTertiary; font.pixelSize: Theme.caption; horizontalAlignment: Text.AlignHCenter }
+                        }
+                    }
+                }
+            }
+            // Cast.
+            Column {
+                width: parent.width
+                spacing: 10
+                readonly property var people: tv.about && tv.about.cast.length ? tv.about.cast
+                    : (tv.detail ? (tv.detail.credits || []).map(c => ({ name: c.name, role: c.character || c.role, image: c.image })) : [])
+                visible: people.length > 0
+                GLabel { text: "Cast"; font.bold: true; font.pixelSize: Theme.title }
+                Item {
+                    width: parent.width
+                    height: Math.round(150 * Theme.pt)
+                    ListView {
+                        id: castList
+                        anchors.fill: parent
+                        orientation: ListView.Horizontal
+                        spacing: 14
+                        clip: true
+                        model: parent.parent.people
+                        delegate: Column {
+                            required property var modelData
+                            width: Math.round(96 * Theme.pt)
+                            spacing: 6
+                            Rectangle {
+                                width: Math.round(84 * Theme.pt); height: width; radius: width / 2
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                color: Theme.card
+                                border.width: 1
+                                border.color: Qt.rgba(1, 1, 1, 0.1)
+                                clip: true
+                                layer.enabled: true
+                                GLabel {
+                                    anchors.centerIn: parent
+                                    visible: face.status !== Image.Ready
+                                    text: (modelData.name || "").split(" ").map(w => w.charAt(0)).join("").slice(0, 2)
+                                    color: Theme.fgSecondary; font.bold: true; font.pixelSize: Theme.title
+                                }
+                                Image { id: face; anchors.fill: parent; source: modelData.image ? App.img(modelData.image, 185) : ""; fillMode: Image.PreserveAspectCrop; asynchronous: true }
+                            }
+                            GLabel { width: parent.width; text: modelData.name; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.small }
+                            GLabel { width: parent.width; text: modelData.role || ""; color: Theme.fgSecondary; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.caption }
+                        }
+                    }
+                    KineticWheel { anchors.fill: castList; flickable: castList; horizontal: true; notch: 140 }
+                    RowArrows { flickable: castList; buttonSize: Math.round(34 * Theme.pt) }
+                }
+            }
+            GLabel {
+                width: parent.width
+                visible: App.role === "owner" && tv.about !== null && tv.about.missing_keys.length > 0
+                text: (tv.about && tv.about.missing_keys.indexOf("tmdb") >= 0 ? "A free TMDB key adds cast photos, who made it and where it streams (Netflix, Prime Video…). " : "")
+                    + (tv.about && tv.about.missing_keys.indexOf("omdb") >= 0 ? "A free OMDb key adds Rotten Tomatoes and Metacritic. " : "")
+                    + "Server Settings › Library."
+                color: Theme.fgTertiary
+                font.pixelSize: Theme.caption
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
             }
 
             // Seasons and episodes.

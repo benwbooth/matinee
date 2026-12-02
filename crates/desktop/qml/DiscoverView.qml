@@ -145,6 +145,7 @@ Item {
                     }
                 }
                 KineticWheel { flickable: rowList; horizontal: true; notch: Math.round(160 * Theme.pt) }
+                RowArrows { flickable: rowList }
             }
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -201,6 +202,7 @@ Item {
             }
         }
         KineticWheel { anchors.fill: chips; flickable: chips; horizontal: true }
+        RowArrows { flickable: chips; buttonSize: Theme.controlHeight }
         GridView {
             id: grid
             anchors.top: chips.bottom
