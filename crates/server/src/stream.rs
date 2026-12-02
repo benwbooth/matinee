@@ -167,6 +167,11 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// What's playing now: (title, episode) of every session.
+    pub fn playing(&self) -> Vec<(Option<i64>, Option<i64>)> {
+        self.map.lock().unwrap().values().map(|s| (s.title_id, s.episode_id)).collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
         self.map.lock().unwrap().get(id).cloned()
     }

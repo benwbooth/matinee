@@ -23,6 +23,7 @@ pub mod notify;
 pub mod premiumize;
 pub mod qbit;
 pub mod requests;
+pub mod retention;
 pub mod settings;
 pub mod stream;
 pub mod subtitles;
@@ -142,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .merge(discover::routes())
         .merge(lists::routes())
         .merge(issues::routes())
+        .merge(retention::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

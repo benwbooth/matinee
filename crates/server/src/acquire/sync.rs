@@ -199,6 +199,12 @@ async fn act(state: &AppState, cat: &Catalog, picks: Vec<Pick>, via: &str) -> (u
         if live && super::queue::busy(state, p.title_id, &p.episode_ids).await {
             continue;
         }
+        // Never start a download that would take the drive below the clean-up's
+        // free-space floor (it's tried again on the next check).
+        if live && !crate::retention::fits(state, p.release.size as i64) {
+            tracing::info!("not downloading {}: it would go below the free-space floor", p.release.title);
+            continue;
+        }
         let mut grab_info = None;
         let (action, message) = if live {
             match grab(state, &link, p.cached, &kind).await {

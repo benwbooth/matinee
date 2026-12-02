@@ -444,6 +444,26 @@ fn check_backups(state: &AppState) -> Outcome {
     }
 }
 
+/// The janitor's probe: the clean-up ran, worked, and isn't stuck (3 hours).
+async fn check_cleanup(state: &AppState) -> Outcome {
+    if !state.settings.bool("cleanup.enabled") && !state.settings.bool("cleanup.emergency") {
+        return ok("cleanup", "Clean-up", "Off");
+    }
+    match crate::retention::latest(state).await {
+        Ok(Some(r)) if !r.ok => err("cleanup", "Clean-up", format!("Last pass failed: {}", r.error.unwrap_or_default())),
+        Ok(Some(r)) if r.short => err("cleanup", "Clean-up", "The media drive is below its free-space floor and nothing else may be deleted"),
+        Ok(Some(r)) => {
+            let at = r.finished_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+            match at {
+                Some(at) if Utc::now() - at > TimeDelta::hours(3) => warn("cleanup", "Clean-up", format!("Hasn't run since {}", at.format("%b %-d %H:%M UTC"))),
+                _ => ok("cleanup", "Clean-up", if r.dry_run { format!("Practice run: {} would go", r.queue.len()) } else { format!("Working; {} deleted last pass", r.deleted) }),
+            }
+        }
+        Ok(None) => ok("cleanup", "Clean-up", "Hasn't run yet"),
+        Err(e) => warn("cleanup", "Clean-up", e.to_string()),
+    }
+}
+
 fn check_tasks(state: &AppState) -> Outcome {
     let failed: Vec<String> = state
         .scheduler
@@ -485,6 +505,7 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
         _ => ok("notifications", "Notifications", "Working"),
     });
     outcomes.push(check_backups(state));
+    outcomes.push(check_cleanup(state).await);
     outcomes.push(check_tasks(state));
 
     let now = Utc::now().to_rfc3339();

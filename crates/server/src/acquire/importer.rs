@@ -298,11 +298,10 @@ pub async fn apply(state: &AppState, plans: &[Planned], release_title: &str) -> 
         // Old files out first (one may have the very same name).
         for old in &p.replaces {
             if Path::new(old) != p.src.as_path() {
-                match tokio::fs::remove_file(old).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(anyhow::anyhow!("couldn't remove the old file {old}: {e}")),
-                }
+                // Into the recycle bin when there is one (Sonarr/Radarr's upgrade behaviour).
+                crate::retention::discard(state, old, &format!("Replaced by {release_title}"), false)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("couldn't remove the old file {old}: {e:#}"))?;
             }
             sqlx::query("UPDATE media_files SET present = 0 WHERE path = ?").bind(old).execute(&state.db).await?;
         }

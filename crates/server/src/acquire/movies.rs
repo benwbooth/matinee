@@ -159,7 +159,7 @@ async fn get_title(State(state): State<AppState>, _: Owner, Path(id): Path<i64>)
 }
 
 pub(super) async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleAcquire> {
-    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types, keep, delete_after_days FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
     let kind: String = r.get("kind");
     Ok(TitleAcquire {
         monitored: r.get("monitored"),
@@ -171,6 +171,8 @@ pub(super) async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleA
         series_type: r.get("series_type"),
         monitored_parts: r.get("monitored_parts"),
         event_types: r.get("event_types"),
+        keep: r.get::<i64, _>("keep") != 0,
+        delete_after_days: r.get("delete_after_days"),
         seasons: sqlx::query_as::<_, (i64, i64, i64, i64)>(
             "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season",
         )
@@ -198,6 +200,10 @@ struct TitleUpdate {
     monitored_parts: Option<String>,
     /// Sports: event types, comma-separated.
     event_types: Option<String>,
+    /// Never cleaned up.
+    keep: Option<bool>,
+    /// Sports: delete event files this many days after the event (0 = off).
+    delete_after_days: Option<i64>,
 }
 
 /// Monitoring, profile and (movies) when it counts as out.
@@ -229,6 +235,15 @@ async fn update_title(State(state): State<AppState>, _: Owner, Path(id): Path<i6
     if let Some(types) = &u.event_types {
         sqlx::query("UPDATE titles SET event_types = ? WHERE id = ?").bind(types).bind(id).execute(&state.db).await?;
     }
+    if u.delete_after_days.is_some_and(|d| !(0..=3650).contains(&d)) {
+        return Err(bad("Delete after: between 0 and 3650 days."));
+    }
+    sqlx::query("UPDATE titles SET keep = COALESCE(?, keep), delete_after_days = COALESCE(?, delete_after_days) WHERE id = ?")
+        .bind(u.keep)
+        .bind(u.delete_after_days)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     if let Some(p) = u.profile_id {
         sqlx::query("UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind((p > 0).then_some(p)).bind(id).execute(&state.db).await?;
     }

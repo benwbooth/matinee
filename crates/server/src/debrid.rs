@@ -273,6 +273,16 @@ async fn follow_cloud(state: &AppState, key: &str, row: &Row, t: Option<&Transfe
     Ok(())
 }
 
+/// Removes Matinee's download `id` from the provider too, if it's still there.
+pub async fn forget(state: &AppState, key: &str, id: i64) {
+    if let Ok(rows) = rows(state, &format!("WHERE id = {id}")).await
+        && let Some(row) = rows.into_iter().next()
+        && !row.cleaned
+    {
+        remove_cloud_copy(state, key, &row).await;
+    }
+}
+
 async fn remove_cloud_copy(state: &AppState, key: &str, row: &Row) {
     let api = &state.debrid.api;
     if let Some(t) = &row.transfer_id {

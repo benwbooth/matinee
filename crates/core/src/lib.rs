@@ -8,12 +8,14 @@ mod library;
 mod family;
 mod indexers;
 mod playback;
+mod retention;
 mod system;
 pub use acquire::*;
 pub use library::*;
 pub use family::*;
 pub use indexers::*;
 pub use playback::*;
+pub use retention::*;
 pub use system::*;
 
 /// What an account may do. Ordered from most to least trusted.

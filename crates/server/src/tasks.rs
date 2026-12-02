@@ -141,6 +141,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "cleanup",
+            label: "Clean up watched files",
+            help: "Deletes watched files once they and their download are old enough (and a torrent has seeded enough), and frees space when the drive is nearly full. Practice run shows what would go without deleting. Also empties old recycle-bin files.",
+            interval: |s| s.settings.number("cleanup.every_minutes").max(5) as u64 * 60,
+            run: |s| Box::pin(async move { crate::retention::run(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "acquire_compare",
             label: "Compare with Sonarr and Radarr",
             help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).",

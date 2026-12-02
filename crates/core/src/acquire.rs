@@ -323,6 +323,10 @@ pub struct TitleAcquire {
     pub monitored_parts: String,
     /// Sports: event types followed ("PPV,FightNight").
     pub event_types: String,
+    /// Never cleaned up, not even when space runs low.
+    pub keep: bool,
+    /// Sports: delete event files this many days after the event (0 = only once watched).
+    pub delete_after_days: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

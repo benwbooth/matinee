@@ -17,7 +17,10 @@ const USAGE: &str = "usage:
   matinee-server acquire takeover-sonarr
                                       Matinee takes over shows from Sonarr (needs Sonarr's queue empty)
   matinee-server acquire takeover-sportarr
-                                      Matinee takes over sports from Sportarr (needs Sportarr's queue empty)";
+                                      Matinee takes over sports from Sportarr (needs Sportarr's queue empty)
+  matinee-server cleanup import-legacy
+                                      Reads which download each old file came from, and the keep tags
+  matinee-server cleanup run          One clean-up pass now (Practice run unless switched off)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,6 +45,14 @@ async fn main() -> Result<()> {
         }
         ["indexer-test", def, query, rest @ ..] => indexer_test(def, query, rest).await,
         ["indexers", action] => indexers_cli(logs, action).await,
+        ["cleanup", which @ ("import-legacy" | "run")] => {
+            let config = Config::from_env();
+            let pool = open_db(&config.db_url).await?;
+            let state = AppState::new(pool, config, logs).await?;
+            let done = if *which == "run" { matinee_server::retention::run(&state).await? } else { matinee_server::retention::legacy::import(&state).await? };
+            println!("{done}");
+            Ok(())
+        }
         ["acquire", which @ ("takeover-radarr" | "takeover-sonarr" | "takeover-sportarr")] => {
             let config = Config::from_env();
             let pool = open_db(&config.db_url).await?;
