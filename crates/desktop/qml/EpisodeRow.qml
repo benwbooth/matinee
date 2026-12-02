@@ -55,7 +55,7 @@ Rectangle {
             height: 3
             radius: 1.5
             color: Theme.field
-            Rectangle { width: parent.width * r.frac; height: parent.height; radius: 1.5; color: Theme.accent }
+            Rectangle { width: parent.width * r.frac; height: parent.height; radius: 1.5; color: Theme.blue }
         }
     }
     Row {

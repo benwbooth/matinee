@@ -300,6 +300,7 @@ Item {
                 to: Math.max(1, pv.total)
                 value: pressed ? value : pv.position
                 tip: "Drag to jump"
+                fill: Theme.accent
                 onMoved: pv.poke()
                 onPressedChanged: if (!pressed) pv.seekTo(value)
             }

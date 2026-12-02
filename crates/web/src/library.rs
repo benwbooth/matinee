@@ -426,10 +426,13 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                     {(!d.credits.is_empty()).then(|| view! {
                         <section class="lib-row">
                             <h2>"Cast and crew"</h2>
-                            <div class="row-scroll">
+                            <div class="row-scroll cast-row">
                                 {d.credits.iter().map(|p| view! {
                                     <div class="person">
-                                        <div class="person-art">{match &p.image { Some(i) => view! { <img loading="lazy" src=img(i, 185) alt=""/> }.into_any(), None => view! { <span>{initials(&p.name)}</span> }.into_any() }}</div>
+                                        <div class="person-art"><span>{initials(&p.name)}</span>{p.image.as_ref().map(|i| view! {
+                                            // A photo that won't load leaves the initials showing.
+                                            <img loading="lazy" src=img(i, 185) alt="" onerror="this.remove()"/>
+                                        })}</div>
                                         <div class="ellipsis">{p.name.clone()}</div>
                                         <div class="ellipsis muted small">{if p.character.is_empty() { p.role.clone() } else { p.character.clone() }}</div>
                                     </div>

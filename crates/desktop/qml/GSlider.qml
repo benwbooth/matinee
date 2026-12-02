@@ -4,6 +4,7 @@ import QtQuick.Controls.Basic
 Slider {
     id: s
     property string tip: ""
+    property color fill: Theme.blue
     hoverEnabled: true
     implicitHeight: Theme.controlHeight
     background: Rectangle {
@@ -13,7 +14,7 @@ Slider {
         height: 4
         radius: 2
         color: Theme.field
-        Rectangle { width: s.visualPosition * parent.width; height: parent.height; radius: 2; color: Theme.accent }
+        Rectangle { width: s.visualPosition * parent.width; height: parent.height; radius: 2; color: s.fill }
     }
     handle: Rectangle {
         x: s.leftPadding + s.visualPosition * (s.availableWidth - width)

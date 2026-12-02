@@ -1,4 +1,5 @@
-//! Artwork: fetched once from the artwork sites (or Jellyfin), resized to the
+//! Artwork: fetched once from the artwork sites (or Jellyfin, or the photos
+//! retired Jellyfin kept on disk), resized to the
 //! width a page asks for, and kept in /data/images. Only known artwork hosts
 //! are fetched, so the endpoint can't be used to reach anything else.
 
@@ -34,7 +35,12 @@ fn allowed(src: &str) -> bool {
 async fn fetch(state: &AppState, src: &str) -> anyhow::Result<Vec<u8>> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
     let res = if let Some(path) = src.strip_prefix("jf:") {
-        let jf = super::import::Jellyfin::sign_in(state).await?.ok_or_else(|| anyhow::anyhow!("Jellyfin isn't set up"))?;
+        let Some(jf) = super::import::Jellyfin::sign_in(state).await? else {
+            // Jellyfin retired: the photo it kept on disk.
+            let id = path.strip_prefix("Items/").and_then(|p| p.split('/').next()).unwrap_or_default();
+            let file = super::jellyfin_db::image_file(state, id).await?.ok_or_else(|| anyhow::anyhow!("no picture for that"))?;
+            return Ok(tokio::fs::read(&file).await?);
+        };
         http.get(format!("{}/{path}?maxWidth=1280", jf.base)).header("X-Emby-Token", &jf.token).send().await?
     } else {
         http.get(src).send().await?

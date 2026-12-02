@@ -13,7 +13,7 @@ TextField {
     renderType: Text.NativeRendering
     color: Theme.fg
     placeholderTextColor: Theme.fgTertiary
-    selectionColor: Theme.accent
+    selectionColor: Theme.blue
     selectedTextColor: Theme.accentText
     leftPadding: iconName ? 28 : 10
     rightPadding: clearable && text ? 26 : 10
@@ -23,7 +23,7 @@ TextField {
         radius: height / 2
         color: Theme.field
         border.width: f.activeFocus ? 2 : 0
-        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7)
+        border.color: Qt.rgba(Theme.blue.r, Theme.blue.g, Theme.blue.b, 0.8)
         GIcon {
             visible: f.iconName !== ""
             name: Theme.glyph(f.iconName)

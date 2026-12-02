@@ -22,8 +22,10 @@ Item {
         width: parent.width
         height: Math.round(width * 1.5)
         radius: Theme.radius + 2
-        color: Theme.field
+        color: Theme.card
         clip: true
+        border.width: card.hovered ? 2 : 1
+        border.color: card.hovered ? Theme.accent : Qt.rgba(1, 1, 1, 0.07)
         scale: card.hovered ? 1.03 : 1
         Behavior on scale { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
         layer.enabled: true
@@ -65,7 +67,7 @@ Item {
             width: parent.width
             height: 4
             color: Qt.rgba(0, 0, 0, 0.5)
-            Rectangle { width: parent.width * parent.frac; height: parent.height; color: Theme.accent }
+            Rectangle { width: parent.width * parent.frac; height: parent.height; color: Theme.blue }
         }
         // Kids: not allowed yet.
         Rectangle {
@@ -84,7 +86,7 @@ Item {
             iconSize: 22
             tint: "white"
             tip: card.item.subtitle ? "Play " + card.item.subtitle : "Play"
-            background: Rectangle { radius: 24; color: parent.down ? Qt.rgba(0, 0, 0, 0.8) : Qt.rgba(0, 0, 0, 0.6) }
+            background: Rectangle { radius: 24; color: parent.down ? Theme.accent : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.88); border.width: 2; border.color: Qt.rgba(1, 1, 1, 0.25) }
             onClicked: card.play(card.item)
         }
     }

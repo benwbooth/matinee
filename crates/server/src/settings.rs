@@ -920,6 +920,14 @@ const DEFS: &[Def] = &[
         default: || json!("/arr/jellyfin/jellyfin.db"),
     },
     Def {
+        key: "library.jellyfin_metadata",
+        section: "Library import",
+        label: "Jellyfin's pictures folder",
+        help: "Jellyfin's metadata folder, mounted read-only: the cast photos it downloaded, shown on title pages now that Jellyfin is retired.",
+        kind: || SettingKind::Text,
+        default: || json!("/arr/jellyfin-metadata"),
+    },
+    Def {
         key: "library.jellyfin_username",
         section: "Library import",
         label: "Jellyfin user name",

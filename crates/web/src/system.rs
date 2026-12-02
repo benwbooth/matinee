@@ -644,6 +644,42 @@ fn BackupsTab() -> impl IntoView {
     }
 }
 
+/// Settings grouped in plain words: (id, title, what it covers, server sections).
+const GROUPS: &[(&str, &str, &str, &[&str])] = &[
+    ("general", "General", "The server's name and address, and notifications on your phone", &["General", "Notifications"]),
+    ("getting", "Getting new things", "How Matinee looks for and grabs what you add: how often, which sites, where details come from", &["Acquisition", "Indexers", "Metadata"]),
+    ("downloads", "Downloads", "Premiumize, qBittorrent, when downloads run and how fast", &["Downloads", "Premiumize", "qBittorrent"]),
+    ("naming", "File names", "Where things go on the drive and how files and folders are named", &["Naming"]),
+    ("subtitles", "Subtitles", "Which languages, finding them, and syncing them to the speech", &["Subtitles"]),
+    ("cleanup", "Clean-up", "When watched files are deleted, and what happens when the drive fills up", &["Clean-up"]),
+    ("requests", "Requests & Discover", "What family members can ask for, and what Discover shows", &["Requests", "Discover"]),
+    ("library", "Library", "Where the library is and what Matinee reads into it", &["Library", "Library import"]),
+    ("maintenance", "Maintenance", "Backups, history, logs, health checks and the VPN", &["Backups", "History", "Logs", "Health", "VPN"]),
+];
+
+/// Settings for apps that are switched off now (kept for switching back).
+fn retired_setting(key: &str) -> bool {
+    key.starts_with("library.sonarr_") || key.starts_with("library.radarr_") || key.starts_with("library.sportarr_")
+        || matches!(key, "library.jellyfin_url" | "library.jellyfin_username" | "library.jellyfin_password" | "requests.seerr_dir")
+        || key.starts_with("requests.radarr_") || key.starts_with("requests.sonarr_")
+        || key.ends_with("_mode") && key.starts_with("acquire.")
+}
+
+/// Plumbing most people never touch: addresses, folders, logins, tuning.
+fn advanced_setting(key: &str) -> bool {
+    retired_setting(key)
+        || key.starts_with("vpn.") || key.starts_with("metadata.") || key.starts_with("indexers.")
+        || matches!(
+            key,
+            "health.docker_url" | "health.containers" | "health.media_path" | "qbit.url" | "qbit.username" | "qbit.password"
+                | "notify.ntfy_reply_url" | "cleanup.legacy_dir" | "cleanup.categories_movies" | "cleanup.categories_shows"
+                | "cleanup.categories_sports" | "downloads.debrid_dir" | "downloads.debrid_retries" | "downloads.debrid_lifetime_hours"
+                | "downloads.debrid_cleanup_minutes" | "downloads.debrid_parallel" | "subtitles.whisper_model" | "subtitles.addons"
+                | "subtitles.searches_per_pass" | "logs.level" | "library.path_map" | "library.stremio_storage" | "library.jellyfin_db" | "library.jellyfin_metadata"
+                | "acquire.searches_per_hour"
+        )
+}
+
 #[component]
 pub(crate) fn SettingsTab(
     /// Only this section (the Clean-up tab shows its own settings).
@@ -653,6 +689,9 @@ pub(crate) fn SettingsTab(
     let settings = RwSignal::new(None::<Vec<Setting>>);
     // Edits not yet saved: key → new value.
     let edits = RwSignal::new(SettingsUpdate::new());
+    let group = RwSignal::new("general");
+    let query = RwSignal::new(String::new());
+    let advanced = RwSignal::new(false);
     spawn_local(async move {
         match api::settings().await {
             Ok(s) => settings.set(Some(s)),
@@ -672,23 +711,80 @@ pub(crate) fn SettingsTab(
             }
         })
     };
-    view! {
-        {move || settings.get().map(|list| {
-            let mut sections: Vec<String> = Vec::new();
-            for s in list.iter().filter(|s| only.is_none_or(|o| s.section == o)) {
-                if !sections.contains(&s.section) {
-                    sections.push(s.section.clone());
-                }
+    let group_of = |section: &str| GROUPS.iter().find(|g| g.3.contains(&section)).map(|g| g.0).unwrap_or("general");
+    // The settings cards for these settings, by section.
+    let cards = move |items: Vec<Setting>| {
+        let mut sections: Vec<String> = Vec::new();
+        for s in &items {
+            if !sections.contains(&s.section) {
+                sections.push(s.section.clone());
             }
-            sections.into_iter().map(|section| {
-                let items: Vec<Setting> = list.iter().filter(|s| s.section == section).cloned().collect();
+        }
+        sections
+            .into_iter()
+            .map(|section| {
+                let these: Vec<Setting> = items.iter().filter(|s| s.section == section).cloned().collect();
                 view! {
-                    <div class="card">
+                    <div class="card settings-card">
                         <h3>{section}</h3>
-                        {items.into_iter().map(|s| view! { <SettingRow setting=s edits=edits/> }).collect_view()}
+                        {these.into_iter().map(|s| view! { <SettingRow setting=s edits=edits/> }).collect_view()}
                     </div>
                 }
-            }).collect_view()
+            })
+            .collect_view()
+    };
+    view! {
+        {move || settings.get().map(|list| {
+            if let Some(o) = only {
+                return cards(list.into_iter().filter(|s| s.section == o).collect()).into_any();
+            }
+            let adv = advanced.get();
+            let q = query.get().trim().to_lowercase();
+            let visible: Vec<Setting> = list.iter().filter(|s| adv || !advanced_setting(&s.key)).cloned().collect();
+            let hidden = list.len() - visible.len();
+            let shown: Vec<Setting> = if q.is_empty() {
+                let g = group.get();
+                visible.into_iter().filter(|s| group_of(&s.section) == g).collect()
+            } else {
+                visible.into_iter().filter(|s| format!("{} {} {} {}", s.label, s.help, s.section, s.key).to_lowercase().contains(&q)).collect()
+            };
+            let changed = |g: &str| list.iter().filter(|s| group_of(&s.section) == g && s.value != s.default).count();
+            let (title, about) = GROUPS.iter().find(|g| g.0 == group.get()).map(|g| (g.1, g.2)).unwrap_or(("", ""));
+            view! {
+                <div class="settings-layout">
+                    <nav class="settings-nav" aria-label="Setting groups">
+                        <input type="search" placeholder="Find a setting" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                        {GROUPS.iter().map(|(id, title, about, _)| {
+                            let id = *id;
+                            let n = changed(id);
+                            view! {
+                                <button class="settings-group" class:active=move || group.get() == id && query.get().trim().is_empty() title=*about
+                                    on:click=move |_| { group.set(id); query.set(String::new()); }>
+                                    <span class="grow">{*title}</span>
+                                    {(n > 0).then(|| view! { <span class="badge" title="Settings changed from the default">{n}</span> })}
+                                </button>
+                            }
+                        }).collect_view()}
+                        <label class="settings-advanced" title="Addresses, folders, logins, tuning and settings for apps that are switched off">
+                            <input type="checkbox" prop:checked=move || advanced.get() on:change=move |ev| advanced.set(event_target_checked(&ev))/>
+                            <span>{if adv { "Showing advanced settings".to_owned() } else { format!("Show advanced settings ({hidden})") }}</span>
+                        </label>
+                    </nav>
+                    <div class="settings-body">
+                        {if q.is_empty() {
+                            view! { <div class="settings-intro"><h2>{title}</h2><p class="muted">{about}</p></div> }.into_any()
+                        } else {
+                            view! { <div class="settings-intro"><h2>{format!("Settings matching “{}”", query.get().trim())}</h2>
+                                {(!adv).then(|| view! { <p class="muted">"Advanced settings aren't searched while they're hidden."</p> })}</div> }.into_any()
+                        }}
+                        {if shown.is_empty() {
+                            view! { <p class="muted">"Nothing here."</p> }.into_any()
+                        } else {
+                            cards(shown).into_any()
+                        }}
+                    </div>
+                </div>
+            }.into_any()
         })}
         <div class="save-bar" class:shown=move || !edits.with(|e| e.is_empty())>
             <span>{move || { let n = edits.with(|e| e.len()); format!("{n} unsaved change{}", if n == 1 { "" } else { "s" }) }}</span>
@@ -771,14 +867,31 @@ fn SettingRow(setting: Setting, edits: RwSignal<SettingsUpdate>) -> impl IntoVie
         let set = set.clone();
         move |_| set(serde_json::Value::Null)
     };
+    let retired = retired_setting(&setting.key);
+    let shown_default = match &default {
+        serde_json::Value::String(t) if t.is_empty() => "empty".to_owned(),
+        serde_json::Value::String(t) => t.clone(),
+        serde_json::Value::Bool(b) => (if *b { "on" } else { "off" }).to_owned(),
+        serde_json::Value::Array(a) if a.is_empty() => "empty".to_owned(),
+        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+        v => v.to_string(),
+    };
     view! {
-        <div class="setting">
-            <label for=id>{setting.label.clone()}</label>
-            <p class="hint">{setting.help.clone()}</p>
-            {input}
-            {(!is_default).then(|| view! {
-                <button class="link" title=format!("Default: {default}") on:click=reset>"Use the default"</button>
-            })}
+        <div class="setting" class:changed=!is_default>
+            <div class="setting-text">
+                <label for=id>
+                    {setting.label.clone()}
+                    {(!is_default).then(|| view! { <span class="pill">"Changed"</span> })}
+                    {retired.then(|| view! { <span class="pill muted-pill" title="For an app that's switched off now; kept in case you switch back">"Retired app"</span> })}
+                </label>
+                <p class="hint">{setting.help.clone()}</p>
+            </div>
+            <div class="setting-control">
+                {input}
+                {(!is_default).then(|| view! {
+                    <button class="link" title=format!("Back to the default ({shown_default})") on:click=reset>"Reset"</button>
+                })}
+            </div>
         </div>
     }
 }

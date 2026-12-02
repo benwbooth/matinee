@@ -18,7 +18,10 @@ Sheet {
     closePolicy: Popup.NoAutoClose
     onAboutToShow: {
         error = ""
-        server.text = App.m.server || "http://localhost:8797"
+        // The saved server, else this computer's default (MATINEE_DEFAULT_SERVER
+        // and MATINEE_DEFAULT_USER, set by the launcher), else this machine.
+        server.text = App.m.server || App.m.env("MATINEE_DEFAULT_SERVER") || "http://localhost:8797"
+        if (!user.text) user.text = App.m.env("MATINEE_DEFAULT_USER")
         password.text = ""
         confirm.text = ""
         check()

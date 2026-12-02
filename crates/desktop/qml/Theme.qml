@@ -31,34 +31,39 @@ QtObject {
         if (m === "auto") { const h = new Date().getHours(); return h < 7 || h >= 19 }
         return true
     }
-    readonly property bool dark: mode === "dark" ? true : mode === "light" ? false : hearthDark
+    // Matinee is always dark: a cinema look of its own (near-black, dark red
+    // highlights, blue for progress and focus), whatever the desktop's mode.
+    readonly property bool dark: true
 
     readonly property real pt: 1.125
 
     // --- colours ---
-    readonly property color accent: (hearth || {}).accent || (dark ? "#0a84ff" : "#007aff")
+    readonly property color accent: "#c0172f"          // dark red: primary actions, the place you're in
+    readonly property color accentBright: "#e0243f"
+    readonly property color blue: "#3a7bff"            // progress, focus, secondary highlights
     readonly property color accentText: "#ffffff"
-    readonly property color window: dark ? "#1e1e20" : "#ffffff"
-    readonly property color content: dark ? "#1e1e20" : "#ffffff"
-    readonly property color sidebar: dark ? Qt.rgba(0.20, 0.205, 0.22, 0.97) : Qt.rgba(0.955, 0.955, 0.965, 0.98)
-    readonly property color toolbar: window
-    readonly property color glass: dark ? Qt.rgba(0.24, 0.245, 0.26, 0.92) : Qt.rgba(0.985, 0.985, 0.99, 0.94)
-    readonly property color glassMenu: dark ? Qt.rgba(0.17, 0.175, 0.19, 0.995) : Qt.rgba(0.975, 0.975, 0.98, 0.995)
-    readonly property color glassRim: dark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.85)
-    readonly property color glassEdge: dark ? Qt.rgba(0, 0, 0, 0.6) : Qt.rgba(0, 0, 0, 0.13)
-    readonly property color fg: dark ? "#f5f5f7" : "#1d1d1f"
-    readonly property color fgSecondary: dark ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.5)
-    readonly property color fgTertiary: dark ? Qt.rgba(1, 1, 1, 0.32) : Qt.rgba(0, 0, 0, 0.28)
-    readonly property color fgDisabled: dark ? Qt.rgba(1, 1, 1, 0.28) : Qt.rgba(0, 0, 0, 0.26)
-    readonly property color separator: dark ? Qt.rgba(1, 1, 1, 0.10) : Qt.rgba(0, 0, 0, 0.09)
-    readonly property color hover: dark ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(0, 0, 0, 0.05)
-    readonly property color pressed: dark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.10)
-    readonly property color selectedInactive: dark ? Qt.rgba(1, 1, 1, 0.13) : Qt.rgba(0, 0, 0, 0.08)
-    readonly property color rowAlt: dark ? Qt.rgba(1, 1, 1, 0.035) : Qt.rgba(0, 0, 0, 0.028)
-    readonly property color field: dark ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)
-    readonly property color danger: "#ff453a"
-    readonly property color good: "#30d158"
-    readonly property color shadow: Qt.rgba(0, 0, 0, dark ? 0.45 : 0.18)
+    readonly property color window: "#0b0b0f"
+    readonly property color content: "#0b0b0f"
+    readonly property color sidebar: "#101016"
+    readonly property color toolbar: "#0d0d12"
+    readonly property color card: "#15151c"
+    readonly property color glass: Qt.rgba(0.085, 0.085, 0.11, 0.96)
+    readonly property color glassMenu: Qt.rgba(0.075, 0.075, 0.10, 0.995)
+    readonly property color glassRim: Qt.rgba(1, 1, 1, 0.10)
+    readonly property color glassEdge: Qt.rgba(0, 0, 0, 0.7)
+    readonly property color fg: "#f3f3f6"
+    readonly property color fgSecondary: Qt.rgba(1, 1, 1, 0.58)
+    readonly property color fgTertiary: Qt.rgba(1, 1, 1, 0.34)
+    readonly property color fgDisabled: Qt.rgba(1, 1, 1, 0.28)
+    readonly property color separator: Qt.rgba(1, 1, 1, 0.07)
+    readonly property color hover: Qt.rgba(1, 1, 1, 0.06)
+    readonly property color pressed: Qt.rgba(1, 1, 1, 0.12)
+    readonly property color selectedInactive: Qt.rgba(0.75, 0.09, 0.18, 0.22)
+    readonly property color rowAlt: Qt.rgba(1, 1, 1, 0.03)
+    readonly property color field: Qt.rgba(1, 1, 1, 0.07)
+    readonly property color danger: "#ff4d5e"
+    readonly property color good: "#2fbf71"
+    readonly property color shadow: Qt.rgba(0, 0, 0, 0.6)
     readonly property color dropTarget: Qt.rgba(accent.r, accent.g, accent.b, 0.25)
 
     // --- type ---

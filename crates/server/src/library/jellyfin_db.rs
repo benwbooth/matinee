@@ -99,3 +99,33 @@ pub async fn import(state: &AppState) -> anyhow::Result<usize> {
     }
     Ok(n)
 }
+
+/// Cast photos Jellyfin kept on disk (`jf:Items/<id>/Images/Primary`, from
+/// before it was retired): the file for an item id, under
+/// `library.jellyfin_metadata` (Jellyfin's metadata folder, read-only).
+pub async fn image_file(state: &AppState, item: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
+    static MAP: tokio::sync::Mutex<Option<std::collections::HashMap<String, String>>> = tokio::sync::Mutex::const_new(None);
+    let root = state.settings.text("library.jellyfin_metadata");
+    if root.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut map = MAP.lock().await;
+    if map.is_none() {
+        let file = state.settings.text("library.jellyfin_db");
+        let Some((db, _tmp)) = crate::retention::legacy::open_copy(state, Path::new(file.trim())).await? else { return Ok(None) };
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lower(replace(ItemId, '-', '')), Path FROM BaseItemImageInfos WHERE ImageType = 0 AND Path LIKE '/config/data/metadata/%'",
+        )
+        .fetch_all(&db)
+        .await?;
+        db.close().await;
+        *map = Some(rows.into_iter().collect());
+    }
+    let Some(path) = map.as_ref().and_then(|m| m.get(&item.to_lowercase())) else { return Ok(None) };
+    let rel = path.trim_start_matches("/config/data/metadata/");
+    // Only plain names below the metadata folder.
+    if Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Ok(None);
+    }
+    Ok(Some(Path::new(root.trim()).join(rel)))
+}
