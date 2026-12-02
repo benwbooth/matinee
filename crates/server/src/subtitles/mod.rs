@@ -32,13 +32,9 @@ pub(crate) const OS_BASE: &str = "https://opensubtitles-v3.strem.io";
 /// Downloads we've offered, by id (only these can be fetched: no open proxy).
 static OFFERED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
-pub(crate) fn http(state: &AppState) -> anyhow::Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().user_agent(crate::indexers::USER_AGENT).timeout(Duration::from_secs(20));
-    let proxy = state.settings.text("vpn.proxy_url");
-    if !proxy.is_empty() {
-        b = b.proxy(reqwest::Proxy::all(&proxy)?);
-    }
-    Ok(b.build()?)
+/// Subtitle sites, directly: only torrent traffic goes through the VPN.
+pub(crate) fn http(_state: &AppState) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().user_agent(crate::indexers::USER_AGENT).timeout(Duration::from_secs(20)).build()?)
 }
 
 /// The OpenSubtitles hash: size plus the 64-bit little-endian sums of the first and last 64 KB.

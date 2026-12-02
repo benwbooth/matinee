@@ -157,6 +157,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "discover_warm",
+            label: "Keep Discover ready",
+            help: "Fetches Discover's lists (trending, popular, coming soon, top rated) ahead of time, so the page opens at once.",
+            interval: |_| 20 * 60,
+            run: |s| Box::pin(async move { crate::discover::warm(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "stream_cleanup",
             label: "Remove streamed torrents",
             help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent). Streaming never fills the drive.",

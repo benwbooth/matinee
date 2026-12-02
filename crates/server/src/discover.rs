@@ -100,20 +100,68 @@ pub const ROWS: &[(&str, &str)] = &[
 ];
 
 static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> = LazyLock::new(Default::default);
+static DIRECT: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().user_agent(crate::indexers::USER_AGENT).build().expect("HTTP client"));
+/// Catalog addresses being fetched in the background right now.
+static REFRESHING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+const FRESH: Duration = Duration::from_secs(1800);
 
+/// A catalog, cached: fresh copies straight away; an older copy straight
+/// away too while a new one is fetched in the background (the VPN can take
+/// most of a minute for Cinemeta's 600 KB show catalog when it went through
+/// the VPN; Discover never waits on a fetch). Only the very first fetch waits.
 async fn fetch(state: &AppState, url: &str) -> anyhow::Result<Value> {
-    if let Some((at, v)) = CACHE.lock().unwrap().get(url) {
-        if at.elapsed() < Duration::from_secs(1800) {
-            return Ok(v.clone());
+    let cached = CACHE.lock().unwrap().get(url).cloned();
+    if let Some((at, v)) = cached {
+        if at.elapsed() >= FRESH {
+            refresh_later(state, url);
         }
+        return Ok(v);
     }
-    let v: Value = crate::indexers::http(state)?.get(url).send().await?.error_for_status()?.json().await?;
+    fetch_now(state, url).await
+}
+
+async fn fetch_now(state: &AppState, url: &str) -> anyhow::Result<Value> {
+    // Public catalogs, fetched directly: only torrent traffic goes through the VPN.
+    let _ = state;
+    let v: Value = DIRECT.get(url).timeout(Duration::from_secs(60)).send().await?.error_for_status()?.json().await?;
     let mut c = CACHE.lock().unwrap();
     if c.len() > 400 {
-        c.clear();
+        c.retain(|_, (at, _)| at.elapsed() < FRESH);
     }
     c.insert(url.to_owned(), (Instant::now(), v.clone()));
     Ok(v)
+}
+
+fn refresh_later(state: &AppState, url: &str) {
+    if !REFRESHING.lock().unwrap().insert(url.to_owned()) {
+        return;
+    }
+    let (state, url) = (state.clone(), url.to_owned());
+    tokio::spawn(async move {
+        if let Err(e) = fetch_now(&state, &url).await {
+            tracing::warn!("discover: couldn't refresh {url}: {e:#}");
+        }
+        REFRESHING.lock().unwrap().remove(&url);
+    });
+}
+
+/// Keeps every row's first page fetched (task discover_warm), so Discover
+/// opens at once.
+pub async fn warm(state: &AppState) -> anyhow::Result<String> {
+    let enabled = state.settings.list("discover.rows");
+    let mut failed = Vec::new();
+    let mut n = 0;
+    for (k, _) in ROWS.iter().filter(|(k, _)| enabled.is_empty() || enabled.iter().any(|e| e == k)) {
+        // Fetched now when missing; an old copy refreshes in the background.
+        match row_items(state, k, 1, None).await {
+            Ok(_) => n += 1,
+            Err(e) => failed.push(format!("{k}: {e:#}")),
+        }
+    }
+    if !failed.is_empty() && n == 0 {
+        anyhow::bail!("{}", failed.join("; "));
+    }
+    Ok(if failed.is_empty() { format!("{n} rows ready") } else { format!("{n} rows ready; {}", failed.join("; ")) })
 }
 
 fn tmdb_key(state: &AppState) -> String {
@@ -350,8 +398,16 @@ async fn rows(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<D
             tokio::spawn(async move { (k.clone(), t, row_items(&state, &k, 1, None).await) })
         })
         .collect();
+    // A row that isn't ready in a few seconds (its catalog's first fetch
+    // of a slow site) is left out this time; its fetch carries on and the
+    // row is there on the next visit.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     for j in jobs {
-        match j.await {
+        let res = match tokio::time::timeout_at(deadline, j).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        match res {
             Ok((key, title, Ok(items))) => {
                 let items = annotate(&state, &user, items.into_iter().take(20).collect()).await?;
                 if !items.is_empty() {

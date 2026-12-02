@@ -179,7 +179,7 @@ async fn tasks_list_run_and_record() {
     let (s, tasks, _) = app.call("GET", "/api/tasks", Some(&owner), None).await;
     assert_eq!(s, StatusCode::OK);
     let names: Vec<&str> = tasks.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["health", "backup", "library_import", "library_scan", "speed", "space_guard", "indexer_definitions", "requests", "acquire_rss", "acquire_search", "acquire_queue", "title_refresh", "subtitles", "cleanup", "stream_cleanup", "acquire_compare", "housekeeping"]);
+    assert_eq!(names, ["health", "backup", "library_import", "library_scan", "speed", "space_guard", "indexer_definitions", "requests", "acquire_rss", "acquire_search", "acquire_queue", "title_refresh", "subtitles", "cleanup", "discover_warm", "stream_cleanup", "acquire_compare", "housekeeping"]);
     let (s, _, _) = app.call("POST", "/api/tasks/housekeeping/run", Some(&owner), None).await;
     assert_eq!(s, StatusCode::ACCEPTED);
     let (s, _, _) = app.call("POST", "/api/tasks/nope/run", Some(&owner), None).await;
