@@ -336,6 +336,7 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
     };
     let movie = kind == "movie";
     let show = kind == "series";
+    let sport = kind == "sports";
     let for_kind = kind.clone();
     view! {
         {move || info.get().map(|i| {
@@ -378,6 +379,35 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
                             </label>
                         } })}
                     </div>
+                    {sport.then(|| {
+                        let parts = i.monitored_parts.clone();
+                        let types = i.event_types.clone();
+                        let toggle = move |list: String, item: &'static str, on: bool, key: &'static str| {
+                            let mut v: Vec<String> = list.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty() && s != item).collect();
+                            if on {
+                                v.push(item.to_owned());
+                            }
+                            save(serde_json::json!({ key: v.join(",") }));
+                        };
+                        view! {
+                            <div class="season-monitor" title="Which parts of each event to download. Leave them all unticked to download whole events.">
+                                <strong class="small">"Card parts"</strong>
+                                {["Early Prelims", "Prelims", "Main Card"].into_iter().map(|p| {
+                                    let on = parts.split(',').any(|x| x.trim() == p);
+                                    let list = parts.clone();
+                                    view! { <label class="check"><input type="checkbox" prop:checked=on on:change=move |ev| toggle(list.clone(), p, event_target_checked(&ev), "monitored_parts")/>{p}</label> }
+                                }).collect_view()}
+                            </div>
+                            <div class="season-monitor" title="Which kinds of event new ones are monitored for">
+                                <strong class="small">"Events to follow"</strong>
+                                {[("PPV", "Numbered events"), ("FightNight", "Fight Nights"), ("ContenderSeries", "Contender Series"), ("Other", "Everything else")].into_iter().map(|(v, l)| {
+                                    let on = types.split(',').any(|x| x.trim() == v);
+                                    let list = types.clone();
+                                    view! { <label class="check"><input type="checkbox" prop:checked=on on:change=move |ev| toggle(list.clone(), v, event_target_checked(&ev), "event_types")/>{l}</label> }
+                                }).collect_view()}
+                            </div>
+                        }
+                    })}
                     {(show && !i.seasons.is_empty()).then(|| view! {
                         <div class="season-monitor" title="Tick a season to have Matinee download all of it; untick to stop looking for it">
                             {i.seasons.iter().map(|s| {

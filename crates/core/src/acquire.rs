@@ -319,6 +319,10 @@ pub struct TitleAcquire {
     pub series_type: String,
     /// Shows: each season and how much of it is monitored.
     pub seasons: Vec<SeasonMonitor>,
+    /// Sports: card parts to download ("Prelims,Main Card"; empty = whole event).
+    pub monitored_parts: String,
+    /// Sports: event types followed ("PPV,FightNight").
+    pub event_types: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

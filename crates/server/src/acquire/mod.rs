@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod engine;
 pub mod importer;
 pub mod metadata;
+pub mod leagues;
 pub mod movies;
 pub mod series;
 pub mod naming;

@@ -15,7 +15,9 @@ const USAGE: &str = "usage:
   matinee-server acquire takeover-radarr
                                       Matinee takes over movies from Radarr (needs Radarr's queue empty)
   matinee-server acquire takeover-sonarr
-                                      Matinee takes over shows from Sonarr (needs Sonarr's queue empty)";
+                                      Matinee takes over shows from Sonarr (needs Sonarr's queue empty)
+  matinee-server acquire takeover-sportarr
+                                      Matinee takes over sports from Sportarr (needs Sportarr's queue empty)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,11 +42,15 @@ async fn main() -> Result<()> {
         }
         ["indexer-test", def, query, rest @ ..] => indexer_test(def, query, rest).await,
         ["indexers", action] => indexers_cli(logs, action).await,
-        ["acquire", which @ ("takeover-radarr" | "takeover-sonarr")] => {
+        ["acquire", which @ ("takeover-radarr" | "takeover-sonarr" | "takeover-sportarr")] => {
             let config = Config::from_env();
             let pool = open_db(&config.db_url).await?;
             let state = AppState::new(pool, config, logs).await?;
-            let done = if *which == "takeover-radarr" { matinee_server::acquire::movies::takeover_radarr(&state).await? } else { matinee_server::acquire::series::takeover_sonarr(&state).await? };
+            let done = match *which {
+                "takeover-radarr" => matinee_server::acquire::movies::takeover_radarr(&state).await?,
+                "takeover-sonarr" => matinee_server::acquire::series::takeover_sonarr(&state).await?,
+                _ => matinee_server::acquire::leagues::takeover_sportarr(&state).await?,
+            };
             println!("{done}");
             println!("Restart Matinee so the running server picks up the change.");
             Ok(())

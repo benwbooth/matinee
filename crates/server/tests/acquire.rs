@@ -325,3 +325,99 @@ async fn takes_over_from_sonarr() {
     let n: i64 = sqlx::query_scalar("SELECT SUM(monitored) FROM episodes WHERE title_id = ?").bind(other).fetch_one(&state.db).await.unwrap();
     assert_eq!(n, 3);
 }
+
+#[tokio::test]
+async fn takes_over_from_sportarr() {
+    use axum::extract::Path as AxPath;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+
+    let media = tempfile::tempdir().unwrap();
+    let ep = |id: i64, n: i64, name: &str, date: &str| json!({"id": id, "seriesId": 1, "seasonNumber": 2026, "episodeNumber": n, "title": name, "airDate": date, "airDateUtc": format!("{date}T00:00:00Z"), "monitored": true, "episodeFileId": 0});
+    let eps = json!([ep(10, 1, "UFC 324 Gaethje vs Pimblett", "2026-01-24"), ep(11, 2, "UFC Fight Night 290 Old Name", "2026-11-21")]);
+    let sportarr = Router::new()
+        .route("/api/v3/series", get(|| async { Json(json!([{
+            "id": 1, "title": "UFC", "sortTitle": "ufc", "year": 1993, "tvdbId": 900000079, "path": "/data/Media/Sports/UFC",
+            "monitored": true, "seriesType": "standard", "statistics": {"episodeFileCount": 0}
+        }])) }))
+        .route("/api/v3/episode", get(move || { let e = eps.clone(); async move { Json(e) } }))
+        .route("/api/v3/queue", get(|| async { Json(json!({"totalRecords": 0, "records": []})) }))
+        .route("/api/v3/history", get(|| async { Json(json!({"records": [{"eventType": "downloadFolderImported", "sourceTitle": "UFC.324.Main.Card.1080p", "date": "2026-01-25T00:00:00Z", "seriesId": 0, "episodeId": 10}]})) }))
+        .route("/api/leagues", get(|| async { Json(json!([{"id": 1, "externalId": "lg-000079", "monitoredParts": "Main Card", "monitoredEventTypes": "PPV,FightNight"}])) }))
+        .route("/api/events", get(|| async { Json(json!([
+            {"id": 10, "externalId": "ev-487491", "title": "UFC 324 Gaethje vs Pimblett", "monitoredParts": "Main Card", "files": []},
+            {"id": 11, "externalId": "ev-2609704", "title": "UFC Fight Night 290 Old Name", "monitoredParts": "Main Card", "files": []}
+        ])) }))
+        .route("/api/blocklist", get(|| async { Json(json!({"blocklist": [{"eventId": 11, "title": "UFC.Fight.Night.290.1080p-BAD", "message": "qBittorrent error", "blockedAt": "2026-08-03T03:12:46Z"}]})) }));
+    let hub = Router::new().route(
+        "/api/v2/json/schedule/league/{league}/{season}",
+        get(|AxPath((league, season)): AxPath<(String, i64)>| async move {
+            assert_eq!(league, "lg-000079");
+            let e = |id: &str, name: &str, date: &str| json!({"idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": format!("{date}T22:00:00+00:00"), "strSeason": date[..4].to_string()});
+            Json(json!({"data": {"schedule": if season == chrono::Datelike::year(&chrono::Utc::now()) as i64 + 1 {
+                vec![e("ev-9000001", "UFC 340 Future vs Fight", "2099-03-01"), e("ev-9000002", "Dana Whites Contender Series Week 1", "2099-08-01"), e("ev-9000003", "UFC Fight Night 300 Main vs Event", "2099-02-01")]
+            } else if season == 2026 {
+                vec![e("ev-487491", "UFC 324 Gaethje vs Pimblett", "2026-01-24"), e("ev-2609704", "UFC Fight Night 294 Procházka vs Stirling", "2026-11-21")]
+            } else { vec![] }}}))
+        }),
+    );
+    let serve = |r: Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        url
+    };
+    let sportarr_url = serve(sportarr).await;
+    let hub_url = serve(hub).await;
+    let config = media.path().join("config.xml");
+    std::fs::write(&config, "<Config><ApiKey>k</ApiKey></Config>").unwrap();
+
+    let app = app().await;
+    let state = &app.state;
+    let m = media.path().to_string_lossy().to_string();
+    let mut set = matinee_core::SettingsUpdate::new();
+    for (k, v) in [
+        ("library.sportarr_url", json!(sportarr_url)),
+        ("library.sportarr_config", json!(config.to_string_lossy())),
+        ("library.sonarr_url", json!("")),
+        ("library.radarr_url", json!("")),
+        ("library.jellyfin_url", json!("")),
+        ("library.path_map", json!([format!("/data => {m}")])),
+        ("metadata.sports_url", json!(hub_url)),
+    ] {
+        set.insert(k.into(), v);
+    }
+    state.settings.update(&state.db, set, None).await.unwrap();
+    matinee_server::library::import::run(state).await.unwrap();
+
+    let msg = matinee_server::acquire::leagues::takeover_sportarr(state).await.unwrap();
+    assert!(msg.contains("Took over 1 leagues (3 new events from sportarr.net), 1 blocklisted releases and 1 history entries"), "{msg}");
+    let (id, source, sid): (i64, String, i64) = sqlx::query_as("SELECT id, source, source_id FROM titles WHERE title = 'UFC'").fetch_one(&state.db).await.unwrap();
+    assert_eq!((source.as_str(), sid), ("matinee", 79));
+    assert_eq!(state.settings.text("acquire.sports_mode"), "matinee");
+    assert_eq!(state.settings.text("library.sportarr_url"), "");
+    let eps: Vec<(String, i64, i64, String, bool, Option<String>)> =
+        sqlx::query_as("SELECT event_id, season, number, name, monitored, monitored_parts FROM episodes WHERE title_id = ? ORDER BY season, number").bind(id).fetch_all(&state.db).await.unwrap();
+    let main = Some("Main Card".to_string());
+    let next = (chrono::Datelike::year(&chrono::Utc::now()) + 1) as i64;
+    assert_eq!(
+        eps,
+        vec![
+            ("ev-487491".into(), 2026, 1, "UFC 324 Gaethje vs Pimblett".into(), true, main.clone()),
+            ("ev-2609704".into(), 2026, 2, "UFC Fight Night 294 Procházka vs Stirling".into(), true, main.clone()),
+            // New events: numbered in date order, monitored by the league's event types.
+            ("ev-9000003".into(), next.min(2099), 1, "UFC Fight Night 300 Main vs Event".into(), true, main.clone()),
+            ("ev-9000001".into(), next.min(2099), 2, "UFC 340 Future vs Fight".into(), true, main.clone()),
+            ("ev-9000002".into(), next.min(2099), 3, "Dana Whites Contender Series Week 1".into(), false, main.clone()),
+        ]
+        .into_iter()
+        .map(|(a, s, n, b, c, d): (String, i64, i64, String, bool, Option<String>)| (a, if s == 2026 { 2026 } else { 2099 }, n, b, c, d))
+        .collect::<Vec<_>>()
+    );
+    let blocked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM release_blocklist WHERE title_id = ? AND episode_ids IS NOT NULL").bind(id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(blocked, 1);
+    // Refreshing again adds nothing.
+    let again = matinee_server::acquire::leagues::refresh_one(state, id, "lg-000079").await.unwrap();
+    assert_eq!(again.added, 0);
+}

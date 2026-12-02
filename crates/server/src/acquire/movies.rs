@@ -159,7 +159,7 @@ async fn get_title(State(state): State<AppState>, _: Owner, Path(id): Path<i64>)
 }
 
 pub(super) async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleAcquire> {
-    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
     let kind: String = r.get("kind");
     Ok(TitleAcquire {
         monitored: r.get("monitored"),
@@ -169,6 +169,8 @@ pub(super) async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleA
         mode: sync::mode(state, &kind),
         monitor_new: r.get("monitor_new"),
         series_type: r.get("series_type"),
+        monitored_parts: r.get("monitored_parts"),
+        event_types: r.get("event_types"),
         seasons: sqlx::query_as::<_, (i64, i64, i64, i64)>(
             "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season",
         )
@@ -192,6 +194,10 @@ struct TitleUpdate {
     monitor_new: Option<String>,
     /// Shows: standard, daily or anime.
     series_type: Option<String>,
+    /// Sports: card parts, comma-separated.
+    monitored_parts: Option<String>,
+    /// Sports: event types, comma-separated.
+    event_types: Option<String>,
 }
 
 /// Monitoring, profile and (movies) when it counts as out.
@@ -214,6 +220,15 @@ async fn update_title(State(state): State<AppState>, _: Owner, Path(id): Path<i6
         .bind(id)
         .execute(&state.db)
         .await?;
+    if let Some(parts) = &u.monitored_parts {
+        // The league's choice applies to its upcoming events too, as in Sportarr.
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        sqlx::query("UPDATE titles SET monitored_parts = ? WHERE id = ?").bind(parts).bind(id).execute(&state.db).await?;
+        sqlx::query("UPDATE episodes SET monitored_parts = ? WHERE title_id = ? AND (air_date IS NULL OR air_date >= ?)").bind(parts).bind(id).bind(today).execute(&state.db).await?;
+    }
+    if let Some(types) = &u.event_types {
+        sqlx::query("UPDATE titles SET event_types = ? WHERE id = ?").bind(types).bind(id).execute(&state.db).await?;
+    }
     if let Some(p) = u.profile_id {
         sqlx::query("UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind((p > 0).then_some(p)).bind(id).execute(&state.db).await?;
     }
@@ -270,7 +285,11 @@ pub async fn takeover_radarr(state: &AppState) -> anyhow::Result<String> {
 /// Brings an app's blocklist and recent history (grabs, imports, failures)
 /// across into Matinee. Run before the app's titles are converted.
 pub(super) async fn take_extras(state: &AppState, arr: &Arr, app: &str) -> anyhow::Result<(usize, usize)> {
-    let (parent, name) = if app == "radarr" { ("movieId", "Radarr") } else { ("seriesId", "Sonarr") };
+    let (parent, name) = match app {
+        "radarr" => ("movieId", "Radarr"),
+        "sportarr" => ("seriesId", "Sportarr"),
+        _ => ("seriesId", "Sonarr"),
+    };
     let title_of = |rid: i64| async move { sqlx::query_scalar::<_, i64>("SELECT id FROM titles WHERE source = ? AND source_id = ?").bind(app).bind(rid).fetch_optional(&state.db).await.ok().flatten() };
     let mut blocked = 0;
     let bl = arr.get("blocklist?pageSize=1000").await.unwrap_or(Value::Null);

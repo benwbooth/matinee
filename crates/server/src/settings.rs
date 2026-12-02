@@ -488,6 +488,14 @@ const DEFS: &[Def] = &[
         default: || json!("https://api.radarr.video"),
     },
     Def {
+        key: "metadata.sports_url",
+        section: "Metadata",
+        label: "Sports events",
+        help: "Sportarr's event service (sportarr.net): leagues, events and their dates, with the same event ids Sportarr writes in file names.",
+        kind: || SettingKind::Text,
+        default: || json!("https://sportarr.net"),
+    },
+    Def {
         key: "indexers.flaresolverr_url",
         section: "Indexers",
         label: "FlareSolverr",

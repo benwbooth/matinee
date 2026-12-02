@@ -127,14 +127,15 @@ pub fn defs() -> &'static [TaskDef] {
         },
         TaskDef {
             name: "title_refresh",
-            label: "Refresh show and movie details",
+            label: "Refresh show, movie and sports details",
             help: "Fetches fresh details for the shows and movies Matinee looks after itself: new episodes and seasons, air and release dates, posters. Each title is refreshed about twice a day.",
             interval: |_| 3 * 3600,
             run: |s| {
                 Box::pin(async move {
                     let shows = crate::acquire::series::refresh(&s).await?;
                     let movies = crate::acquire::movies::refresh(&s).await?;
-                    Ok(format!("{shows}; {movies}"))
+                    let sports = crate::acquire::leagues::refresh(&s).await?;
+                    Ok(format!("{shows}; {movies}; {sports}"))
                 })
             },
             log_success: false,
