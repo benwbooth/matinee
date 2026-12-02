@@ -570,6 +570,32 @@ fn clean(state: &AppState, raw: &[u8]) -> (String, &'static str) {
 pub async fn save(state: &AppState, v: &Video, o: &Offer, forced: bool, manual: bool) -> anyhow::Result<i64> {
     let raw = fetch(state, o).await?;
     let (body, ext) = clean(state, &raw);
+    store(state, v, o, body, ext, forced, manual).await
+}
+
+/// Subtitles Whisper writes from what's said (nobody has made any yet).
+/// `translate`: the speech is in another language; these are in English.
+pub async fn write_from_speech(state: &AppState, v: &Video, lang: &str, audio_lang: Option<&str>) -> anyhow::Result<i64> {
+    let translate = audio_lang != Some(lang);
+    let heard = super::whisper::transcript(state, v, audio_lang, translate).await?;
+    let cues = super::whisper::cues_from(&heard);
+    if cues.len() < 10 {
+        anyhow::bail!("Whisper heard too little to make subtitles");
+    }
+    let o = Offer {
+        provider: "whisper".into(),
+        id: String::new(),
+        language: lang.to_owned(),
+        release: if translate { "Written by Whisper (translated)".into() } else { "Written by Whisper".into() },
+        // Made from this very file's audio: no sync needed.
+        hash: true,
+        score: 0,
+        ..Default::default()
+    };
+    store(state, v, &o, super::text::write_srt(&cues), "srt", false, false).await
+}
+
+async fn store(state: &AppState, v: &Video, o: &Offer, body: String, ext: &'static str, forced: bool, manual: bool) -> anyhow::Result<i64> {
     if body.trim().is_empty() {
         anyhow::bail!("the subtitle from {} was empty", o.provider);
     }
@@ -679,6 +705,24 @@ pub async fn fill(state: &AppState, v: &Video, missing: &[(String, bool)]) -> an
                 Ok(_) => saved += 1,
                 Err(e) => tracing::warn!("subtitles for {}: {e:#}", v.path),
             }
+            continue;
+        }
+        // Nothing good enough after a few tries: Whisper writes them, in the
+        // spoken language or in English (translated).
+        if *forced || !state.settings.bool("subtitles.whisper_fallback") || super::whisper::model(state).is_none() {
+            continue;
+        }
+        let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = 0").bind(v.file_id).bind(lang).fetch_optional(&state.db).await?.unwrap_or(0);
+        if attempts < 3 {
+            continue;
+        }
+        let audio = crate::stream::probe(state, v.file_id, &v.path).await.ok().and_then(|p| p.audio.first().and_then(|(_, a)| lang3(&crate::stream::tag(a, "language"))));
+        if audio.as_deref() != Some(lang.as_str()) && lang != "eng" {
+            continue;
+        }
+        match write_from_speech(state, v, lang, audio.as_deref()).await {
+            Ok(_) => saved += 1,
+            Err(e) => tracing::info!("Whisper subtitles for {}: {e:#}", v.path),
         }
     }
     Ok(saved)
@@ -691,17 +735,33 @@ async fn upgrades(state: &AppState, budget: &mut i64) -> anyhow::Result<usize> {
     }
     let since = (Utc::now() - TimeDelta::days(state.settings.number("subtitles.upgrade_days"))).to_rfc3339();
     let manual = state.settings.bool("subtitles.upgrade_manual");
-    let rows: Vec<(i64, String, bool, i64)> = sqlx::query_as(&format!(
-        "SELECT media_file_id, language, forced, COALESCE(score, 0) FROM subtitle_files WHERE provider NOT IN ('disk', 'extracted', 'upload') AND COALESCE(score, 0) < 100 AND added_at >= ? {}",
+    let rows: Vec<(i64, String, bool, i64, String)> = sqlx::query_as(&format!(
+        "SELECT media_file_id, language, forced, COALESCE(score, 0), provider FROM subtitle_files WHERE provider NOT IN ('disk', 'extracted', 'upload') AND COALESCE(score, 0) < 100 AND (added_at >= ? OR provider = 'whisper') {}",
         if manual { "" } else { "AND manual = 0" }
     ))
     .bind(&since)
     .fetch_all(&state.db)
     .await?;
     let mut n = 0;
-    for (file, lang, forced, score) in rows {
+    let every = TimeDelta::hours(state.settings.number("subtitles.every_hours").max(1));
+    let now = Utc::now();
+    for (file, lang, forced, score, provider) in rows {
         if *budget <= 0 {
             break;
+        }
+        // Whisper's stand-ins are looked past for good, so gently (as for missing ones).
+        if provider == "whisper" {
+            let last: Option<(i64, String)> = sqlx::query_as("SELECT attempts, last_at FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = ?").bind(file).bind(&lang).bind(forced).fetch_optional(&state.db).await?;
+            if last.as_ref().is_some_and(|(a, t)| !due(*a, t, now, every)) {
+                continue;
+            }
+            sqlx::query("INSERT INTO subtitle_searches (media_file_id, language, forced, attempts, last_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET attempts = attempts + 1, last_at = excluded.last_at")
+                .bind(file)
+                .bind(&lang)
+                .bind(forced)
+                .bind(now.to_rfc3339())
+                .execute(&state.db)
+                .await?;
         }
         let Some(v) = videos(state, Some(file)).await?.into_iter().next() else { continue };
         *budget -= 1;

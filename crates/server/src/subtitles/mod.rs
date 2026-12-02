@@ -8,6 +8,7 @@ pub mod files;
 pub mod score;
 pub mod sync;
 pub mod text;
+pub mod whisper;
 
 use crate::auth::User;
 use crate::error::{bad, AppError, AppResult};

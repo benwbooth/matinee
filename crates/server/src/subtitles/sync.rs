@@ -85,23 +85,45 @@ pub async fn sync_file(state: &AppState, v: &Video, sub_id: i64) -> anyhow::Resu
     if cues.is_empty() {
         anyhow::bail!("the subtitle has no lines");
     }
-    // A text track inside the file is the best reference.
-    let use_embedded = state.settings.text("subtitles.sync_reference") != "audio";
-    let track = if use_embedded {
-        crate::stream::probe(state, v.file_id, &v.path).await.ok().and_then(|p| p.subs.iter().position(|(_, s)| !crate::stream::is_image_sub(&crate::stream::sv(s, "codec_name"))))
-    } else {
-        None
-    };
+    let reference = state.settings.text("subtitles.sync_reference");
+    let probe = crate::stream::probe(state, v.file_id, &v.path).await.ok();
+    // 1. Line it up with a text track inside the file, else the speech (alass).
+    // The speech is found either way: step 3 needs it.
+    let track = if reference != "audio" { probe.as_ref().and_then(|p| p.subs.iter().position(|(_, s)| !crate::stream::is_image_sub(&crate::stream::sv(s, "codec_name")))) } else { None };
     let video = v.path.clone();
     let cues2 = cues.clone();
-    let (deltas, against) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<i64>, &'static str)> {
-        let reference: Vec<(i64, i64)> = match track.map(|t| embedded_cues(&video, t)) {
-            Some(Ok(r)) if r.len() > 20 => r.into_iter().map(|c| (c.start_ms, c.end_ms)).collect(),
-            _ => return Ok((align(&speech(&video)?, &cues2), "the audio")),
-        };
-        Ok((align(&reference, &cues2), "the subtitle inside the file"))
+    let (base, mut against, spoken) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<i64>, String, Vec<(i64, i64)>)> {
+        let spoken = speech(&video).unwrap_or_default();
+        if let Some(Ok(r)) = track.map(|t| embedded_cues(&video, t))
+            && r.len() > 20
+        {
+            let reference: Vec<(i64, i64)> = r.into_iter().map(|c| (c.start_ms, c.end_ms)).collect();
+            return Ok((align(&reference, &cues2), "the subtitle inside the file".into(), spoken));
+        }
+        if spoken.is_empty() {
+            anyhow::bail!("no speech found in the audio");
+        }
+        Ok((align(&spoken, &cues2), "the speech".into(), spoken))
     })
     .await??;
+    let mut deltas = base;
+    // 2. Check it against the words actually said (Whisper): where the two
+    // disagree by more than 1.5 s (a scene cut differently, music the speech
+    // finder mistook for talking), the words win.
+    if reference == "whisper" && super::whisper::model(state).is_some() {
+        let audio_lang = probe.as_ref().and_then(|p| p.audio.first()).and_then(|(_, a)| super::files::lang3(&crate::stream::tag(a, "language")));
+        match super::whisper::transcript(state, v, audio_lang.as_deref(), false).await {
+            Ok(heard) => {
+                if let Some(words) = super::whisper::deltas(&cues, &heard) {
+                    let fixed = combine(&mut deltas, &words, 1500);
+                    against = if fixed == 0 { format!("{against}, checked against the words spoken") } else { format!("{against}; {fixed} lines corrected by the words spoken") };
+                }
+            }
+            Err(e) => tracing::info!("Whisper for {}: {e:#}", v.path),
+        }
+    }
+    // 3. A line shown in silence just before someone speaks starts with them.
+    let deltas = snap(&cues, &deltas, &spoken, 600);
     let max = state.settings.number("subtitles.sync_max_offset") * 1000;
     let biggest = deltas.iter().map(|d| d.abs()).max().unwrap_or(0);
     if biggest > max {
@@ -129,6 +151,35 @@ pub async fn sync_file(state: &AppState, v: &Video, sub_id: i64) -> anyhow::Resu
     Ok(format!("synced to {against} (moved {:+.1} s)", median as f64 / 1000.0))
 }
 
+/// Takes the words' move for each line where it differs from the speech's by
+/// more than `limit` ms. Returns how many lines changed.
+pub fn combine(base: &mut [i64], words: &[i64], limit: i64) -> usize {
+    let mut n = 0;
+    for (b, w) in base.iter_mut().zip(words) {
+        if (*b - *w).abs() > limit {
+            *b = *w;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Moves a line that would start in silence to where the speech begins, if
+/// that's within `limit` ms (speech finders and Whisper both start a little early).
+pub fn snap(cues: &[Cue], deltas: &[i64], spoken: &[(i64, i64)], limit: i64) -> Vec<i64> {
+    cues.iter()
+        .zip(deltas)
+        .map(|(c, d)| {
+            let start = c.start_ms + d;
+            let i = spoken.partition_point(|(_, e)| *e <= start);
+            match spoken.get(i) {
+                Some((a, _)) if *a > start && *a - start <= limit => d + (*a - start),
+                _ => *d,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +191,16 @@ mod tests {
         let cues: Vec<Cue> = reference.iter().map(|(a, b)| Cue { start_ms: a + 2500, end_ms: b + 2500, text: "x".into() }).collect();
         let d = align(&reference, &cues);
         assert!(d.iter().all(|d| (*d + 2500).abs() <= 20), "{d:?}");
+    }
+
+    #[test]
+    fn words_correct_and_lines_snap() {
+        let mut base = vec![0, 0, 0, 0];
+        assert_eq!(combine(&mut base, &[200, -4000, 1000, 1600], 1500), 2);
+        assert_eq!(base, [0, -4000, 0, 1600]);
+        let cues: Vec<Cue> = [1000, 5000, 9000].iter().map(|s| Cue { start_ms: *s, end_ms: s + 1000, text: "x".into() }).collect();
+        // Speech starts 300 ms after the first line, inside the second, 900 ms after the third.
+        let spoken = [(1300, 2000), (4800, 6000), (9900, 11000)];
+        assert_eq!(snap(&cues, &[0, 0, 0], &spoken, 600), [300, 0, 0]);
     }
 }

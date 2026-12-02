@@ -166,6 +166,8 @@
                 # Playback: Jellyfin's ffmpeg and Mesa's AMD drivers (pass /dev/dri in).
                 "MATINEE_FFMPEG=${pkgs.jellyfin-ffmpeg}/bin/ffmpeg"
                 "MATINEE_FFPROBE=${pkgs.jellyfin-ffmpeg}/bin/ffprobe"
+                # Subtitle sync by the words spoken (and subtitles nobody made), on the GPU via Vulkan.
+                "MATINEE_WHISPER=${pkgs.whisper-cpp-vulkan}/bin/whisper-cli"
                 "VK_DRIVER_FILES=${pkgs.mesa}/share/vulkan/icd.d/radeon_icd.x86_64.json"
                 "LIBVA_DRIVERS_PATH=${pkgs.mesa}/lib/dri"
                 "LIBVA_DRIVER_NAME=radeonsi"
