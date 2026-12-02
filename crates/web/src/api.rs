@@ -597,3 +597,23 @@ pub async fn set_season_monitored(id: i64, season: i64, monitored: bool) -> ApiR
 pub async fn search_title(id: i64) -> ApiResult<String> {
     json(send("POST", &format!("/api/acquire/title/{id}/search"), &()).await?).await
 }
+
+pub async fn cleanup() -> ApiResult<CleanupStatus> {
+    get("/api/cleanup").await
+}
+
+pub async fn cleanup_run() -> ApiResult<String> {
+    json(send("POST", "/api/cleanup/run", &()).await?).await
+}
+
+pub async fn cleanup_import_legacy() -> ApiResult<String> {
+    json(send("POST", "/api/cleanup/import-legacy", &()).await?).await
+}
+
+pub async fn recycle_restore(id: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/cleanup/recycle/{id}/restore"), &()).await?).await
+}
+
+pub async fn recycle_purge(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/cleanup/recycle/{id}"), &()).await.map(drop)
+}

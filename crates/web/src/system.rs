@@ -66,7 +66,7 @@ pub(crate) fn connect_live(ctx: Ctx) {
 }
 
 /// Whether the newest live event concerns this page (by kind prefix).
-fn live_hit(ctx: Ctx, prefixes: &'static [&'static str]) -> Memo<u64> {
+pub(crate) fn live_hit(ctx: Ctx, prefixes: &'static [&'static str]) -> Memo<u64> {
     let counter = RwSignal::new(0u64);
     Effect::new(move |_| {
         if let Some(e) = ctx.live.get()
@@ -126,6 +126,7 @@ enum Tab {
     Indexers,
     Quality,
     Tasks,
+    Cleanup,
     History,
     Logs,
     Backups,
@@ -134,7 +135,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 10] = [Tab::Status, Tab::People, Tab::Indexers, Tab::Quality, Tab::Tasks, Tab::History, Tab::Logs, Tab::Backups, Tab::Settings, Tab::Tags];
+    const ALL: [Tab; 11] = [Tab::Status, Tab::People, Tab::Indexers, Tab::Quality, Tab::Tasks, Tab::Cleanup, Tab::History, Tab::Logs, Tab::Backups, Tab::Settings, Tab::Tags];
 
     fn label(self) -> &'static str {
         match self {
@@ -143,6 +144,7 @@ impl Tab {
             Tab::Indexers => "Indexers",
             Tab::Quality => "Quality",
             Tab::Tasks => "Tasks",
+            Tab::Cleanup => "Clean-up",
             Tab::History => "History",
             Tab::Logs => "Logs",
             Tab::Backups => "Backups",
@@ -158,6 +160,7 @@ impl Tab {
             Tab::Indexers => "The sites Matinee searches for releases",
             Tab::Quality => "Which releases are wanted and which win: profiles, custom formats, sizes, release rules",
             Tab::Tasks => "Jobs Matinee runs on a schedule; run or cancel them",
+            Tab::Cleanup => "Which watched files get deleted, why others stay, free space and the recycle bin",
             Tab::History => "Everything that happened, newest first",
             Tab::Logs => "The server's own log, for tracking down problems",
             Tab::Backups => "Copies of Matinee's database; download, upload or restore",
@@ -185,10 +188,11 @@ pub(crate) fn System() -> impl IntoView {
             Tab::Indexers => view! { <crate::indexers::IndexersTab/> }.into_any(),
             Tab::Quality => view! { <crate::quality::QualityTab/> }.into_any(),
             Tab::Tasks => view! { <TasksTab/> }.into_any(),
+            Tab::Cleanup => view! { <crate::cleanup::CleanupTab/> }.into_any(),
             Tab::History => view! { <HistoryTab/> }.into_any(),
             Tab::Logs => view! { <LogsTab/> }.into_any(),
             Tab::Backups => view! { <BackupsTab/> }.into_any(),
-            Tab::Settings => view! { <SettingsTab/> }.into_any(),
+            Tab::Settings => view! { <SettingsTab only=None/> }.into_any(),
             Tab::Tags => view! { <TagsTab/> }.into_any(),
         }}
     }
@@ -641,7 +645,10 @@ fn BackupsTab() -> impl IntoView {
 }
 
 #[component]
-fn SettingsTab() -> impl IntoView {
+pub(crate) fn SettingsTab(
+    /// Only this section (the Clean-up tab shows its own settings).
+    only: Option<&'static str>,
+) -> impl IntoView {
     let ctx = ctx();
     let settings = RwSignal::new(None::<Vec<Setting>>);
     // Edits not yet saved: key → new value.
@@ -668,7 +675,7 @@ fn SettingsTab() -> impl IntoView {
     view! {
         {move || settings.get().map(|list| {
             let mut sections: Vec<String> = Vec::new();
-            for s in &list {
+            for s in list.iter().filter(|s| only.is_none_or(|o| s.section == o)) {
                 if !sections.contains(&s.section) {
                     sections.push(s.section.clone());
                 }

@@ -351,6 +351,10 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
                         <input type="checkbox" prop:checked=i.monitored on:change=move |ev| save(serde_json::json!({ "monitored": event_target_checked(&ev) }))/>
                         "Monitored"
                     </label>
+                    <label class="check" title="Keep: never deleted by the clean-up, not even when the drive is nearly full">
+                        <input type="checkbox" prop:checked=i.keep on:change=move |ev| save(serde_json::json!({ "keep": event_target_checked(&ev) }))/>
+                        "Keep (never clean up)"
+                    </label>
                     <div class="grid-2">
                         <label>"Profile"
                             <select on:change=move |ev| save(serde_json::json!({ "profile_id": event_target_value(&ev).parse::<i64>().unwrap_or(0) }))>
@@ -398,6 +402,10 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
                                     view! { <label class="check"><input type="checkbox" prop:checked=on on:change=move |ev| toggle(list.clone(), p, event_target_checked(&ev), "monitored_parts")/>{p}</label> }
                                 }).collect_view()}
                             </div>
+                            <label title="Delete each event's files this many days after the event, watched or not (like Sportarr's league retention). 0: only once watched, by the usual clean-up rules.">"Delete events after (days)"
+                                <input type="number" min="0" max="3650" prop:value=i.delete_after_days.to_string()
+                                    on:change=move |ev| save(serde_json::json!({ "delete_after_days": event_target_value(&ev).parse::<i64>().unwrap_or(0) }))/>
+                            </label>
                             <div class="season-monitor" title="Which kinds of event new ones are monitored for">
                                 <strong class="small">"Events to follow"</strong>
                                 {[("PPV", "Numbered events"), ("FightNight", "Fight Nights"), ("ContenderSeries", "Contender Series"), ("Other", "Everything else")].into_iter().map(|(v, l)| {

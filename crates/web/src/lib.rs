@@ -4,6 +4,7 @@
 
 mod alldownloads;
 mod api;
+mod cleanup;
 mod discover;
 mod downloads;
 mod family;
