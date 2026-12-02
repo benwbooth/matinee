@@ -1,0 +1,237 @@
+import QtQuick
+import QtQuick.Controls.Basic
+
+// Discover, laid out like Seerr: rows of what's trending, popular, coming
+// soon and top rated (in the library or not), a search over every movie and
+// show, and "See all" for a whole row with a genre filter. Every card opens
+// its title's page; titles not in the library are put in the catalog
+// unmonitored (nothing downloads) so their page can Stream or Add them.
+Item {
+    id: dv
+    property string query: ""            // the toolbar's search text
+    signal openTitle(int id)
+    signal streamTitle(int id)
+    property var rows: null
+    property var results: null
+    property var browsing: null          // {key, title} while a row is open in full
+    property var browseItems: []
+    property int browsePage: 1
+    property string browseGenre: ""
+    property var genres: []
+    property bool browseDone: false
+    property bool browseLoading: false
+
+    function reload() {
+        rows = null
+        Async.get(App.m, "/api/discover", r => rows = r || [], e => { rows = []; Async.onError(e) })
+    }
+    Component.onCompleted: if (App.m && App.m.signedIn) reload()
+    onQueryChanged: searchTimer.restart()
+    Timer {
+        id: searchTimer
+        interval: 350
+        onTriggered: {
+            const q = dv.query.trim()
+            if (q.length < 2) { dv.results = null; return }
+            Async.get(App.m, "/api/discover/search?q=" + encodeURIComponent(q), r => { if (q === dv.query.trim()) dv.results = r || [] })
+        }
+    }
+
+    // ---- what the cards do ----
+    function open(it, then) {
+        if (it.title_id) { (then === "stream" ? streamTitle : openTitle)(it.title_id); return }
+        if (App.role === "kid" || App.role === "guest") { Async.onError("Ask a grown-up for this one."); return }
+        Async.send(App.m, "POST", "/api/discover/open", { kind: it.kind, tmdb_id: it.tmdb_id, tvdb_id: it.tvdb_id, imdb_id: it.imdb_id },
+                   id => (then === "stream" ? streamTitle : openTitle)(id))
+    }
+    function add(it) {
+        const req = { title_id: it.title_id, kind: it.kind, tmdb_id: it.tmdb_id, tvdb_id: it.tvdb_id, imdb_id: it.imdb_id,
+                      name: it.name, year: it.year, poster: it.poster, overview: it.overview || "" }
+        Async.send(App.m, "POST", "/api/requests", req, () => {
+            mark(it, "requested")
+            App.toast(App.role === "owner" ? "Added " + it.name + ": Matinee is looking for it." : "Asked for " + it.name + ".")
+        })
+    }
+    function watch(it) {
+        const entry = { kind: it.kind, title_id: it.title_id, tmdb_id: it.tmdb_id, tvdb_id: it.tvdb_id, imdb_id: it.imdb_id, name: it.name, year: it.year, poster: it.poster }
+        if (it.on_watchlist && it.title_id) Async.send(App.m, "DELETE", "/api/watchlist/title/" + it.title_id, null, () => markList(it, false))
+        else if (!it.on_watchlist) Async.send(App.m, "POST", "/api/watchlist", entry, () => markList(it, true))
+    }
+    // Change one item everywhere it shows (the models are plain arrays).
+    function patched(list, it, f) { return (list || []).map(x => x.name === it.name && x.year === it.year && x.kind === it.kind ? Object.assign({}, x, f) : x) }
+    function mark(it, status) { apply(it, { status: status }) }
+    function markList(it, on) { apply(it, { on_watchlist: on }) }
+    function apply(it, f) {
+        if (rows) rows = rows.map(r => Object.assign({}, r, { items: patched(r.items, it, f) }))
+        if (results) results = patched(results, it, f)
+        if (browseItems.length) browseItems = patched(browseItems, it, f)
+    }
+
+    // ---- a whole row ----
+    function browse(key, title) {
+        browsing = { key: key, title: title }
+        browseGenre = ""
+        browseItems = []
+        browsePage = 1
+        browseDone = false
+        more()
+        if (!genres.length) Async.get(App.m, "/api/discover/genres", g => genres = g || [])
+    }
+    function more() {
+        if (!browsing || browseLoading || browseDone) return
+        browseLoading = true
+        const key = browsing.key, page = browsePage, genre = browseGenre
+        Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre), r => {
+            browseLoading = false
+            if (!browsing || browsing.key !== key || browseGenre !== genre) return
+            const fresh = (r || []).filter(m => !browseItems.some(x => x.name === m.name && x.year === m.year))
+            if (!fresh.length) browseDone = true
+            browseItems = browseItems.concat(fresh)
+            browsePage = page + 1
+        }, e => { browseLoading = false; browseDone = true; Async.onError(e) })
+    }
+    function setGenre(g) { browseGenre = g; browseItems = []; browsePage = 1; browseDone = false; more() }
+
+    // ---- the page: rows (or search results) ----
+    ListView {
+        id: list
+        anchors.fill: parent
+        visible: dv.browsing === null
+        topMargin: 18
+        bottomMargin: 30
+        spacing: 26
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        model: dv.results !== null ? [{ key: "results", title: dv.results.length ? "Results for “" + dv.query.trim() + "”" : "Nothing found for “" + dv.query.trim() + "”", items: dv.results }]
+             : (dv.rows || [])
+        delegate: Column {
+            required property var modelData
+            width: list.width
+            spacing: 10
+            Row {
+                x: 24
+                spacing: 12
+                GLabel { text: modelData.title; font.pixelSize: Theme.title; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter }
+                GButton {
+                    visible: modelData.key !== "results"
+                    text: "See all ›"
+                    tint: Theme.fgSecondary
+                    tip: "Everything in this row, with a genre filter"
+                    onClicked: dv.browse(modelData.key, modelData.title)
+                }
+            }
+            Item {
+                width: parent.width
+                height: rowList.height
+                ListView {
+                    id: rowList
+                    width: parent.width
+                    height: Math.round(150 * Theme.pt * 1.5) + 12
+                    orientation: ListView.Horizontal
+                    spacing: 14
+                    leftMargin: 24
+                    rightMargin: 24
+                    topMargin: 6
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: modelData.items
+                    delegate: DiscoverCard {
+                        required property var modelData
+                        item: modelData
+                        onOpen: it => dv.open(it, "")
+                        onStream: it => dv.open(it, "stream")
+                        onAdd: it => dv.add(it)
+                        onWatchlist: it => dv.watch(it)
+                    }
+                }
+                KineticWheel { flickable: rowList; horizontal: true; notch: Math.round(160 * Theme.pt) }
+            }
+        }
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+    }
+    KineticWheel { anchors.fill: list; flickable: list; notch: 120; visible: list.visible }
+    // Skeletons while the rows load.
+    Column {
+        visible: dv.rows === null && dv.results === null && dv.browsing === null
+        x: 24; y: 24
+        spacing: 30
+        Repeater {
+            model: 3
+            Column {
+                spacing: 12
+                Rectangle { width: 160; height: 18; radius: 6; color: Theme.card }
+                Row {
+                    spacing: 14
+                    Repeater { model: 7; Rectangle { width: Math.round(150 * Theme.pt); height: width * 1.5; radius: 10; color: Theme.card; opacity: 0.8 } }
+                }
+            }
+        }
+    }
+
+    // ---- a whole row as a grid ----
+    Item {
+        anchors.fill: parent
+        visible: dv.browsing !== null
+        Row {
+            id: browseBar
+            x: 16; y: 12
+            spacing: 10
+            GButton { iconName: "go-previous"; flat: false; tip: "Back to Discover"; onClicked: dv.browsing = null }
+            GLabel { text: dv.browsing ? dv.browsing.title : ""; font.pixelSize: Theme.title; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+        }
+        ListView {
+            id: chips
+            anchors.top: browseBar.bottom
+            anchors.topMargin: 10
+            x: 16
+            width: parent.width - 32
+            height: Theme.controlHeight + 4
+            orientation: ListView.Horizontal
+            spacing: 6
+            clip: true
+            model: [""].concat(dv.genres)
+            delegate: AbstractButton {
+                required property var modelData
+                height: Theme.controlHeight
+                width: chipText.implicitWidth + 24
+                readonly property bool on: dv.browseGenre === modelData
+                background: Rectangle { radius: height / 2; color: parent.on ? Theme.accent : (parent.hovered ? Theme.pressed : Theme.field) }
+                contentItem: GLabel { id: chipText; text: modelData || "All"; horizontalAlignment: Text.AlignHCenter; color: "white" }
+                onClicked: dv.setGenre(modelData)
+            }
+        }
+        KineticWheel { anchors.fill: chips; flickable: chips; horizontal: true }
+        GridView {
+            id: grid
+            anchors.top: chips.bottom
+            anchors.topMargin: 12
+            anchors.bottom: parent.bottom
+            width: parent.width
+            clip: true
+            readonly property int columns: Math.max(1, Math.floor((width - 32) / Math.round(166 * Theme.pt)))
+            cellWidth: Math.floor((width - 32) / columns)
+            cellHeight: Math.round((cellWidth - 16) * 1.5) + 16
+            leftMargin: 16
+            bottomMargin: 24
+            model: dv.browseItems
+            delegate: Item {
+                required property var modelData
+                width: grid.cellWidth
+                height: grid.cellHeight
+                DiscoverCard {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    posterWidth: grid.cellWidth - 16
+                    item: parent.modelData
+                    onOpen: it => dv.open(it, "")
+                    onStream: it => dv.open(it, "stream")
+                    onAdd: it => dv.add(it)
+                    onWatchlist: it => dv.watch(it)
+                }
+            }
+            onContentYChanged: if (contentY + height > contentHeight - height) dv.more()
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        }
+        KineticWheel { anchors.fill: grid; flickable: grid; notch: 120 }
+        BusyDots { anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12; running: dv.browseLoading }
+    }
+}

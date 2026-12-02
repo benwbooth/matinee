@@ -10,6 +10,10 @@ Item {
     property int season: -1
     signal play(var req)          // {title_id} or {episode_id}, start null = resume
     signal back()
+    signal sources(var target)    // {title_id, episode_id, label}: the release picker
+    // Opened with Stream (from Discover): the releases straight away.
+    property bool autoStream: false
+    readonly property bool grownUp: App.role === "owner" || App.role === "adult"
 
     function load() {
         detail = null
@@ -22,6 +26,7 @@ Item {
             const eps = d.episodes || []
             const next = eps.find(e => e.file && !e.played && e.season > 0)
             season = next ? next.season : (seasons.length ? seasons[0] : -1)
+            if (autoStream && d.card.kind === "movie" && grownUp) { autoStream = false; streamMovie() }
         })
     }
     onTitleIdChanged: load()
@@ -50,6 +55,16 @@ Item {
             return (nextEpisode.position > 0 ? "Resume " : "Play ") + code
         }
         return detail && detail.position > 0 && !detail.played ? "Resume" : "Play"
+    }
+    function streamMovie() {
+        if (!detail) return
+        sources({ title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : "") })
+    }
+    function add() {
+        Async.send(App.m, "POST", "/api/requests", { title_id: titleId }, () => {
+            App.toast(App.role === "owner" ? "Added: Matinee is looking for it." : "Asked.")
+            load()
+        })
     }
     function playMain() {
         if (isShow && nextEpisode) play({ episode_id: nextEpisode.id, title_id: titleId })
@@ -144,8 +159,30 @@ Item {
                             tip: "Play from the beginning"
                             onClicked: tv.play({ title_id: tv.titleId, start: 0 })
                         }
+                        PushButton {
+                            visible: tv.hasFile && tv.grownUp && !(App.m && JSON.parse(App.m.meJson || "{}").private)
+                            text: "Play Privately"
+                            tip: "Play without it going into your history, Continue Watching or resume points"
+                            onClicked: {
+                                if (tv.isShow && tv.nextEpisode) tv.play({ episode_id: tv.nextEpisode.id, title_id: tv.titleId, private: true })
+                                else tv.play({ title_id: tv.titleId, private: true })
+                            }
+                        }
+                        PushButton {
+                            visible: tv.detail !== null && !tv.isShow && tv.grownUp
+                            primary: !tv.hasFile
+                            text: tv.hasFile ? "Other Releases" : "▶ Stream"
+                            tip: "Releases from your indexers: stream one now or download it"
+                            onClicked: tv.streamMovie()
+                        }
+                        PushButton {
+                            visible: tv.detail !== null && !tv.detail.monitored && tv.grownUp && tv.card.kind !== "sports"
+                            text: App.role === "owner" ? "＋ Add" : "Request"
+                            tip: App.role === "owner" ? "Add it to the library: Matinee watches for it and downloads it (new episodes too)" : "Ask for it to be added"
+                            onClicked: tv.add()
+                        }
                         GLabel {
-                            visible: tv.detail !== null && !tv.hasFile
+                            visible: tv.detail !== null && !tv.hasFile && !tv.grownUp
                             anchors.verticalCenter: parent.verticalCenter
                             text: "Not on the drive yet."
                             color: Theme.fgSecondary
@@ -188,6 +225,8 @@ Item {
                         ep: modelData
                         onPlay: e => tv.play({ episode_id: e.id, title_id: tv.titleId })
                         onPlayFromStart: e => tv.play({ episode_id: e.id, title_id: tv.titleId, start: 0 })
+                        canStream: tv.grownUp
+                        onStream: e => tv.sources({ episode_id: e.id, title_id: tv.titleId, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
                     }
                 }
             }

@@ -4,6 +4,18 @@ import QtQuick
 // What every view needs: the controller (set by Main.qml) and small helpers.
 QtObject {
     property var m: null
+    // The signed-in profile's role: owner, adult, kid or guest.
+    property string role: ""
+    // Main.qml sets this to its toast.
+    property var toaster: null
+    function toast(msg, isError) { if (toaster) toaster(msg, isError === true) }
+    function size(b) {
+        b = Number(b || 0)
+        if (b >= 1e12) return (b / 1e12).toFixed(1) + " TB"
+        if (b >= 1e9) return (b / 1e9).toFixed(1) + " GB"
+        if (b >= 1e6) return Math.round(b / 1e6) + " MB"
+        return Math.round(b / 1e3) + " KB"
+    }
     function img(src, w) { return src && m ? m.img(src, w) : "" }
     // 0:42, 1:02:05
     function clock(s) {

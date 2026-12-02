@@ -8,6 +8,8 @@ Rectangle {
     property var ep: ({})
     signal play(var ep)
     signal playFromStart(var ep)
+    signal stream(var ep)
+    property bool canStream: false
     readonly property bool playable: !!ep.file && ep.file.present !== false
     readonly property real frac: ep.runtime > 0 && ep.position > 0 ? Math.min(1, ep.position / (ep.runtime * 60)) : 0
     height: Math.max(Math.round(56 * Theme.pt), col.implicitHeight + 16)
@@ -89,8 +91,15 @@ Rectangle {
             tip: r.frac > 0 && !r.ep.played ? "Resume" : "Play"
             onClicked: r.play(r.ep)
         }
+        GButton {
+            visible: r.canStream
+            iconName: "network-wireless|media-playback-start"
+            text: r.playable ? "" : "Stream"
+            tip: r.playable ? "Other releases: stream or download" : "Stream it from your indexers (nothing is saved on the drive)"
+            onClicked: r.stream(r.ep)
+        }
         GLabel {
-            visible: !r.playable
+            visible: !r.playable && !r.canStream
             anchors.verticalCenter: parent.verticalCenter
             text: "Not on the drive"
             color: Theme.fgTertiary

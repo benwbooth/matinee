@@ -58,13 +58,15 @@ ApplicationWindow {
     // ---- state ----
     readonly property var settings: JSON.parse(m.settingsJson || "{}")
     readonly property var me: JSON.parse(m.meJson || "{}")
-    property string page: "home"               // home, movies, shows, sports, search
+    Binding { target: App; property: "role"; value: win.me.role || "" }
+    property string page: "home"               // home, discover, movies, shows, sports, search
     property var titleStack: []                // title ids opened, newest last
     readonly property int openTitle: titleStack.length ? titleStack[titleStack.length - 1] : 0
-    readonly property bool anySheet: signIn.visible || settingsSheet.visible || helpWindow.visible || welcome.visible || aboutSheet.visible
+    readonly property bool anySheet: signIn.visible || sourcesSheet.visible || settingsSheet.visible || helpWindow.visible || welcome.visible || aboutSheet.visible
 
     function putSetting(k, v) { const s = Object.assign({}, settings); s[k] = v; m.saveSettings(JSON.stringify(s)) }
     function go(p) { page = p; titleStack = []; if (p === "search") Qt.callLater(() => search.forceActiveFocus()) }
+    function openTitleId(id, stream) { titleView.autoStream = stream === true; titleStack = titleStack.concat([id]) }
     function openItem(item) {
         if (!item || !item.id) return
         titleStack = titleStack.concat([item.id])
@@ -84,6 +86,7 @@ ApplicationWindow {
     Binding { target: Theme; property: "mode"; value: win.settings.appearance || "auto" }
     Component.onCompleted: {
         App.m = m
+        App.toaster = (msg, isError) => toast.show(msg, [], isError)
         Async.onError = e => toast.show(e, [], true)
         try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") || "{}") || {} } catch (e) {}
         m.setIconTheme(Theme.dark)
@@ -127,6 +130,7 @@ ApplicationWindow {
         ] },
         { title: "Go", items: [
             mk("home", "Home", "go-home"),
+            mk("discover", "Discover", "compass|applications-internet"),
             mk("movies", "Movies", "video-x-generic"),
             mk("shows", "Shows", "video-television|video-x-generic"),
             mk("sports", "Sports", "applications-games|trophy"),
@@ -153,6 +157,7 @@ ApplicationWindow {
         case "signout": m.signOut(); break
         case "quit": Qt.quit(); break
         case "home": go("home"); break
+        case "discover": go("discover"); break
         case "movies": go("movies"); break
         case "shows": go("shows"); break
         case "sports": go("sports"); break
@@ -180,7 +185,7 @@ ApplicationWindow {
 
     // ---- keyboard (not while playing: the player has its own keys) ----
     Repeater {
-        model: ["home", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
+        model: ["home", "discover", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
         delegate: Item {
             required property string modelData
             Shortcut {
@@ -240,7 +245,7 @@ ApplicationWindow {
                 GLabel {
                     anchors.verticalCenter: parent.verticalCenter
                     leftPadding: 6
-                    text: ({ home: "Home", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search" })[win.page]
+                    text: ({ home: "Home", discover: "Discover", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search" })[win.page]
                     font.bold: true
                     font.pixelSize: Theme.title
                 }
@@ -254,10 +259,11 @@ ApplicationWindow {
                     id: search
                     width: Math.round(220 * Theme.pt)
                     iconName: "edit-find|system-search"
-                    placeholderText: "Search"
                     tip: Help.tip("Find a title by name", "search")
                     clearable: true
-                    onTextChanged: if (text !== "" && win.page !== "search") { win.page = "search"; win.titleStack = [] }
+                    placeholderText: win.page === "discover" ? "Search every movie and show" : "Search the library"
+                    // On Discover it searches everything; elsewhere the library.
+                    onTextChanged: if (text !== "" && win.page !== "search" && win.page !== "discover") { win.page = "search"; win.titleStack = [] }
                     Keys.onEscapePressed: { text = ""; win.go("home") }
                 }
                 GButton {
@@ -289,6 +295,7 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { id: "home", text: "Home", icon: "go-home", tip: "What you're watching and what's new" },
+                        { id: "discover", text: "Discover", icon: "compass|applications-internet", tip: "Trending, popular and coming soon, in the library or not: add or stream anything" },
                         { id: "movies", text: "Movies", icon: "video-x-generic", tip: "Every movie" },
                         { id: "shows", text: "Shows", icon: "video-television|video-x-generic", tip: "Every show" },
                         { id: "sports", text: "Sports", icon: "applications-games|trophy", tip: "Leagues and events" }
@@ -347,10 +354,19 @@ ApplicationWindow {
                 onOpen: i => win.openItem(i)
                 onPlay: i => win.playItem(i)
             }
+            DiscoverView {
+                id: discoverView
+                anchors.fill: parent
+                visible: win.page === "discover" && win.openTitle === 0
+                query: win.page === "discover" ? search.text : ""
+                onOpenTitle: id => win.openTitleId(id, false)
+                onStreamTitle: id => win.openTitleId(id, true)
+                onVisibleChanged: if (visible && rows === null && m.signedIn) reload()
+            }
             LibraryView {
                 id: libraryView
                 anchors.fill: parent
-                visible: win.page !== "home" && win.openTitle === 0
+                visible: win.page !== "home" && win.page !== "discover" && win.openTitle === 0
                 kind: ({ movies: "movie", shows: "series", sports: "sports", search: "" })[win.page] || ""
                 query: win.page === "search" ? search.text : ""
                 onOpen: i => win.openItem(i)
@@ -363,6 +379,7 @@ ApplicationWindow {
                 titleId: win.openTitle
                 onPlay: req => win.play(req)
                 onBack: win.back()
+                onSources: t => sourcesSheet.openFor(t)
             }
         }
         Toast {
@@ -388,6 +405,7 @@ ApplicationWindow {
 
     // ---- sheets ----
     SignInSheet { id: signIn }
+    SourcesSheet { id: sourcesSheet; onStream: req => win.play(req) }
     SettingsSheet { id: settingsSheet }
     HelpWindow { id: helpWindow }
     Welcome { id: welcome; onFinished: win.putSetting("welcomed", true) }
