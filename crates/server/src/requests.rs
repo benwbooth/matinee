@@ -397,6 +397,18 @@ async fn acquire(state: &AppState, q: &MediaRequest) -> anyhow::Result<()> {
         sqlx::query("UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind(id).bind(q.id).execute(&state.db).await?;
         return Ok(());
     }
+    // After the Sonarr cutover, shows too (the asked-for seasons, else all).
+    if q.kind == "series" && crate::acquire::sync::mode(state, "series") == "matinee" {
+        let from_request: Option<i64> = sqlx::query_scalar("SELECT tvdb_id FROM requests WHERE id = ?").bind(q.id).fetch_one(&state.db).await?;
+        let from_title: Option<i64> = match q.title_id {
+            Some(t) => sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind(t).fetch_optional(&state.db).await?,
+            None => None,
+        };
+        let tvdb = from_title.or(from_request).ok_or_else(|| anyhow::anyhow!("no TVDB id for {}", q.name))?;
+        let id = crate::acquire::series::add_series(state, &crate::acquire::series::AddSeries { tvdb, monitored: Some(true), seasons: q.seasons.clone(), search: true, ..Default::default() }).await?;
+        sqlx::query("UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind(id).bind(q.id).execute(&state.db).await?;
+        return Ok(());
+    }
     let app = if q.kind == "movie" { "radarr" } else { "sonarr" };
     let arr = Arr::new(state, app)?.ok_or_else(|| anyhow::anyhow!("{app} isn't set up"))?;
     // Already in the app: monitor it (and the asked-for seasons) and search.
@@ -551,7 +563,27 @@ async fn lookup(State(state): State<AppState>, user: User, q: Query<LookupQuery>
     }
     let mut out: Vec<LookupResult> = Vec::new();
     for (app, kind) in [("radarr", "movie"), ("sonarr", "series")] {
-        let Ok(Some(arr)) = Arr::new(&state, app) else { continue };
+        // Once Matinee has taken over from the app, the same metadata
+        // services the app used answer directly.
+        let Ok(Some(arr)) = Arr::new(&state, app) else {
+            let Ok(found) = crate::acquire::metadata::search_titles(&state, kind, &term).await else { continue };
+            for m in found.into_iter().take(12) {
+                out.push(LookupResult {
+                    kind: kind.into(),
+                    name: m.title,
+                    year: m.year,
+                    overview: m.overview,
+                    poster: m.poster,
+                    certification: m.certification,
+                    tmdb_id: m.tmdb_id,
+                    tvdb_id: m.tvdb_id,
+                    imdb_id: m.imdb_id,
+                    seasons: m.seasons.into_iter().filter(|n| *n > 0).collect(),
+                    ..Default::default()
+                });
+            }
+            continue;
+        };
         let path = format!("{}/lookup?term={}", if kind == "movie" { "movie" } else { "series" }, url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>());
         let Ok(found) = arr.get(&path).await else { continue };
         for v in found.as_array().into_iter().flatten().take(12) {

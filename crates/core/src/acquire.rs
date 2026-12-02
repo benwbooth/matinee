@@ -162,6 +162,11 @@ pub struct MetaTitle {
     pub digital_release: Option<String>,
     pub physical_release: Option<String>,
     pub alternative_titles: Vec<String>,
+    /// Shows: season numbers (0 = specials).
+    pub seasons: Vec<i64>,
+    /// Shows: standard, daily or anime (a guess for new shows).
+    pub series_type: String,
+    pub last_aired: Option<String>,
     /// Already in Matinee's library.
     pub title_id: Option<i64>,
     pub episodes: Vec<MetaEpisode>,
@@ -308,4 +313,20 @@ pub struct TitleAcquire {
     pub managed: bool,
     /// off, shadow or matinee
     pub mode: String,
+    /// Shows: whether new seasons get monitored (all or none).
+    pub monitor_new: String,
+    /// Shows: standard, daily or anime.
+    pub series_type: String,
+    /// Shows: each season and how much of it is monitored.
+    pub seasons: Vec<SeasonMonitor>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeasonMonitor {
+    pub season: i64,
+    pub episodes: i64,
+    pub monitored: i64,
+    /// Episodes with a file.
+    pub have: i64,
 }

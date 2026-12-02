@@ -326,7 +326,16 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
             busy.set(false);
         });
     };
+    let set_season = move |season: i64, on: bool| {
+        spawn_local(async move {
+            match api::set_season_monitored(title_id, season, on).await {
+                Ok(i) => info.set(Some(i)),
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
     let movie = kind == "movie";
+    let show = kind == "series";
     let for_kind = kind.clone();
     view! {
         {move || info.get().map(|i| {
@@ -355,7 +364,37 @@ pub fn TitleDownloads(title_id: i64, kind: String) -> impl IntoView {
                                 </select>
                             </label>
                         } })}
+                        {show.then(|| { let n = i.monitor_new.clone(); let t = i.series_type.clone(); view! {
+                            <label title="When a new season appears, whether Matinee monitors it (and so downloads it)">"New seasons"
+                                <select on:change=move |ev| save(serde_json::json!({ "monitor_new": event_target_value(&ev) }))>
+                                    <option value="all" selected=n == "all">"Monitor them"</option>
+                                    <option value="none" selected=n == "none">"Leave them alone"</option>
+                                </select>
+                            </label>
+                            <label title="How episodes are numbered in release names. Anime usually uses one running number (episode 1042); daily shows use the air date.">"Kind of show"
+                                <select on:change=move |ev| save(serde_json::json!({ "series_type": event_target_value(&ev) }))>
+                                    {[("standard", "Seasons and episodes"), ("daily", "Daily (by air date)"), ("anime", "Anime (running numbers)")].into_iter().map(|(v, l)| { let sel = t == v; view! { <option value=v selected=sel>{l}</option> } }).collect_view()}
+                                </select>
+                            </label>
+                        } })}
                     </div>
+                    {(show && !i.seasons.is_empty()).then(|| view! {
+                        <div class="season-monitor" title="Tick a season to have Matinee download all of it; untick to stop looking for it">
+                            {i.seasons.iter().map(|s| {
+                                let season = s.season;
+                                let all = s.monitored == s.episodes && s.episodes > 0;
+                                let some = s.monitored > 0 && !all;
+                                let label = if season == 0 { "Specials".to_string() } else { format!("Season {season}") };
+                                view! {
+                                    <label class="check">
+                                        <input type="checkbox" prop:checked=all prop:indeterminate=some on:change=move |ev| set_season(season, event_target_checked(&ev))/>
+                                        {label}
+                                        <span class="muted small">{format!(" {} of {} here", s.have, s.episodes)}</span>
+                                    </label>
+                                }
+                            }).collect_view()}
+                        </div>
+                    })}
                     <div class="row end">
                         <button class="ghost" disabled=move || busy.get() title="Search every indexer for what's wanted of this now" on:click=search>{move || if busy.get() { "Searching\u{2026}" } else { "Search now" }}</button>
                     </div>

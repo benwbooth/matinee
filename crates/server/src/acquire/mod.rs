@@ -6,6 +6,7 @@ pub mod engine;
 pub mod importer;
 pub mod metadata;
 pub mod movies;
+pub mod series;
 pub mod naming;
 pub mod quality;
 pub mod queue;
@@ -44,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .merge(metadata::routes())
         .merge(queue::routes())
         .merge(movies::routes())
+        .merge(series::routes())
 }
 
 /// Called at startup.

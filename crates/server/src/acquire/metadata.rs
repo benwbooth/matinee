@@ -67,6 +67,9 @@ fn series_of(v: &Value) -> MetaTitle {
         poster: image(v, "images", "poster"),
         fanart: image(v, "images", "fanart"),
         first_aired: opt(v, "firstAired"),
+        last_aired: opt(v, "lastAired"),
+        seasons: v.get("seasons").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.get("seasonNumber").and_then(Value::as_i64)).collect()).unwrap_or_default(),
+        series_type: guess_series_type(v),
         alternative_titles: v.get("alternateTitles").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t.get("title").and_then(Value::as_str).map(str::to_owned)).collect()).unwrap_or_default(),
         episodes: v
             .get("episodes")
@@ -89,6 +92,14 @@ fn series_of(v: &Value) -> MetaTitle {
             .unwrap_or_default(),
         ..Default::default()
     }
+}
+
+/// Sonarr leaves this to the person adding a show; for shows Matinee adds
+/// itself, Japanese animation is anime (absolute numbers) and the rest standard.
+fn guess_series_type(v: &Value) -> String {
+    let japanese = matches!(s(v, "originalLanguage").to_lowercase().as_str(), "ja" | "jpn" | "japanese") || s(v, "originalCountry").eq_ignore_ascii_case("jp") || s(v, "originalCountry").eq_ignore_ascii_case("jpn");
+    let animated = strings(v, "genres").iter().any(|g| g.eq_ignore_ascii_case("anime") || g.eq_ignore_ascii_case("animation"));
+    if japanese && animated { "anime" } else { "standard" }.into()
 }
 
 fn movie_of(v: &Value) -> MetaTitle {
@@ -160,28 +171,35 @@ async fn search(State(state): State<AppState>, _: Owner, q: Query<SearchQuery>) 
     if term.len() < 2 {
         return Err(bad("Type at least two letters."));
     }
+    Ok(Json(search_titles(&state, &q.kind, term).await.map_err(|e| bad(format!("{e:#}")))?))
+}
+
+/// Shows or movies by name, or "tvdb:123", "tmdb:123", "imdb:tt123", each
+/// marked with its library title when it's already there.
+pub async fn search_titles(state: &AppState, kind: &str, term: &str) -> anyhow::Result<Vec<MetaTitle>> {
+    let term = term.trim();
     let enc: String = url::form_urlencoded::byte_serialize(term.as_bytes()).collect();
-    let mut out = if q.kind == "movie" {
+    let mut out = if kind == "movie" {
         if let Some(id) = term.strip_prefix("tmdb:").and_then(|x| x.trim().parse().ok()) {
-            vec![movie(&state, id).await.map_err(|e| bad(format!("{e:#}")))?]
+            vec![movie(state, id).await?]
         } else if let Some(imdb) = term.strip_prefix("imdb:") {
-            vec![movie_of(&get_json(&format!("{}/v1/movie/imdb/{}", radarr_api(&state), imdb.trim())).await.map_err(|e| bad(format!("{e:#}")))?.as_array().and_then(|a| a.first().cloned()).unwrap_or_default())]
+            get_json(&format!("{}/v1/movie/imdb/{}", radarr_api(state), imdb.trim())).await?.as_array().and_then(|a| a.first()).map(movie_of).into_iter().collect()
         } else {
-            let v = get_json(&format!("{}/v1/search?q={enc}", radarr_api(&state))).await.map_err(|e| bad(format!("{e:#}")))?;
+            let v = get_json(&format!("{}/v1/search?q={enc}", radarr_api(state))).await?;
             v.as_array().map(|a| a.iter().take(20).map(movie_of).collect()).unwrap_or_default()
         }
     } else if let Some(id) = term.strip_prefix("tvdb:").and_then(|x| x.trim().parse().ok()) {
-        let mut one = series(&state, id).await.map_err(|e| bad(format!("{e:#}")))?;
+        let mut one = series(state, id).await?;
         one.episodes.clear();
         vec![one]
     } else {
-        let v = get_json(&format!("{}/v1/tvdb/search/en/?term={enc}", skyhook(&state))).await.map_err(|e| bad(format!("{e:#}")))?;
+        let v = get_json(&format!("{}/v1/tvdb/search/en/?term={enc}", skyhook(state))).await?;
         v.as_array().map(|a| a.iter().take(20).map(series_of).collect()).unwrap_or_default()
     };
     for t in &mut out {
-        in_library(&state, t).await;
+        in_library(state, t).await;
     }
-    Ok(Json(out))
+    Ok(out)
 }
 
 async fn series_api(State(state): State<AppState>, _: Owner, Path(tvdb): Path<i64>) -> AppResult<Json<MetaTitle>> {

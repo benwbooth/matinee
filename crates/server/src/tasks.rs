@@ -126,11 +126,17 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
-            name: "movie_refresh",
-            label: "Refresh movie details",
-            help: "Fetches fresh details (release dates, posters, runtime) for the movies Matinee looks after itself.",
-            interval: |_| 6 * 3600,
-            run: |s| Box::pin(async move { crate::acquire::movies::refresh(&s).await }),
+            name: "title_refresh",
+            label: "Refresh show and movie details",
+            help: "Fetches fresh details for the shows and movies Matinee looks after itself: new episodes and seasons, air and release dates, posters. Each title is refreshed about twice a day.",
+            interval: |_| 3 * 3600,
+            run: |s| {
+                Box::pin(async move {
+                    let shows = crate::acquire::series::refresh(&s).await?;
+                    let movies = crate::acquire::movies::refresh(&s).await?;
+                    Ok(format!("{shows}; {movies}"))
+                })
+            },
             log_success: false,
         },
         TaskDef {

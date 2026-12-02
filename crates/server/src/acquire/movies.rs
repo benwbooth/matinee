@@ -158,8 +158,8 @@ async fn get_title(State(state): State<AppState>, _: Owner, Path(id): Path<i64>)
     Ok(Json(title_acquire(&state, id).await?))
 }
 
-async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleAcquire> {
-    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+pub(super) async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleAcquire> {
+    let r = sqlx::query("SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type FROM titles WHERE id = ?").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
     let kind: String = r.get("kind");
     Ok(TitleAcquire {
         monitored: r.get("monitored"),
@@ -167,6 +167,17 @@ async fn title_acquire(state: &AppState, id: i64) -> AppResult<TitleAcquire> {
         min_availability: r.get("min_availability"),
         managed: sync::mode(state, &kind) == "matinee",
         mode: sync::mode(state, &kind),
+        monitor_new: r.get("monitor_new"),
+        series_type: r.get("series_type"),
+        seasons: sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season",
+        )
+        .bind(id)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|(season, episodes, monitored, have)| matinee_core::SeasonMonitor { season, episodes, monitored, have })
+        .collect(),
     })
 }
 
@@ -177,6 +188,10 @@ struct TitleUpdate {
     /// 0 = the default profile for its kind.
     profile_id: Option<i64>,
     min_availability: Option<String>,
+    /// Shows: all or none.
+    monitor_new: Option<String>,
+    /// Shows: standard, daily or anime.
+    series_type: Option<String>,
 }
 
 /// Monitoring, profile and (movies) when it counts as out.
@@ -185,7 +200,20 @@ async fn update_title(State(state): State<AppState>, _: Owner, Path(id): Path<i6
         && !matches!(m.as_str(), "announced" | "inCinemas" | "released") {
             return Err(bad("When it counts as out: announced, in cinemas or released."));
         }
-    sqlx::query("UPDATE titles SET monitored = COALESCE(?, monitored), min_availability = COALESCE(?, min_availability) WHERE id = ?").bind(u.monitored).bind(&u.min_availability).bind(id).execute(&state.db).await?;
+    if u.monitor_new.as_deref().is_some_and(|m| !matches!(m, "all" | "none")) {
+        return Err(bad("New seasons: all or none."));
+    }
+    if u.series_type.as_deref().is_some_and(|m| !matches!(m, "standard" | "daily" | "anime")) {
+        return Err(bad("Kind of show: standard, daily or anime."));
+    }
+    sqlx::query("UPDATE titles SET monitored = COALESCE(?, monitored), min_availability = COALESCE(?, min_availability), monitor_new = COALESCE(?, monitor_new), series_type = COALESCE(?, series_type) WHERE id = ?")
+        .bind(u.monitored)
+        .bind(&u.min_availability)
+        .bind(&u.monitor_new)
+        .bind(&u.series_type)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     if let Some(p) = u.profile_id {
         sqlx::query("UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind((p > 0).then_some(p)).bind(id).execute(&state.db).await?;
     }
@@ -220,47 +248,7 @@ pub async fn takeover_radarr(state: &AppState) -> anyhow::Result<String> {
     }
     // One last import, so nothing Radarr knows is missed.
     crate::library::import::run(state).await.ok();
-    let movie_of = |rid: i64| async move { sqlx::query_scalar::<_, i64>("SELECT id FROM titles WHERE source = 'radarr' AND source_id = ?").bind(rid).fetch_optional(&state.db).await.ok().flatten() };
-    // The blocklist.
-    let mut blocked = 0;
-    let bl = arr.get("blocklist?pageSize=1000").await.unwrap_or(Value::Null);
-    for r in bl.get("records").and_then(Value::as_array).into_iter().flatten() {
-        let Some(title) = r.get("sourceTitle").and_then(Value::as_str) else { continue };
-        let tid = match r.get("movieId").and_then(Value::as_i64) {
-            Some(m) => movie_of(m).await,
-            None => None,
-        };
-        sqlx::query("INSERT INTO release_blocklist (title_id, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?)")
-            .bind(tid)
-            .bind(title)
-            .bind(crate::indexers::release::normalize(title))
-            .bind(format!("From Radarr's blocklist{}", r.get("message").and_then(Value::as_str).map(|m| format!(": {m}")).unwrap_or_default()))
-            .bind(r.get("date").and_then(Value::as_str).unwrap_or_default())
-            .execute(&state.db)
-            .await?;
-        blocked += 1;
-    }
-    // Recent history (grabs, imports, failures) into Matinee's history log.
-    let mut history = 0;
-    let h = arr.get("history?pageSize=500&sortKey=date&sortDirection=descending").await.unwrap_or(Value::Null);
-    for r in h.get("records").and_then(Value::as_array).into_iter().flatten() {
-        let what = match r.get("eventType").and_then(Value::as_str).unwrap_or_default() {
-            "grabbed" => "Grabbed",
-            "downloadFolderImported" | "movieFileImported" => "Imported",
-            "downloadFailed" => "Download failed",
-            "movieFileDeleted" => "Deleted",
-            "movieFileRenamed" => "Renamed",
-            _ => continue,
-        };
-        let title = r.get("sourceTitle").and_then(Value::as_str).unwrap_or_default();
-        sqlx::query("INSERT INTO events (at, kind, level, source, message, data) VALUES (?, 'radarr.history', 'info', 'acquire', ?, ?)")
-            .bind(r.get("date").and_then(Value::as_str).unwrap_or_default())
-            .bind(format!("Radarr: {what} {title}"))
-            .bind(json!({ "movieId": r.get("movieId"), "quality": r.pointer("/quality/quality/name") }).to_string())
-            .execute(&state.db)
-            .await?;
-        history += 1;
-    }
+    let (blocked, history) = take_extras(state, &arr, "radarr").await?;
     // Radarr's movies become Matinee's own (keyed by TMDB id from now on).
     let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT id, source_id FROM titles WHERE source = 'radarr'").fetch_all(&state.db).await?;
     for (id, rid) in &rows {
@@ -277,4 +265,51 @@ pub async fn takeover_radarr(state: &AppState) -> anyhow::Result<String> {
         .emit(crate::events::EventInput::new("acquire.takeover", matinee_core::Level::Info, "acquire", format!("Matinee took over movies from Radarr: {} movies, {blocked} blocklisted releases, {history} history entries", rows.len())))
         .await;
     Ok(format!("Took over {} movies, {blocked} blocklisted releases and {history} history entries from Radarr. Matinee now downloads movies itself; Radarr can be switched off.", rows.len()))
+}
+
+/// Brings an app's blocklist and recent history (grabs, imports, failures)
+/// across into Matinee. Run before the app's titles are converted.
+pub(super) async fn take_extras(state: &AppState, arr: &Arr, app: &str) -> anyhow::Result<(usize, usize)> {
+    let (parent, name) = if app == "radarr" { ("movieId", "Radarr") } else { ("seriesId", "Sonarr") };
+    let title_of = |rid: i64| async move { sqlx::query_scalar::<_, i64>("SELECT id FROM titles WHERE source = ? AND source_id = ?").bind(app).bind(rid).fetch_optional(&state.db).await.ok().flatten() };
+    let mut blocked = 0;
+    let bl = arr.get("blocklist?pageSize=1000").await.unwrap_or(Value::Null);
+    for r in bl.get("records").and_then(Value::as_array).into_iter().flatten() {
+        let Some(title) = r.get("sourceTitle").and_then(Value::as_str) else { continue };
+        let tid = match r.get(parent).and_then(Value::as_i64) {
+            Some(m) => title_of(m).await,
+            None => None,
+        };
+        sqlx::query("INSERT INTO release_blocklist (title_id, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?)")
+            .bind(tid)
+            .bind(title)
+            .bind(crate::indexers::release::normalize(title))
+            .bind(format!("From {name}'s blocklist{}", r.get("message").and_then(Value::as_str).map(|m| format!(": {m}")).unwrap_or_default()))
+            .bind(r.get("date").and_then(Value::as_str).unwrap_or_default())
+            .execute(&state.db)
+            .await?;
+        blocked += 1;
+    }
+    let mut history = 0;
+    let h = arr.get("history?pageSize=500&sortKey=date&sortDirection=descending").await.unwrap_or(Value::Null);
+    for r in h.get("records").and_then(Value::as_array).into_iter().flatten() {
+        let what = match r.get("eventType").and_then(Value::as_str).unwrap_or_default() {
+            "grabbed" => "Grabbed",
+            "downloadFolderImported" | "movieFileImported" | "seriesFolderImported" => "Imported",
+            "downloadFailed" => "Download failed",
+            "movieFileDeleted" | "episodeFileDeleted" => "Deleted",
+            "movieFileRenamed" | "episodeFileRenamed" => "Renamed",
+            _ => continue,
+        };
+        let title = r.get("sourceTitle").and_then(Value::as_str).unwrap_or_default();
+        sqlx::query("INSERT INTO events (at, kind, level, source, message, data) VALUES (?, ?, 'info', 'acquire', ?, ?)")
+            .bind(r.get("date").and_then(Value::as_str).unwrap_or_default())
+            .bind(format!("{app}.history"))
+            .bind(format!("{name}: {what} {title}"))
+            .bind(json!({ parent: r.get(parent), "episodeId": r.get("episodeId"), "quality": r.pointer("/quality/quality/name") }).to_string())
+            .execute(&state.db)
+            .await?;
+        history += 1;
+    }
+    Ok((blocked, history))
 }

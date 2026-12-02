@@ -590,6 +590,10 @@ pub async fn set_title_acquire(id: i64, update: &serde_json::Value) -> ApiResult
     json(send("PATCH", &format!("/api/acquire/title/{id}"), update).await?).await
 }
 
+pub async fn set_season_monitored(id: i64, season: i64, monitored: bool) -> ApiResult<TitleAcquire> {
+    json(send("PATCH", &format!("/api/acquire/title/{id}/season/{season}"), &serde_json::json!({ "monitored": monitored })).await?).await
+}
+
 pub async fn search_title(id: i64) -> ApiResult<String> {
     json(send("POST", &format!("/api/acquire/title/{id}/search"), &()).await?).await
 }

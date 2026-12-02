@@ -217,3 +217,111 @@ async fn takes_over_from_radarr() {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM titles WHERE kind = 'movie'").fetch_one(&state.db).await.unwrap();
     assert_eq!(n, 1);
 }
+
+#[tokio::test]
+async fn takes_over_from_sonarr() {
+    use axum::extract::Path as AxPath;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    let media = tempfile::tempdir().unwrap();
+    let busy = Arc::new(AtomicI64::new(1));
+    let b2 = busy.clone();
+    let ep = |id: i64, s: i64, n: i64, name: &str| json!({"id": id, "seriesId": 7, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": "2025-01-01", "airDateUtc": "2025-01-01T00:00:00Z", "monitored": true, "episodeFileId": 0});
+    let eps = json!([ep(70, 1, 1, "Pilot"), ep(71, 1, 2, "Second"), ep(72, 1, 3, "Gone From TVDB")]);
+    let sonarr = Router::new()
+        .route("/api/v3/series", get(|| async { Json(json!([{
+            "id": 7, "title": "A Show", "sortTitle": "a show", "year": 2025, "tvdbId": 777, "path": "/data/Media/TV/A Show (2025)",
+            "monitored": true, "seriesType": "standard", "monitorNewItems": "all", "statistics": {"episodeFileCount": 0}
+        }])) }))
+        .route("/api/v3/episode", get(move || { let e = eps.clone(); async move { Json(e) } }))
+        .route("/api/v3/queue", get(move || { let b = b2.load(Ordering::SeqCst); async move { Json(json!({"totalRecords": b, "records": [{"title": "A.Show.S01E02.1080p"}]})) } }))
+        .route("/api/v3/blocklist", get(|| async { Json(json!({"records": [{"seriesId": 7, "sourceTitle": "A.Show.S01E01.1080p.WEB-DL-BAD", "date": "2026-11-01T00:00:00Z"}]})) }))
+        .route("/api/v3/history", get(|| async { Json(json!({"records": [{"eventType": "downloadFolderImported", "sourceTitle": "A.Show.S01E01.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "seriesId": 7, "episodeId": 70}]})) }));
+    let skyhook = Router::new().route(
+        "/v1/tvdb/shows/en/{tvdb}",
+        get(|AxPath(tvdb): AxPath<i64>| async move {
+            let e = |id: i64, s: i64, n: i64, name: &str, air: &str| json!({"tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air});
+            Json(match tvdb {
+                777 => json!({"tvdbId": 777, "title": "A Show", "firstAired": "2025-01-01", "status": "continuing", "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}],
+                    "episodes": [e(9001, 1, 1, "Pilot", "2025-01-01"), e(9002, 1, 2, "Second (Renamed)", "2025-01-08"), e(9003, 2, 1, "New Season", "2099-01-01"), e(9004, 0, 1, "A Special", "2025-06-01")]}),
+                _ => json!({"tvdbId": tvdb, "title": "Another Show", "firstAired": "2020-01-01", "originalLanguage": "ja", "genres": ["Anime"],
+                    "episodes": [e(1, 1, 1, "One", "2020-01-01"), e(2, 2, 1, "Two", "2021-01-01"), e(3, 2, 2, "Three", "2021-01-08")]}),
+            })
+        }),
+    );
+    let serve = |r: Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        url
+    };
+    let sonarr_url = serve(sonarr).await;
+    let skyhook_url = serve(skyhook).await;
+    let config = media.path().join("config.xml");
+    std::fs::write(&config, "<Config><ApiKey>k</ApiKey></Config>").unwrap();
+
+    let app = app().await;
+    let state = &app.state;
+    let m = media.path().to_string_lossy().to_string();
+    let mut set = matinee_core::SettingsUpdate::new();
+    for (k, v) in [
+        ("library.sonarr_url", json!(sonarr_url)),
+        ("library.sonarr_config", json!(config.to_string_lossy())),
+        ("library.radarr_url", json!("")),
+        ("library.sportarr_url", json!("")),
+        ("library.jellyfin_url", json!("")),
+        ("library.path_map", json!([format!("/data => {m}")])),
+        ("metadata.skyhook_url", json!(skyhook_url)),
+        ("naming.tv_root", json!(format!("{m}/Media/TV"))),
+    ] {
+        set.insert(k.into(), v);
+    }
+    state.settings.update(&state.db, set, None).await.unwrap();
+    matinee_server::library::import::run(state).await.unwrap();
+
+    let err = matinee_server::acquire::series::takeover_sonarr(state).await.unwrap_err();
+    assert!(err.to_string().contains("still has 1 in its queue (A.Show.S01E02.1080p)"), "{err}");
+
+    busy.store(0, Ordering::SeqCst);
+    let msg = matinee_server::acquire::series::takeover_sonarr(state).await.unwrap();
+    assert!(msg.contains("Took over 1 shows (1 refreshed from TVDB), 1 blocklisted releases and 1 history entries"), "{msg}");
+    let (id, source, sid): (i64, String, i64) = sqlx::query_as("SELECT id, source, source_id FROM titles WHERE title = 'A Show'").fetch_one(&state.db).await.unwrap();
+    assert_eq!((source.as_str(), sid), ("matinee", 777), "keyed by TVDB from now on");
+    assert_eq!(state.settings.text("acquire.series_mode"), "matinee");
+    assert_eq!(state.settings.text("library.sonarr_url"), "");
+    let eps: Vec<(i64, i64, i64, String, bool)> = sqlx::query_as("SELECT source_id, season, number, name, monitored FROM episodes WHERE title_id = ? ORDER BY season, number").bind(id).fetch_all(&state.db).await.unwrap();
+    assert_eq!(
+        eps,
+        vec![
+            (9004, 0, 1, "A Special".to_string(), false),
+            (9001, 1, 1, "Pilot".to_string(), true),
+            (9002, 1, 2, "Second (Renamed)".to_string(), true),
+            (9003, 2, 1, "New Season".to_string(), true),
+        ],
+        "Sonarr's episodes keep their monitoring and get TVDB ids; the new season is monitored, the new special isn't; the episode TVDB dropped (no file) is gone"
+    );
+    let blocked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM release_blocklist WHERE title_id = ?").bind(id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(blocked, 1);
+
+    // A later refresh is a no-op.
+    let again = matinee_server::acquire::series::refresh_one(state, id, 777).await.unwrap();
+    assert_eq!((again.added, again.removed), (0, 0));
+
+    // A request for season 2 of a show not here yet: only season 2 is monitored.
+    let add = matinee_server::acquire::series::AddSeries { tvdb: 888, seasons: vec![2], ..Default::default() };
+    let other = matinee_server::acquire::series::add_series(state, &add).await.unwrap();
+    let (path, kind): (String, String) = sqlx::query_as("SELECT path, series_type FROM titles WHERE id = ?").bind(other).fetch_one(&state.db).await.unwrap();
+    assert!(path.starts_with(&format!("{m}/Media/TV/Another Show")), "{path}");
+    assert_eq!(kind, "anime");
+    let monitored: Vec<(i64, i64, bool)> = sqlx::query_as("SELECT season, number, monitored FROM episodes WHERE title_id = ? ORDER BY season, number").bind(other).fetch_all(&state.db).await.unwrap();
+    assert_eq!(monitored, vec![(1, 1, false), (2, 1, true), (2, 2, true)]);
+    // Asked for again with every season: season 1 joins.
+    let add = matinee_server::acquire::series::AddSeries { tvdb: 888, ..Default::default() };
+    matinee_server::acquire::series::add_series(state, &add).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT SUM(monitored) FROM episodes WHERE title_id = ?").bind(other).fetch_one(&state.db).await.unwrap();
+    assert_eq!(n, 3);
+}
