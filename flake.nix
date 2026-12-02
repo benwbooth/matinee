@@ -145,7 +145,10 @@
             version = "0.1.0";
             src = pkgs.lib.cleanSource ./.;
             inherit cargoDeps;
-            nativeBuildInputs = [ pkgs.mold pkgs.flock pkgs.rsync ];
+            nativeBuildInputs = [ pkgs.mold pkgs.flock pkgs.rsync pkgs.pkg-config ];
+            # NixOS 26.11's cargo hook links the system's SQLite instead of the
+            # copy bundled with libsqlite3-sys.
+            buildInputs = [ pkgs.sqlite ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             buildPhase = persistentCargo "matinee" "--profile dev -p matinee-server";
             installPhase = ''
