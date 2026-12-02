@@ -385,6 +385,8 @@ async fn takes_over_from_sportarr() {
         ("library.jellyfin_url", json!("")),
         ("library.path_map", json!([format!("/data => {m}")])),
         ("metadata.sports_url", json!(hub_url)),
+        // No real ESPN in tests.
+        ("metadata.espn_url", json!("")),
     ] {
         set.insert(k.into(), v);
     }
@@ -420,4 +422,104 @@ async fn takes_over_from_sportarr() {
     // Refreshing again adds nothing.
     let again = matinee_server::acquire::leagues::refresh_one(state, id, "lg-000079").await.unwrap();
     assert_eq!(again.added, 0);
+}
+
+#[tokio::test]
+async fn espn_fills_in_sports_events() {
+    use axum::extract::Path as AxPath;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    let y = chrono::Datelike::year(&chrono::Utc::now()) as i64 + 1;
+    // 0: sportarr.net lists one event; 1: it lists the Fight Night too; 2: it's down.
+    let round = Arc::new(AtomicU8::new(0));
+    let r2 = round.clone();
+    let hub = Router::new().route(
+        "/api/v2/json/schedule/league/{league}/{season}",
+        get(move |AxPath((_, season)): AxPath<(String, i64)>| {
+            let r = r2.load(Ordering::SeqCst);
+            async move {
+                if r == 2 {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let e = |id: &str, name: &str, date: String| json!({"idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": format!("{date}T22:00:00+00:00"), "strSeason": season.to_string()});
+                let mut list = Vec::new();
+                if season == y {
+                    list.push(e("ev-1", "UFC 400 Alpha vs Bravo", format!("{y}-03-01")));
+                    if r >= 1 {
+                        list.push(e("ev-2", "UFC Fight Night 300 Charlie vs Delta", format!("{y}-03-08")));
+                    }
+                }
+                Json(json!({"data": {"schedule": list}})).into_response()
+            }
+        }),
+    );
+    let espn = Router::new().route(
+        "/apis/site/v2/sports/mma/ufc/scoreboard",
+        get(move |q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+            let season: i64 = q.get("dates").and_then(|d| d.parse().ok()).unwrap_or(0);
+            let list = if season == y {
+                json!([
+                    {"id": "601", "date": format!("{y}-03-01T22:00Z"), "name": "UFC 400: Alpha vs. Bravo"},
+                    {"id": "602", "date": format!("{y}-03-08T22:00Z"), "name": "UFC Fight Night: Charlie vs. Delta"}
+                ])
+            } else {
+                json!([])
+            };
+            Json(json!({"events": list}))
+        }),
+    );
+    let serve = |r: Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        url
+    };
+    let hub_url = serve(hub).await;
+    let espn_url = serve(espn).await;
+    let app = app().await;
+    let state = &app.state;
+    let mut set = matinee_core::SettingsUpdate::new();
+    set.insert("metadata.sports_url".into(), json!(hub_url));
+    set.insert("metadata.espn_url".into(), json!(espn_url));
+    state.settings.update(&state.db, set, None).await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO titles (kind, title, sort_title, monitored, added_at, updated_at, source, source_id, monitored_parts, event_types) VALUES ('sports', 'UFC', 'ufc', 1, '2026-01-01', '2026-01-01', 'matinee', 79, 'Main Card', 'PPV,FightNight') RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let events = || async {
+        sqlx::query_as::<_, (String, i64, String, bool, String)>("SELECT event_id, number, name, monitored, event_type FROM episodes WHERE title_id = ? ORDER BY number").bind(id).fetch_all(&state.db).await.unwrap()
+    };
+    use matinee_server::acquire::leagues::refresh_one;
+
+    // ESPN adds the Fight Night sportarr.net doesn't list yet (not the event it does).
+    refresh_one(state, id, "lg-1").await.unwrap();
+    assert_eq!(
+        events().await,
+        vec![
+            ("ev-1".into(), 1, "UFC 400 Alpha vs Bravo".into(), true, "ppv".into()),
+            ("espn-602".into(), 2, "UFC Fight Night Charlie vs Delta".into(), true, "fightnight".into()),
+        ]
+    );
+    // sportarr.net lists it now: it takes the id and name, keeps its number.
+    round.store(1, Ordering::SeqCst);
+    refresh_one(state, id, "lg-1").await.unwrap();
+    assert_eq!(
+        events().await,
+        vec![
+            ("ev-1".into(), 1, "UFC 400 Alpha vs Bravo".into(), true, "ppv".into()),
+            ("ev-2".into(), 2, "UFC Fight Night 300 Charlie vs Delta".into(), true, "fightnight".into()),
+        ]
+    );
+    // sportarr.net down: ESPN alone, and nothing is doubled up.
+    round.store(2, Ordering::SeqCst);
+    refresh_one(state, id, "lg-1").await.unwrap();
+    assert_eq!(events().await.len(), 2);
 }

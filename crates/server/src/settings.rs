@@ -496,6 +496,14 @@ const DEFS: &[Def] = &[
         default: || json!("https://sportarr.net"),
     },
     Def {
+        key: "metadata.espn_url",
+        section: "Metadata",
+        label: "Sports events (second source)",
+        help: "ESPN's public scoreboard: fills in events sportarr.net doesn't list yet, or all of them while sportarr.net is down. An event found there takes sportarr.net's id once sportarr.net lists it. Leave empty to use sportarr.net alone.",
+        kind: || SettingKind::Text,
+        default: || json!("https://site.api.espn.com"),
+    },
+    Def {
         key: "indexers.flaresolverr_url",
         section: "Indexers",
         label: "FlareSolverr",

@@ -3,11 +3,16 @@
 //! data, no key, same event ids as Sportarr's file names), a new event takes
 //! the next episode number of its season, and it's monitored when the league
 //! is and its event type is one the league follows.
+//!
+//! ESPN's public scoreboard is a second source for the leagues it covers: it
+//! fills in events sportarr.net doesn't list yet (or all of them while
+//! sportarr.net is down), and such an event takes sportarr.net's id and name
+//! once sportarr.net lists it (same day, give or take one).
 
 use super::{movies, sports};
 use crate::library::import::Arr;
 use crate::AppState;
-use chrono::{Datelike, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,6 +31,42 @@ async fn get(state: &AppState, path: &str) -> anyhow::Result<Value> {
 pub async fn season_events(state: &AppState, league: &str, season: i64) -> anyhow::Result<Vec<Value>> {
     let v = get(state, &format!("schedule/league/{league}/{season}")).await?;
     Ok(v.pointer("/data/schedule").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// ESPN's scoreboard path for a league, where it has one.
+fn espn_path(league_name: &str) -> Option<&'static str> {
+    match league_name.trim().to_lowercase().as_str() {
+        "ufc" => Some("mma/ufc"),
+        _ => None,
+    }
+}
+
+/// A league's events in one season from ESPN, in sportarr.net's shape
+/// (ids "espn-…", names without ESPN's colon and full stops).
+pub async fn espn_season(state: &AppState, path: &str, season: i64) -> anyhow::Result<Vec<Value>> {
+    let base = state.settings.text("metadata.espn_url").trim_end_matches('/').to_owned();
+    anyhow::ensure!(!base.is_empty(), "ESPN is turned off");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("Matinee/", env!("CARGO_PKG_VERSION"))).build()?;
+    let v: Value = http.get(format!("{base}/apis/site/v2/sports/{path}/scoreboard?dates={season}&limit=300")).send().await.map_err(|e| anyhow::anyhow!("can't reach ESPN ({})", e.without_url()))?.error_for_status()?.json().await?;
+    Ok(v.get("events")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let id = e.get("id")?.as_str()?;
+            let when = e.get("date")?.as_str()?;
+            let name = e.get("name")?.as_str()?.replace(": ", " ").replace(" vs. ", " vs ");
+            Some(json!({ "idEvent": format!("espn-{id}"), "strEvent": name, "dateEvent": when.get(..10)?, "strTimestamp": when, "strSeason": season.to_string() }))
+        })
+        .collect())
+}
+
+fn day(s: Option<&str>) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s?.get(..10)?, "%Y-%m-%d").ok()
+}
+
+fn near(a: Option<NaiveDate>, b: Option<NaiveDate>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if (a - b).num_days().abs() <= 1)
 }
 
 /// Sportarr's event-type names ("PPV,FightNight") for Matinee's.
@@ -53,14 +94,39 @@ pub async fn sync_events(state: &AppState, title_id: i64, events: &[Value]) -> a
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let existing: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>("SELECT event_id, id FROM episodes WHERE title_id = ? AND event_id IS NOT NULL").bind(title_id).fetch_all(&state.db).await?.into_iter().collect();
     let s = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_owned).filter(|x| !x.is_empty());
+    // Every event's day, to keep a second source from doubling one up and to
+    // let a sportarr.net event take over one first found on ESPN.
+    let mut days: Vec<(i64, String, Option<NaiveDate>)> = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>("SELECT id, event_id, air_date FROM episodes WHERE title_id = ?")
+        .bind(title_id)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|(id, ev, d)| (id, ev.unwrap_or_default(), day(d.as_deref())))
+        .collect();
     let mut fresh: Vec<&Value> = Vec::new();
     let mut out = LeagueSync::default();
     for e in events {
         let Some(id) = s(e, "idEvent") else { continue };
-        let Some(row) = existing.get(&id) else {
+        let when = day(s(e, "dateEvent").as_deref());
+        let Some(row) = existing.get(&id).copied().or_else(|| {
+            // sportarr.net now lists an event first found on ESPN: it takes the id.
+            (!id.starts_with("espn-")).then(|| days.iter().find(|(_, ev, d)| ev.starts_with("espn-") && near(*d, when)).map(|r| r.0)).flatten()
+        }) else {
+            if id.starts_with("espn-") && days.iter().any(|(_, _, d)| near(*d, when)) {
+                continue;
+            }
+            days.push((0, id.clone(), when));
             fresh.push(e);
             continue;
         };
+        if !id.starts_with("espn-") {
+            sqlx::query("UPDATE episodes SET event_id = ?, source_id = ? WHERE id = ? AND event_id LIKE 'espn-%'").bind(&id).bind(id.trim_start_matches("ev-").parse::<i64>().unwrap_or(-row)).bind(row).execute(&state.db).await?;
+            if let Some(d) = days.iter_mut().find(|r| r.0 == row) {
+                d.1 = id.clone();
+            }
+        } else if existing.get(&id).is_none() {
+            continue;
+        }
         let title = s(e, "strEvent").unwrap_or_default();
         sqlx::query("UPDATE episodes SET name = ?, air_date = COALESCE(?, air_date), air_date_utc = COALESCE(?, air_date_utc), overview = COALESCE(?, overview), event_type = ? WHERE id = ?")
             .bind(&title)
@@ -85,6 +151,7 @@ pub async fn sync_events(state: &AppState, title_id: i64, events: &[Value]) -> a
         // Sportarr's "Future" monitoring: upcoming events of the followed types.
         let watch = monitored && follows.iter().any(|f| f == &type_name(kind).to_lowercase()) && date.as_deref().is_none_or(|d| d >= today.as_str());
         let source_id: i64 = id.trim_start_matches("ev-").parse().unwrap_or_else(|_| -(2_000_000_000 + season * 1000 + number));
+        let source_id = if id.starts_with("espn-") { -(id.trim_start_matches("espn-").parse::<i64>().unwrap_or(0) + 3_000_000_000) } else { source_id };
         sqlx::query(
             "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, event_id, event_type, monitored_parts)
              VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) ON CONFLICT (title_id, source_id) DO NOTHING",
@@ -111,9 +178,25 @@ pub async fn sync_events(state: &AppState, title_id: i64, events: &[Value]) -> a
 /// Last season, this one and next, for one league.
 pub async fn refresh_one(state: &AppState, title_id: i64, league: &str) -> anyhow::Result<LeagueSync> {
     let year = Utc::now().year() as i64;
+    let name: String = sqlx::query_scalar("SELECT title FROM titles WHERE id = ?").bind(title_id).fetch_one(&state.db).await?;
+    let espn = espn_path(&name);
     let mut total = LeagueSync::default();
     for season in [year - 1, year, year + 1] {
-        let events = season_events(state, league, season).await?;
+        let main = season_events(state, league, season).await;
+        let second = match espn {
+            Some(p) => espn_season(state, p, season).await.ok(),
+            None => None,
+        };
+        // sportarr.net first; ESPN only adds what it doesn't have.
+        let events: Vec<Value> = match (main, second) {
+            (Ok(m), Some(extra)) => {
+                let extra: Vec<Value> = extra.into_iter().filter(|x| !m.iter().any(|e| near(day(e.get("dateEvent").and_then(Value::as_str)), day(x.get("dateEvent").and_then(Value::as_str))))).collect();
+                m.into_iter().chain(extra).collect()
+            }
+            (Ok(m), None) => m,
+            (Err(_), Some(extra)) => extra,
+            (Err(e), None) => return Err(e),
+        };
         let s = sync_events(state, title_id, &events).await?;
         total.added += s.added;
         total.updated += s.updated;

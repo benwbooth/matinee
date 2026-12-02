@@ -31,7 +31,8 @@ re!(SPORTARR_ID, r"\{?sportarr-(ev-\d+)\}?");
 
 /// ppv, fightnight, dwcs or other, from the event's title.
 pub fn event_type(title: &str) -> &'static str {
-    if FIGHT_NIGHT.is_match(title) || ON_NETWORK.is_match(title) {
+    // (ESPN names Fight Nights without their number.)
+    if FIGHT_NIGHT.is_match(title) || ON_NETWORK.is_match(title) || title.to_lowercase().contains("fight night") {
         "fightnight"
     } else if PPV.is_match(title) {
         "ppv"
@@ -86,6 +87,30 @@ fn event_key(title: &str) -> Option<(String, i64)> {
     None
 }
 
+/// Fighters' names without accents ("Procházka" is "Prochazka" in releases).
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' => 'a',
+            'ç' | 'č' | 'ć' => 'c',
+            'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ē' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'š' | 'ś' => 's',
+            'ž' | 'ź' | 'ż' => 'z',
+            'ř' => 'r',
+            'ł' => 'l',
+            'đ' | 'ď' => 'd',
+            'ť' => 't',
+            'ğ' => 'g',
+            other => other,
+        })
+        .collect()
+}
+
 /// A league's event, as the matcher sees it.
 pub struct Event<'a> {
     pub id: i64,
@@ -101,28 +126,34 @@ pub fn match_event<'a>(release_title: &str, league: &str, events: &'a [Event<'a>
     if !norm.starts_with(&release::normalize(league)) && !DWCS.is_match(&t) {
         return None;
     }
-    if let Some(key) = event_key(&t) {
-        return events.iter().find(|e| event_key(e.title).as_ref() == Some(&key));
-    }
+    let key = event_key(&t);
+    if let Some(key) = &key
+        && let Some(e) = events.iter().find(|e| event_key(e.title).as_ref() == Some(key)) {
+            return Some(e);
+        }
+    // A numbered release can still be an event named without its number (from
+    // ESPN): only those are tried by date and fighters below.
+    let unnumbered: Vec<&Event> = events.iter().filter(|e| key.is_none() || event_key(e.title).is_none()).collect();
+    let events = unnumbered;
     if DWCS.is_match(&t) {
         // "Dana Whites Contender Series S10E06" / "Week 6" (+ the year).
         let week = WEEK.captures(&t).and_then(|c| c.get(1).or(c.get(2))).and_then(|m| m.as_str().parse::<i64>().ok());
         let year = DATE.captures(&t).map(|c| c[1].to_owned()).or_else(|| Regex::new(r"\b(20\d{2})\b").unwrap().captures(&t).map(|c| c[1].to_owned()));
-        return events.iter().filter(|e| DWCS.is_match(e.title)).find(|e| {
+        return events.iter().copied().filter(|e| DWCS.is_match(e.title)).find(|e| {
             let ew = WEEK.captures(e.title).and_then(|c| c.get(1).or(c.get(2))).and_then(|m| m.as_str().parse::<i64>().ok());
             ew.is_some() && ew == week && year.as_ref().is_none_or(|y| e.date.is_some_and(|d| d.starts_with(y.as_str())))
         });
     }
     if let Some(c) = DATE.captures(&t) {
         let date = format!("{}-{}-{}", &c[1], &c[2], &c[3]);
-        if let Some(e) = events.iter().find(|e| e.date.is_some_and(|d| d.starts_with(&date))) {
+        if let Some(e) = events.iter().copied().find(|e| e.date.is_some_and(|d| d.starts_with(&date))) {
             return Some(e);
         }
     }
     // The headliners: "X vs Y" in both.
     let vs = Regex::new(r"(?i)([a-z]+)\s+vs?\s+([a-z]+)").unwrap();
-    let pair = vs.captures(&norm).map(|c| (c[1].to_owned(), c[2].to_owned()))?;
-    events.iter().find(|e| vs.captures(&release::normalize(e.title)).is_some_and(|c| c[1] == pair.0 && c[2] == pair.1))
+    let pair = vs.captures(&fold(&norm)).map(|c| (c[1].to_owned(), c[2].to_owned()))?;
+    events.iter().copied().find(|e| vs.captures(&fold(&release::normalize(e.title))).is_some_and(|c| c[1] == pair.0 && c[2] == pair.1))
 }
 
 /// Search words for an event: "UFC 329" / "UFC Fight Night 285", or the title.
@@ -256,6 +287,10 @@ mod tests {
         assert_eq!(m("UFC.2026.07.11.McGregor.vs.Holloway.1080p"), Some(1));
         assert_eq!(m("Dana Whites Contender Series 2026 Week 6 1080p WEB"), Some(3));
         assert_eq!(m("UFC 330 Somebody vs Else 1080p"), None);
+        // An event from ESPN, named without its number.
+        let espn = [Event { id: 5, title: "UFC Fight Night Procházka vs Stirling", date: Some("2026-11-21") }];
+        assert_eq!(match_event("UFC.Fight.Night.294.Prochazka.vs.Stirling.Main.Card.1080p", "UFC", &espn).map(|e| e.id), Some(5));
+        assert_eq!(event_type("UFC Fight Night Procházka vs Stirling"), "fightnight");
         assert_eq!(part_of_release("UFC.329.Early.Prelims.1080p"), "Early Prelims");
         assert_eq!(part_of_release("UFC 329 Prelims 1080p"), "Prelims");
         assert_eq!(part_of_release("UFC.329.McGregor.vs.Holloway.Main.Card.1080p"), "Main Card");
