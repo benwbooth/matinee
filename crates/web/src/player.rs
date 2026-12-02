@@ -47,15 +47,37 @@ pub struct Target {
     pub start: Option<f64>,
     /// A release to stream (Premiumize) instead of a file on the drive.
     pub source: Option<SourceRef>,
+    /// Play privately: nothing about it goes into the history.
+    pub private: bool,
 }
 
-async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(url: &str, body: &B) -> Result<T, ApiError> {
-    let r = Request::post(url).json(body).map_err(|e| ApiError::Message(e.to_string()))?.send().await.map_err(|e| ApiError::Message(e.to_string()))?;
+/// The answer to POST /api/play: a stream, or Premiumize still fetching it.
+enum PlayReply {
+    Ready(PlayInfo),
+    /// (release name, 0..1)
+    Fetching(String, f64),
+}
+
+async fn request_play(req: &PlayRequest) -> Result<PlayReply, ApiError> {
+    let r = Request::post("/api/play").json(req).map_err(|e| ApiError::Message(e.to_string()))?.send().await.map_err(|e| ApiError::Message(e.to_string()))?;
     match r.status() {
         401 => Err(ApiError::Unauthorized),
-        200..=299 => r.json().await.map_err(|e| ApiError::Message(e.to_string())),
+        202 => {
+            let v: serde_json::Value = r.json().await.map_err(|e| ApiError::Message(e.to_string()))?;
+            Ok(PlayReply::Fetching(v["name"].as_str().unwrap_or_default().to_owned(), v["progress"].as_f64().unwrap_or(0.0)))
+        }
+        200..=299 => r.json().await.map(PlayReply::Ready).map_err(|e| ApiError::Message(e.to_string())),
         _ => Err(ApiError::Message(r.text().await.unwrap_or_default())),
     }
+}
+
+async fn sleep_ms(ms: i32) {
+    let p = js_sys::Promise::new(&mut |done, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&done, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
 }
 
 async fn post_empty<B: serde::Serialize>(url: &str, body: &B) {
@@ -116,6 +138,8 @@ pub fn Player(target: Target) -> impl IntoView {
     let info = RwSignal::new(None::<PlayInfo>);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(true);
+    // Premiumize fetching the release for this stream: (name, 0..1).
+    let fetching = RwSignal::new(None::<(String, f64)>);
     // Position in the whole video = stream offset + video.currentTime.
     let offset = RwSignal::new(0.0f64);
     let now = RwSignal::new(0.0f64);
@@ -193,6 +217,7 @@ pub fn Player(target: Target) -> impl IntoView {
             crop: false,
             force_transcode: false,
             source: t.source.clone(),
+            private: t.private,
         };
         seq.update_value(|n| *n += 1);
         let mine = seq.get_value();
@@ -202,7 +227,26 @@ pub fn Player(target: Target) -> impl IntoView {
             }
         });
         spawn_local(async move {
-            match post_json::<_, PlayInfo>("/api/play", &req).await {
+            // A release Premiumize doesn't have yet: it fetches it into the
+            // cloud (nothing goes on the drive); ask again until it's there.
+            let reply = loop {
+                match request_play(&req).await {
+                    Ok(PlayReply::Fetching(name, progress)) => {
+                        if mine != seq.get_value() || !alive.get_value() {
+                            return;
+                        }
+                        fetching.set(Some((name, progress)));
+                        sleep_ms(4000).await;
+                        if mine != seq.get_value() || !alive.get_value() {
+                            return;
+                        }
+                    }
+                    Ok(PlayReply::Ready(p)) => break Ok(p),
+                    Err(e) => break Err(e),
+                }
+            };
+            fetching.set(None);
+            match reply {
                 Ok(p) if mine != seq.get_value() || !alive.get_value() => stop(p.session),
                 Ok(p) => {
                     if let Some(s) = info.get_untracked().map(|i| i.session).filter(|s| *s != p.session) {
@@ -549,6 +593,9 @@ pub fn Player(target: Target) -> impl IntoView {
                     format!("Downloading from {} peers · {:.1} MB/s · {:.0}%", num("peers") as i64, num("speed") / 1_048_576.0, num("progress") * 100.0)
                 };
                 view! { <div class="torrent-status">{text}</div> }
+            })}
+            {move || (loading.get() && error.get().is_none()).then(|| fetching.get()).flatten().map(|(name, p)| view! {
+                <div class="torrent-status">{format!("Premiumize is fetching it ({:.0}%). It plays as soon as it's there; nothing is saved on the drive.", p * 100.0)}<div class="muted small ellipsis">{name}</div></div>
             })}
             {move || skip_flash.get().map(|(side, at)| {
                 set_timeout(move || if skip_flash.get_untracked().is_some_and(|(_, a)| a == at) { skip_flash.set(None) }, std::time::Duration::from_millis(600));

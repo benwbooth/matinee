@@ -128,6 +128,14 @@ const DEFS: &[Def] = &[
         default: || json!("http://pia-vpn:8080"),
     },
     Def {
+        key: "qbit.stream_keep_minutes",
+        section: "qBittorrent",
+        label: "Remove streamed torrents after",
+        help: "Streaming a release that isn't on Premiumize goes through qBittorrent (category \"Matinee streams\"). Once nothing has played it for this long, the torrent and its files are removed, so streaming never fills the drive. Choosing Download instead keeps it.",
+        kind: || number(5, 10080, "minutes"),
+        default: || json!(30),
+    },
+    Def {
         key: "qbit.username",
         section: "qBittorrent",
         label: "User name",

@@ -153,11 +153,16 @@ pub struct Session {
     pub torrent: Option<Arc<crate::torrent_stream::TorrentFile>>,
     /// Secret for ffmpeg's own reads of the torrent (it can't sign in).
     pub feed: Option<String>,
+    /// Played privately: its progress isn't recorded.
+    pub private: bool,
 }
 
 impl Session {
     pub fn touch(&self) {
         *self.last_access.lock().unwrap() = Instant::now();
+        if let Some(t) = &self.torrent {
+            crate::torrent_stream::note_use(&t.hash);
+        }
     }
 }
 
@@ -170,6 +175,11 @@ impl Sessions {
     /// What's playing now: (title, episode) of every session.
     pub fn playing(&self) -> Vec<(Option<i64>, Option<i64>)> {
         self.map.lock().unwrap().values().map(|s| (s.title_id, s.episode_id)).collect()
+    }
+
+    /// The torrents being streamed now (their hashes).
+    pub fn torrent_hashes(&self) -> Vec<String> {
+        self.map.lock().unwrap().values().filter_map(|s| s.torrent.as_ref().map(|t| t.hash.to_lowercase())).collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
@@ -424,10 +434,11 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         grown_up(&user)?;
     }
     let remote = req.source.is_some();
+    let private = req.private && crate::auth::User::may_go_private(user.role);
     let session_id = crate::auth::new_token()[..20].to_owned();
     let feed = crate::auth::new_token();
     let (file_id, path, title_id, episode_id, torrent) = match &req.source {
-        Some(src) => resolve_remote(&state, &req, src, &feed).await?,
+        Some(src) => resolve_remote(&state, &req, src, &feed, user.id).await?,
         None => {
             let (f, p, t, e) = resolve(&state, &req).await?;
             (f, p, t, e, None)
@@ -446,10 +457,11 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             episode_id,
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
+            private,
         }));
     }
     crate::family::check_play(&state, &user, title_id, episode_id).await?;
-    if user.tracked() && (req.start.is_none() || req.start == Some(0.0)) {
+    if user.tracked() && !private && (req.start.is_none() || req.start == Some(0.0)) {
         let device: String = sqlx::query_scalar("SELECT device FROM sessions WHERE id = ?").bind(user.session_id).fetch_optional(&state.db).await?.unwrap_or_default();
         crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, &device, 0.0).await;
     }
@@ -504,6 +516,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             episode_id,
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
+            private,
         }));
         (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
     } else if mode == "direct" {
@@ -522,6 +535,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             episode_id,
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
+            private,
         }));
         (format!("/api/hls/{session_id}/index.m3u8"), true, how, start)
     };
@@ -651,7 +665,7 @@ const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "
 type Resolved = (i64, String, Option<i64>, Option<i64>, Option<Arc<crate::torrent_stream::TorrentFile>>);
 
 /// A release to stream: from Premiumize when it has it, else as a torrent through qBittorrent.
-async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str) -> AppResult<Resolved> {
+async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str, user: i64) -> AppResult<Resolved> {
     let (title_id, episode_id) = match (req.episode_id, req.title_id) {
         (Some(e), _) => (sqlx::query_scalar("SELECT title_id FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?, Some(e)),
         (None, t) => (t, None),
@@ -686,13 +700,50 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
             }
             Err(e) => why_not_debrid = e.to_string(),
         }
+        // Not cached: Premiumize fetches it into the cloud (cloud only:
+        // nothing is ever written to the drive) and the player asks again
+        // until it's there. Streaming never downloads through qBittorrent
+        // while there's a Premiumize account.
+        return Err(fetch_to_cloud(state, &src, &link, why_not_debrid, user).await);
     }
-    // Not on Premiumize: stream the torrent while qBittorrent downloads it in order.
+    // No Premiumize account: stream the torrent while qBittorrent downloads it
+    // in order (removed again once nothing plays it, torrent_stream::sweep).
     let file = crate::torrent_stream::start(state, &src, episode)
         .await
         .map_err(|e| bad(format!("Couldn't stream that torrent: {e:#}{}", if why_not_debrid.is_empty() { String::new() } else { format!(" (Premiumize: {why_not_debrid})") })))?;
     let port = state.config.listen.rsplit(':').next().unwrap_or("8797").to_owned();
     Ok((0, format!("http://127.0.0.1:{port}/api/stream/feed/{feed}"), title_id, episode_id, Some(file)))
+}
+
+/// A release Premiumize doesn't have yet: its cloud-only transfer (started
+/// now, or the one already running), as "still fetching", or why it can't.
+async fn fetch_to_cloud(state: &AppState, src: &SourceRef, link: &str, why_not_cached: String, user: i64) -> AppError {
+    let hash = src.infohash.clone().or_else(|| crate::premiumize::magnet_hash(link)).map(|h| h.to_lowercase());
+    let find = || async {
+        sqlx::query_as::<_, (String, String, f64, Option<String>)>(
+            "SELECT state, name, cloud_progress, error FROM debrid_downloads
+             WHERE provider = ? AND (src = ? OR (hash IS NOT NULL AND lower(hash) = ?)) ORDER BY id DESC LIMIT 1",
+        )
+        .bind(crate::debrid::PROVIDER)
+        .bind(link)
+        .bind(hash.clone().unwrap_or_default())
+        .fetch_optional(&state.db)
+        .await
+    };
+    let row = match find().await {
+        Ok(r) => r,
+        Err(e) => return AppError::Internal(e.into()),
+    };
+    match row {
+        Some((st, name, progress, _)) if st == "cloud" => AppError::Fetching { name, progress },
+        // Finished in the cloud but Premiumize's cache check still says no: a moment more.
+        Some((st, name, _, _)) if st == "in_cloud" || st == "completed" || st == "downloading" => AppError::Fetching { name, progress: 1.0 },
+        Some((st, name, _, error)) if st == "failed" => bad(format!("Premiumize couldn't get {name}: {}. Pick another release.", error.unwrap_or_default())),
+        _ => match crate::downloads::add_debrid(state, user, link, hash.clone(), crate::torrent_stream::CATEGORY, true).await {
+            Ok(_) => AppError::Fetching { name: src.title.clone(), progress: 0.0 },
+            Err(e) => bad(format!("Premiumize doesn't have that release ({why_not_cached}) and couldn't fetch it: {e:#}. Pick another release.")),
+        },
+    }
 }
 
 /// For passing debrid files through: no overall timeout (a film takes hours), only to connect.
@@ -963,15 +1014,15 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
         s.touch();
     }
     let session = r.session.as_deref().and_then(|id| state.sessions.get(id));
-    let (title_id, episode_id): (Option<i64>, Option<i64>) = match session.filter(|s| s.remote.is_some()) {
+    let (title_id, episode_id): (Option<i64>, Option<i64>) = match session.clone().filter(|s| s.remote.is_some()) {
         Some(s) => (s.title_id, s.episode_id),
         None => {
             let row = sqlx::query("SELECT title_id, episode_id FROM media_files WHERE id = ?").bind(r.file_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
             (row.get("title_id"), row.get("episode_id"))
         }
     };
-    if !user.tracked() {
-        // Private mode: playback works, but nothing about it is kept.
+    if !user.tracked() || session.as_ref().is_some_and(|s| s.private) {
+        // Private mode, or played privately: playback works, but nothing about it is kept.
         return Ok(StatusCode::NO_CONTENT);
     }
     save_progress(&state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;

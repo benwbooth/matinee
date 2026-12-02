@@ -157,6 +157,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "stream_cleanup",
+            label: "Remove streamed torrents",
+            help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent). Streaming never fills the drive.",
+            interval: |_| 5 * 60,
+            run: |s| Box::pin(async move { crate::torrent_stream::sweep(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "acquire_compare",
             label: "Compare with Sonarr and Radarr",
             help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).",

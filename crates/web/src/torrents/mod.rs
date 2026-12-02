@@ -139,7 +139,14 @@ pub struct Ui {
     pub menu: RwSignal<Option<(f64, f64)>>,
     pub prefs: RwSignal<Option<Value>>,
     pub sidebar_open: RwSignal<bool>,
+    /// Show only Matinee's own torrents (its categories and grabs); the
+    /// rest of qBittorrent is one switch away.
+    pub mine_only: RwSignal<bool>,
+    /// Matinee's categories and hashes (GET /api/downloads/mine).
+    pub mine: RwSignal<Option<(Vec<String>, HashSet<String>)>>,
 }
+
+const MINE_KEY: &str = "matinee.torrents.mine_only";
 
 const COLUMNS_KEY: &str = "matinee.torrents.columns";
 const SORT_KEY: &str = "matinee.torrents.sort";
@@ -177,6 +184,26 @@ impl Ui {
             menu: RwSignal::new(None),
             prefs: RwSignal::new(None),
             sidebar_open: RwSignal::new(false),
+            mine_only: RwSignal::new(storage().and_then(|s| s.get_item(MINE_KEY).ok().flatten()).as_deref() != Some("false")),
+            mine: RwSignal::new(None),
+        }
+    }
+
+    /// Which torrents are Matinee's (asked again now and then: new grabs).
+    pub fn load_mine(self) {
+        spawn_local(async move {
+            if let Ok(v) = crate::api::get::<Value>("/api/downloads/mine").await {
+                let cats = v.get("categories").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                let hashes = v.get("hashes").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_lowercase)).collect()).unwrap_or_default();
+                self.mine.set(Some((cats, hashes)));
+            }
+        });
+    }
+
+    pub fn set_mine_only(self, on: bool) {
+        self.mine_only.set(on);
+        if let Some(s) = storage() {
+            let _ = s.set_item(MINE_KEY, if on { "true" } else { "false" });
         }
     }
 
@@ -222,6 +249,19 @@ impl Ui {
     fn matches_filters(self, hash: &str, t: &T) -> bool {
         if !self.status.with(|st| st.matches(t)) {
             return false;
+        }
+        if self.mine_only.get() {
+            let ours = self.mine.with(|m| match m {
+                Some((cats, hashes)) => {
+                    let tc = s(t, "category");
+                    hashes.contains(&hash.to_lowercase()) || cats.iter().any(|c| tc == *c || tc.starts_with(&format!("{c}/")))
+                }
+                // Not known yet: show everything rather than an empty list.
+                None => true,
+            });
+            if !ours {
+                return false;
+            }
         }
         if let Some(c) = self.category.get() {
             let tc = s(t, "category");
@@ -298,6 +338,10 @@ pub fn TorrentsPage() -> impl IntoView {
     provide_context(ui);
     ui.store.run();
     ui.load_prefs();
+    ui.load_mine();
+    // New grabs become Matinee's: ask again every minute.
+    let tick = set_interval_with_handle(move || ui.load_mine(), std::time::Duration::from_secs(60)).ok();
+    on_cleanup(move || if let Some(t) = tick { t.clear() });
     // Search and RSS hand links over to the Add dialog.
     if let Some(extra::AddRequest(req)) = use_context::<extra::AddRequest>() {
         Effect::new(move |_| {
@@ -487,6 +531,10 @@ fn Sidebar() -> impl IntoView {
     let total = move || ui.store.torrents.with(|m| m.len());
     view! {
         <aside class="torrent-sidebar" class:open=move || ui.sidebar_open.get() on:click=|ev| ev.stop_propagation()>
+            <label class="mine-switch" title="On: only the torrents Matinee grabbed, streams and its media categories. Off: everything in qBittorrent.">
+                <input type="checkbox" prop:checked=move || ui.mine_only.get() on:change=move |ev| ui.set_mine_only(event_target_checked(&ev))/>
+                <span>"Matinee's torrents only"</span>
+            </label>
             <h4>"Status"</h4>
             {move || Status::ALL.iter().enumerate()
                 .filter(|(i, st)| **st == Status::All || counts.with(|c| c[*i]) > 0 || matches!(st, Status::Downloading | Status::Seeding | Status::Completed | Status::Stopped))

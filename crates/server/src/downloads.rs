@@ -209,6 +209,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/downloads", get(list))
         .route("/api/downloads/add", post(add))
         .route("/api/downloads/speed", get(speed).post(set_speed))
+        .route("/api/downloads/mine", get(mine))
         .route("/api/downloads/debrid/{id}/{action}", post(debrid_action))
         .route("/api/downloads/debrid/account", get(account))
 }
@@ -357,6 +358,25 @@ async fn add(State(state): State<AppState>, Owner(owner): Owner, Json(req): Json
         });
     }
     Ok(Json(out))
+}
+
+/// Which qBittorrent torrents are Matinee's: its categories (the media
+/// categories clean-up knows, and streams) and every hash it grabbed or
+/// linked to a library file. The torrent list shows only these by default.
+async fn mine(State(state): State<AppState>, _owner: Owner) -> AppResult<Json<serde_json::Value>> {
+    let mut categories: Vec<String> = Vec::new();
+    for key in ["cleanup.categories_movies", "cleanup.categories_shows", "cleanup.categories_sports"] {
+        categories.extend(state.settings.list(key));
+    }
+    categories.push(crate::torrent_stream::CATEGORY.to_owned());
+    categories.sort();
+    categories.dedup();
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT lower(hash) FROM (SELECT hash FROM acquire_downloads UNION SELECT hash FROM file_downloads UNION SELECT hash FROM debrid_downloads) WHERE hash IS NOT NULL AND hash <> ''",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(json!({ "categories": categories, "hashes": hashes })))
 }
 
 pub(crate) async fn add_qbit(state: &AppState, link: &str, category: &str) -> anyhow::Result<String> {

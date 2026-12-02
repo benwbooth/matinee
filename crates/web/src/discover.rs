@@ -1,5 +1,7 @@
-//! Discover: what's popular, coming soon or well rated (in the library or
-//! not), with quick Request / Ask, watchlist and (owner) Block on every card.
+//! Discover, laid out like Seerr: rows of posters (trending, popular, coming
+//! soon, top rated, by genre), in the library or not. Every card opens the
+//! title's page; on hover it offers Add (owner) / Request (adults) / Ask
+//! (kids), Stream, the watchlist and (owner) Block.
 
 use crate::api;
 use crate::ctx;
@@ -34,7 +36,30 @@ fn entry_of(it: &DiscoverItem) -> ListEntry {
     }
 }
 
-/// One title card. `asking` opens the request dialog for it.
+/// A title's page: in the library already, or put there unmonitored first
+/// (nothing downloads; its page has Stream and Add). `then` is "" or "/stream".
+pub fn open_item(item: &DiscoverItem, then: &'static str) {
+    let ctx = ctx();
+    let go = move |id: i64| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().set_hash(&format!("title/{id}{then}"));
+        }
+    };
+    if let Some(t) = item.title_id {
+        return go(t);
+    }
+    let body = serde_json::json!({ "kind": item.kind, "tmdb_id": item.tmdb_id, "tvdb_id": item.tvdb_id, "imdb_id": item.imdb_id });
+    ctx.say(format!("Opening {}\u{2026}", item.name), true);
+    spawn_local(async move {
+        match api::discover_open(&body).await {
+            Ok(id) => go(id),
+            Err(e) => ctx.fail(e),
+        }
+    });
+}
+
+/// One title card, as Seerr draws them: the poster with its kind and status,
+/// and on hover what it's about and what you can do. Clicking opens its page.
 #[component]
 pub fn DiscoverCard(item: DiscoverItem, asking: RwSignal<Option<DiscoverItem>>) -> impl IntoView {
     let ctx = ctx();
@@ -42,11 +67,9 @@ pub fn DiscoverCard(item: DiscoverItem, asking: RwSignal<Option<DiscoverItem>>) 
     let owner = ctx.is_owner();
     let on_list = RwSignal::new(item.on_watchlist);
     let status = RwSignal::new(item.status.clone());
-    let it = item.clone();
-    let it2 = item.clone();
-    let it3 = item.clone();
-    let open = item.title_id.filter(|_| item.allowed || !kid);
-    let toggle_watch = move |_| {
+    let (it2, it3, it4, it5) = (item.clone(), item.clone(), item.clone(), item.clone());
+    let toggle_watch = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
         let e = entry_of(&it2);
         let on = on_list.get_untracked();
         spawn_local(async move {
@@ -70,7 +93,8 @@ pub fn DiscoverCard(item: DiscoverItem, asking: RwSignal<Option<DiscoverItem>>) 
             }
         });
     };
-    let block = move |_| {
+    let block = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
         let mut e = entry_of(&it3);
         let Some(reason) = web_sys::window().and_then(|w| w.prompt_with_message(&format!("Block {}? It can't be requested and kids won't see it. Reason (optional):", e.name)).ok().flatten()) else { return };
         e.reason = reason;
@@ -84,27 +108,83 @@ pub fn DiscoverCard(item: DiscoverItem, asking: RwSignal<Option<DiscoverItem>>) 
             }
         });
     };
-    let can_ask = move || status.get().is_empty() || (kid && !it.allowed && status.get() != "blocked" && status.get() != "pending");
+    // Owners add straight away (Matinee watches for it and downloads it);
+    // adults request; kids ask.
+    let adding = RwSignal::new(false);
+    let add = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
+        if !owner {
+            asking.set(Some(it4.clone()));
+            return;
+        }
+        let it = it4.clone();
+        adding.set(true);
+        spawn_local(async move {
+            let req = NewRequest {
+                title_id: it.title_id,
+                kind: it.kind.clone(),
+                tmdb_id: it.tmdb_id,
+                tvdb_id: it.tvdb_id,
+                imdb_id: it.imdb_id.clone(),
+                name: it.name.clone(),
+                year: it.year,
+                poster: it.poster.clone(),
+                overview: it.overview.clone(),
+                ..Default::default()
+            };
+            match api::create_request(&req).await {
+                Ok(_) => {
+                    status.set("requested".into());
+                    ctx.say(format!("Added {}: Matinee is looking for it.", it.name), true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+            adding.set(false);
+        });
+    };
+    let stream = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
+        open_item(&it5, "/stream");
+    };
+    let open = {
+        let it = item.clone();
+        move |_| {
+            if kid && !(it.allowed && it.title_id.is_some()) {
+                asking.set(Some(it.clone()));
+            } else {
+                open_item(&it, "");
+            }
+        }
+    };
+    let can_add = move || matches!(status.get().as_str(), "" | "none");
+    let show = item.kind != "movie";
     view! {
-        <div class="discover-card">
-            <a class="discover-poster" href=open.map(|t| format!("#title/{t}")).unwrap_or_else(|| "javascript:void(0)".into())
-                title=item.overview.clone()>
-                {item.poster.clone().map(|p| view! { <img src=img(&p, 300) alt="" loading="lazy"/> })}
-                {move || badge(&status.get()).map(|(t, c)| view! { <span class=format!("discover-badge {c}")>{t}</span> })}
-                {item.rating.map(|r| view! { <span class="discover-rating">{format!("★ {r:.1}")}</span> })}
-            </a>
-            <div class="discover-name ellipsis" title=item.name.clone()>{item.name.clone()}</div>
-            <div class="muted small">{item.year.map(|y| y.to_string()).unwrap_or_default()}{if item.kind == "movie" { " · Movie" } else { " · Show" }}</div>
-            <div class="discover-actions">
-                {move || can_ask().then(|| { let i = item.clone(); view! {
-                    <button class="primary small" on:click=move |_| asking.set(Some(i.clone()))>{if kid { "Ask" } else { "Request" }}</button>
-                } })}
-                <button class="ghost small icon-only" class:on=move || on_list.get() title=move || if on_list.get() { "On your watchlist (remove)" } else { "Add to your watchlist" }
-                    aria-label="Watchlist" on:click=toggle_watch>{move || if on_list.get() { "✓" } else { "＋" }}</button>
-                {(owner && status.get_untracked() != "blocked").then(|| view! {
-                    <button class="ghost small icon-only danger" title="Block: can't be requested, kids won't see it" aria-label="Block" on:click=block>"⊘"</button>
-                })}
+        <div class="sr-card" role="button" tabindex="0" title=item.name.clone() on:click=open>
+            {item.poster.clone().map(|p| view! { <img src=img(&p, 300) alt="" loading="lazy"/> })}
+            {item.poster.is_none().then(|| view! { <div class="sr-noposter">{item.name.clone()}</div> })}
+            <span class=if show { "sr-kind series" } else { "sr-kind movie" }>{if show { "SERIES" } else { "MOVIE" }}</span>
+            {move || badge(&status.get()).map(|(t, c)| view! { <span class=format!("sr-status {c}") title=t>{match c { "ok" => "✓", "wait" => "●", _ => "⊘" }}</span> })}
+            <div class="sr-hover">
+                <div class="sr-year">{item.year.map(|y| y.to_string()).unwrap_or_default()}</div>
+                <div class="sr-title">{item.name.clone()}</div>
+                <div class="sr-overview">{item.overview.clone()}</div>
+                <div class="sr-actions">
+                    {move || (can_add() && !kid).then(|| view! {
+                        <button class="sr-btn primary" disabled=move || adding.get() on:click=add.clone()
+                            title=if owner { "Add it: Matinee watches for it and downloads it" } else { "Ask for it to be added" }>
+                            {if owner { "＋ Add" } else { "Request" }}
+                        </button>
+                    })}
+                    {(!kid).then(|| view! { <button class="sr-btn" title="Stream it now: nothing is saved on the drive" on:click=stream>"▶ Stream"</button> })}
+                    {kid.then(|| view! { <button class="sr-btn primary" title="A grown-up gets a message and can say yes">"Ask"</button> })}
+                    <button class="sr-btn icon" class:on=move || on_list.get() title=move || if on_list.get() { "On your watchlist (remove)" } else { "Add to your watchlist" }
+                        aria-label="Watchlist" on:click=toggle_watch>{move || if on_list.get() { "✓" } else { "☆" }}</button>
+                    {(owner && status.get_untracked() != "blocked").then(|| view! {
+                        <button class="sr-btn icon danger" title="Block: can't be requested, and kids won't see it" aria-label="Block" on:click=block>"⊘"</button>
+                    })}
+                </div>
             </div>
+            {item.rating.map(|r| view! { <span class="sr-rating">{format!("★ {r:.1}")}</span> })}
         </div>
     }
 }
@@ -183,17 +263,22 @@ pub fn Discover() -> impl IntoView {
                     </section>
                 })}
                 {move || match rows.get() {
-                    None => view! { <p class="muted">"Loading\u{2026}"</p> }.into_any(),
+                    None => (0..3).map(|_| view! {
+                        <section class="lib-row">
+                            <div class="sr-section-head"><h2 class="muted">"\u{2026}"</h2></div>
+                            <div class="row-scroll sr-row">{(0..8).map(|_| view! { <div class="sr-skeleton"></div> }).collect_view()}</div>
+                        </section>
+                    }).collect_view().into_any(),
                     Some(r) if r.is_empty() => view! { <p class="muted">"Nothing to show right now."</p> }.into_any(),
                     Some(r) => r.into_iter().map(|row| {
                         let (key, title) = (row.key.clone(), row.title.clone());
                         view! {
                             <section class="lib-row">
-                                <div class="row-head">
+                                <div class="sr-section-head">
                                     <h2>{row.title.clone()}</h2>
-                                    <button class="ghost small" on:click=move |_| browsing.set(Some((key.clone(), title.clone())))>"See all ›"</button>
+                                    <button class="ghost small" title="Everything in this row, with a genre filter" on:click=move |_| browsing.set(Some((key.clone(), title.clone())))>"See all ›"</button>
                                 </div>
-                                <div class="row-scroll discover-row">{row.items.into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</div>
+                                <div class="row-scroll sr-row">{row.items.into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</div>
                             </section>
                         }
                     }).collect_view().into_any(),

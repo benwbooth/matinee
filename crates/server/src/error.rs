@@ -8,6 +8,9 @@ pub enum AppError {
     Forbidden,
     TooManyAttempts,
     BadRequest(String),
+    /// Not ready yet, ask again shortly (a stream Premiumize is still
+    /// fetching): 202 with {fetching: true, name, progress 0..1}.
+    Fetching { name: String, progress: f64 },
     Internal(anyhow::Error),
 }
 
@@ -33,6 +36,9 @@ impl IntoResponse for AppError {
                 (StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again in a few minutes").into_response()
             }
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+            AppError::Fetching { name, progress } => {
+                (StatusCode::ACCEPTED, axum::Json(serde_json::json!({ "fetching": true, "name": name, "progress": progress }))).into_response()
+            }
             AppError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()

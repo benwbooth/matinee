@@ -38,7 +38,8 @@ async fn api_watchlist() -> Result<Vec<ListEntry>, ApiError> {
 
 pub fn title_from_hash() -> Option<i64> {
     let hash = web_sys::window()?.location().hash().ok()?;
-    hash.strip_prefix("#title/")?.parse().ok()
+    // "#title/12", or "#title/12/stream" (open with Stream's releases showing).
+    hash.strip_prefix("#title/")?.split('/').next()?.parse().ok()
 }
 
 fn initials(title: &str) -> String {
@@ -233,6 +234,12 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                 let seasons: Vec<i64> = { let mut s: Vec<i64> = d.episodes.iter().map(|e| e.season).collect(); s.dedup(); s };
                 let first = d.episodes.iter().find(|e| e.season > 0 && !e.played && e.file.is_some()).map(|e| e.season).or(seasons.last().copied());
                 season.set(first);
+                // Opened with Stream (from Discover): the movie's releases straight away.
+                let stream = web_sys::window().and_then(|w| w.location().hash().ok()).is_some_and(|h| h.ends_with("/stream"));
+                if stream && d.card.kind == "movie" && !ctx.is_kid() {
+                    let label = format!("{}{}", d.card.title, d.card.year.map(|y| format!(" ({y})")).unwrap_or_default());
+                    sheet.set(Some(crate::sources::SourcesFor { title_id: Some(id), episode_id: None, label }));
+                }
                 detail.set(Some(d));
             }
             Err(e) => ctx.fail(e),
@@ -291,7 +298,37 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <div class="chips">{d.genres.iter().map(|g| view! { <span class="chip">{g.clone()}</span> }).collect_view()}</div>
                             <p class="overview">{d.overview.clone()}</p>
                             <div class="row wrap">
-                                {(!c.locked).then(|| play_target.clone().map(|(t, label)| view! { <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button> }))}
+                                {(!c.locked).then(|| play_target.clone().map(|(t, label)| {
+                                    let tp = crate::player::Target { private: true, ..t.clone() };
+                                    view! {
+                                        <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button>
+                                        {(!kid && !ctx.me.with_untracked(|m| m.as_ref().is_some_and(|m| m.private))).then(|| view! {
+                                            <button class="ghost" title="Play without it going into your history, Continue Watching or resume points"
+                                                on:click=move |_| ctx.player.set(Some(tp.clone()))>"Play privately"</button>
+                                        })}
+                                    }
+                                }))}
+                                {(!kid && !c.locked && !d.monitored && c.kind != "sports").then(|| {
+                                    let owner = ctx.is_owner();
+                                    let adding = RwSignal::new(false);
+                                    view! {
+                                        <button class="ghost" disabled=move || adding.get()
+                                            title=if owner { "Add it to the library: Matinee watches for it and downloads it (new episodes too)" } else { "Ask for it to be added to the library" }
+                                            on:click=move |_| {
+                                                adding.set(true);
+                                                spawn_local(async move {
+                                                    match crate::api::create_request(&NewRequest { title_id: Some(id), ..Default::default() }).await {
+                                                        Ok(_) => {
+                                                            ctx.say(if owner { "Added: Matinee is looking for it." } else { "Asked." }, true);
+                                                            if let Ok(d) = get::<TitleDetail>(&format!("/api/titles/{id}")).await { detail.set(Some(d)); }
+                                                        }
+                                                        Err(e) => ctx.fail(e),
+                                                    }
+                                                    adding.set(false);
+                                                });
+                                            }>{if owner { "＋ Add" } else { "Request" }}</button>
+                                    }
+                                })}
                                 {c.locked.then(|| {
                                     let req = NewRequest { title_id: Some(c.id), ..Default::default() };
                                     let seasons_list: Vec<i64> = if c.kind == "movie" { Vec::new() } else { seasons.iter().copied().filter(|s| *s > 0).collect() };

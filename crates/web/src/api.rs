@@ -67,7 +67,7 @@ async fn json<T: DeserializeOwned>(resp: Response) -> ApiResult<T> {
     resp.json().await.map_err(|e| ApiError::Message(format!("Unexpected reply ({e}).")))
 }
 
-async fn get<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
+pub(crate) async fn get<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
     json(check(Request::get(url).send().await).await?).await
 }
 
@@ -416,6 +416,11 @@ pub async fn discover_row(key: &str, page: i64, genre: &str) -> ApiResult<Vec<Di
 
 pub async fn discover_genres() -> ApiResult<Vec<String>> {
     get("/api/discover/genres").await
+}
+
+/// A Discover title's catalog id (put in the catalog unmonitored if needed).
+pub async fn discover_open(body: &serde_json::Value) -> ApiResult<i64> {
+    json(send("POST", "/api/discover/open", body).await?).await
 }
 
 pub async fn discover_search(q: &str) -> ApiResult<Vec<DiscoverItem>> {

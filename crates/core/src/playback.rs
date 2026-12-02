@@ -46,6 +46,10 @@ pub struct PlayRequest {
     pub force_transcode: bool,
     /// Stream a release (debrid) instead of a file on the drive.
     pub source: Option<crate::SourceRef>,
+    /// Play privately: nothing about this playback is recorded (owners and
+    /// adults only; a kid's watching is always recorded).
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

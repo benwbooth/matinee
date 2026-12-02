@@ -23,6 +23,65 @@ pub fn routes() -> Router<AppState> {
         .route("/api/discover/genres", get(genres))
         .route("/api/discover/search", get(search))
         .route("/api/discover/row/{key}", get(row_page))
+        .route("/api/discover/open", axum::routing::post(open))
+}
+
+#[derive(Deserialize)]
+struct OpenRequest {
+    kind: String,
+    #[serde(default)]
+    tmdb_id: Option<i64>,
+    #[serde(default)]
+    tvdb_id: Option<i64>,
+    #[serde(default)]
+    imdb_id: Option<String>,
+}
+
+/// A Discover title's page: puts it in the catalog unmonitored (nothing is
+/// downloaded; its page then offers Stream and Add) and returns its id.
+/// Grown-ups only: kids ask for things instead.
+async fn open(State(state): State<AppState>, user: User, Json(r): Json<OpenRequest>) -> AppResult<Json<i64>> {
+    if !matches!(user.role, Role::Owner | Role::Adult) {
+        return Err(AppError::Forbidden);
+    }
+    let ids = [("tmdb", r.tmdb_id.map(|x| x.to_string())), ("tvdb", r.tvdb_id.map(|x| x.to_string())), ("imdb", r.imdb_id.clone())];
+    for (kind, v) in &ids {
+        if let Some(v) = v.as_ref().filter(|v| !v.is_empty() && *v != "0") {
+            let found: Option<i64> = sqlx::query_scalar(
+                "SELECT x.title_id FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = ? AND x.value = ? AND t.kind = ? LIMIT 1",
+            )
+            .bind(kind)
+            .bind(v)
+            .bind(if r.kind == "movie" { "movie" } else { "series" })
+            .fetch_optional(&state.db)
+            .await?;
+            if let Some(id) = found {
+                return Ok(Json(id));
+            }
+        }
+    }
+    let fail = |e: anyhow::Error| crate::error::bad(format!("Couldn't look that up: {e:#}"));
+    let id = if r.kind == "movie" {
+        let tmdb = match r.tmdb_id.filter(|x| *x > 0) {
+            Some(t) => t,
+            None => {
+                let imdb = r.imdb_id.clone().ok_or_else(|| crate::error::bad("That movie has no id to look up."))?;
+                crate::acquire::metadata::search_titles(&state, "movie", &format!("imdb:{imdb}")).await.map_err(fail)?.first().and_then(|m| m.tmdb_id).ok_or_else(|| crate::error::bad("Couldn't find that movie."))?
+            }
+        };
+        crate::acquire::movies::add_movie(&state, &crate::acquire::movies::AddMovie { tmdb, monitored: Some(false), ..Default::default() }).await.map_err(fail)?
+    } else {
+        let tvdb = match r.tvdb_id.filter(|x| *x > 0) {
+            Some(t) => t,
+            None => {
+                let imdb = r.imdb_id.clone().ok_or_else(|| crate::error::bad("That show has no id to look up."))?;
+                crate::acquire::metadata::search_titles(&state, "series", &format!("imdb:{imdb}")).await.map_err(fail)?.first().and_then(|m| m.tvdb_id).ok_or_else(|| crate::error::bad("Couldn't find that show."))?
+            }
+        };
+        let req = crate::acquire::series::AddSeries { tvdb, monitored: Some(false), monitor: "none".into(), ..Default::default() };
+        crate::acquire::series::add_series(&state, &req).await.map_err(fail)?
+    };
+    Ok(Json(id))
 }
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io";

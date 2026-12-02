@@ -15,7 +15,9 @@ Item {
     property var info: null                  // PlayInfo from POST /api/play
     property var request: null               // what was asked for
     property real offset: 0                  // HLS streams start partway in
-    property bool active: info !== null
+    // Premiumize is fetching the release for this stream: {name, progress}.
+    property var fetching: null
+    property bool active: info !== null || fetching !== null
     property bool cropped: cropBox !== null
     // The picture without its bars, as fractions of the frame {x, y, w, h}.
     property var cropBox: null
@@ -43,11 +45,20 @@ Item {
     }
     function play(req) {
         if (info) stop(false)
+        if (req !== request) fetching = null
         request = req
         upNext.visible = false
         const body = Object.assign({ caps: caps() }, req)
-        Async.send(App.m, "POST", "/api/play", body, i => start(i), e => { Async.onError("Can't play this: " + e); pv.closed() })
+        Async.send(App.m, "POST", "/api/play", body, i => {
+            if (request !== req) return
+            // Not cached yet: Premiumize fetches it into the cloud (nothing
+            // goes on the drive); ask again until it's there.
+            if (i && i.fetching) { fetching = i; fetchRetry.restart(); return }
+            fetching = null
+            start(i)
+        }, e => { fetching = null; Async.onError("Can't play this: " + e); pv.closed() })
     }
+    Timer { id: fetchRetry; interval: 4000; onTriggered: if (pv.fetching && pv.request) pv.play(pv.request) }
     function start(i) {
         info = i
         offset = i.hls ? i.start : 0
@@ -82,6 +93,7 @@ Item {
         Async.send(App.m, "POST", "/api/progress", { file_id: info.file_id, position: position, duration: total, ended: ended === true, session: info.session }, null, () => {})
     }
     function stop(leave) {
+        if (fetching && !info) { fetching = null; fetchRetry.stop(); if (leave !== false) closed(); return }
         if (!info) return
         if (!ending) report(false)
         const s = info.session
@@ -196,6 +208,23 @@ Item {
         }
     }
     BusyDots { anchors.centerIn: parent; color: "white"; running: pv.active && (mp.buffering || mp.idle) }
+    Column {
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: 40
+        spacing: 6
+        visible: pv.fetching !== null
+        GLabel {
+            anchors.horizontalCenter: parent.horizontalCenter
+            color: "white"
+            text: pv.fetching ? "Premiumize is fetching it (" + Math.round((pv.fetching.progress || 0) * 100) + "%)" : ""
+            font.pixelSize: Theme.title
+        }
+        GLabel {
+            anchors.horizontalCenter: parent.horizontalCenter
+            color: Qt.rgba(1, 1, 1, 0.7)
+            text: "It plays as soon as it's there. Nothing is saved on the drive."
+        }
+    }
 
     // ---- controls: shown on mouse movement, hidden after 3 s ----
     property bool controlsShown: true

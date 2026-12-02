@@ -16,8 +16,55 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-/// qBittorrent category for torrents Matinee streams (they finish downloading afterwards).
+/// qBittorrent category for torrents Matinee streams. Removed with their files
+/// once nothing has played them for `qbit.stream_keep_minutes` (`sweep`).
 pub const CATEGORY: &str = "Matinee streams";
+
+/// When each streamed torrent was last read (by hash).
+fn last_used() -> &'static std::sync::Mutex<std::collections::HashMap<String, Instant>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// A stream read from this torrent just now.
+pub fn note_use(hash: &str) {
+    last_used().lock().unwrap().insert(hash.to_lowercase(), Instant::now());
+}
+
+/// Removes streamed torrents (and their files) nothing has played for a
+/// while, so streaming never fills the drive. Torrents in any other category
+/// (chosen for downloading) are never touched. One unknown since this server
+/// started counts from the start, so a restart never removes one in use.
+pub async fn sweep(state: &AppState) -> Result<String> {
+    if state.settings.text("qbit.url").trim().is_empty() {
+        return Ok("qBittorrent isn't set up".into());
+    }
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(Instant::now);
+    let keep = Duration::from_secs(state.settings.number("qbit.stream_keep_minutes").max(5) as u64 * 60);
+    let enc: String = url::form_urlencoded::byte_serialize(CATEGORY.as_bytes()).collect();
+    let list = state.qbit.get_json(state, "torrents/info", Some(&format!("category={enc}"))).await?;
+    let playing: std::collections::HashSet<String> = state.sessions.torrent_hashes().into_iter().collect();
+    let mut gone = Vec::new();
+    for t in list.as_array().into_iter().flatten() {
+        let hash = t.get("hash").and_then(serde_json::Value::as_str).unwrap_or_default().to_lowercase();
+        if hash.is_empty() || t.get("category").and_then(serde_json::Value::as_str) != Some(CATEGORY) || playing.contains(&hash) {
+            continue;
+        }
+        let since = last_used().lock().unwrap().get(&hash).copied().unwrap_or(started);
+        if since.elapsed() < keep {
+            continue;
+        }
+        state.qbit.post_form(state, "torrents/delete", &[("hashes", hash.as_str()), ("deleteFiles", "true")]).await?;
+        last_used().lock().unwrap().remove(&hash);
+        gone.push(t.get("name").and_then(serde_json::Value::as_str).unwrap_or(&hash).to_owned());
+    }
+    Ok(match gone.len() {
+        0 => "nothing to remove".into(),
+        1 => format!("removed {}", gone[0]),
+        n => format!("removed {n} streamed torrents"),
+    })
+}
 
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"];
 
@@ -168,6 +215,7 @@ pub async fn start(state: &AppState, src: &SourceRef, episode: Option<(i64, i64)
     let qb_path = format!("{}/{}", save.trim_end_matches('/'), name_of(pick));
     let path = PathBuf::from(crate::library::import::map_path(state, &qb_path));
     tracing::info!("streaming torrent {hash} file {index} ({}) from {}", name_of(pick), path.display());
+    note_use(&hash);
     Ok(Arc::new(TorrentFile { hash, index, name: name_of(pick), path, size: size_of(pick), offset, piece_size, pieces: Mutex::new((None, Vec::new())) }))
 }
 
