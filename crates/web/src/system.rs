@@ -1069,7 +1069,7 @@ pub(crate) const GUIDES: &[Guide] = &[
         steps: &[
             "Sign up at themoviedb.org (free) and confirm the email it sends you.",
             "Open your API settings (the button below) and click “Create” or “Request an API key”. Pick “Developer”.",
-            "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “localhost”, and a sentence such as “Personal media server”.",
+            "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “{url}” (this Matinee’s address), and a sentence such as “Personal media server”.",
             "Copy the “API Key” (32 letters and numbers). Not the much longer “API Read Access Token”.",
             "Paste it below and click Check and Save.",
         ],
@@ -1129,7 +1129,10 @@ pub(crate) fn KeyGuide(guide: Guide, settings: RwSignal<Option<Vec<Setting>>>, o
                 <h2>{format!("Get a free {} key", guide.name)}</h2>
                 <p class="muted">{guide.gives}</p>
                 <ol class="guide-steps">
-                    {guide.steps.iter().map(|st| view! { <li>{*st}</li> }).collect_view()}
+                    {guide.steps.iter().map(|st| {
+                        let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+                        view! { <li>{st.replace("{url}", &origin)}</li> }
+                    }).collect_view()}
                 </ol>
                 <p><a class="button-like" href=guide.url target="_blank" rel="noopener">{guide.url_label}" ↗"</a></p>
                 <label>{format!("Your {} key", guide.name)}

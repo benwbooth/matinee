@@ -156,6 +156,15 @@ pub fn Player(target: Target) -> impl IntoView {
     let controls = RwSignal::new(true);
     let menu = RwSignal::new(None::<&'static str>);
     let subtitle = RwSignal::new(None::<usize>);
+    // Subtitle size, kept in this browser for every video (10% to 250%).
+    let storage = || web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+    let sub_scale = RwSignal::new(storage().and_then(|s| s.get_item("matinee.sub_scale").ok().flatten()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0));
+    let set_scale = move |v: f64| {
+        let v = (v.clamp(0.1, 2.5) * 100.0).round() / 100.0;
+        sub_scale.set(v);
+        if let Some(s) = storage() { let _ = s.set_item("matinee.sub_scale", &v.to_string()); }
+    };
+    let step = move |up: bool| { let c = sub_scale.get_untracked(); set_scale(c + if up { if c >= 0.5 { 0.1 } else { 0.05 } } else if c > 0.5 { -0.1 } else { -0.05 }); };
     // Whether the current stream has a subtitle burned into the picture.
     let burned = RwSignal::new(false);
     let crop = RwSignal::new(String::new());
@@ -523,6 +532,8 @@ pub fn Player(target: Target) -> impl IntoView {
                 let next = match subtitle.get_untracked() { None => subs.first().copied(), Some(c) => subs.iter().skip_while(|x| **x != c).nth(1).copied() };
                 set_subtitle(next);
             }
+            "[" => step(false),
+            "]" => step(true),
             "Escape" => if menu.get_untracked().is_some() { menu.set(None) } else { close() },
             _ => return,
         }
@@ -531,6 +542,7 @@ pub fn Player(target: Target) -> impl IntoView {
     on_cleanup(move || keys.remove());
 
     view! {
+        <style>{move || format!(".player-video::cue {{ font-size: calc(clamp(16px, 2.6vw, 34px) * {}); }}", sub_scale.get())}</style>
         <div class="player" node_ref=stage class:idle=move || !controls.get() on:mousemove=move |_| poke() on:click=move |_| poke()>
             <video node_ref=video class="player-video" playsinline=true autoplay=true
                 on:ended=on_ended
@@ -684,6 +696,14 @@ pub fn Player(target: Target) -> impl IntoView {
                                         })}
                                     </div>
                                 })}
+                                <div class="sub-timing" title="Subtitle size, for every video in this browser ([ and ] too)">
+                                    <span class="muted small">"Size"</span>
+                                    <button class="ghost small" aria-label="Smaller subtitles" on:click=move |_| step(false)>"A\u{2212}"</button>
+                                    <input type="range" class="sub-size" min="0.1" max="2.5" step="0.05" prop:value=move || sub_scale.get().to_string()
+                                        on:input=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<f64>() { set_scale(v) } }/>
+                                    <button class="ghost small" aria-label="Bigger subtitles" on:click=move |_| step(true)>"A+"</button>
+                                    <span class="small">{move || format!("{:.0}%", sub_scale.get() * 100.0)}</span>
+                                </div>
                                 <button class="menu-item" class:selected=move || subtitle.get().is_none() on:click=move |_| set_subtitle(None)>"Off"</button>
                                 {info.get().map(|i| i.subtitles.into_iter().map(|s| { let idx = s.index; view! {
                                     <button class="menu-item" class:selected=move || subtitle.get() == Some(idx) on:click=move |_| set_subtitle(Some(idx))>

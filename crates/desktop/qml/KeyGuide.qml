@@ -16,7 +16,7 @@ Sheet {
             steps: [
                 "Sign up at themoviedb.org (free) and confirm the email it sends you.",
                 "Open your API settings (the button below) and click “Create” or “Request an API key”. Pick “Developer”.",
-                "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “localhost”, and a sentence such as “Personal media server”.",
+                "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “" + kg.address + "”, and a sentence such as “Personal media server”.",
                 "Copy the “API Key” (32 letters and numbers), not the much longer “API Read Access Token”.",
                 "Paste it below and click Check and Save."
             ]
@@ -33,6 +33,8 @@ Sheet {
             ]
         }
     })[service] || ({ name: "", key: "", gives: "", url: "", urlLabel: "", steps: [] })
+    // This server's address (TMDB's form wants a real web address).
+    readonly property string address: App.m ? String(App.m.server).replace(/\/+$/, "") : ""
     property bool busy: false
     property string error: ""
 

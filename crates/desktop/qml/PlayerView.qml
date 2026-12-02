@@ -17,7 +17,11 @@ Item {
     property real offset: 0                  // HLS streams start partway in
     // Premiumize is fetching the release for this stream: {name, progress}.
     property var fetching: null
-    property bool active: info !== null || fetching !== null
+    // Asked the server, no answer yet: the player shows "Starting…" at once.
+    property bool starting: false
+    // Couldn't start: shown in the player until you go back.
+    property string failure: ""
+    property bool active: info !== null || fetching !== null || starting || failure !== ""
     property bool cropped: cropBox !== null
     // The picture without its bars, as fractions of the frame {x, y, w, h}.
     property var cropBox: null
@@ -48,20 +52,39 @@ Item {
         if (req !== request) fetching = null
         request = req
         upNext.visible = false
+        failure = ""
+        if (!fetching) starting = true
+        startWatch.restart()
         const body = Object.assign({ caps: caps() }, req)
         console.warn("matinee play: asking", JSON.stringify(req))
         Async.send(App.m, "POST", "/api/play", body, i => {
-            if (request !== req) return
+            if (request !== req) { console.warn("matinee play: answer for an older request, ignored"); return }
+            startWatch.stop()
+            starting = false
             // Not cached yet: Premiumize fetches it into the cloud (nothing
             // goes on the drive); ask again until it's there.
             if (i && i.fetching) { fetching = i; fetchRetry.restart(); return }
             fetching = null
             start(i)
-        }, e => { fetching = null; Async.onError("Can't play this: " + e); pv.closed() })
+        }, e => {
+            console.warn("matinee play: failed:", e)
+            if (request !== req) return
+            startWatch.stop()
+            fail(e)
+        })
     }
+    function fail(e) {
+        starting = false
+        fetching = null
+        fetchRetry.stop()
+        failure = e || "Something went wrong."
+    }
+    // No answer at all: say so rather than wait for ever.
+    Timer { id: startWatch; interval: 60000; onTriggered: if (pv.starting && !pv.info) { console.warn("matinee play: no answer in 60 s"); pv.fail("Matinee didn't answer in a minute. Try again, or pick another stream.") } }
     Timer { id: fetchRetry; interval: 4000; onTriggered: if (pv.fetching && pv.request) pv.play(pv.request) }
     function start(i) {
-        console.warn("matinee play: got", i.method, i.url, "start", i.start, "resume", i.resume)
+        console.warn("matinee play: got", i ? i.method : "nothing", i ? i.url : "", "start", i ? i.start : "", "resume", i ? i.resume : "")
+        if (!i || !i.url) { fail("The server's answer had nothing to play."); return }
         info = i
         offset = i.hls ? i.start : 0
         cropBox = null
@@ -77,6 +100,7 @@ Item {
         mp.setProp("http-header-fields", App.m.authHeader())
         mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume)))
         mp.setProp("pause", "no")
+        subPanel.applyStyle()
         App.m.inhibitIdle(true)
         if (view.ready) load()
     }
@@ -99,7 +123,11 @@ Item {
         Async.send(App.m, "POST", "/api/progress", { file_id: info.file_id, position: position, duration: total, ended: ended === true, session: info.session }, null, () => {})
     }
     function stop(leave) {
-        if (fetching && !info) { fetching = null; fetchRetry.stop(); if (leave !== false) closed(); return }
+        if (!info && (fetching || starting || failure)) {
+            fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop(); request = null
+            if (leave !== false) closed()
+            return
+        }
         if (!info) return
         if (!ending) report(false)
         const s = info.session
@@ -110,6 +138,7 @@ Item {
         if (leave !== false) closed()
     }
     function setMpv(name, value) { mp.setProp(name, value) }       // tests
+    function setSubScale(v) { subPanel.setScale(v) }                // tests
     function showSubtitles() { subPanel.visible = true; poke() }   // tests
     function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
     function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
@@ -219,7 +248,30 @@ Item {
             y: c ? (frame.height - c.h * height) / 2 - c.y * height : 0
         }
     }
-    BusyDots { anchors.centerIn: parent; color: "white"; running: pv.active && (mp.buffering || mp.idle) }
+    BusyDots { anchors.centerIn: parent; color: "white"; running: pv.failure === "" && (pv.starting || pv.fetching !== null || (pv.info !== null && (mp.buffering || mp.idle))) }
+    GLabel {
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: 40
+        visible: pv.starting && pv.fetching === null
+        color: Qt.rgba(1, 1, 1, 0.8)
+        text: "Starting…"
+        font.pixelSize: Theme.title
+    }
+    Column {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 80, Math.round(560 * Theme.pt))
+        spacing: 12
+        visible: pv.failure !== ""
+        z: 5
+        GLabel { anchors.horizontalCenter: parent.horizontalCenter; text: "Can't play this"; color: "white"; font.pixelSize: Theme.title; font.bold: true }
+        GLabel { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: pv.failure; color: Qt.rgba(1, 1, 1, 0.75); wrapMode: Text.Wrap; elide: Text.ElideNone; maximumLineCount: 6 }
+        Row {
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 10
+            PushButton { text: "Back"; onClicked: pv.stop() }
+            PushButton { primary: true; text: "Try Again"; visible: pv.request !== null; onClicked: { const r = pv.request; pv.request = null; pv.play(r) } }
+        }
+    }
     Column {
         anchors.centerIn: parent
         anchors.verticalCenterOffset: 40
@@ -490,6 +542,10 @@ Item {
         else if (k === Qt.Key_F) toggleFullScreen()
         else if (k === Qt.Key_C) setAutoCrop(!autoCrop, true)
         else if (k === Qt.Key_S) cycle("sub")
+        else if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
+            const s = subPanel.setScale(subPanel.subScale + (k === Qt.Key_BracketRight ? 1 : -1) * (subPanel.subScale > 0.5 || (k === Qt.Key_BracketRight && subPanel.subScale >= 0.5) ? 0.1 : 0.05))
+            toast.show("Subtitle size " + Math.round(s * 100) + "%")
+        }
         else if (k === Qt.Key_A) cycle("audio")
         else if (k === Qt.Key_N) playNext()
         else if (k === Qt.Key_Escape) {

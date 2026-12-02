@@ -26,7 +26,7 @@ QtObject {
     }
     function reply(k, json) {
         const done = waiting[k]
-        if (!done) return
+        if (!done) { console.warn("matinee async: reply nobody waited for", k); return }
         delete waiting[k]
         let v = null
         try { v = JSON.parse(json) } catch (e) { v = { ok: false, error: String(json) } }

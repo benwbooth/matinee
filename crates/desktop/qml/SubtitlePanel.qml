@@ -44,6 +44,34 @@ Rectangle {
         if (t.type === "audio" && t["demux-channel-count"]) s += " · " + t["demux-channel-count"] + " ch"
         return s
     }
+    // Size and place, kept for every video (Settings: sub_scale, sub_pos).
+    // mpv's sub-scale also scales styled (ASS) and picture (PGS) subtitles.
+    readonly property var saved: JSON.parse(App.m ? App.m.settingsJson || "{}" : "{}")
+    readonly property real subScale: saved.sub_scale !== undefined ? saved.sub_scale : 1
+    readonly property int subPos: saved.sub_pos !== undefined ? saved.sub_pos : 100
+    function putStyle(k, v) {
+        const n = Object.assign({}, saved); n[k] = v
+        App.m.saveSettings(JSON.stringify(n))
+    }
+    function applyStyle() {
+        if (!player) return
+        player.setProp("sub-scale", String(subScale))
+        player.setProp("sub-pos", String(subPos))
+    }
+    function setScale(v) {
+        v = Math.max(0.1, Math.min(3, Math.round(v * 100) / 100))
+        player.setProp("sub-scale", String(v))
+        putStyle("sub_scale", v)
+        return v
+    }
+    function setPos(v) {
+        v = Math.max(0, Math.min(100, Math.round(v)))
+        player.setProp("sub-pos", String(v))
+        putStyle("sub_pos", v)
+    }
+    onSubScaleChanged: applyStyle()
+    onSubPosChanged: applyStyle()
+
     function setDelay(d) {
         delay = Math.round(d * 10) / 10
         player.setProp("sub-delay", String(delay))
@@ -138,6 +166,69 @@ Rectangle {
             Repeater {
                 model: sp.subs
                 delegate: Choice { required property var modelData; text: sp.label(modelData) + (modelData.external ? "  ·  saved" : ""); on: modelData.id === sp.sid; onClicked: sp.player.setProp("sid", String(modelData.id)) }
+            }
+
+            // ---- size and place ----
+            Column {
+                width: parent.width
+                spacing: 6
+                GLabel { text: "SIZE"; color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; font.letterSpacing: 1; topPadding: 6 }
+                Row {
+                    width: parent.width
+                    spacing: 6
+                    TimeButton { text: "A−"; tip: "Smaller  ([)"; onClicked: sp.setScale(sp.subScale - (sp.subScale > 0.5 ? 0.1 : 0.05)) }
+                    GSlider {
+                        id: sizeSlider
+                        width: parent.width - 2 * Math.round(46 * Theme.pt) - sizeText.width - 18
+                        anchors.verticalCenter: parent.verticalCenter
+                        from: 0.1; to: 2.5; stepSize: 0.05
+                        value: sp.subScale
+                        fill: Theme.accent
+                        tip: "Subtitle size, for every video"
+                        onMoved: sp.setScale(value)
+                    }
+                    TimeButton { text: "A+"; tip: "Bigger  (])"; onClicked: sp.setScale(sp.subScale + (sp.subScale >= 0.5 ? 0.1 : 0.05)) }
+                    GLabel {
+                        id: sizeText
+                        width: Math.round(44 * Theme.pt)
+                        anchors.verticalCenter: parent.verticalCenter
+                        horizontalAlignment: Text.AlignRight
+                        text: Math.round(sp.subScale * 100) + "%"
+                        color: sp.subScale === 1 ? Theme.fgSecondary : "white"
+                        font.bold: true
+                    }
+                }
+                GLabel { text: "HEIGHT"; color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; font.letterSpacing: 1; topPadding: 4 }
+                Row {
+                    width: parent.width
+                    spacing: 6
+                    TimeButton { text: "↑"; tip: "Higher up the screen"; onClicked: sp.setPos(sp.subPos - 2) }
+                    GSlider {
+                        width: parent.width - 2 * Math.round(46 * Theme.pt) - sizeText.width - 18
+                        anchors.verticalCenter: parent.verticalCenter
+                        from: 0; to: 100; stepSize: 1
+                        // Right = lower, as mpv counts (100 is the bottom).
+                        value: sp.subPos
+                        fill: Theme.accent
+                        tip: "Where the subtitles sit: left is the top of the screen, right the bottom"
+                        onMoved: sp.setPos(value)
+                    }
+                    TimeButton { text: "↓"; tip: "Lower down the screen"; onClicked: sp.setPos(sp.subPos + 2) }
+                    GLabel {
+                        width: sizeText.width
+                        anchors.verticalCenter: parent.verticalCenter
+                        horizontalAlignment: Text.AlignRight
+                        text: sp.subPos === 100 ? "Bottom" : sp.subPos + "%"
+                        color: sp.subPos === 100 ? Theme.fgSecondary : "white"
+                        font.bold: true
+                        font.pixelSize: Theme.small
+                    }
+                }
+                PushButton {
+                    text: "Reset Size and Height"
+                    enabled: sp.subScale !== 1 || sp.subPos !== 100
+                    onClicked: { sp.setScale(1); sp.setPos(100) }
+                }
             }
 
             // ---- timing ----
