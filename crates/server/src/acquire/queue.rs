@@ -278,10 +278,12 @@ pub async fn tick(state: &AppState) -> anyhow::Result<String> {
                                     "sports" => "matinee-sports",
                                     _ => "matinee-tv",
                                 };
-                                if let Err(e) = crate::retention::link_import(state, &dests, hash, &row.route, category, &path).await {
+                                if let Err(e) = crate::retention::link_import(state, &dests, hash, &row.route, category, &path, &row.release_title).await {
                                     tracing::warn!("couldn't record where {} came from: {e:#}", row.release_title);
                                 }
                             }
+                            // Subtitles for the new files straight away (Bazarr reacted to Sonarr's import).
+                            tokio::spawn(crate::subtitles::files::after_import(state.clone(), plans.iter().map(|p| p.dest.to_string_lossy().into_owned()).collect()));
                             set(state, row.id, "UPDATE acquire_downloads SET state = 'imported', progress = 1, path = ?, message = ?, imported_at = ?, updated_at = ? WHERE id = ?", vec![path.into(), format!("Imported {n} file{}", if n == 1 { "" } else { "s" }).into(), stamp.clone().into(), stamp.into()]).await;
                             imported += 1;
                             let title = c.titles.get(&row.title_id).map(|t| t.title.clone()).unwrap_or_default();

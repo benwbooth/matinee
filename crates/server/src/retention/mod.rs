@@ -492,6 +492,7 @@ pub async fn gather(state: &AppState) -> anyhow::Result<Inputs> {
             category: r.get("category"),
             content_path: r.get("content_path"),
             added_at: r.get("added_at"),
+            release: String::new(),
         });
     }
     inp.torrents = torrents(state).await?;
@@ -942,7 +943,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Records which download a freshly imported file came from.
-pub async fn link_import(state: &AppState, paths: &[String], hash: &str, route: &str, category: &str, content_path: &str) -> anyhow::Result<()> {
+pub async fn link_import(state: &AppState, paths: &[String], hash: &str, route: &str, category: &str, content_path: &str, release: &str) -> anyhow::Result<()> {
     let now = Utc::now().to_rfc3339();
     let added: Option<String> = if route == "premiumize" {
         sqlx::query_scalar("SELECT created_at FROM debrid_downloads WHERE hash = ? ORDER BY id DESC LIMIT 1").bind(hash.to_lowercase()).fetch_optional(&state.db).await?
@@ -951,7 +952,7 @@ pub async fn link_import(state: &AppState, paths: &[String], hash: &str, route: 
     };
     for p in paths {
         sqlx::query("DELETE FROM file_downloads WHERE path = ?").bind(p).execute(&state.db).await?;
-        sqlx::query("INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at) VALUES (?, ?, ?, ?, ?, ?, 'matinee', ?)")
+        sqlx::query("INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at, release) VALUES (?, ?, ?, ?, ?, ?, 'matinee', ?, ?)")
             .bind(p)
             .bind(hash.to_lowercase())
             .bind(route)
@@ -959,6 +960,7 @@ pub async fn link_import(state: &AppState, paths: &[String], hash: &str, route: 
             .bind(content_path)
             .bind(&added)
             .bind(&now)
+            .bind(release)
             .execute(&state.db)
             .await?;
     }

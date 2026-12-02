@@ -3,6 +3,12 @@
 //! right away. Provider: OpenSubtitles through the endpoint Stremio's
 //! built-in subtitles use (no account; matches by file hash and release).
 
+pub mod api;
+pub mod files;
+pub mod score;
+pub mod sync;
+pub mod text;
+
 use crate::auth::User;
 use crate::error::{bad, AppError, AppResult};
 use crate::AppState;
@@ -20,12 +26,12 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-const OS_BASE: &str = "https://opensubtitles-v3.strem.io";
+pub(crate) const OS_BASE: &str = "https://opensubtitles-v3.strem.io";
 
 /// Downloads we've offered, by id (only these can be fetched: no open proxy).
 static OFFERED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
-fn http(state: &AppState) -> anyhow::Result<reqwest::Client> {
+pub(crate) fn http(state: &AppState) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder().user_agent(crate::indexers::USER_AGENT).timeout(Duration::from_secs(20));
     let proxy = state.settings.text("vpn.proxy_url");
     if !proxy.is_empty() {
@@ -48,7 +54,7 @@ pub fn os_hash(size: u64, head: &[u8], tail: &[u8]) -> String {
 const BLOCK: u64 = 65536;
 
 /// Hash and size of a local file.
-async fn hash_local(path: &str) -> anyhow::Result<(String, u64)> {
+pub(crate) async fn hash_local(path: &str) -> anyhow::Result<(String, u64)> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut f = tokio::fs::File::open(path).await?;
     let size = f.metadata().await?.len();
@@ -77,7 +83,7 @@ async fn hash_url(url: &str) -> anyhow::Result<(String, u64)> {
 }
 
 /// ISO 639-2/B codes OpenSubtitles uses → readable names.
-fn language_name(code: &str) -> &str {
+pub(crate) fn language_name(code: &str) -> &str {
     match code {
         "eng" => "English",
         "spa" | "spn" => "Spanish",
@@ -267,7 +273,7 @@ async fn online(State(state): State<AppState>, user: User, Path(id): Path<String
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/subtitles/search", get(search)).route("/api/subtitles/online/{id}", get(online))
+    Router::new().route("/api/subtitles/search", get(search)).route("/api/subtitles/online/{id}", get(online)).merge(api::routes())
 }
 
 #[cfg(test)]

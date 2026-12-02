@@ -141,6 +141,14 @@ pub fn defs() -> &'static [TaskDef] {
             log_success: false,
         },
         TaskDef {
+            name: "subtitles",
+            label: "Find missing subtitles",
+            help: "Looks for subtitles in your languages for every movie and episode that's missing them, saves the best match next to the video, upgrades recent ones and syncs them to the speech (Bazarr's job). Long-missing ones are searched less often.",
+            interval: |s| s.settings.number("subtitles.every_hours").max(1) as u64 * 3600,
+            run: |s| Box::pin(async move { crate::subtitles::files::run(&s).await }),
+            log_success: false,
+        },
+        TaskDef {
             name: "cleanup",
             label: "Clean up watched files",
             help: "Deletes watched files once they and their download are old enough (and a torrent has seeded enough), and frees space when the drive is nearly full. Practice run shows what would go without deleting. Also empties old recycle-bin files.",

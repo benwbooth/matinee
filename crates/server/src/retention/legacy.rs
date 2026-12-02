@@ -19,6 +19,8 @@ pub struct Link {
     pub category: String,
     pub content_path: Option<String>,
     pub added_at: Option<String>,
+    /// The release name it was downloaded as.
+    pub release: String,
 }
 
 /// Opens a copy of an app's database (with its write-ahead log, so the newest
@@ -61,7 +63,7 @@ async fn rdtclient(state: &AppState, dir: &Path) -> anyhow::Result<HashMap<Strin
                 continue;
             }
             let content = name.filter(|n| !n.is_empty()).map(|n| map_path(state, &format!("/data/Downloads/debrid-{provider}/{cat}/{n}")));
-            out.insert(hash.clone(), Link { hash, client: "rdtclient".into(), category: cat, content_path: content, added_at: r.get("Added") });
+            out.insert(hash.clone(), Link { hash, client: "rdtclient".into(), category: cat, content_path: content, added_at: r.get("Added"), release: String::new() });
         }
         db.close().await;
     }
@@ -87,20 +89,22 @@ fn link_for(state: &AppState, rdt: &HashMap<String, Link>, hash: &str, client_na
             category: category.into(),
             content_path: dropped.and_then(|d| dropped_root(state, d)),
             added_at: None,
+            release: String::new(),
         });
     }
-    Link { hash, client: "qbittorrent".into(), category: category.into(), content_path: None, added_at: None }
+    Link { hash, client: "qbittorrent".into(), category: category.into(), content_path: None, added_at: None, release: String::new() }
 }
 
 /// Sonarr or Radarr: the newest import of each library path.
 async fn arr_history(state: &AppState, db: &SqlitePool, category: &str, rdt: &HashMap<String, Link>) -> anyhow::Result<HashMap<String, Link>> {
-    let rows = sqlx::query("SELECT DownloadId, Data FROM History WHERE EventType = 3 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY Date, Id").fetch_all(db).await?;
+    let rows = sqlx::query("SELECT DownloadId, Data, COALESCE(SourceTitle, '') AS SourceTitle FROM History WHERE EventType = 3 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY Date, Id").fetch_all(db).await?;
     let mut out = HashMap::new();
     for r in rows {
         let data: Value = serde_json::from_str(&r.get::<String, _>("Data")).unwrap_or(Value::Null);
         let Some(imported) = data.get("importedPath").and_then(Value::as_str).filter(|p| !p.is_empty()) else { continue };
         let client = data.get("downloadClientName").and_then(Value::as_str).unwrap_or_default();
-        let link = link_for(state, rdt, &r.get::<String, _>("DownloadId"), client, category, data.get("droppedPath").and_then(Value::as_str));
+        let mut link = link_for(state, rdt, &r.get::<String, _>("DownloadId"), client, category, data.get("droppedPath").and_then(Value::as_str));
+        link.release = r.get("SourceTitle");
         out.insert(map_path(state, imported), link);
     }
     Ok(out)
@@ -109,7 +113,7 @@ async fn arr_history(state: &AppState, db: &SqlitePool, category: &str, rdt: &Ha
 /// Sportarr: each import, joined to the newest grab of that event before it.
 async fn sportarr_history(state: &AppState, db: &SqlitePool, rdt: &HashMap<String, Link>) -> anyhow::Result<HashMap<String, Link>> {
     let clients: HashMap<i64, String> = sqlx::query_as("SELECT Id, Name FROM DownloadClients").fetch_all(db).await?.into_iter().collect();
-    let grabs = sqlx::query("SELECT EventId, COALESCE(PartName, '') AS PartName, DownloadId, GrabbedAt, DownloadClientId FROM GrabHistory WHERE WasImported = 1 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY GrabbedAt")
+    let grabs = sqlx::query("SELECT EventId, COALESCE(PartName, '') AS PartName, COALESCE(Title, '') AS Title, DownloadId, GrabbedAt, DownloadClientId FROM GrabHistory WHERE WasImported = 1 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY GrabbedAt")
         .fetch_all(db)
         .await?;
     let imports = sqlx::query("SELECT EventId, DestinationPath, COALESCE(Part, '') AS Part, ImportedAt FROM ImportHistories ORDER BY ImportedAt").fetch_all(db).await?;
@@ -123,7 +127,8 @@ async fn sportarr_history(state: &AppState, db: &SqlitePool, rdt: &HashMap<Strin
             .next_back();
         let Some(g) = grab else { continue };
         let client = g.get::<Option<i64>, _>("DownloadClientId").and_then(|id| clients.get(&id)).cloned().unwrap_or_default();
-        let link = link_for(state, rdt, &g.get::<String, _>("DownloadId"), &client, "sportarr", None);
+        let mut link = link_for(state, rdt, &g.get::<String, _>("DownloadId"), &client, "sportarr", None);
+        link.release = g.get("Title");
         out.insert(map_path(state, &i.get::<String, _>("DestinationPath")), link);
     }
     Ok(out)
@@ -177,7 +182,7 @@ pub async fn import(state: &AppState) -> anyhow::Result<String> {
             continue;
         }
         sqlx::query("DELETE FROM file_downloads WHERE path = ? AND source != 'matinee'").bind(path).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at, release) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(path)
             .bind(&l.hash)
             .bind(&l.client)
@@ -186,6 +191,7 @@ pub async fn import(state: &AppState) -> anyhow::Result<String> {
             .bind(&l.added_at)
             .bind(app)
             .bind(&now)
+            .bind(&l.release)
             .execute(&mut *tx)
             .await?;
         n += 1;

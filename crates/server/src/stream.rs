@@ -563,6 +563,28 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             }
         })
         .collect();
+    // Subtitle files saved next to the video (found there, or downloaded by Matinee).
+    let mut subtitles: Vec<MediaTrack> = subtitles;
+    if !remote {
+        let saved: Vec<(i64, String, bool, bool, String)> = sqlx::query_as("SELECT id, language, hi, forced, provider FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced")
+            .bind(file_id)
+            .fetch_all(&state.db)
+            .await?;
+        for (k, (id, lang, hi, forced, provider)) in saved.into_iter().enumerate() {
+            let base = format!("/api/subtitles/saved/{id}/vtt");
+            subtitles.push(MediaTrack {
+                index: 2000 + k,
+                language: lang.clone(),
+                title: format!("{}{}{} · {}", crate::subtitles::language_name(&lang), if hi { " SDH" } else { "" }, if forced { " (forced)" } else { "" }, if provider == "disk" { "file".to_owned() } else { provider }),
+                codec: "saved".into(),
+                channels: None,
+                default: false,
+                forced,
+                url: Some(if stream_start > 0.0 { format!("{base}?offset={stream_start:.3}") } else { base }),
+                image: false,
+            });
+        }
+    }
     if remote {
         let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
         extract_remote_subs(path.clone(), remote_subs_dir(&state, &path), text);

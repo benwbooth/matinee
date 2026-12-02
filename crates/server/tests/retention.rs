@@ -52,7 +52,7 @@ fn qb(hash: &str, cat: &str, ratio: f64, days_old: i64) -> Torrent {
 }
 
 fn link(hash: &str, client: &str, cat: &str) -> Link {
-    Link { hash: hash.into(), client: client.into(), category: cat.into(), content_path: Some(format!("/dl/{hash}")), added_at: Some((Utc::now() - TimeDelta::days(30)).to_rfc3339()) }
+    Link { hash: hash.into(), client: client.into(), category: cat.into(), content_path: Some(format!("/dl/{hash}")), added_at: Some((Utc::now() - TimeDelta::days(30)).to_rfc3339()), ..Default::default() }
 }
 
 #[test]
@@ -343,7 +343,7 @@ async fn reads_the_old_apps() {
     let url = format!("sqlite://{}?mode=rwc", legacy.join("sonarr/sonarr.db").display());
     let db = sqlx::SqlitePool::connect(&url).await.unwrap();
     for q in [
-        "CREATE TABLE History (Id INTEGER PRIMARY KEY, EventType INTEGER, DownloadId TEXT, Data TEXT, Date TEXT)",
+        "CREATE TABLE History (Id INTEGER PRIMARY KEY, EventType INTEGER, DownloadId TEXT, Data TEXT, Date TEXT, SourceTitle TEXT)",
         "CREATE TABLE Tags (Id INTEGER, Label TEXT)",
         "CREATE TABLE Series (Id INTEGER, Tags TEXT)",
         "INSERT INTO Tags VALUES (11, 'keep')",
