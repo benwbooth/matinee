@@ -340,6 +340,7 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                 {format!(" · from {}", d.source)}
                             </p>
                             {ctx.is_owner().then(|| view! { <crate::wanted::TitleDownloads title_id=id kind=c.kind.clone()/> })}
+                            {(ctx.is_owner() && c.kind != "sports").then(|| view! { <crate::subtitles::TitleSubtitles title_id=id/> })}
                         </div>
                     </div>
 

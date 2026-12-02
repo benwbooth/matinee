@@ -617,3 +617,51 @@ pub async fn recycle_restore(id: i64) -> ApiResult<String> {
 pub async fn recycle_purge(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/cleanup/recycle/{id}"), &()).await.map(drop)
 }
+
+pub async fn title_subtitles(title: i64) -> ApiResult<Vec<FileSubtitles>> {
+    get(&format!("/api/subtitles/title/{title}")).await
+}
+
+pub async fn subtitle_search(file: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/file/{file}/search"), &()).await?).await
+}
+
+pub async fn subtitle_offers(file: i64, lang: &str) -> ApiResult<Vec<SubtitleOffer>> {
+    get(&format!("/api/subtitles/file/{file}/offers?lang={}", encode(lang))).await
+}
+
+pub async fn subtitle_download(file: i64, key: &str) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/file/{file}/download"), &serde_json::json!({ "key": key })).await?).await
+}
+
+pub async fn subtitle_extract(file: i64, track: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/file/{file}/extract"), &serde_json::json!({ "track": track })).await?).await
+}
+
+pub async fn subtitle_shift(id: i64, ms: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/saved/{id}/shift"), &serde_json::json!({ "ms": ms })).await?).await
+}
+
+pub async fn subtitle_sync(id: i64) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/saved/{id}/sync"), &()).await?).await
+}
+
+pub async fn subtitle_fix(id: i64, what: &str) -> ApiResult<String> {
+    json(send("POST", &format!("/api/subtitles/saved/{id}/fix"), &serde_json::json!({ "what": what })).await?).await
+}
+
+pub async fn subtitle_delete(id: i64, blacklist: bool) -> ApiResult<String> {
+    json(send("DELETE", &format!("/api/subtitles/saved/{id}?blacklist={blacklist}"), &()).await?).await
+}
+
+pub async fn subtitles_wanted() -> ApiResult<Vec<SubtitleWanted>> {
+    get("/api/subtitles/wanted").await
+}
+
+pub async fn subtitle_blacklist() -> ApiResult<Vec<SubtitleBlacklisted>> {
+    get("/api/subtitles/blacklist").await
+}
+
+pub async fn subtitle_unblacklist(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/subtitles/blacklist/{id}"), &()).await.map(drop)
+}

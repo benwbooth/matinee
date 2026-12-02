@@ -172,6 +172,16 @@ export function togglePip(video) {
 }
 
 // Show the text track with this id (or none when id is "").
+// Moves every line of a subtitle track (the timing control).
+export function shiftTextTrack(video, id, seconds) {
+  const el = [...video.querySelectorAll('track')].find((e) => e.id === id);
+  if (!el || !el.track || !el.track.cues) return;
+  for (const c of [...el.track.cues]) {
+    c.startTime = Math.max(0, c.startTime + seconds);
+    c.endTime = Math.max(0, c.endTime + seconds);
+  }
+}
+
 export function showTextTrack(video, id) {
   for (const t of video.textTracks) {
     const el = [...video.querySelectorAll('track')].find((e) => e.track === t);

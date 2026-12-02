@@ -41,7 +41,9 @@ pub fn Wanted() -> impl IntoView {
     Effect::new(move |_| {
         reason.track();
         kind.track();
-        load();
+        if reason.get_untracked() != "subtitles" {
+            load();
+        }
     });
     let search_now = move |_| {
         busy.set(true);
@@ -63,6 +65,7 @@ pub fn Wanted() -> impl IntoView {
                 <button class="chip" class:active=move || reason.get() == "upgrade" title="On disk, but below the profile's cutoff" on:click=move |_| reason.set("upgrade".into())>
                     {move || format!("Could be better{}", reply.get().map(|r| format!(" {}", r.upgrades)).unwrap_or_default())}
                 </button>
+                <button class="chip" class:active=move || reason.get() == "subtitles" title="Files missing a subtitle language" on:click=move |_| reason.set("subtitles".into())>"Subtitles"</button>
             </div>
             <select on:change=move |ev| kind.set(event_target_value(&ev))>
                 <option value="">"Shows and movies"</option>
@@ -71,10 +74,12 @@ pub fn Wanted() -> impl IntoView {
                 <option value="sports">"Sports"</option>
             </select>
             <span class="grow"></span>
-            <button class="ghost" disabled=move || busy.get() title="Search for the next few wanted ones now (they're also searched a few each hour)" on:click=search_now>
+            <button class="ghost" class:hidden=move || reason.get() == "subtitles" disabled=move || busy.get() title="Search for the next few wanted ones now (they're also searched a few each hour)" on:click=search_now>
                 {move || if busy.get() { "Searching\u{2026}" } else { "Search some now" }}
             </button>
         </div>
+        {move || (reason.get() == "subtitles").then(|| view! { <crate::subtitles::WantedSubtitles/> })}
+        <div class:hidden=move || reason.get() == "subtitles">
         <p class="muted small">"Monitored episodes that have aired and movies that are out, with no file, or a file below the profile's cutoff. Monitoring comes from Sonarr, Radarr and Sportarr until Matinee takes over."</p>
         <ul class="wanted-list">
             {move || reply.get().map(|r| if r.items.is_empty() {
@@ -102,6 +107,7 @@ pub fn Wanted() -> impl IntoView {
                 }).collect_view().into_any()
             })}
         </ul>
+        </div>
         {move || picking.get().map(|t| view! { <SourcesSheet target=t on_close=Callback::new(move |_| picking.set(None))/> })}
     }
 }

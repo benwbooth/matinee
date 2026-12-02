@@ -14,6 +14,7 @@ mod player;
 mod quality;
 mod requests;
 mod sources;
+mod subtitles;
 mod system;
 mod torrents;
 mod wanted;

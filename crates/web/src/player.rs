@@ -29,6 +29,8 @@ extern "C" {
     fn toggle_fullscreen(el: &web_sys::Element);
     #[wasm_bindgen(js_name = showTextTrack)]
     fn show_text_track(video: &web_sys::HtmlVideoElement, id: &str);
+    #[wasm_bindgen(js_name = shiftTextTrack)]
+    fn shift_text_track(video: &web_sys::HtmlVideoElement, id: &str, seconds: f64);
     #[wasm_bindgen(js_name = playError)]
     fn play_error(video: &web_sys::HtmlVideoElement) -> String;
     #[wasm_bindgen(js_name = togglePip)]
@@ -353,7 +355,34 @@ pub fn Player(target: Target) -> impl IntoView {
     };
 
     // Text subtitles are <track> elements; image ones are burned in by a new stream.
+    // Subtitle timing (ms) applied in this player since the track was picked.
+    let sub_delay = RwSignal::new(0i64);
+    let nudge = move |ms: i64| {
+        let (Some(v), Some(c)) = (video.get_untracked(), subtitle.get_untracked()) else { return };
+        shift_text_track(&v, &format!("sub-{c}"), ms as f64 / 1000.0);
+        sub_delay.update(|d| *d += ms);
+    };
+    // A saved subtitle file: its id, so the timing can be written into it.
+    let saved_sub = move || -> Option<i64> {
+        let c = subtitle.get()?;
+        let i = info.get()?;
+        let url = i.subtitles.iter().find(|s| s.index == c)?.url.clone()?;
+        url.strip_prefix("/api/subtitles/saved/")?.split('/').next()?.parse().ok()
+    };
+    let save_timing = move |_| {
+        let (Some(id), ms) = (saved_sub(), sub_delay.get_untracked()) else { return };
+        spawn_local(async move {
+            match crate::api::subtitle_shift(id, ms).await {
+                Ok(_) => {
+                    sub_delay.set(0);
+                    ctx.say("Saved the new timing into the subtitle file.", true);
+                }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
     let set_subtitle = move |choice: Option<usize>| {
+        sub_delay.set(0);
         subtitle.set(choice);
         menu.set(None);
         let Some(i) = info.get_untracked() else { return };
@@ -580,6 +609,17 @@ pub fn Player(target: Target) -> impl IntoView {
                         <button class="ghost" title="Subtitles (C)" class:on=move || subtitle.get().is_some() aria-label="Subtitles" on:click=move |_| menu.update(|m| *m = if *m == Some("subs") { None } else { Some("subs") })>{icon("cc")}</button>
                         {move || (menu.get() == Some("subs")).then(|| view! {
                             <div class="player-menu">
+                                {move || subtitle.get().map(|_| view! {
+                                    <div class="sub-timing" title="Subtitles out of step with the speech? Move them earlier or later">
+                                        <span class="muted small">"Timing"</span>
+                                        <button class="ghost small" aria-label="Subtitles earlier" on:click=move |_| nudge(-250)>"\u{2212}0.25 s"</button>
+                                        <span class="small">{move || format!("{:+.2} s", sub_delay.get() as f64 / 1000.0)}</span>
+                                        <button class="ghost small" aria-label="Subtitles later" on:click=move |_| nudge(250)>"+0.25 s"</button>
+                                        {move || (sub_delay.get() != 0 && saved_sub().is_some()).then(|| view! {
+                                            <button class="ghost small" title="Write this timing into the subtitle file, so it's right next time (and in other players)" on:click=save_timing>"Save to file"</button>
+                                        })}
+                                    </div>
+                                })}
                                 <button class="menu-item" class:selected=move || subtitle.get().is_none() on:click=move |_| set_subtitle(None)>"Off"</button>
                                 {info.get().map(|i| i.subtitles.into_iter().map(|s| { let idx = s.index; view! {
                                     <button class="menu-item" class:selected=move || subtitle.get() == Some(idx) on:click=move |_| set_subtitle(Some(idx))>
