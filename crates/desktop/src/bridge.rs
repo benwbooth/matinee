@@ -66,6 +66,9 @@ pub mod ffi {
         /// Any API call: method, path ("/api/library/home"), JSON body ("" none).
         #[qinvokable]
         fn request(self: Pin<&mut Matinee>, key: &QString, method: &QString, path: &QString, body: &QString);
+        /// A form post (qBittorrent actions through /api/qbit/...): fields is a JSON object.
+        #[qinvokable]
+        fn post_form(self: Pin<&mut Matinee>, key: &QString, path: &QString, fields: &QString);
         /// A server address for a path ("/api/stream/file/3").
         #[qinvokable]
         fn url(self: &Matinee, path: &QString) -> QString;
@@ -262,6 +265,18 @@ impl ffi::Matinee {
                     }
                     m.as_mut().async_reply(qs(&key), qs(&r.to_json()));
                 });
+            },
+        );
+    }
+
+    pub fn post_form(self: Pin<&mut Self>, key: &QString, path: &QString, fields: &QString) {
+        let (key, path) = (key.to_string(), path.to_string());
+        let fields: Value = serde_json::from_str(&fields.to_string()).unwrap_or(json!({}));
+        let qt = self.qt_thread();
+        api::spawn(
+            move || api::call_form(&path, &fields),
+            move |r| {
+                let _ = qt.queue(move |mut m: Pin<&mut ffi::Matinee>| m.as_mut().async_reply(qs(&key), qs(&r.to_json())));
             },
         );
     }

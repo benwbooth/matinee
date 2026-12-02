@@ -135,6 +135,11 @@ ApplicationWindow {
             mk("shows", "Shows", "video-television|video-x-generic"),
             mk("sports", "Sports", "applications-games|trophy"),
             { separator: true },
+            mk("calendar", "Calendar", "view-calendar|office-calendar"),
+            mk("requests", "Requests", "mail-message|dialog-question"),
+            Object.assign(mk("downloads", "Downloads", "folder-download|download"), { enabled: App.role === "owner" }),
+            Object.assign(mk("server", "Server Settings", "preferences-system|configure"), { enabled: App.role === "owner" }),
+            { separator: true },
             mk("search", "Search", "edit-find|system-search"),
             mk("back", "Back", "go-previous", titleStack.length > 0),
             mk("refresh", "Load Again", "view-refresh")
@@ -161,6 +166,10 @@ ApplicationWindow {
         case "movies": go("movies"); break
         case "shows": go("shows"); break
         case "sports": go("sports"); break
+        case "calendar": go("calendar"); break
+        case "requests": go("requests"); break
+        case "downloads": if (App.role === "owner") go("downloads"); break
+        case "server": if (App.role === "owner") go("server"); break
         case "search": go("search"); break
         case "back": back(); break
         case "refresh": reload(); break
@@ -245,7 +254,8 @@ ApplicationWindow {
                 GLabel {
                     anchors.verticalCenter: parent.verticalCenter
                     leftPadding: 6
-                    text: ({ home: "Home", discover: "Discover", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search" })[win.page]
+                    text: ({ home: "Home", discover: "Discover", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search",
+                             calendar: "Calendar", requests: "Requests", downloads: "Downloads", server: "Server Settings" })[win.page]
                     font.bold: true
                     font.pixelSize: Theme.title
                 }
@@ -319,6 +329,34 @@ ApplicationWindow {
                         GTip { visible: rowHover.hovered; text: Help.tip(parent.modelData.tip, parent.modelData.id) }
                     }
                 }
+                Item { width: 1; height: 12 }
+                GLabel { leftPadding: 8; text: "Activity"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
+                Repeater {
+                    model: [
+                        { id: "calendar", text: "Calendar", icon: "view-calendar|office-calendar", tip: "Episodes, movies and games coming up", owner: false },
+                        { id: "requests", text: "Requests", icon: "mail-message|dialog-question", tip: "What the family asked for", owner: false },
+                        { id: "downloads", text: "Downloads", icon: "folder-download|download", tip: "What qBittorrent and Premiumize are fetching", owner: true },
+                        { id: "server", text: "Server Settings", icon: "preferences-system|configure", tip: "Everything the server does, explained", owner: true }
+                    ].filter(x => !x.owner || App.role === "owner")
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: parent.width
+                        height: Theme.sidebarRow
+                        radius: Theme.radius
+                        readonly property bool current: win.page === modelData.id && win.openTitle === 0
+                        color: current ? Theme.selectedInactive : rowHover2.hovered ? Theme.hover : "transparent"
+                        HoverHandler { id: rowHover2 }
+                        TapHandler { onTapped: win.go(parent.modelData.id) }
+                        Row {
+                            x: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+                            GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                            GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        GTip { visible: rowHover2.hovered; text: parent.modelData.tip }
+                    }
+                }
             }
             // Who is signed in, at the bottom.
             Row {
@@ -363,10 +401,14 @@ ApplicationWindow {
                 onStreamTitle: id => win.openTitleId(id, true)
                 onVisibleChanged: if (visible && rows === null && m.signedIn) reload()
             }
+            CalendarView { id: calendarView; anchors.fill: parent; visible: win.page === "calendar" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
+            RequestsView { id: requestsView; anchors.fill: parent; visible: win.page === "requests" && win.openTitle === 0 }
+            DownloadsView { id: downloadsView; anchors.fill: parent; visible: win.page === "downloads" && win.openTitle === 0 }
+            ServerSettingsView { id: serverView; anchors.fill: parent; visible: win.page === "server" && win.openTitle === 0 }
             LibraryView {
                 id: libraryView
                 anchors.fill: parent
-                visible: win.page !== "home" && win.page !== "discover" && win.openTitle === 0
+                visible: ["movies", "shows", "sports", "search"].indexOf(win.page) >= 0 && win.openTitle === 0
                 kind: ({ movies: "movie", shows: "series", sports: "sports", search: "" })[win.page] || ""
                 query: win.page === "search" ? search.text : ""
                 onOpen: i => win.openItem(i)

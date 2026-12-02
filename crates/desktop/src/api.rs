@@ -87,6 +87,34 @@ pub fn call(method: &str, path: &str, body: Option<&Value>, server: Option<&str>
     call_as(method, path, body, server.unwrap_or(&a.server), &a.token)
 }
 
+/// A form post (qBittorrent's API, passed through by the server), signed in
+/// as this device. `fields` is a JSON object of strings.
+pub fn call_form(path: &str, fields: &Value) -> Reply {
+    let a = auth().read().map(|a| a.clone()).unwrap_or_default();
+    let url = format!("{}{path}", a.server);
+    let mut req = agent().post(&url);
+    if !a.token.is_empty() {
+        req = req.set("Cookie", &format!("{COOKIE}={}", a.token));
+    }
+    let pairs: Vec<(String, String)> = fields
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect())
+        .unwrap_or_default();
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    match req.send_form(&refs) {
+        Ok(r) => {
+            let status = r.status();
+            let text = r.into_string().unwrap_or_default();
+            Reply { status, data: serde_json::from_str(&text).unwrap_or(Value::String(text)), error: String::new(), cookie: None }
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Reply { status: code, data: Value::Null, error: plain_error(code, &text), cookie: None }
+        }
+        Err(e) => Reply { status: 0, data: Value::Null, error: e.to_string(), cookie: None },
+    }
+}
+
 /// One call to `server` with this session token ("" none).
 pub fn call_as(method: &str, path: &str, body: Option<&Value>, server: &str, token: &str) -> Reply {
     let server = server.to_string();

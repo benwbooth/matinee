@@ -40,4 +40,12 @@ QtObject {
         })
     }
     function get(m, path, done, failed) { return send(m, "GET", path, null, done, failed) }
+    // qBittorrent actions (form posts through the server's /api/qbit).
+    function form(m, path, fields, done, failed) {
+        return call(m, k => m.postForm(k, path, JSON.stringify(fields)), r => {
+            if (r.ok) { if (done) done(r.data) }
+            else if (failed) failed(r.error, r.status)
+            else if (onError && r.status !== 401) onError(r.error)
+        })
+    }
 }
