@@ -7,6 +7,8 @@ Item {
     id: home
     signal open(var item)
     signal play(var item)
+    signal signInWanted()
+    property bool signedIn: true
     property var rows: []
     property bool loading: false
     property string error: ""
@@ -41,15 +43,16 @@ Item {
         visible: !home.loading && home.rows.length === 0
         GLabel {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: home.error ? "Matinee couldn't load Home." : "Nothing here yet."
+            text: !home.signedIn ? "You're not signed in." : home.error ? "Matinee couldn't load Home." : "Nothing here yet."
             font.pixelSize: Theme.title
         }
         GLabel {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: home.error || "Titles show up here once the library has some."
+            text: !home.signedIn ? "Sign in to your Matinee server to see your library." : (home.error || "Titles show up here once the library has some.")
             color: Theme.fgSecondary
         }
-        PushButton { anchors.horizontalCenter: parent.horizontalCenter; visible: home.error !== ""; text: "Try Again"; onClicked: home.reload() }
+        PushButton { anchors.horizontalCenter: parent.horizontalCenter; visible: home.signedIn && home.error !== ""; text: "Try Again"; onClicked: home.reload() }
+        PushButton { anchors.horizontalCenter: parent.horizontalCenter; visible: !home.signedIn; primary: true; text: "Sign In…"; onClicked: home.signInWanted() }
     }
     BusyDots { anchors.centerIn: parent; running: home.loading && home.rows.length === 0 }
 }

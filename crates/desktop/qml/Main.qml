@@ -88,10 +88,12 @@ ApplicationWindow {
         try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") || "{}") || {} } catch (e) {}
         m.setIconTheme(Theme.dark)
         m.start()
-        // Nothing saved yet (first start): straight to signing in.
-        Qt.callLater(() => { if (!m.starting && !m.signedIn) signIn.open() })
+        // Nothing saved yet (first start): straight to signing in, once the
+        // window is up (a popup opened before that never shows on Qt 6.12).
+        firstSignIn.start()
         if (testing) testTimer.start()
     }
+    Timer { id: firstSignIn; interval: 250; onTriggered: if (!m.starting && !m.signedIn && !signIn.visible) signIn.open() }
     Connections { target: Theme; function onDarkChanged() { m.setIconTheme(Theme.dark) } }
     Connections {
         target: m
@@ -338,6 +340,8 @@ ApplicationWindow {
 
             HomeView {
                 id: homeView
+                signedIn: m.signedIn
+                onSignInWanted: signIn.open()
                 anchors.fill: parent
                 visible: win.page === "home" && win.openTitle === 0
                 onOpen: i => win.openItem(i)

@@ -3,9 +3,10 @@
 
   # Same nixpkgs as screentime (wasm-bindgen-cli 0.2.129, pinned in crates/web).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  # The desktop client: the same nixpkgs revision as grove and sheaf, so it
-  # uses the Qt build the desktop's style and platform plugins were made for.
-  inputs.nixpkgs-qt.url = "github:NixOS/nixpkgs/ab5c18fdedfc8f9bbc9d773f10a540790e2787a7";
+  # The desktop client: the system's nixpkgs revision (/etc/nixos, NixOS 26.11),
+  # so it uses the Qt build the desktop's style and platform plugins were made for.
+  # (/etc/nixos makes it follow its own nixpkgs anyway.)
+  inputs.nixpkgs-qt.url = "github:NixOS/nixpkgs/ddb397fda8b255035d717e1d2b9170f57a8edfc7";
 
   outputs =
     { self, nixpkgs, nixpkgs-qt, ... }:
