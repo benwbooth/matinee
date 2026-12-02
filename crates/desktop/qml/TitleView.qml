@@ -247,6 +247,7 @@ Item {
                 text: {
                     if (!tv.about) return ""
                     const parts = []
+                    if (tv.about.network) parts.push((tv.isShow ? "On " : "") + tv.about.network)
                     const makers = tv.about.makers.map(p => p.name)
                     if (makers.length) parts.push((tv.about.makers[0].role === "Creator" ? "Created by " : "Directed by ") + makers.join(", "))
                     if (tv.about.writers.length) parts.push("Written by " + tv.about.writers.slice(0, 4).join(", "))
@@ -343,8 +344,8 @@ Item {
             GLabel {
                 width: parent.width
                 visible: App.role === "owner" && tv.about !== null && tv.about.missing_keys.length > 0
-                text: (tv.about && tv.about.missing_keys.indexOf("tmdb") >= 0 ? "A free TMDB key adds cast photos, who made it and where it streams (Netflix, Prime Video…). " : "")
-                    + (tv.about && tv.about.missing_keys.indexOf("omdb") >= 0 ? "A free OMDb key adds Rotten Tomatoes and Metacritic. " : "")
+                text: (tv.about && tv.about.missing_keys.indexOf("tmdb") >= 0 ? "A free TMDB key adds every service it streams on (Netflix, Prime Video…). " : "")
+                    + (tv.about && tv.about.missing_keys.indexOf("omdb") >= 0 ? "A free OMDb key adds Rotten Tomatoes and Metacritic for shows. " : "")
                     + "Server Settings › Library."
                 color: Theme.fgTertiary
                 font.pixelSize: Theme.caption

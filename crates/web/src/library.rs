@@ -261,6 +261,13 @@ pub fn TitlePage(id: i64) -> impl IntoView {
     let asking = RwSignal::new(None::<(NewRequest, Vec<i64>)>);
     let reporting = RwSignal::new(false);
     let on_list = RwSignal::new(false);
+    // Cast, makers, ratings, network, where to watch (GET /api/titles/{id}/about).
+    let about = RwSignal::new(None::<serde_json::Value>);
+    spawn_local(async move {
+        if let Ok(a) = get::<serde_json::Value>(&format!("/api/titles/{id}/about")).await {
+            about.set(Some(a));
+        }
+    });
     spawn_local(async move {
         if let Ok(l) = api_watchlist().await {
             on_list.set(l.iter().any(|w| w.title_id == Some(id)));
@@ -336,6 +343,43 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <p class="facts-line muted">{facts.join(" · ")}</p>
                             <div class="chips">{d.genres.iter().map(|g| view! { <span class="chip">{g.clone()}</span> }).collect_view()}</div>
                             <p class="overview">{d.overview.clone()}</p>
+                            {move || about.get().map(|a| {
+                                let st = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+                                let ratings: Vec<(String, String, String, String)> = a["ratings"].as_array().cloned().unwrap_or_default().iter().map(|r| (st(r, "source"), st(r, "label"), st(r, "value"), st(r, "url"))).collect();
+                                let mut line: Vec<String> = Vec::new();
+                                let network = st(&a, "network");
+                                if !network.is_empty() { line.push(network); }
+                                let makers: Vec<String> = a["makers"].as_array().cloned().unwrap_or_default().iter().map(|m| st(m, "name")).collect();
+                                if !makers.is_empty() {
+                                    let created = a["makers"][0]["role"].as_str() == Some("Creator");
+                                    line.push(format!("{} {}", if created { "Created by" } else { "Directed by" }, makers.join(", ")));
+                                }
+                                let writers: Vec<String> = a["writers"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_owned)).take(4).collect();
+                                if !writers.is_empty() { line.push(format!("Written by {}", writers.join(", "))); }
+                                let awards = st(&a, "awards");
+                                if !awards.is_empty() { line.push(awards); }
+                                let providers: Vec<(String, String, String)> = a["providers"].as_array().cloned().unwrap_or_default().iter().map(|p| (st(p, "name"), st(p, "logo"), st(p, "kind"))).collect();
+                                let link = st(&a, "providers_link");
+                                view! {
+                                    {(!ratings.is_empty()).then(|| view! {
+                                        <div class="ratings">{ratings.into_iter().map(|(src, label, value, url)| view! {
+                                            <a class=format!("rating {src}") href=if url.is_empty() { "javascript:void(0)".to_owned() } else { url } target="_blank" rel="noopener noreferrer">
+                                                <span class="rating-dot"></span><span class="muted">{label}</span><strong>{value}</strong>
+                                            </a>
+                                        }).collect_view()}</div>
+                                    })}
+                                    {(!line.is_empty()).then(|| view! { <p class="muted credits-line">{line.join("  ·  ")}</p> })}
+                                    {(!providers.is_empty()).then(|| view! {
+                                        <div class="providers">
+                                            <span class="muted small">"Where to watch"</span>
+                                            {providers.into_iter().map(|(name, logo, kind)| view! {
+                                                <span class="provider" title=format!("{name} ({kind})")>{(!logo.is_empty()).then(|| view! { <img src=img(&logo, 92) alt=name.clone()/> })}</span>
+                                            }).collect_view()}
+                                            {(!link.is_empty()).then(|| view! { <a class="small" href=link target="_blank" rel="noopener noreferrer">"JustWatch ›"</a> })}
+                                        </div>
+                                    })}
+                                }
+                            })}
                             <div class="row wrap">
                                 {(!c.locked).then(|| play_target.clone().map(|(t, label)| {
                                     view! {
@@ -458,11 +502,17 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                         </section>
                     })}
 
-                    {(!d.credits.is_empty()).then(|| view! {
+                    {(!d.credits.is_empty() || about.get().is_some_and(|a| a["cast"].as_array().is_some_and(|c| !c.is_empty()))).then(|| view! {
                         <section class="lib-row">
-                            <h2>"Cast and crew"</h2>
+                            <h2>"Cast"</h2>
                             <HScroll class="cast-row">
-                                {d.credits.clone().into_iter().map(|p| view! {
+                                {about.get().and_then(|a| a["cast"].as_array().cloned()).filter(|c| !c.is_empty()).map(|c| c.into_iter().map(|p| Credit {
+                                    person_id: 0,
+                                    name: p["name"].as_str().unwrap_or_default().to_owned(),
+                                    role: String::new(),
+                                    character: p["role"].as_str().unwrap_or_default().to_owned(),
+                                    image: p["image"].as_str().map(str::to_owned),
+                                }).collect::<Vec<_>>()).unwrap_or_else(|| d.credits.clone()).into_iter().map(|p| view! {
                                     <div class="person">
                                         <div class="person-art"><span>{initials(&p.name)}</span>{p.image.as_ref().map(|i| view! {
                                             // A photo that won't load leaves the initials showing.

@@ -25,11 +25,11 @@ fn http() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("Matinee/", env!("CARGO_PKG_VERSION"))).build().unwrap_or_default()
 }
 
-fn skyhook(state: &AppState) -> String {
+pub(crate) fn skyhook(state: &AppState) -> String {
     state.settings.text("metadata.skyhook_url").trim_end_matches('/').to_owned()
 }
 
-fn radarr_api(state: &AppState) -> String {
+pub(crate) fn radarr_api(state: &AppState) -> String {
     state.settings.text("metadata.radarr_url").trim_end_matches('/').to_owned()
 }
 

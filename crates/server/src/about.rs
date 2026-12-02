@@ -1,9 +1,12 @@
 //! More about a title than the library keeps: who's in it and who made it,
-//! ratings (IMDb, Rotten Tomatoes, Metacritic), where it streams (Netflix,
-//! Prime Video...), awards. From Cinemeta (no key: top cast, director,
-//! writers, IMDb rating, awards), TMDB (tmdb.api_key: the full cast with
-//! photos, creators, where to watch in metadata.region) and OMDb
-//! (omdb.api_key: Rotten Tomatoes and Metacritic). Each answer is cached a day.
+//! ratings (IMDb, Rotten Tomatoes, Metacritic), the network or studio, where
+//! it streams, awards. Where the *arr apps get theirs, with no keys: Radarr's
+//! metadata service for movies (the cast with photos, director, writers,
+//! IMDb/TMDB/Metacritic/Rotten Tomatoes ratings, studio) and Sonarr's Skyhook
+//! for shows (the cast with photos, rating, network); Cinemeta for awards and
+//! what those don't have. Optional: TMDB (tmdb.api_key) for every streaming
+//! service in metadata.region and show creators; OMDb (omdb.api_key) for
+//! Rotten Tomatoes and Metacritic on shows. Each answer is cached a day.
 
 use crate::auth::User;
 use crate::error::{AppError, AppResult};
@@ -60,6 +63,8 @@ pub struct About {
     pub region: String,
     pub awards: String,
     pub country: String,
+    /// The show's network ("Netflix", "HBO") or the movie's studio.
+    pub network: String,
     pub trailer: Option<String>,
     /// What would add more: "tmdb" (cast photos, where to watch), "omdb" (Rotten Tomatoes, Metacritic).
     pub missing_keys: Vec<String>,
@@ -126,7 +131,80 @@ async fn about(State(state): State<AppState>, _user: User, Path(id): Path<i64>) 
         }
     }
 
-    // TMDB (key): the full cast with photos, creators, where to watch.
+    // Where the *arr apps get theirs (no key): Radarr's service for movies,
+    // Skyhook for shows.
+    if movie {
+        let radarr = crate::acquire::metadata::radarr_api(&state);
+        let url = match (id_of("tmdb"), imdb.as_deref()) {
+            (Some(t), _) => Some(format!("{radarr}/v1/movie/{t}")),
+            (None, Some(i)) => Some(format!("{radarr}/v1/movie/imdb/{i}")),
+            _ => None,
+        };
+        let m = match url { Some(u) => get_json(&u).await, None => None };
+        let m = match m { Some(Value::Array(a)) => a.into_iter().next(), other => other };
+        if let Some(m) = m {
+            let headshot = |p: &Value| p.get("Images").and_then(Value::as_array).and_then(|a| a.iter().find(|i| s(i, "CoverType") == "Headshot")).map(|i| s(i, "Url").replace("/original/", "/w185/")).filter(|u| !u.is_empty());
+            let credits = m.get("Credits").cloned().unwrap_or(Value::Null);
+            let cast: Vec<Person> = credits.get("Cast").and_then(Value::as_array).into_iter().flatten().take(30).map(|p| Person { name: s(p, "Name"), role: s(p, "Character"), image: headshot(p) }).filter(|p| !p.name.is_empty()).collect();
+            if !cast.is_empty() {
+                out.cast = cast;
+            }
+            let crew: Vec<&Value> = credits.get("Crew").and_then(Value::as_array).into_iter().flatten().collect();
+            let directors: Vec<Person> = crew.iter().filter(|p| s(p, "Job") == "Director").map(|p| Person { name: s(p, "Name"), role: "Director".into(), image: headshot(p) }).collect();
+            if !directors.is_empty() {
+                out.makers = directors;
+            }
+            let mut writers: Vec<String> = crew.iter().filter(|p| matches!(s(p, "Job").as_str(), "Screenplay" | "Writer" | "Story" | "Novel" | "Author")).map(|p| s(p, "Name")).collect();
+            writers.dedup();
+            if !writers.is_empty() {
+                out.writers = Vec::new();
+                for w in writers {
+                    if !out.writers.contains(&w) {
+                        out.writers.push(w);
+                    }
+                }
+            }
+            out.network = s(&m, "Studio");
+            if out.trailer.is_none() {
+                out.trailer = Some(s(&m, "YoutubeTrailerId")).filter(|t| !t.is_empty());
+            }
+            let r = m.get("MovieRatings").cloned().unwrap_or(Value::Null);
+            let val = |k: &str| r.get(k).and_then(|x| x.get("Value")).and_then(Value::as_f64).filter(|v| *v > 0.0);
+            out.ratings.clear();
+            if let Some(v) = val("Imdb") {
+                out.ratings.push(Rating { source: "imdb".into(), label: "IMDb".into(), value: format!("{v:.1}/10"), url: imdb.as_ref().map(|i| format!("https://www.imdb.com/title/{i}/")) });
+            }
+            if let Some(v) = val("RottenTomatoes") {
+                out.ratings.push(Rating { source: "rotten_tomatoes".into(), label: "Rotten Tomatoes".into(), value: format!("{v:.0}%"), url: None });
+            }
+            if let Some(v) = val("Metacritic") {
+                out.ratings.push(Rating { source: "metacritic".into(), label: "Metacritic".into(), value: format!("{v:.0}/100"), url: None });
+            }
+            if let Some(v) = val("Tmdb") {
+                out.ratings.push(Rating { source: "tmdb".into(), label: "TMDB".into(), value: format!("{:.0}%", v * 10.0), url: id_of("tmdb").map(|t| format!("https://www.themoviedb.org/movie/{t}")) });
+            }
+        }
+    } else if let Some(tvdb) = id_of("tvdb") {
+        let skyhook = crate::acquire::metadata::skyhook(&state);
+        if let Some(m) = get_json(&format!("{skyhook}/v1/tvdb/shows/en/{tvdb}")).await {
+            let cast: Vec<Person> = m.get("actors").and_then(Value::as_array).into_iter().flatten().take(30).map(|p| Person {
+                name: s(p, "name"),
+                role: s(p, "character").split('|').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "),
+                image: Some(s(p, "image")).filter(|u| !u.is_empty()),
+            }).filter(|p| !p.name.is_empty()).collect();
+            if !cast.is_empty() {
+                out.cast = cast;
+            }
+            out.network = Some(s(&m, "originalNetwork")).filter(|n| !n.is_empty()).unwrap_or_else(|| s(&m, "network"));
+            let rating = m.pointer("/rating/value").and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64())).filter(|v| *v > 0.0);
+            if let Some(v) = rating {
+                out.ratings.retain(|r| r.source != "tvdb");
+                out.ratings.push(Rating { source: "tvdb".into(), label: "TVDB".into(), value: format!("{v:.1}/10"), url: Some(format!("https://thetvdb.com/?tab=series&id={tvdb}")) });
+            }
+        }
+    }
+
+    // TMDB (key): every streaming service, creators.
     if tmdb_key.trim().is_empty() {
         out.missing_keys.push("tmdb".into());
     } else {
@@ -147,7 +225,7 @@ async fn about(State(state): State<AppState>, _user: User, Path(id): Path<i64>) 
                     },
                     image: Some(s(p, "profile_path")).filter(|x| !x.is_empty()).map(|x| format!("{TMDB_IMG}/w185{x}")),
                 }).filter(|p| !p.name.is_empty()).collect();
-                if !cast.is_empty() {
+                if !cast.is_empty() && out.cast.iter().all(|p| p.image.is_none()) {
                     out.cast = cast;
                 }
                 let photo = |p: &Value| Some(s(p, "profile_path")).filter(|x| !x.is_empty()).map(|x| format!("{TMDB_IMG}/w185{x}"));
@@ -156,7 +234,7 @@ async fn about(State(state): State<AppState>, _user: User, Path(id): Path<i64>) 
                 } else {
                     v.get("created_by").and_then(Value::as_array).into_iter().flatten().map(|p| Person { name: s(p, "name"), role: "Creator".into(), image: photo(p) }).collect()
                 };
-                if !makers.is_empty() {
+                if !makers.is_empty() && (out.makers.is_empty() || !movie) {
                     out.makers = makers;
                 }
                 if movie && out.writers.is_empty() {
@@ -164,7 +242,7 @@ async fn about(State(state): State<AppState>, _user: User, Path(id): Path<i64>) 
                     out.writers.dedup();
                 }
                 let vote = v.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
-                if vote > 0.0 {
+                if vote > 0.0 && !out.ratings.iter().any(|r| r.source == "tmdb") {
                     out.ratings.push(Rating { source: "tmdb".into(), label: "TMDB".into(), value: format!("{:.0}%", vote * 10.0), url: Some(format!("https://www.themoviedb.org/{path}/{t}")) });
                 }
                 if let Some(p) = v.pointer(&format!("/watch/providers/results/{region}")) {
@@ -189,12 +267,14 @@ async fn about(State(state): State<AppState>, _user: User, Path(id): Path<i64>) 
         if let Some(v) = get_json(&format!("https://www.omdbapi.com/?i={imdb}&apikey={omdb_key}")).await {
             for r in v.get("Ratings").and_then(Value::as_array).into_iter().flatten() {
                 let (src, val) = (s(r, "Source"), s(r, "Value"));
-                let (key, label, url) = match src.as_str() {
+                let (key, label, url): (&str, &str, Option<String>) = match src.as_str() {
                     "Rotten Tomatoes" => ("rotten_tomatoes", "Rotten Tomatoes", None),
                     "Metacritic" => ("metacritic", "Metacritic", None),
                     _ => continue,
                 };
-                out.ratings.push(Rating { source: key.into(), label: label.into(), value: val, url });
+                if !out.ratings.iter().any(|x| x.source == key) {
+                    out.ratings.push(Rating { source: key.into(), label: label.into(), value: val, url });
+                }
             }
             if out.awards.is_empty() {
                 out.awards = s(&v, "Awards").replace("N/A", "");
