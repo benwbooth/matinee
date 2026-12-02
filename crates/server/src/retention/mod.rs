@@ -173,8 +173,8 @@ fn download_reasons(inp: &Inputs, rules: &Rules, f: &FileInfo) -> Vec<String> {
                 (d.category.clone(), parse_time(&d.created_at), None)
             }
             _ => {
-                if l.content_path.is_none() {
-                    out.push("Its RDTClient download is gone".into());
+                if l.content_path.is_none() || l.added_at.is_none() {
+                    out.push("RDTClient no longer lists its download".into());
                     continue;
                 }
                 (l.category.clone(), l.added_at.as_deref().and_then(parse_time), None)
