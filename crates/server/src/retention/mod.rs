@@ -392,11 +392,26 @@ async fn load_files(state: &AppState) -> anyhow::Result<Vec<FileInfo>> {
 }
 
 /// The watched marks of the person whose watching counts, by file path, and
-/// what's playing in Jellyfin. Fails when Jellyfin can't be read.
+/// what's playing in Jellyfin; once Jellyfin is retired, the marks from its
+/// database. Fails when neither can be read.
 async fn jellyfin(state: &AppState, inp: &mut Inputs) -> anyhow::Result<()> {
-    let jf = crate::library::import::Jellyfin::sign_in(state).await?.ok_or_else(|| anyhow::anyhow!("Jellyfin isn't set up, so Matinee can't tell what's been watched"))?;
     let want = state.settings.text("cleanup.watched_by");
     let want = if want.trim().is_empty() { state.settings.text("library.jellyfin_username") } else { want };
+    let Some(jf) = crate::library::import::Jellyfin::sign_in(state).await? else {
+        // Jellyfin retired: what was watched in it, from its database.
+        let marks = crate::library::jellyfin_db::marks(state)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("neither Jellyfin nor its database is set up, so Matinee can't tell what was watched before it"))?;
+        let want = want.trim().to_lowercase();
+        if !marks.iter().any(|m| m.user == want) && !marks.is_empty() {
+            anyhow::bail!("Jellyfin's database has no watching by {want}");
+        }
+        inp.watcher = want.clone();
+        for m in marks.into_iter().filter(|m| m.user == want && m.played) {
+            inp.watched.insert(m.path, (true, m.last_played));
+        }
+        return Ok(());
+    };
     let users = jf.get("Users").await?;
     let user = users
         .as_array()

@@ -753,6 +753,11 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
     if let Err(e) = import_jellyfin(state, &mut report).await {
         report.problems.push(format!("jellyfin: {e:#}"));
     }
+    // Retired Jellyfin: its database still has the watching from before.
+    match crate::library::jellyfin_db::import(state).await {
+        Ok(n) => report.watch += n,
+        Err(e) => report.problems.push(format!("jellyfin database: {e:#}")),
+    }
     if let Err(e) = import_stremio(state, &mut report).await {
         report.problems.push(format!("stremio: {e:#}"));
     }

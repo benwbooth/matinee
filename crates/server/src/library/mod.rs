@@ -3,6 +3,7 @@
 
 pub mod images;
 pub mod import;
+pub mod jellyfin_db;
 pub mod scan;
 
 use crate::AppState;

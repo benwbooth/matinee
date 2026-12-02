@@ -366,3 +366,70 @@ async fn reads_the_old_apps() {
     let keep: i64 = sqlx::query_scalar("SELECT keep FROM titles WHERE id = ?").bind(t).fetch_one(&state.db).await.unwrap();
     assert_eq!(keep, 1);
 }
+
+/// Jellyfin retired: its database (a copy) gives the watching from before,
+/// for the owner and for clean-up, and never overwrites Matinee's own.
+#[tokio::test]
+async fn reads_retired_jellyfins_database() {
+    let _turn = TURN.lock().await;
+    let app = app().await;
+    let state = &app.state;
+    setup_owner(&app).await;
+    let root = tempfile::tempdir().unwrap();
+    let (a, b, c) = (root.path().join("Movies/A.mkv"), root.path().join("Movies/B.mkv"), root.path().join("Movies/C.mkv"));
+    let mut titles = Vec::new();
+    for (i, p) in [&a, &b, &c].into_iter().enumerate() {
+        write(p);
+        let t: i64 = sqlx::query_scalar("INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', ?, ?, '2026', '2026', 'test', ?) RETURNING id")
+            .bind(format!("M{i}"))
+            .bind(format!("m{i}"))
+            .bind(100 + i as i64)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        add_file(state, t, None, p).await;
+        titles.push(t);
+    }
+    // Jellyfin saw the files under /data (mapped to the temp folder).
+    let jf = root.path().join("jellyfin.db");
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", jf.display())).await.unwrap();
+    for q in [
+        "CREATE TABLE Users (Id TEXT PRIMARY KEY, Username TEXT NOT NULL)",
+        "CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Path TEXT)",
+        "CREATE TABLE UserData (ItemId TEXT, UserId TEXT, CustomDataKey TEXT, IsFavorite INTEGER, LastPlayedDate TEXT, PlayCount INTEGER, PlaybackPositionTicks INTEGER, Played INTEGER)",
+        "INSERT INTO Users VALUES ('u1', 'admin')",
+        "INSERT INTO BaseItems VALUES ('i1', '/data/Movies/A.mkv'), ('i2', '/data/Movies/B.mkv'), ('i3', '/data/Movies/C.mkv'), ('s1', NULL)",
+        "INSERT INTO UserData VALUES ('i1', 'u1', 'k', 0, '2026-11-21 06:11:04.374618', 1, 0, 1)",
+        "INSERT INTO UserData VALUES ('i2', 'u1', 'k', 0, NULL, 0, 6000000000, 0)",
+        "INSERT INTO UserData VALUES ('i3', 'u1', 'k', 0, NULL, 0, 9000000000, 0)",
+        "INSERT INTO UserData VALUES ('s1', 'u1', 'k', 0, NULL, 0, 0, 1)",
+    ] {
+        sqlx::query(q).execute(&db).await.unwrap();
+    }
+    db.close().await;
+    set(
+        state,
+        &[
+            ("library.jellyfin_url", json!("")),
+            ("library.jellyfin_db", json!(jf.to_string_lossy())),
+            ("qbit.url", json!("")),
+            ("library.path_map", json!([format!("/data => {}", root.path().display())])),
+        ],
+    )
+    .await;
+    // Matinee already has newer watching of C: kept.
+    sqlx::query("INSERT INTO watch_state (user_id, title_id, played, position) VALUES (1, ?, 0, 42)").bind(titles[2]).execute(&state.db).await.unwrap();
+    assert_eq!(matinee_server::library::jellyfin_db::import(state).await.unwrap(), 2);
+    let rows: Vec<(i64, bool, i64, Option<String>)> =
+        sqlx::query_as("SELECT title_id, played, position, last_played FROM watch_state WHERE user_id = 1 ORDER BY title_id").fetch_all(&state.db).await.unwrap();
+    assert_eq!(rows[0], (titles[0], true, 0, Some("2026-11-21T06:11:04.374618Z".into())));
+    assert_eq!((rows[1].0, rows[1].1, rows[1].2), (titles[1], false, 600));
+    assert_eq!((rows[2].0, rows[2].2), (titles[2], 42));
+    // Again: nothing new.
+    assert_eq!(matinee_server::library::jellyfin_db::import(state).await.unwrap(), 0);
+    // Clean-up counts A as watched (Jellyfin's admin), without Jellyfin running.
+    let inp = retention::gather(state).await.unwrap();
+    assert_eq!(inp.watcher, "admin");
+    assert!(inp.watched.contains_key(&a.to_string_lossy().to_string()));
+    assert!(!inp.watched.contains_key(&b.to_string_lossy().to_string()));
+}

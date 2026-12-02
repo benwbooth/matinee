@@ -25,7 +25,7 @@ pub struct Link {
 
 /// Opens a copy of an app's database (with its write-ahead log, so the newest
 /// rows are there too). None when the app's folder isn't mounted.
-async fn open_copy(state: &AppState, db: &Path) -> anyhow::Result<Option<(SqlitePool, tempfile::TempDir)>> {
+pub(crate) async fn open_copy(state: &AppState, db: &Path) -> anyhow::Result<Option<(SqlitePool, tempfile::TempDir)>> {
     if !db.is_file() {
         return Ok(None);
     }
