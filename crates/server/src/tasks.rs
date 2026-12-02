@@ -167,9 +167,12 @@ pub fn defs() -> &'static [TaskDef] {
         TaskDef {
             name: "stream_cleanup",
             label: "Remove streamed torrents",
-            help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent). Streaming never fills the drive.",
+            help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent), so streaming never fills the drive. Also removes Premiumize transfers an Incognito stream started that nobody played within a day.",
             interval: |_| 5 * 60,
-            run: |s| Box::pin(async move { crate::torrent_stream::sweep(&s).await }),
+            run: |s| Box::pin(async move {
+                let private = crate::debrid::sweep_private(&s).await;
+                crate::torrent_stream::sweep(&s).await.map(|m| m + &private)
+            }),
             log_success: false,
         },
         TaskDef {

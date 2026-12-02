@@ -1748,7 +1748,7 @@ async fn grab(State(state): State<AppState>, Owner(owner): Owner, Json(g): Json<
             (None, Some(h)) => format!("magnet:?xt=urn:btih:{h}&dn={}", url::form_urlencoded::byte_serialize(g.source.title.as_bytes()).collect::<String>()),
             _ => return Err(bad("Couldn't read that .torrent's hash for Premiumize.")),
         };
-        let msg = crate::downloads::add_debrid(&state, owner.id, &link, hash.clone(), &g.category, false).await.map_err(|e| bad(format!("{e:#}")))?;
+        let msg = crate::downloads::add_debrid(&state, owner.id, &link, hash.clone(), &g.category, false, false).await.map_err(|e| bad(format!("{e:#}")))?;
         return Ok(Json(msg));
     }
     match (&file, &magnet) {

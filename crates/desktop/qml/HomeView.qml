@@ -9,6 +9,8 @@ Item {
     signal play(var item)
     signal signInWanted()
     property bool signedIn: true
+    // Checking the saved sign-in with the server at startup.
+    property bool signingIn: false
     property var rows: []
     // The banner: the first title you're in the middle of (with a backdrop),
     // else the newest one.
@@ -151,7 +153,7 @@ Item {
     Column {
         anchors.centerIn: parent
         spacing: 12
-        visible: !home.loading && home.rows.length === 0
+        visible: !home.loading && !home.signingIn && home.rows.length === 0
         GLabel {
             anchors.horizontalCenter: parent.horizontalCenter
             text: !home.signedIn ? "You're not signed in." : home.error ? "Matinee couldn't load Home." : "Nothing here yet."
@@ -165,5 +167,13 @@ Item {
         PushButton { anchors.horizontalCenter: parent.horizontalCenter; visible: home.signedIn && home.error !== ""; text: "Try Again"; onClicked: home.reload() }
         PushButton { anchors.horizontalCenter: parent.horizontalCenter; visible: !home.signedIn; primary: true; text: "Sign In…"; onClicked: home.signInWanted() }
     }
-    BusyDots { anchors.centerIn: parent; running: home.loading && home.rows.length === 0 }
+    BusyDots { anchors.centerIn: parent; running: (home.loading || home.signingIn) && home.rows.length === 0 }
+    GLabel {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenterOffset: 40
+        visible: home.signingIn && home.rows.length === 0
+        text: "Signing in…"
+        color: Theme.fgSecondary
+    }
 }

@@ -33,6 +33,50 @@ ApplicationWindow {
             restored = true
         }
     }
+    // Where you were (page, open title, sidebar, calendar view, search, what
+    // was playing and where), so a restart or reboot comes back to it.
+    QC.Settings {
+        id: lastSession
+        category: "session"
+        location: QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/session.ini"
+        property string state: ""
+    }
+    property bool sessionRestored: false
+    property bool quitting: false
+    readonly property bool sessionInTests: m.env("MATINEE_TEST_RESTORE") === "1"
+    function saveSession() {
+        if ((testing && !sessionInTests) || quitting || !sessionRestored || !m.signedIn) return
+        lastSession.state = JSON.stringify({
+            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode,
+            search: search.text, playing: player.snapshot()
+        })
+        lastSession.sync()
+    }
+    function restoreSession() {
+        if (sessionRestored) return
+        sessionRestored = true
+        if (testing && !sessionInTests) return
+        let s = null
+        try { s = JSON.parse(lastSession.state || "null") } catch (e) {}
+        if (!s) return
+        // The search text first: typing it jumps to Search on its own.
+        if (s.search) search.text = s.search
+        if (s.page) page = s.page
+        if (Array.isArray(s.titles)) titleStack = s.titles.filter(t => typeof t === "number")
+        if (s.sidebar !== undefined) sidebarShown = s.sidebar
+        if (s.calendar) calendarView.mode = s.calendar
+        if (s.playing && s.playing.request) {
+            player.startPaused = true
+            const at = s.playing.position > 0 ? Math.max(0, s.playing.position - 3) : s.playing.request.start
+            player.play(at === undefined || at === null ? s.playing.request : Object.assign({}, s.playing.request, { start: at }))
+        }
+    }
+    onPageChanged: saveSession()
+    onTitleStackChanged: saveSession()
+    onSidebarShownChanged: saveSession()
+    Connections { target: calendarView; function onModeChanged() { win.saveSession() } }
+    Connections { target: player; function onActiveChanged() { win.saveSession() } }
+    Timer { interval: 10000; repeat: true; running: player.active && (!win.testing || win.sessionInTests); onTriggered: win.saveSession() }
     Connections {
         target: win
         function onWidthChanged() { windowPlace.note() }
@@ -107,6 +151,7 @@ ApplicationWindow {
                 homeView.reload()
                 libraryView.reload()
                 if (!win.settings.welcomed && !win.testing) welcome.open()
+                win.restoreSession()
             } else if (!m.starting) {
                 if (player.active) player.stop()
                 signIn.open()
@@ -115,8 +160,8 @@ ApplicationWindow {
         function onStartingChanged() { if (!m.starting && !m.signedIn) signIn.open() }
         function onNotify(level, message) { toast.show(message, [], level === "error") }
     }
-    Connections { target: Qt.application; function onAboutToQuit() { if (player.active) player.stop(false) } }
-    onClosing: if (player.active) player.stop(false)
+    Connections { target: Qt.application; function onAboutToQuit() { win.saveSession(); win.quitting = true; if (player.active) player.stop(false) } }
+    onClosing: { saveSession(); quitting = true; if (player.active) player.stop(false) }
 
     // ---- menus (global menu bar + ☰) ----
     function mk(id, text, icon, enabled) { return { id: id, text: text, icon: icon, enabled: enabled !== false, shortcut: Help.key(id) } }
@@ -444,6 +489,7 @@ ApplicationWindow {
             HomeView {
                 id: homeView
                 signedIn: m.signedIn
+                signingIn: m.starting
                 onSignInWanted: signIn.open()
                 anchors.fill: parent
                 visible: win.page === "home" && win.openTitle === 0

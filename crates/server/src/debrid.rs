@@ -283,6 +283,52 @@ pub async fn forget(state: &AppState, key: &str, id: i64) {
     }
 }
 
+/// Incognito: removes the cloud transfers an Incognito stream started for
+/// this release, from Premiumize and from Matinee's own list, leaving no trace.
+pub async fn forget_private(state: &AppState, key: &str, link: &str, hash: &str) {
+    let rows: Vec<(i64,)> = sqlx::query_as("SELECT id FROM debrid_downloads WHERE private = 1 AND (src = ? OR (? <> '' AND lower(hash) = ?))")
+        .bind(link)
+        .bind(hash)
+        .bind(hash)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    for (id,) in rows {
+        drop_private(state, key, id).await;
+    }
+}
+
+async fn drop_private(state: &AppState, key: &str, id: i64) {
+    if let Ok(rows) = rows(state, &format!("WHERE id = {id}")).await
+        && let Some(row) = rows.into_iter().next()
+    {
+        let api = &state.debrid.api;
+        if let Some(t) = &row.transfer_id {
+            let _ = api.delete_transfer(key, t).await;
+        }
+        if let Some(f) = row.folder_id.as_deref().filter(|f| !f.is_empty()) {
+            let _ = api.delete_folder(key, f).await;
+        } else if let Some(f) = row.file_id.as_deref().filter(|f| !f.is_empty()) {
+            let _ = api.delete_item(key, f).await;
+        }
+    }
+    let _ = sqlx::query("DELETE FROM debrid_downloads WHERE id = ? AND private = 1").bind(id).execute(&state.db).await;
+}
+
+/// Incognito transfers nobody went on to play: removed after a day.
+pub async fn sweep_private(state: &AppState) -> String {
+    let key = key(state);
+    if key.is_empty() {
+        return String::new();
+    }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM debrid_downloads WHERE private = 1 AND created_at < ?").bind(cutoff).fetch_all(&state.db).await.unwrap_or_default();
+    for (id,) in &ids {
+        drop_private(state, &key, *id).await;
+    }
+    if ids.is_empty() { String::new() } else { format!("; removed {} Incognito transfer(s) from Premiumize", ids.len()) }
+}
+
 async fn remove_cloud_copy(state: &AppState, key: &str, row: &Row) {
     let api = &state.debrid.api;
     if let Some(t) = &row.transfer_id {

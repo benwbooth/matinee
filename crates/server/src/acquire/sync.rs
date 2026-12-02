@@ -271,7 +271,7 @@ pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -
     if cached && !crate::debrid::key(state).is_empty() {
         let link = magnet.clone().or_else(|| hash.as_ref().map(|h| format!("magnet:?xt=urn:btih:{h}"))).ok_or_else(|| anyhow::anyhow!("no magnet or hash for Premiumize"))?;
         let owner: i64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional(&state.db).await?.unwrap_or(0);
-        let message = crate::downloads::add_debrid(state, owner, &link, hash.clone(), category, false).await?;
+        let message = crate::downloads::add_debrid(state, owner, &link, hash.clone(), category, false, false).await?;
         return Ok(Grab { message, route: "premiumize", hash });
     }
     let message = match (file, magnet) {

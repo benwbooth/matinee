@@ -438,7 +438,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
     let session_id = crate::auth::new_token()[..20].to_owned();
     let feed = crate::auth::new_token();
     let (file_id, path, title_id, episode_id, torrent) = match &req.source {
-        Some(src) => resolve_remote(&state, &req, src, &feed, user.id).await?,
+        Some(src) => resolve_remote(&state, &req, src, &feed, user.id, private).await?,
         None => {
             let (f, p, t, e) = resolve(&state, &req).await?;
             (f, p, t, e, None)
@@ -665,7 +665,7 @@ const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "
 type Resolved = (i64, String, Option<i64>, Option<i64>, Option<Arc<crate::torrent_stream::TorrentFile>>);
 
 /// A release to stream: from Premiumize when it has it, else as a torrent through qBittorrent.
-async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str, user: i64) -> AppResult<Resolved> {
+async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str, user: i64, private: bool) -> AppResult<Resolved> {
     let (title_id, episode_id) = match (req.episode_id, req.title_id) {
         (Some(e), _) => (sqlx::query_scalar("SELECT title_id FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?, Some(e)),
         (None, t) => (t, None),
@@ -695,7 +695,16 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
                         .ok_or_else(|| bad(format!("S{season:02}E{number:02} isn't in that release.")))?,
                     None => videos.iter().max_by_key(|f| f.size).copied().ok_or_else(|| bad("No video in that release."))?,
                 };
-                tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
+                if private {
+                    // Incognito: a cloud copy fetched for this is no longer
+                    // needed (the link plays from Premiumize's cache): remove it.
+                    let hash = src.infohash.clone().or_else(|| crate::premiumize::magnet_hash(&link)).map(|h| h.to_lowercase()).unwrap_or_default();
+                    let (state, key, link) = (state.clone(), key.clone(), link.clone());
+                    tokio::spawn(async move { crate::debrid::forget_private(&state, &key, &link, &hash).await });
+                    tracing::info!("streaming privately from Premiumize");
+                } else {
+                    tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
+                }
                 return Ok((0, pick.link.clone(), title_id, episode_id, None));
             }
             Err(e) => why_not_debrid = e.to_string(),
@@ -704,7 +713,7 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
         // nothing is ever written to the drive) and the player asks again
         // until it's there. Streaming never downloads through qBittorrent
         // while there's a Premiumize account.
-        return Err(fetch_to_cloud(state, &src, &link, why_not_debrid, user).await);
+        return Err(fetch_to_cloud(state, &src, &link, why_not_debrid, user, private).await);
     }
     // No Premiumize account: stream the torrent while qBittorrent downloads it
     // in order (removed again once nothing plays it, torrent_stream::sweep).
@@ -717,7 +726,7 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
 
 /// A release Premiumize doesn't have yet: its cloud-only transfer (started
 /// now, or the one already running), as "still fetching", or why it can't.
-async fn fetch_to_cloud(state: &AppState, src: &SourceRef, link: &str, why_not_cached: String, user: i64) -> AppError {
+async fn fetch_to_cloud(state: &AppState, src: &SourceRef, link: &str, why_not_cached: String, user: i64, private: bool) -> AppError {
     let hash = src.infohash.clone().or_else(|| crate::premiumize::magnet_hash(link)).map(|h| h.to_lowercase());
     let find = || async {
         sqlx::query_as::<_, (String, String, f64, Option<String>)>(
@@ -739,7 +748,7 @@ async fn fetch_to_cloud(state: &AppState, src: &SourceRef, link: &str, why_not_c
         // Finished in the cloud but Premiumize's cache check still says no: a moment more.
         Some((st, name, _, _)) if st == "in_cloud" || st == "completed" || st == "downloading" => AppError::Fetching { name, progress: 1.0 },
         Some((st, name, _, error)) if st == "failed" => bad(format!("Premiumize couldn't get {name}: {}. Pick another release.", error.unwrap_or_default())),
-        _ => match crate::downloads::add_debrid(state, user, link, hash.clone(), crate::torrent_stream::CATEGORY, true).await {
+        _ => match crate::downloads::add_debrid(state, user, link, hash.clone(), crate::torrent_stream::CATEGORY, true, private).await {
             Ok(_) => AppError::Fetching { name: src.title.clone(), progress: 0.0 },
             Err(e) => bad(format!("Premiumize doesn't have that release ({why_not_cached}) and couldn't fetch it: {e:#}. Pick another release.")),
         },

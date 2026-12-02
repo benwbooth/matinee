@@ -14,6 +14,18 @@ Item {
     id: pv
     property var info: null                  // PlayInfo from POST /api/play
     property var request: null               // what was asked for
+    // Which ask is current: answers to an older one are dropped. (A counter,
+    // not the request object: a var property doesn't keep object identity.)
+    property int asking: 0
+    // Brought back after a restart: open where it was, paused.
+    property bool startPaused: false
+    property bool pauseOnPicture: false
+    // What to save so a restart comes back here: the request and where it got to.
+    function snapshot() {
+        if (!request || !info) return null
+        return { request: request, position: position }
+    }
+    property string requestKey: ""
     property real offset: 0                  // HLS streams start partway in
     // Premiumize is fetching the release for this stream: {name, progress}.
     property var fetching: null
@@ -49,8 +61,11 @@ Item {
     }
     function play(req) {
         if (info) stop(false)
-        if (req !== request) fetching = null
+        const key = JSON.stringify(req)
+        if (key !== requestKey) fetching = null
+        requestKey = key
         request = req
+        const n = ++asking
         upNext.visible = false
         failure = ""
         if (!fetching) starting = true
@@ -58,7 +73,7 @@ Item {
         const body = Object.assign({ caps: caps() }, req)
         console.warn("matinee play: asking", JSON.stringify(req))
         Async.send(App.m, "POST", "/api/play", body, i => {
-            if (request !== req) { console.warn("matinee play: answer for an older request, ignored"); return }
+            if (n !== asking) { console.warn("matinee play: answer for an older request, ignored"); return }
             startWatch.stop()
             starting = false
             // Not cached yet: Premiumize fetches it into the cloud (nothing
@@ -68,7 +83,7 @@ Item {
             start(i)
         }, e => {
             console.warn("matinee play: failed:", e)
-            if (request !== req) return
+            if (n !== asking) return
             startWatch.stop()
             fail(e)
         })
@@ -99,6 +114,9 @@ Item {
         const resume = request && request.start !== undefined && request.start !== null ? request.start : (i.resume || 0)
         mp.setProp("http-header-fields", App.m.authHeader())
         mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume)))
+        // Brought back after a restart: plays until the first picture, then pauses.
+        pauseOnPicture = startPaused
+        startPaused = false
         mp.setProp("pause", "no")
         subPanel.applyStyle()
         App.m.inhibitIdle(true)
@@ -124,7 +142,7 @@ Item {
     }
     function stop(leave) {
         if (!info && (fetching || starting || failure)) {
-            fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop(); request = null
+            fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop(); request = null; requestKey = ""; asking++
             if (leave !== false) closed()
             return
         }
@@ -215,6 +233,7 @@ Item {
         function onPositionChanged() {
             if (!pv.info || mp.idle || mp.duration <= 0) return
             pv.position = pv.offset + mp.position
+            if (pv.pauseOnPicture && mp.position > 0) { pv.pauseOnPicture = false; mp.setProp("pause", "yes"); pv.poke() }
             if (Math.abs(pv.position - pv.lastReport) >= 10) pv.report(false)
         }
         function onPausedChanged() { if (pv.info && mp.paused) pv.report(false); App.m.inhibitIdle(pv.info !== null && !mp.paused) }
@@ -375,12 +394,12 @@ Item {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 14
             spacing: 6
-            GButton { iconName: "media-seek-backward"; tint: "white"; tip: "Back 10 seconds  (←)"; onClicked: pv.seekBy(-10) }
-            GButton { iconName: mp.paused ? "media-playback-start" : "media-playback-pause"; iconSize: 20; tint: "white"; tip: mp.paused ? "Play  (Space)" : "Pause  (Space)"; onClicked: pv.togglePause() }
-            GButton { iconName: "media-seek-forward"; tint: "white"; tip: "On 10 seconds  (→)"; onClicked: pv.seekBy(10) }
-            GButton { visible: pv.info !== null && !!pv.info.next_episode; iconName: "media-skip-forward"; tint: "white"; tip: "Next episode  (N)"; onClicked: pv.playNext() }
+            PlayerButton { kind: "back"; anchors.verticalCenter: parent.verticalCenter; tip: "Back 10 seconds  (←)"; onClicked: pv.seekBy(-10) }
+            PlayerButton { kind: mp.paused ? "play" : "pause"; big: true; anchors.verticalCenter: parent.verticalCenter; tip: mp.paused ? "Play  (Space)" : "Pause  (Space)"; onClicked: pv.togglePause() }
+            PlayerButton { kind: "forward"; anchors.verticalCenter: parent.verticalCenter; tip: "On 10 seconds  (→)"; onClicked: pv.seekBy(10) }
+            PlayerButton { visible: pv.info !== null && !!pv.info.next_episode; kind: "next"; anchors.verticalCenter: parent.verticalCenter; tip: "Next episode  (N)"; onClicked: pv.playNext() }
             Item { width: 10; height: 1 }
-            GButton { iconName: mp.muted || mp.volume === 0 ? "audio-volume-muted" : "audio-volume-high"; tint: "white"; tip: mp.muted ? "Sound on  (M)" : "Mute  (M)"; onClicked: mp.setProp("mute", mp.muted ? "no" : "yes") }
+            PlayerButton { kind: mp.muted || mp.volume === 0 ? "muted" : "volume"; anchors.verticalCenter: parent.verticalCenter; tip: mp.muted ? "Sound on  (M)" : "Mute  (M)"; onClicked: mp.setProp("mute", mp.muted ? "no" : "yes") }
             GSlider {
                 width: 100
                 anchors.verticalCenter: parent.verticalCenter
@@ -396,30 +415,28 @@ Item {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 14
             spacing: 6
-            GButton {
+            PlayerButton {
                 id: subButton
-                iconName: "media-view-subtitles|text-x-generic"
-                tint: mp.sid > 0 ? Theme.accent : "white"
+                kind: "subtitles"
+                on: mp.sid > 0
                 tip: "Audio & subtitles: languages, timing, sync, find more"
                 onClicked: subPanel.visible = !subPanel.visible
             }
-            GButton {
+            PlayerButton {
                 id: audioButton
                 visible: pv.audioTracks.length > 1
-                iconName: "audio-x-generic"
-                tint: "white"
+                kind: "audio"
                 tip: "Audio  (A)"
                 onClicked: subPanel.visible = !subPanel.visible
             }
-            GButton {
-                iconName: "transform-crop|image-crop"
-                tint: pv.autoCrop ? Theme.accent : "white"
+            PlayerButton {
+                kind: "crop"
+                on: pv.autoCrop
                 tip: pv.autoCrop ? "Auto Crop is on: click to show the whole picture  (C)" : "Auto Crop: trim black bars  (C)"
                 onClicked: pv.setAutoCrop(!pv.autoCrop, true)
             }
-            GButton {
-                iconName: pv.Window.window && pv.Window.window.visibility === Window.FullScreen ? "view-restore" : "view-fullscreen"
-                tint: "white"
+            PlayerButton {
+                kind: pv.Window.window && pv.Window.window.visibility === Window.FullScreen ? "restore" : "fullscreen"
                 tip: "Full screen  (F)"
                 onClicked: pv.toggleFullScreen()
             }

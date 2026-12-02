@@ -351,7 +351,7 @@ async fn add(State(state): State<AppState>, Owner(owner): Owner, Json(req): Json
             "premiumize" => return Err(bad("Set the Premiumize API key first (System › Settings).")),
             _ => "qbittorrent",
         };
-        let result = if route == "premiumize" { add_debrid(&state, owner.id, link, hashes[i].clone(), &req.category, req.cloud_only).await } else { add_qbit(&state, link, &req.category).await };
+        let result = if route == "premiumize" { add_debrid(&state, owner.id, link, hashes[i].clone(), &req.category, req.cloud_only, false).await } else { add_qbit(&state, link, &req.category).await };
         out.push(match result {
             Ok(message) => AddResult { link: link.clone(), route: route.into(), ok: true, message },
             Err(e) => AddResult { link: link.clone(), route: route.into(), ok: false, message: format!("{e:#}") },
@@ -391,7 +391,7 @@ fn display_name(link: &str) -> String {
         .unwrap_or_else(|| link.rsplit('/').next().unwrap_or(link).chars().take(80).collect())
 }
 
-pub(crate) async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: Option<String>, category: &str, cloud_only: bool) -> anyhow::Result<String> {
+pub(crate) async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: Option<String>, category: &str, cloud_only: bool, private: bool) -> anyhow::Result<String> {
     let key = debrid::key(state);
     let (transfer, name) = state.debrid.api.create(&key, link).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let name = if name.is_empty() { display_name(link) } else { name };
@@ -401,7 +401,7 @@ pub(crate) async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: O
     }
     dest = dest.join(debrid::safe_rel(&name));
     sqlx::query(
-        "INSERT INTO debrid_downloads (provider, transfer_id, hash, name, src, category, dest, cloud_only, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'cloud', ?)",
+        "INSERT INTO debrid_downloads (provider, transfer_id, hash, name, src, category, dest, cloud_only, private, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cloud', ?)",
     )
     .bind(PROVIDER)
     .bind(&transfer)
@@ -411,13 +411,17 @@ pub(crate) async fn add_debrid(state: &AppState, owner: i64, link: &str, hash: O
     .bind(category)
     .bind(dest.to_string_lossy().as_ref())
     .bind(cloud_only)
+    .bind(private)
     .bind(Utc::now().to_rfc3339())
     .execute(&state.db)
     .await?;
+    // Incognito: nothing about it goes into the event log either.
+    if !private {
     state
         .events
         .emit(EventInput::new("download.added", Level::Info, "downloads", format!("Added {name} to Premiumize")).by(owner).data(json!({ "source": PROVIDER, "hash": hash })))
         .await;
+    }
     state.debrid.nudge();
     Ok("Added to Premiumize".into())
 }
