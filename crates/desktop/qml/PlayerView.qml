@@ -63,6 +63,9 @@ Item {
         info = i
         offset = i.hls ? i.start : 0
         cropBox = null
+        subPanel.delay = 0
+        subPanel.offers = null
+        subPanel.note = ""
         cropTries = 0
         autoCrop = i.auto_crop === true || (App.m && JSON.parse(App.m.settingsJson || "{}").auto_crop === true)
         lastReport = -1
@@ -104,6 +107,7 @@ Item {
         if (leave !== false) closed()
     }
     function setMpv(name, value) { mp.setProp(name, value) }       // tests
+    function showSubtitles() { subPanel.visible = true; poke() }   // tests
     function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
     function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
     function togglePause() { mp.setProp("pause", mp.paused ? "no" : "yes"); poke() }
@@ -230,7 +234,7 @@ Item {
     property bool controlsShown: true
     function poke() { controlsShown = true; hideTimer.restart() }
     Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu) pv.controlsShown = false }
-    readonly property bool anyMenu: subMenu.visible || audioMenu.visible
+    readonly property bool anyMenu: subMenu.visible || audioMenu.visible || subPanel.visible
     MouseArea {
         anchors.fill: parent
         hoverEnabled: true
@@ -336,8 +340,8 @@ Item {
                 id: subButton
                 iconName: "media-view-subtitles|text-x-generic"
                 tint: mp.sid > 0 ? Theme.accent : "white"
-                tip: "Subtitles  (S)"
-                onClicked: { subMenu.model = pv.trackMenu("sub"); subMenu.openAt(subButton, 0, -subMenu.implicitHeight - 6) }
+                tip: "Audio & subtitles: languages, timing, sync, find more"
+                onClicked: subPanel.visible = !subPanel.visible
             }
             GButton {
                 id: audioButton
@@ -345,7 +349,7 @@ Item {
                 iconName: "audio-x-generic"
                 tint: "white"
                 tip: "Audio  (A)"
-                onClicked: { audioMenu.model = pv.trackMenu("audio"); audioMenu.openAt(audioButton, 0, -audioMenu.implicitHeight - 6) }
+                onClicked: subPanel.visible = !subPanel.visible
             }
             GButton {
                 iconName: "transform-crop|image-crop"
@@ -404,6 +408,23 @@ Item {
         accent: Theme.accent
         popupType: Popup.Item
         onTriggered: id => mp.setProp("aid", id.split(":")[1])
+    }
+
+    // ---- audio & subtitles ----
+    SubtitlePanel {
+        id: subPanel
+        visible: false
+        anchors.right: parent.right
+        anchors.rightMargin: 16
+        anchors.top: parent.top
+        anchors.topMargin: 70
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 110
+        player: mp
+        info: pv.info
+        tracks: pv.tracks
+        onCloseRequested: visible = false
+        onVisibleChanged: pv.poke()
     }
 
     // ---- Up Next ----
