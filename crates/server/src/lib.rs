@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod acquire;
 pub mod auth;
 pub mod backup;
+pub mod calendar;
 pub mod config;
 pub mod crypt;
 pub mod discover;
@@ -144,6 +145,7 @@ pub fn router(state: AppState) -> Router {
         .merge(lists::routes())
         .merge(issues::routes())
         .merge(retention::routes())
+        .merge(calendar::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

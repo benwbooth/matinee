@@ -4,6 +4,7 @@
 
 mod alldownloads;
 mod api;
+mod calendar;
 mod cleanup;
 mod discover;
 mod downloads;
@@ -638,8 +639,7 @@ fn Shell() -> impl IntoView {
                 {move || title.get().is_none().then(|| match ctx.page.get() {
                     Page::Home => view! { <Home/> }.into_any(),
                     Page::Search => view! { <library::Library/> }.into_any(),
-                    Page::Calendar => view! { <ComingSoon page=Page::Calendar phase=9
-                        text="Upcoming episodes, movie releases and sports events, with a feed for Almanac and your phone."/> }.into_any(),
+                    Page::Calendar => view! { <calendar::Calendar/> }.into_any(),
                     Page::Requests => view! { <requests::Requests/> }.into_any(),
                     Page::Discover => view! { <discover::Discover/> }.into_any(),
                     Page::Downloads => view! { <downloads::Downloads/> }.into_any(),
@@ -689,17 +689,6 @@ fn Plan(title: &'static str, phase: u8, text: &'static str) -> impl IntoView {
     }
 }
 
-#[component]
-fn ComingSoon(page: Page, phase: u8, text: &'static str) -> impl IntoView {
-    view! {
-        <h1>{page.label()}</h1>
-        <div class="card empty-state">
-            <Icon path=page.icon()/>
-            <p>{text}</p>
-            <span class="pill">{format!("Arrives in phase {phase}")}</span>
-        </div>
-    }
-}
 
 /// Full-screen "Who's watching?" chooser.
 #[component]

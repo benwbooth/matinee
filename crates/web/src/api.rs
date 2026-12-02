@@ -665,3 +665,19 @@ pub async fn subtitle_blacklist() -> ApiResult<Vec<SubtitleBlacklisted>> {
 pub async fn subtitle_unblacklist(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/subtitles/blacklist/{id}"), &()).await.map(drop)
 }
+
+pub async fn calendar(start: &str, end: &str, unmonitored: bool) -> ApiResult<Vec<CalendarEvent>> {
+    get(&format!("/api/calendar?start={start}&end={end}&unmonitored={unmonitored}")).await
+}
+
+pub async fn calendar_feed() -> ApiResult<CalendarFeed> {
+    get("/api/calendar/feed").await
+}
+
+pub async fn calendar_feed_new() -> ApiResult<CalendarFeed> {
+    json(send("POST", "/api/calendar/feed", &()).await?).await
+}
+
+pub async fn calendar_feed_delete() -> ApiResult<()> {
+    send("DELETE", "/api/calendar/feed", &()).await.map(drop)
+}

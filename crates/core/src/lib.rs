@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 mod acquire;
 mod library;
+mod calendar;
 mod family;
 mod indexers;
 mod playback;
@@ -13,6 +14,7 @@ mod subtitles;
 mod system;
 pub use acquire::*;
 pub use library::*;
+pub use calendar::*;
 pub use family::*;
 pub use indexers::*;
 pub use playback::*;

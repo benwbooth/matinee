@@ -45,3 +45,11 @@ CREATE TABLE subtitle_searches (
 
 -- The release a file came from (for matching subtitles to it).
 ALTER TABLE file_downloads ADD COLUMN release TEXT NOT NULL DEFAULT '';
+
+-- Calendar feeds (iCal / JSON): one private address per person.
+CREATE TABLE calendar_feeds (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_used  TEXT
+);
