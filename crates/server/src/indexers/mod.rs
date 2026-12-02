@@ -10,6 +10,7 @@ pub mod filters;
 pub mod login;
 pub mod release;
 pub mod template;
+pub mod torrentio;
 pub mod torznab;
 
 use crate::auth::{Owner, User};
@@ -296,12 +297,14 @@ fn proxy_url(state: &AppState) -> anyhow::Result<String> {
     Ok(proxy)
 }
 
-/// Through the VPN, with its own cookie jar (for signing in).
-fn jar_client(state: &AppState, jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().proxy(reqwest::Proxy::all(proxy_url(state)?)?).user_agent(USER_AGENT).timeout(Duration::from_secs(30)).cookie_provider(jar).build()?)
+/// With its own cookie jar (for signing in), directly: searching and signing
+/// in to torrent sites isn't torrent traffic.
+fn jar_client(_state: &AppState, jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(30)).cookie_provider(jar).build()?)
 }
 
-/// Through the VPN, not following redirects (downloads that may end at a magnet).
+/// Downloading a .torrent file: through the VPN, not following redirects
+/// (a download link may end at a magnet). Only used when there's no magnet.
 pub fn http_no_redirect(state: &AppState) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(proxy_url(state)?)?)
@@ -311,14 +314,11 @@ pub fn http_no_redirect(state: &AppState) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-/// An HTTP client for indexer traffic: always through the VPN proxy.
-pub fn http(state: &AppState) -> anyhow::Result<reqwest::Client> {
-    let proxy = state.settings.text("vpn.proxy_url");
-    if proxy.is_empty() {
-        anyhow::bail!("no VPN proxy set; indexer traffic only goes through the VPN");
-    }
+/// An HTTP client for searching torrent sites and reading their pages:
+/// directly. Only .torrent downloads (`http_no_redirect`) and BitTorrent
+/// itself go through the VPN.
+pub fn http(_state: &AppState) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(&proxy)?)
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .cookie_store(true)
@@ -516,7 +516,8 @@ async fn load_indexer(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option
     let tags: Vec<String> = row.try_get::<String, _>("tags").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let flare = (!flare_url.trim().is_empty() && (flare_tags.is_empty() || tags.iter().any(|t| flare_tags.iter().any(|f| f.eq_ignore_ascii_case(t))))).then(|| engine::Flare {
         url: flare_url.trim().to_owned(),
-        proxy: state.settings.text("vpn.proxy_url"),
+        // Searching isn't torrent traffic: FlareSolverr browses directly.
+        proxy: String::new(),
         timeout_ms: (state.settings.number("indexers.flaresolverr_timeout").clamp(10, 180) * 1000) as u64,
     });
     Some(Indexer { id, name: row.get("name"), def: (*def).clone(), settings, session, pace, debug, flare, clearance: state.indexers.clearance(id) })
@@ -600,7 +601,7 @@ pub async fn search_with(state: &AppState, queries: &[Query], opts: SearchOpts<'
         .unwrap_or_default();
     let http = match http(state) {
         Ok(h) => h,
-        Err(e) => return (Vec::new(), vec![("VPN".into(), e.to_string())], Vec::new()),
+        Err(e) => return (Vec::new(), vec![("HTTP".into(), e.to_string())], Vec::new()),
     };
     let wanted: Vec<u32> = {
         let mut w: Vec<u32> = queries.iter().flat_map(|q| q.categories.iter().map(|c| c / 1000 * 1000)).collect();
@@ -802,13 +803,25 @@ pub fn search_words(title: &str) -> String {
 struct SourcesQuery {
     title_id: Option<i64>,
     episode_id: Option<i64>,
+    /// A new search, not the one kept from the last few minutes (Search Again).
+    #[serde(default)]
+    fresh: bool,
 }
 
-/// Releases for a movie or an episode, matched, checked against Premiumize's cache, ranked.
-async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) -> AppResult<Json<SourcesReply>> {
-    if matches!(user.role, Role::Kid | Role::Guest) {
-        return Err(AppError::Forbidden);
-    }
+/// What to search for one movie or episode, and how to tell its releases.
+#[derive(Clone)]
+struct Plan {
+    queries: Vec<Query>,
+    names: Vec<String>,
+    year: Option<i64>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    absolute: Option<i64>,
+    anime: bool,
+    imdb: Option<String>,
+}
+
+async fn plan(state: &AppState, q: &SourcesQuery) -> AppResult<Plan> {
     let (title_id, season, episode, absolute) = match (q.episode_id, q.title_id) {
         (Some(e), _) => {
             let r = sqlx::query("SELECT title_id, season, number, absolute FROM episodes WHERE id = ?").bind(e).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
@@ -847,14 +860,20 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
             queries.push(Query { season, episode: None, ..base });
         }
     }
-    let (found, errors, searched) = search_all(&state, &queries).await;
     let names = title_names(&title, original.as_deref(), year);
+    Ok(Plan { queries, names, year, season, episode, absolute, anime, imdb: id_of("imdb") })
+}
+
+/// Matches, de-duplicates, completes (magnets from detail pages), checks
+/// against Premiumize's cache and ranks what the searches found.
+async fn finish(state: &AppState, p: &Plan, found: Vec<Release>) -> AppResult<Vec<Source>> {
+    let (names, year, season, episode, absolute, anime) = (&p.names, p.year, p.season, p.episode, p.absolute, p.anime);
 
     // Keep what matches; one entry per torrent (the best-seeded copy).
     let mut by_key: HashMap<String, (Release, release::Parsed)> = HashMap::new();
     for r in found {
         let p = release::parse(&r.title);
-        if !release::matches_anime(&p, &names, year, season, episode, absolute.filter(|_| anime)) {
+        if !release::matches_anime(&p, names, year, season, episode, absolute.filter(|_| anime)) {
             continue;
         }
         let key = r.infohash.clone().unwrap_or_else(|| format!("{}|{}", release::normalize(&r.title), r.size / 1_000_000));
@@ -870,12 +889,12 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
     list.truncate(80);
 
     // Read magnets from detail pages for the best few that need it.
-    let http = http(&state).ok();
+    let http = http(state).ok();
     if let Some(http) = &http {
         let mut jobs = Vec::new();
         for (i, (r, _)) in list.iter().enumerate().filter(|(_, (r, _))| r.needs_resolve).take(20) {
             let row = sqlx::query("SELECT * FROM indexers WHERE id = ?").bind(r.indexer_id).fetch_optional(&state.db).await?;
-            if let Some(ix) = match row { Some(row) => load_indexer(&state, &row).await, None => None } {
+            if let Some(ix) = match row { Some(row) => load_indexer(state, &row).await, None => None } {
                 let (http, r) = (http.clone(), r.clone());
                 jobs.push((i, tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(15), engine::resolve(&http, &ix, &r)).await })));
             }
@@ -908,7 +927,7 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
     list.retain(|_| it.next().unwrap_or(true));
 
     // Which ones Premiumize has.
-    let key = crate::debrid::key(&state);
+    let key = crate::debrid::key(state);
     let hashes: Vec<String> = list.iter().filter_map(|(r, _)| r.infohash.clone()).collect();
     let cached: HashMap<String, bool> = if !key.is_empty() && !hashes.is_empty() {
         match state.debrid.api.cached(&key, &hashes).await {
@@ -952,7 +971,100 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
         })
         .collect();
     out.sort_by_key(|s| -s.score);
-    Ok(Json(SourcesReply { sources: out, errors, searched }))
+    Ok(out)
+}
+
+/// A release search running in the background: Torrentio's answer first
+/// (about a second), then the indexers' merged in. Kept 10 minutes after it
+/// finishes, so opening a title (which starts one) makes Stream instant.
+#[derive(Default)]
+struct Search {
+    reply: std::sync::Mutex<SourcesReply>,
+    finished: std::sync::Mutex<Option<Instant>>,
+    changed: tokio::sync::Notify,
+}
+
+static SEARCHES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Search>>>> = std::sync::LazyLock::new(Default::default);
+
+fn start_search(state: &AppState, key: &str, p: Plan) -> Arc<Search> {
+    let mut all = SEARCHES.lock().unwrap();
+    all.retain(|_, s| s.finished.lock().unwrap().is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+    if let Some(s) = all.get(key) {
+        return s.clone();
+    }
+    let job = Arc::new(Search::default());
+    all.insert(key.to_owned(), job.clone());
+    let (state, j) = (state.clone(), job.clone());
+    tokio::spawn(async move {
+        let publish = |sources: Vec<Source>, errors: Vec<(String, String)>, searched: Vec<String>, done: bool| {
+            *j.reply.lock().unwrap() = SourcesReply { sources, errors, searched, done };
+            if done {
+                *j.finished.lock().unwrap() = Some(Instant::now());
+            }
+            j.changed.notify_waiters();
+        };
+        // Torrentio first: an index, not a live search.
+        let ep = p.season.zip(p.episode);
+        let quick = match p.imdb.as_deref() {
+            Some(imdb) => match torrentio::search(&state, imdb, ep).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("torrentio: {e:#}");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        if !quick.is_empty() {
+            if let Ok(list) = finish(&state, &p, quick.clone()).await {
+                publish(list, Vec::new(), vec!["Torrentio".into()], false);
+            }
+        }
+        let (mut found, errors, mut searched) = search_all(&state, &p.queries).await;
+        if !quick.is_empty() {
+            searched.insert(0, "Torrentio".into());
+        }
+        found.extend(quick);
+        match finish(&state, &p, found).await {
+            Ok(list) => publish(list, errors, searched, true),
+            Err(e) => publish(Vec::new(), vec![("Matinee".into(), format!("{e:?}"))], searched, true),
+        }
+    });
+    job
+}
+
+/// Releases for a movie or an episode, matched, checked against Premiumize's
+/// cache, ranked. Answers with what's found so far (`done` false while the
+/// indexers are still searching: ask again); the first call waits up to
+/// 2.5 s for Torrentio's quick answer.
+async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) -> AppResult<Json<SourcesReply>> {
+    if matches!(user.role, Role::Kid | Role::Guest) {
+        return Err(AppError::Forbidden);
+    }
+    let key = format!("{:?}:{:?}", q.title_id, q.episode_id);
+    if q.fresh {
+        let mut all = SEARCHES.lock().unwrap();
+        if all.get(&key).is_some_and(|j| j.finished.lock().unwrap().is_some()) {
+            all.remove(&key);
+        }
+    }
+    let existing = SEARCHES.lock().unwrap().get(&key).cloned();
+    let job = match existing {
+        Some(j) => j,
+        None => {
+            let p = plan(&state, &q).await?;
+            start_search(&state, &key, p)
+        }
+    };
+    let ready = |j: &Search| j.finished.lock().unwrap().is_some() || !j.reply.lock().unwrap().sources.is_empty();
+    if !ready(&job) {
+        let wait = job.changed.notified();
+        if !ready(&job) {
+            let _ = tokio::time::timeout(Duration::from_millis(2500), wait).await;
+        }
+    }
+    let reply = job.reply.lock().unwrap().clone();
+    Ok(Json(reply))
 }
 
 // ---------- Owner: indexer management ----------
@@ -1563,7 +1675,7 @@ async fn manual_search(State(state): State<AppState>, _: Owner, q: Q<ManualSearc
     let mut sources: Vec<Source> = found.into_iter().map(to_source).collect();
     mark_cached(&state, &mut sources).await;
     sources.sort_by_key(|s| -s.seeders.unwrap_or(0));
-    Ok(Json(SourcesReply { sources, errors, searched }))
+    Ok(Json(SourcesReply { sources, errors, searched, done: true }))
 }
 
 #[derive(Deserialize)]
@@ -1588,7 +1700,10 @@ pub async fn fetch_release(state: &AppState, s: &SourceRef, source: &str) -> any
     let prefer_magnet = row.as_ref().map(|r| r.try_get::<bool, _>("prefer_magnet").unwrap_or(true)).unwrap_or(true);
     let r = async {
         let s = resolve_source(state, s).await?;
-        if let Some(m) = s.magnet.clone().filter(|_| prefer_magnet || s.download.is_none()) {
+        // A magnet whenever there is one: a .torrent file is only downloaded
+        // (through the VPN) when the site gives nothing else.
+        let _ = prefer_magnet;
+        if let Some(m) = s.magnet.clone() {
             return Ok((Some(m), None, s.infohash.clone()));
         }
         let link = s.download.clone().or(s.magnet.clone()).ok_or_else(|| anyhow::anyhow!("that release has no link"))?;

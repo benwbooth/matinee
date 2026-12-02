@@ -62,17 +62,36 @@ pub fn SourcesSheet(target: SourcesFor, on_close: Callback<()>) -> impl IntoView
     let busy = RwSignal::new(None::<usize>);
     let owner = ctx.is_owner();
     let (tid, eid) = (target.title_id, target.episode_id);
+    let open = StoredValue::new(true);
+    on_cleanup(move || open.set_value(false));
+    // The search runs on the server: Torrentio's releases come first (about a
+    // second), the indexers' join them as they answer. Ask until it's done.
     spawn_local(async move {
-        match api::sources(tid, eid).await {
-            Ok(r) => {
-                // Nothing instant: show everything rather than an empty list.
-                if !r.sources.iter().any(|s| s.cached) {
-                    instant_only.set(false);
-                }
-                reply.set(Some(r));
+        let mut first = true;
+        loop {
+            if !open.get_value() {
+                return;
             }
-            Err(api::ApiError::Unauthorized) => ctx.fail(api::ApiError::Unauthorized),
-            Err(e) => error.set(Some(e.to_string())),
+            match api::sources(tid, eid).await {
+                Ok(r) => {
+                    let done = r.done;
+                    // Nothing instant (once it's all in): show everything rather than an empty list.
+                    if done && !r.sources.iter().any(|s| s.cached) {
+                        instant_only.set(false);
+                    }
+                    if first && !done && !r.sources.iter().any(|s| s.cached) && !r.sources.is_empty() {
+                        instant_only.set(false);
+                    }
+                    first = false;
+                    reply.set(Some(r));
+                    if done {
+                        return;
+                    }
+                }
+                Err(api::ApiError::Unauthorized) => return ctx.fail(api::ApiError::Unauthorized),
+                Err(e) => return error.set(Some(e.to_string())),
+            }
+            crate::player::sleep_ms(1500).await;
         }
     });
 

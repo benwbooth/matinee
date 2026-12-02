@@ -615,16 +615,16 @@ fn Shell() -> impl IntoView {
                     let on = me.private;
                     view! {
                         <button class="private-badge" class:off=!on
-                            title=if on { "Private is on: nothing you watch on this device goes into your history or Continue Watching. Click to turn it off." }
-                                  else { "Private: watch on this device without it going into your history or Continue Watching. Click to turn it on." }
+                            title=if on { "Incognito is on: nothing you watch on this device goes into your history, resume points or Continue Watching. Click to turn it off." }
+                                  else { "Incognito: watch on this device without it going into your history, resume points or Continue Watching. Click to turn it on." }
                             on:click=move |_| spawn_local(async move {
                                 match api::set_private(!on).await {
-                                    Ok(me) => { ctx.me.set(Some(me)); ctx.say(if on { "Private is off: watching is saved again." } else { "Private is on: nothing you watch here is saved." }, true) }
+                                    Ok(me) => { ctx.me.set(Some(me)); ctx.say(if on { "Incognito is off: watching is saved again." } else { "Incognito is on: nothing you watch here is saved." }, true) }
                                     Err(e) => ctx.fail(e),
                                 }
                             })>
                             <Icon path=EYE_OFF/>
-                            <span>{if on { "Private" } else { "Private off" }}</span>
+                            <span>"Incognito"</span>
                         </button>
                     }
                 })}

@@ -16,6 +16,10 @@ extern "C" {
     fn client_caps() -> String;
     #[wasm_bindgen(catch)]
     async fn attach(video: &web_sys::HtmlVideoElement, url: &str, hls: bool, start_at: f64) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = noteCodecFailure)]
+    fn note_codec_failure();
+    #[wasm_bindgen(js_name = isCodecError)]
+    fn is_codec_error(msg: &str) -> bool;
     fn detach(video: &web_sys::HtmlVideoElement);
     #[wasm_bindgen(js_name = seekableEnd)]
     fn seekable_end(video: &web_sys::HtmlVideoElement) -> f64;
@@ -71,7 +75,7 @@ async fn request_play(req: &PlayRequest) -> Result<PlayReply, ApiError> {
     }
 }
 
-async fn sleep_ms(ms: i32) {
+pub(crate) async fn sleep_ms(ms: i32) {
     let p = js_sys::Promise::new(&mut |done, _| {
         if let Some(w) = web_sys::window() {
             let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&done, ms);
@@ -138,6 +142,8 @@ pub fn Player(target: Target) -> impl IntoView {
     let info = RwSignal::new(None::<PlayInfo>);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(true);
+    // Already asked again for a converted stream after a codec error.
+    let codec_retry = StoredValue::new(false);
     // Premiumize fetching the release for this stream: (name, 0..1).
     let fetching = RwSignal::new(None::<(String, f64)>);
     // Position in the whole video = stream offset + video.currentTime.
@@ -535,6 +541,17 @@ pub fn Player(target: Target) -> impl IntoView {
                     let e = play_error(&v);
                     // Detaching clears src and fires an error with nothing set: ignore that.
                     if !e.is_empty() && alive.get_value() {
+                        // The browser refused the video it said it could play (HEVC copied
+                        // as it is): ask again for a converted one, once, and stop claiming
+                        // HEVC on this browser.
+                        if is_codec_error(&e) && !codec_retry.get_value() && info.get_untracked().is_some_and(|i| i.method != "transcode") {
+                            codec_retry.set_value(true);
+                            note_codec_failure();
+                            let i = info.get_untracked();
+                            let audio = i.as_ref().map(|i| i.audio_selected);
+                            load(current.get_value(), audio, None, Some(now.get_untracked()));
+                            return;
+                        }
                         // The stream went away (server restarted, session expired, link
                         // timed out): quietly ask for a new one where we were, twice.
                         if recoveries.get_value() < 2 {

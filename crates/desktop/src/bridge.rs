@@ -69,6 +69,9 @@ pub mod ffi {
         /// A form post (qBittorrent actions through /api/qbit/...): fields is a JSON object.
         #[qinvokable]
         fn post_form(self: Pin<&mut Matinee>, key: &QString, path: &QString, fields: &QString);
+        /// The signed-in profile changed (incognito switched): its new JSON.
+        #[qinvokable]
+        fn set_me(self: Pin<&mut Matinee>, json: &QString);
         /// A server address for a path ("/api/stream/file/3").
         #[qinvokable]
         fn url(self: &Matinee, path: &QString) -> QString;
@@ -279,6 +282,10 @@ impl ffi::Matinee {
                 let _ = qt.queue(move |mut m: Pin<&mut ffi::Matinee>| m.as_mut().async_reply(qs(&key), qs(&r.to_json())));
             },
         );
+    }
+
+    pub fn set_me(self: Pin<&mut Self>, json: &QString) {
+        self.set_me_json(json.clone());
     }
 
     pub fn url(&self, path: &QString) -> QString {

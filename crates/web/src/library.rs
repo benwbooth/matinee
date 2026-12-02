@@ -299,13 +299,9 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                             <p class="overview">{d.overview.clone()}</p>
                             <div class="row wrap">
                                 {(!c.locked).then(|| play_target.clone().map(|(t, label)| {
-                                    let tp = crate::player::Target { private: true, ..t.clone() };
                                     view! {
                                         <button class="primary" on:click=move |_| ctx.player.set(Some(t.clone()))>{label}</button>
-                                        {(!kid && !ctx.me.with_untracked(|m| m.as_ref().is_some_and(|m| m.private))).then(|| view! {
-                                            <button class="ghost" title="Play without it going into your history, Continue Watching or resume points"
-                                                on:click=move |_| ctx.player.set(Some(tp.clone()))>"Play privately"</button>
-                                        })}
+
                                     }
                                 }))}
                                 {(!kid && !c.locked && !d.monitored && c.kind != "sports").then(|| {

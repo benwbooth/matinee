@@ -9,14 +9,20 @@ Rectangle {
     signal play(var ep)
     signal playFromStart(var ep)
     signal stream(var ep)
+    // Clicked (the streams panel shows this episode's streams).
+    signal picked(var ep)
     property bool canStream: false
+    property bool selected: false
     readonly property bool playable: !!ep.file && ep.file.present !== false
     readonly property real frac: ep.runtime > 0 && ep.position > 0 ? Math.min(1, ep.position / (ep.runtime * 60)) : 0
     height: Math.max(Math.round(56 * Theme.pt), col.implicitHeight + 16)
     radius: Theme.radius
-    color: hover.hovered && playable ? Theme.hover : "transparent"
-    HoverHandler { id: hover; cursorShape: r.playable ? Qt.PointingHandCursor : Qt.ArrowCursor }
-    TapHandler { enabled: r.playable; onTapped: r.play(r.ep) }
+    color: selected ? Theme.selectedInactive : hover.hovered ? Theme.hover : "transparent"
+    border.width: selected ? 1 : 0
+    border.color: Qt.rgba(0.88, 0.14, 0.25, 0.5)
+    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+    // A click picks the episode (its streams show beside); double-click plays what's on the drive.
+    TapHandler { onTapped: r.picked(r.ep); onDoubleTapped: if (r.playable) r.play(r.ep) }
 
     GLabel {
         id: num

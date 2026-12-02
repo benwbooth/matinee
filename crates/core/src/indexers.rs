@@ -213,6 +213,8 @@ pub struct SourcesReply {
     /// Indexers that failed this time, with why.
     pub errors: Vec<(String, String)>,
     pub searched: Vec<String>,
+    /// Every indexer has answered (false: more may come; ask again).
+    pub done: bool,
 }
 
 /// What to stream instead of a file on the drive.

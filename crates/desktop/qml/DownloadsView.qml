@@ -53,10 +53,11 @@ Item {
         else Async.send(App.m, "POST", "/api/downloads/debrid/" + String(it.id).replace(/^\D+/, "") + "/delete" + (files ? "?files=true" : ""), null, () => reload())
     }
 
-    // ---- top bar ----
-    Row {
+    // ---- top bar: wraps onto a second line when the window is narrow ----
+    Flow {
         id: bar
         x: 24; y: 14
+        width: parent.width - 48
         spacing: 14
         Segmented {
             model: [{ text: "All", tip: "Everything" }, { text: "Active", tip: "Downloading, queued or waiting" },
@@ -65,28 +66,27 @@ Item {
             onPicked: i => dl.filter = ["all", "active", "done", "problems"][i]
         }
         GSwitch {
-            anchors.verticalCenter: parent.verticalCenter
+            height: Theme.controlHeight
             text: "Matinee's only"
             tip: "On: only what Matinee grabbed, streams and its media categories. Off: everything in qBittorrent."
             checked: dl.mineOnly
             onToggled: dl.mineOnly = checked
         }
-    }
-    Row {
-        anchors.right: parent.right
-        anchors.rightMargin: 24
-        y: 14
-        spacing: 10
-        GLabel {
-            anchors.verticalCenter: parent.verticalCenter
-            text: dl.listing && dl.listing.speed ? "Now: " + dl.listing.speed.effective + (dl.listing.speed.reason ? " (" + dl.listing.speed.reason + ")" : "") : ""
-            color: Theme.fgSecondary
-            font.pixelSize: Theme.small
-        }
-        Segmented {
-            model: [{ text: "Auto", tip: "Follow the download windows (Settings › Downloads)" }, { text: "Full", tip: "Full speed now" }, { text: "Slow", tip: "Slow now (leaves the connection for watching)" }]
-            current: dl.listing && dl.listing.speed ? ["auto", "full", "slow"].indexOf(String(dl.listing.speed.mode).toLowerCase()) : 0
-            onPicked: i => Async.send(App.m, "POST", "/api/downloads/speed", { mode: ["auto", "full", "slow"][i] }, () => dl.reload())
+        Row {
+            spacing: 10
+            Segmented {
+                model: [{ text: "Auto", tip: "Follow the download windows (Server Settings › Downloads)" }, { text: "Full", tip: "Full speed now" }, { text: "Slow", tip: "Slow now (leaves the connection for watching)" }]
+                current: dl.listing && dl.listing.speed ? ["auto", "full", "slow"].indexOf(String(dl.listing.speed.mode).toLowerCase()) : 0
+                onPicked: i => Async.send(App.m, "POST", "/api/downloads/speed", { mode: ["auto", "full", "slow"][i] }, () => dl.reload())
+            }
+            GLabel {
+                anchors.verticalCenter: parent.verticalCenter
+                text: dl.listing && dl.listing.speed ? "Now " + dl.listing.speed.effective : ""
+                color: Theme.fgSecondary
+                font.pixelSize: Theme.small
+                GTip { visible: speedHover.hovered && !!dl.listing && !!dl.listing.speed && !!dl.listing.speed.reason; text: dl.listing && dl.listing.speed ? dl.listing.speed.reason : "" }
+                HoverHandler { id: speedHover }
+            }
         }
     }
     GLabel {

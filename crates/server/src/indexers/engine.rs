@@ -1,5 +1,5 @@
 //! Runs a search with a Cardigann definition: builds the request(s), fetches
-//! them through the VPN proxy, picks rows out of the HTML or JSON reply and
+//! them (directly; .torrent downloads go through the VPN), picks rows out of the HTML or JSON reply and
 //! turns each row's fields into a release.
 
 use super::definition::{newznab_id, Definition, Field, Filter};
@@ -69,7 +69,7 @@ pub struct Indexer {
     pub clearance: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
-/// Where FlareSolverr runs, and the proxy it should use (the VPN).
+/// Where FlareSolverr runs, and the proxy it should use (none for searches).
 #[derive(Clone, Debug)]
 pub struct Flare {
     pub url: String,
@@ -446,7 +446,7 @@ pub async fn fetch_page(req: reqwest::RequestBuilder, encoding: &str) -> Result<
     Ok((final_url, text.into_owned()))
 }
 
-/// Asks FlareSolverr to open a page (through the VPN proxy) and hands back
+/// Asks FlareSolverr to open a page and hands back
 /// the Cloudflare clearance cookies and the user agent they belong to.
 pub async fn solve(flare: &Flare, url: &str) -> Result<(String, String)> {
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_millis(flare.timeout_ms + 15_000)).build()?;

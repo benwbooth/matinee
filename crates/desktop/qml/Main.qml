@@ -265,6 +265,42 @@ ApplicationWindow {
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
+                // Incognito: nothing watched on this device goes into history,
+                // resume points or Continue Watching (owners and adults).
+                AbstractButton {
+                    id: incognito
+                    visible: App.role === "owner" || App.role === "adult"
+                    readonly property bool on: win.me.private === true
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Theme.controlHeight
+                    width: incoRow.implicitWidth + 22
+                    hoverEnabled: true
+                    background: Rectangle {
+                        radius: height / 2
+                        color: incognito.on ? (incognito.hovered ? "#7a1830" : "#5b1222") : (incognito.hovered ? Theme.hover : "transparent")
+                        border.width: incognito.on ? 1 : 0
+                        border.color: Qt.rgba(1, 0.47, 0.55, 0.45)
+                    }
+                    contentItem: Row {
+                        id: incoRow
+                        spacing: 6
+                        leftPadding: 2
+                        GIcon { anchors.verticalCenter: parent.verticalCenter; name: Theme.glyph("view-hidden|view-private"); size: 15; tint: incognito.on ? "#ffb3bd" : Theme.fgSecondary }
+                        GLabel { anchors.verticalCenter: parent.verticalCenter; text: "Incognito"; color: incognito.on ? "#ffb3bd" : Theme.fgSecondary; font.weight: incognito.on ? Font.Bold : Font.Normal }
+                    }
+                    onClicked: {
+                        const on = !incognito.on
+                        Async.send(m, "POST", "/api/me/private", { on: on }, me => {
+                            m.setMe(JSON.stringify(me))
+                            toast.show(on ? "Incognito is on: nothing you watch here is saved." : "Incognito is off: watching is saved again.")
+                        })
+                    }
+                    GTip {
+                        visible: incognito.hovered
+                        text: incognito.on ? "Incognito is on: nothing you watch on this computer goes into your history, resume points or Continue Watching. Click to turn it off."
+                                           : "Incognito: watch on this computer without it going into your history, resume points or Continue Watching."
+                    }
+                }
                 GField {
                     id: search
                     width: Math.round(220 * Theme.pt)

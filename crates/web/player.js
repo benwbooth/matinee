@@ -5,13 +5,23 @@ const mse = (type) => {
   try { return !!(window.MediaSource && MediaSource.isTypeSupported(type)); } catch (_) { return false; }
 };
 
+// A browser that said it plays HEVC but then refused it (Chromium on Linux
+// claims hvc1 Main 10 and fails to buffer it): never claimed again here.
+const HEVC_BROKEN = "matinee.hevcBroken";
+function hevcBroken() { try { return localStorage.getItem(HEVC_BROKEN) === "1"; } catch (_) { return false; } }
+export function noteCodecFailure() { try { localStorage.setItem(HEVC_BROKEN, "1"); } catch (_) {} }
+// Errors that mean "this browser can't decode what it was sent".
+export function isCodecError(msg) {
+  return /codec|incompatible|decode|not supported|SRC_NOT_SUPPORTED|media error [34]/i.test(msg || "");
+}
+
 export function clientCaps() {
   const v = document.createElement("video");
   const can = (t) => v.canPlayType(t) !== "" || mse(t);
   const h = Math.max(window.screen.height, window.screen.width * 9 / 16) * (window.devicePixelRatio || 1);
   return JSON.stringify({
     h264: can('video/mp4; codecs="avc1.640028"'),
-    hevc: can('video/mp4; codecs="hvc1.2.4.L153.B0"'),
+    hevc: !hevcBroken() && can('video/mp4; codecs="hvc1.2.4.L153.B0"'),
     av1: can('video/mp4; codecs="av01.0.12M.10"'),
     vp9: can('video/webm; codecs="vp09.00.40.08"'),
     aac: true,
@@ -19,7 +29,7 @@ export function clientCaps() {
     eac3: can('audio/mp4; codecs="ec-3"'),
     opus: can('audio/webm; codecs="opus"'),
     flac: can('audio/flac'),
-    hdr: !!(window.matchMedia && matchMedia("(dynamic-range: high)").matches) && can('video/mp4; codecs="hvc1.2.4.L153.B0"'),
+    hdr: !hevcBroken() && !!(window.matchMedia && matchMedia("(dynamic-range: high)").matches) && can('video/mp4; codecs="hvc1.2.4.L153.B0"'),
     mkv: false,
     max_height: Math.round(Math.min(2160, Math.max(720, h))),
     max_bitrate: 0,

@@ -14,9 +14,22 @@ Item {
     // Opened with Stream (from Discover): the releases straight away.
     property bool autoStream: false
     readonly property bool grownUp: App.role === "owner" || App.role === "adult"
+    // Wide enough for the streams beside the details (Stremio's layout).
+    readonly property bool sidePanel: grownUp && width >= 940
+    readonly property int panelWidth: sidePanel ? Math.round(Math.min(420, width * 0.36)) : 0
+    // The episode whose streams the panel shows (shows).
+    property var streamEpisode: null
+    readonly property var streamTarget: {
+        if (!detail || !grownUp) return null
+        if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile }
+        const e = streamEpisode || nextEpisode
+        if (!e) return null
+        return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file }
+    }
 
     function load() {
         detail = null
+        streamEpisode = null
         if (!titleId) return
         const id = titleId
         Async.get(App.m, "/api/titles/" + id, d => {
@@ -57,8 +70,8 @@ Item {
         return detail && detail.position > 0 && !detail.played ? "Resume" : "Play"
     }
     function streamMovie() {
-        if (!detail) return
-        sources({ title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : "") })
+        if (!detail || sidePanel) return
+        sources({ title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile })
     }
     function add() {
         Async.send(App.m, "POST", "/api/requests", { title_id: titleId }, () => {
@@ -94,7 +107,10 @@ Item {
 
     Flickable {
         id: flick
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: parent.width - tv.panelWidth
         contentHeight: body.height + 40
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -160,16 +176,7 @@ Item {
                             onClicked: tv.play({ title_id: tv.titleId, start: 0 })
                         }
                         PushButton {
-                            visible: tv.hasFile && tv.grownUp && !(App.m && JSON.parse(App.m.meJson || "{}").private)
-                            text: "Play Privately"
-                            tip: "Play without it going into your history, Continue Watching or resume points"
-                            onClicked: {
-                                if (tv.isShow && tv.nextEpisode) tv.play({ episode_id: tv.nextEpisode.id, title_id: tv.titleId, private: true })
-                                else tv.play({ title_id: tv.titleId, private: true })
-                            }
-                        }
-                        PushButton {
-                            visible: tv.detail !== null && !tv.isShow && tv.grownUp
+                            visible: tv.detail !== null && !tv.isShow && tv.grownUp && !tv.sidePanel
                             primary: !tv.hasFile
                             text: tv.hasFile ? "Other Releases" : "▶ Stream"
                             tip: "Releases from your indexers: stream one now or download it"
@@ -226,13 +233,32 @@ Item {
                         onPlay: e => tv.play({ episode_id: e.id, title_id: tv.titleId })
                         onPlayFromStart: e => tv.play({ episode_id: e.id, title_id: tv.titleId, start: 0 })
                         canStream: tv.grownUp
-                        onStream: e => tv.sources({ episode_id: e.id, title_id: tv.titleId, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
+                        selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
+                        onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file) tv.play({ episode_id: e.id, title_id: tv.titleId }) }
+                        onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
                     }
                 }
             }
         }
     }
-    KineticWheel { flickable: flick; notch: 120 }
+    KineticWheel { anchors.fill: flick; flickable: flick; notch: 120 }
+    // Stremio's layout: the streams beside the details.
+    Rectangle {
+        visible: tv.sidePanel
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: tv.panelWidth
+        color: Qt.rgba(0.05, 0.05, 0.07, 0.94)
+        Rectangle { width: 1; height: parent.height; color: Theme.separator }
+        StreamsPanel {
+            anchors.fill: parent
+            anchors.margins: 16
+            target: tv.sidePanel ? tv.streamTarget : null
+            onStream: req => tv.play(req)
+            onPlayFile: req => tv.play({ title_id: req.title_id, episode_id: req.episode_id })
+        }
+    }
     GButton {
         x: 16; y: 14
         flat: false
