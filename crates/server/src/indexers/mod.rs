@@ -574,6 +574,10 @@ pub async fn over_limit(state: &AppState, row: &sqlx::sqlite::SqliteRow, grabs: 
     (used >= limit).then(|| format!("used its {limit} {} a {unit}", if grabs { "downloads" } else { "searches" }))
 }
 
+/// How long an interactive search waits for the indexers before answering
+/// with what it has (the rest finish in the background, into the cache).
+const INTERACTIVE_WAIT: Duration = Duration::from_secs(25);
+
 /// Searches every enabled indexer at once (Stream now and the like).
 pub async fn search_all(state: &AppState, queries: &[Query]) -> (Vec<Release>, Vec<(String, String)>, Vec<String>) {
     search_with(state, queries, SearchOpts { source: "stream", ..Default::default() }).await
@@ -630,7 +634,8 @@ pub async fn search_with(state: &AppState, queries: &[Query], opts: SearchOpts<'
         searched.push(ix.name());
         let (http, state, queries, source) = (http.clone(), state.clone(), queries.to_vec(), opts.source.to_owned());
         let kind = if opts.purpose == Purpose::Rss { "rss" } else { "search" };
-        jobs.push(tokio::spawn(async move {
+        let name = ix.name();
+        jobs.push((name, tokio::spawn(async move {
             let started = Instant::now();
             let mut found = Vec::new();
             let mut error = None;
@@ -659,12 +664,26 @@ pub async fn search_with(state: &AppState, queries: &[Query], opts: SearchOpts<'
             if !matches!(source.as_str(), "sonarr" | "radarr" | "sportarr" | "torznab") {
                 found.retain(|r| r.seeders.is_none_or(|s| s >= min_seeders));
             }
-            (ix.name(), found, error)
-        }));
+            (found, error)
+        })));
     }
+    // Someone is waiting on an interactive search (Stream, the Search page):
+    // answer with what's in by then. A slow site keeps searching in the
+    // background and its results are cached, so searching again has them.
+    let deadline = (opts.purpose == Purpose::Interactive).then(|| tokio::time::Instant::now() + INTERACTIVE_WAIT);
     let mut releases = Vec::new();
-    for j in jobs {
-        if let Ok((name, found, err)) = j.await {
+    for (name, mut j) in jobs {
+        let done = match deadline {
+            Some(d) => match tokio::time::timeout_at(d, &mut j).await {
+                Ok(r) => r,
+                Err(_) => {
+                    errors.push((name, "still searching (slow to answer); search again in a minute for its results".into()));
+                    continue;
+                }
+            },
+            None => j.await,
+        };
+        if let Ok((found, err)) = done {
             if found.is_empty()
                 && let Some(e) = err {
                     errors.push((name, e));
