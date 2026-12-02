@@ -193,6 +193,7 @@ Item {
             }
         }
     }
+    KineticWheel { flickable: flick; notch: 120 }
     GButton {
         x: 16; y: 14
         flat: false

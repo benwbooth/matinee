@@ -11,6 +11,8 @@ QtObject {
     // Set by Main.qml from Matinee's settings and hearth's appearance.
     property string mode: "auto"          // auto, dark, light
     property var hearth: ({})
+    // MATINEE_WHEEL_DEBUG=1 logs wheel events (Main.qml sets it).
+    property bool wheelDebug: false
     // hearth's Reduce motion: no gliding or extra animation.
     readonly property bool reduceMotion: (hearth || {}).reduceMotion === true
     // Toolbar glyph: the "-symbolic" form of each name first (one-colour

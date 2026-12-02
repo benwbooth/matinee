@@ -37,12 +37,8 @@ Column {
                 onOpen: i => row.open(i)
                 onPlay: i => row.play(i)
             }
-            // Mouse wheels scroll the page; sideways wheels and trackpads this row.
-            WheelHandler {
-                orientation: Qt.Horizontal
-                onWheel: e => list.flick(e.angleDelta.x * 8, 0)
-            }
         }
+        KineticWheel { flickable: list; horizontal: true; notch: Math.round(160 * Theme.pt) }
         GButton {
             visible: !list.atXBeginning && rowHover.hovered
             anchors.left: parent.left

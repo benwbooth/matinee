@@ -98,6 +98,7 @@ Item {
         onContentYChanged: if (contentY + height > contentHeight - height) lib.more()
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
     }
+    KineticWheel { anchors.fill: grid; flickable: grid; notch: 120 }
     GLabel {
         anchors.centerIn: parent
         visible: !lib.loading && items.count === 0

@@ -147,6 +147,7 @@ Item {
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
     }
+    KineticWheel { flickable: list; notch: 120 }
     Column {
         anchors.centerIn: parent
         spacing: 12
