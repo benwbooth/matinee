@@ -624,6 +624,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         url,
         hls,
         start: stream_start,
+        resume: start,
         duration: p.duration,
         audio: audio_tracks,
         audio_selected: audio,

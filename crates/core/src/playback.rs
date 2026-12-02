@@ -75,6 +75,10 @@ pub struct PlayInfo {
     pub hls: bool,
     /// Where this stream starts in the video (HLS sessions start at `start`).
     pub start: f64,
+    /// Where to begin watching, in the video: the resume point (or the
+    /// start asked for). Direct play seeks there itself.
+    #[serde(default)]
+    pub resume: f64,
     pub duration: f64,
     pub audio: Vec<MediaTrack>,
     pub audio_selected: usize,

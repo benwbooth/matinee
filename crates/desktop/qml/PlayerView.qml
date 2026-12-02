@@ -1,0 +1,442 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Window
+import MatineeMpv
+import Matinee
+
+// The player: mpv plays the file straight from the server (direct play, any
+// container or codec, hardware decoding), with resume points written back,
+// subtitles saved on the server, Auto Crop and Up Next.
+//
+// Keys: Space/K pause, ←/→ 10 s, J/L 10 s, ↑/↓ volume, M mute, F full
+// screen, C Auto Crop, S subtitles, A audio, N next episode, Esc back.
+Item {
+    id: pv
+    property var info: null                  // PlayInfo from POST /api/play
+    property var request: null               // what was asked for
+    property real offset: 0                  // HLS streams start partway in
+    property bool active: info !== null
+    property bool cropped: cropBox !== null
+    // The picture without its bars, as fractions of the frame {x, y, w, h}.
+    property var cropBox: null
+    readonly property real videoAspect: mp.videoWidth > 0 && mp.videoHeight > 0 ? mp.videoWidth / mp.videoHeight : 16 / 9
+    property bool autoCrop: false
+    property int cropTries: 0
+    property real lastReport: -1
+    property bool ending: false
+    // Where playback really is (kept while mpv is stopping or loading,
+    // when its own position reads 0).
+    property real position: 0
+    readonly property real total: info && info.duration > 0 ? info.duration : offset + mp.duration
+    readonly property var tracks: { try { return JSON.parse(mp.tracks || "[]") } catch (e) { return [] } }
+    readonly property var subTracks: tracks.filter(t => t.type === "sub")
+    readonly property var audioTracks: tracks.filter(t => t.type === "audio")
+    signal closed()
+    signal titleOpened(int id)
+
+    // ---- starting and stopping ----
+    function caps() {
+        // mpv decodes everything; the screen decides the useful height.
+        const h = Screen.height * Screen.devicePixelRatio
+        return { h264: true, hevc: true, av1: true, vp9: true, aac: true, ac3: true, eac3: true, opus: true, flac: true,
+                 hdr: true, mkv: true, max_height: h >= 2000 ? 0 : Math.max(1080, h), max_bitrate: 0 }
+    }
+    function play(req) {
+        if (info) stop(false)
+        request = req
+        upNext.visible = false
+        const body = Object.assign({ caps: caps() }, req)
+        Async.send(App.m, "POST", "/api/play", body, i => start(i), e => { Async.onError("Can't play this: " + e); pv.closed() })
+    }
+    function start(i) {
+        info = i
+        offset = i.hls ? i.start : 0
+        cropBox = null
+        cropTries = 0
+        autoCrop = i.auto_crop === true || (App.m && JSON.parse(App.m.settingsJson || "{}").auto_crop === true)
+        lastReport = -1
+        ending = false
+        position = 0
+        const resume = request && request.start !== undefined && request.start !== null ? request.start : (i.resume || 0)
+        mp.setProp("http-header-fields", App.m.authHeader())
+        mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume)))
+        mp.setProp("pause", "no")
+        App.m.inhibitIdle(true)
+        if (view.ready) load()
+    }
+    function load() {
+        if (!info) return
+        mp.command(JSON.stringify(["loadfile", App.m.url(info.url), "replace"]))
+    }
+    // Saved subtitles (and, for remuxed streams, the file's own) as tracks.
+    function addSubtitles() {
+        for (const s of info.subtitles || []) {
+            if (!s.url || s.image) continue
+            if (info.method === "direct" && s.codec !== "saved") continue
+            mp.command(JSON.stringify(["sub-add", App.m.url(s.url), "auto", s.title || s.language || "Subtitles", s.language || ""]))
+        }
+    }
+    function report(ended) {
+        if (!info || total <= 0 || (position <= 0 && !ended)) return
+        lastReport = position
+        Async.send(App.m, "POST", "/api/progress", { file_id: info.file_id, position: position, duration: total, ended: ended === true, session: info.session }, null, () => {})
+    }
+    function stop(leave) {
+        if (!info) return
+        if (!ending) report(false)
+        const s = info.session
+        Async.send(App.m, "DELETE", "/api/play/" + s, null, null, () => {})
+        mp.command(JSON.stringify(["stop"]))
+        App.m.inhibitIdle(false)
+        info = null
+        if (leave !== false) closed()
+    }
+    function setMpv(name, value) { mp.setProp(name, value) }       // tests
+    function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
+    function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
+    function togglePause() { mp.setProp("pause", mp.paused ? "no" : "yes"); poke() }
+    function playNext() {
+        if (!info || !info.next_episode) return
+        const next = info.next_episode
+        report(true)
+        ending = true
+        play({ episode_id: next, title_id: info.title_id })
+    }
+
+    // ---- Auto Crop (Ben's Jellyfin patch): cropdetect for ~350 ms, up to
+    // three tries, keep only crops that leave over half the picture, take
+    // the filter off again; the picture is then framed without its bars
+    // (mpv's video-crop blanks the render API's picture). ----
+    function detectCrop() {
+        if (!info || cropped) return
+        mp.command(JSON.stringify(["vf", "add", "@mcd:lavfi=[cropdetect=limit=16/255:round=2:reset=0]"]))
+        cropTimer.restart()
+    }
+    function setAutoCrop(on, remember) {
+        autoCrop = on
+        if (on) detectCrop()
+        else cropBox = null
+        if (remember && info && info.title_id)
+            Async.send(App.m, "POST", "/api/titles/" + info.title_id + "/autocrop", { on: on }, null, () => {})
+        toast.show(on ? "Auto Crop is on: black bars are trimmed." : "Auto Crop is off.")
+    }
+    Timer {
+        id: cropTimer
+        interval: 350
+        onTriggered: mp.fetch("crop", "vf-metadata/mcd")
+    }
+    Connections {
+        target: mp
+        function onPropertyReply(key, json) {
+            if (key !== "crop") return
+            let md = {}
+            try { md = JSON.parse(json) || {} } catch (e) {}
+            const w = Number(md["lavfi.cropdetect.w"]), h = Number(md["lavfi.cropdetect.h"])
+            const x = Number(md["lavfi.cropdetect.x"]), y = Number(md["lavfi.cropdetect.y"])
+            if (!(w > 0 && h > 0)) {
+                if (++pv.cropTries < 3) { cropTimer.restart(); return }
+                mp.command(JSON.stringify(["vf", "remove", "@mcd"]))
+                return
+            }
+            mp.command(JSON.stringify(["vf", "remove", "@mcd"]))
+            const vw = pv.info && pv.info.width ? pv.info.width : mp.videoWidth, vh = pv.info && pv.info.height ? pv.info.height : mp.videoHeight
+            // Nothing to trim, or so much it can't be bars.
+            if (vw <= 0 || vh <= 0 || w < vw / 2 || h < vh / 2 || (w >= vw - 2 && h >= vh - 2)) return
+            // One-sided "bars" are dark picture, not letterboxing.
+            if (Math.abs(y - (vh - h - y)) > vh * 0.01 && h < vh - 2) return
+            if (Math.abs(x - (vw - w - x)) > vw * 0.01 && w < vw - 2) return
+            pv.cropBox = { x: x / vw, y: y / vh, w: w / vw, h: h / vh }
+        }
+        function onMpvEvent(name, data) {
+            if (name === "file-loaded") {
+                pv.addSubtitles()
+            } else if (name === "playback-restart") {
+                if (pv.autoCrop && !pv.cropped && pv.cropTries === 0) pv.detectCrop()
+            } else if (name === "end-file") {
+                const d = JSON.parse(data)
+                if (d.reason === "error" && pv.info) { Async.onError("Playback stopped: " + (d.error || "the file couldn't be read")); pv.stop() }
+            }
+        }
+        function onEofChanged() {
+            if (!mp.eof || !pv.info || pv.ending) return
+            pv.ending = true
+            pv.report(true)
+            if (pv.info.next_episode) upNext.start()
+            else pv.stop()
+        }
+        function onPositionChanged() {
+            if (!pv.info || mp.idle || mp.duration <= 0) return
+            pv.position = pv.offset + mp.position
+            if (Math.abs(pv.position - pv.lastReport) >= 10) pv.report(false)
+        }
+        function onPausedChanged() { if (pv.info && mp.paused) pv.report(false); App.m.inhibitIdle(pv.info !== null && !mp.paused) }
+    }
+
+    // ---- the picture ----
+    Rectangle { anchors.fill: parent; color: "black" }
+    MpvPlayer { id: mp }
+    // The picture. Auto Crop sizes and moves it so the bars fall outside
+    // this clipped box (as the web player does with CSS): no mpv reconfig,
+    // so nothing flickers and hardware decoding stays on.
+    Item {
+        id: frame
+        anchors.fill: parent
+        clip: true
+        MpvGlView {
+            id: view
+            handle: mp.handle
+            onReadyChanged: if (ready) pv.load()
+            readonly property var c: pv.cropBox
+            // The part of the picture to show, scaled to fit the box.
+            readonly property real k: c ? Math.min(frame.width / (c.w * pv.videoAspect), frame.height / c.h) : 1
+            width: c ? pv.videoAspect * k : frame.width
+            height: c ? k : frame.height
+            x: c ? (frame.width - c.w * width) / 2 - c.x * width : 0
+            y: c ? (frame.height - c.h * height) / 2 - c.y * height : 0
+        }
+    }
+    BusyDots { anchors.centerIn: parent; color: "white"; running: pv.active && (mp.buffering || mp.idle) }
+
+    // ---- controls: shown on mouse movement, hidden after 3 s ----
+    property bool controlsShown: true
+    function poke() { controlsShown = true; hideTimer.restart() }
+    Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu) pv.controlsShown = false }
+    readonly property bool anyMenu: subMenu.visible || audioMenu.visible
+    MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: pv.controlsShown ? Qt.ArrowCursor : Qt.BlankCursor
+        acceptedButtons: Qt.LeftButton
+        onPositionChanged: pv.poke()
+        onClicked: pv.togglePause()
+        onDoubleClicked: { pv.togglePause(); pv.toggleFullScreen() }
+    }
+    function toggleFullScreen() {
+        const w = pv.Window.window
+        if (!w) return
+        if (w.visibility === Window.FullScreen) w.showNormal(); else w.showFullScreen()
+    }
+
+    // Top: back and the title.
+    Rectangle {
+        anchors.top: parent.top
+        width: parent.width
+        height: 90
+        opacity: pv.controlsShown ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 200 } }
+        gradient: Gradient {
+            GradientStop { position: 0; color: Qt.rgba(0, 0, 0, 0.7) }
+            GradientStop { position: 1; color: "transparent" }
+        }
+        GButton {
+            x: 16; y: 16
+            iconName: "go-previous"
+            tint: "white"
+            tip: "Back to the library  (Esc)"
+            onClicked: pv.stop()
+        }
+        Column {
+            x: 60; y: 14
+            GLabel { text: pv.info ? pv.info.title : ""; color: "white"; font.pixelSize: Theme.title; font.bold: true }
+            GLabel { text: pv.info && pv.info.subtitle ? pv.info.subtitle : ""; color: Qt.rgba(1, 1, 1, 0.75); visible: text !== "" }
+        }
+    }
+
+    // Bottom: seek bar and buttons.
+    Rectangle {
+        id: bottom
+        anchors.bottom: parent.bottom
+        width: parent.width
+        height: 110
+        opacity: pv.controlsShown ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 200 } }
+        gradient: Gradient {
+            GradientStop { position: 0; color: "transparent" }
+            GradientStop { position: 1; color: Qt.rgba(0, 0, 0, 0.75) }
+        }
+        Row {
+            id: seekRow
+            x: 20
+            y: 30
+            width: parent.width - 40
+            spacing: 12
+            GLabel { anchors.verticalCenter: parent.verticalCenter; text: App.clock(pv.position); color: "white"; font.features: { "tnum": 1 } }
+            GSlider {
+                id: seek
+                width: parent.width - 150
+                anchors.verticalCenter: parent.verticalCenter
+                from: 0
+                to: Math.max(1, pv.total)
+                value: pressed ? value : pv.position
+                tip: "Drag to jump"
+                onMoved: pv.poke()
+                onPressedChanged: if (!pressed) pv.seekTo(value)
+            }
+            GLabel { anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(pv.total - pv.position); color: "white"; font.features: { "tnum": 1 } }
+        }
+        Row {
+            x: 16
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 14
+            spacing: 6
+            GButton { iconName: "media-seek-backward"; tint: "white"; tip: "Back 10 seconds  (←)"; onClicked: pv.seekBy(-10) }
+            GButton { iconName: mp.paused ? "media-playback-start" : "media-playback-pause"; iconSize: 20; tint: "white"; tip: mp.paused ? "Play  (Space)" : "Pause  (Space)"; onClicked: pv.togglePause() }
+            GButton { iconName: "media-seek-forward"; tint: "white"; tip: "On 10 seconds  (→)"; onClicked: pv.seekBy(10) }
+            GButton { visible: pv.info !== null && !!pv.info.next_episode; iconName: "media-skip-forward"; tint: "white"; tip: "Next episode  (N)"; onClicked: pv.playNext() }
+            Item { width: 10; height: 1 }
+            GButton { iconName: mp.muted || mp.volume === 0 ? "audio-volume-muted" : "audio-volume-high"; tint: "white"; tip: mp.muted ? "Sound on  (M)" : "Mute  (M)"; onClicked: mp.setProp("mute", mp.muted ? "no" : "yes") }
+            GSlider {
+                width: 100
+                anchors.verticalCenter: parent.verticalCenter
+                from: 0; to: 100
+                value: mp.volume
+                tip: "Volume  (↑ ↓)"
+                onMoved: { mp.setProp("volume", String(Math.round(value))); pv.poke() }
+            }
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 16
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 14
+            spacing: 6
+            GButton {
+                id: subButton
+                iconName: "media-view-subtitles|text-x-generic"
+                tint: mp.sid > 0 ? Theme.accent : "white"
+                tip: "Subtitles  (S)"
+                onClicked: { subMenu.model = pv.trackMenu("sub"); subMenu.openAt(subButton, 0, -subMenu.implicitHeight - 6) }
+            }
+            GButton {
+                id: audioButton
+                visible: pv.audioTracks.length > 1
+                iconName: "audio-x-generic"
+                tint: "white"
+                tip: "Audio  (A)"
+                onClicked: { audioMenu.model = pv.trackMenu("audio"); audioMenu.openAt(audioButton, 0, -audioMenu.implicitHeight - 6) }
+            }
+            GButton {
+                iconName: "transform-crop|image-crop"
+                tint: pv.autoCrop ? Theme.accent : "white"
+                tip: pv.autoCrop ? "Auto Crop is on: click to show the whole picture  (C)" : "Auto Crop: trim black bars  (C)"
+                onClicked: pv.setAutoCrop(!pv.autoCrop, true)
+            }
+            GButton {
+                iconName: pv.Window.window && pv.Window.window.visibility === Window.FullScreen ? "view-restore" : "view-fullscreen"
+                tint: "white"
+                tip: "Full screen  (F)"
+                onClicked: pv.toggleFullScreen()
+            }
+        }
+    }
+
+    // ---- track menus ----
+    function trackLabel(t) {
+        const parts = [t.title, t.lang ? t.lang.toUpperCase() : ""].filter(x => x)
+        let s = parts.length ? parts.join(" · ") : (t.type === "sub" ? "Subtitles " : "Track ") + t.id
+        if (t.forced) s += " (forced)"
+        if (t.external) s += " · saved"
+        if (t.type === "audio" && t["demux-channel-count"]) s += " · " + t["demux-channel-count"] + " ch"
+        return s
+    }
+    function trackMenu(type) {
+        const list = type === "sub" ? subTracks : audioTracks
+        const cur = type === "sub" ? mp.sid : mp.aid
+        const items = []
+        if (type === "sub") items.push({ id: "sub:no", text: "Off", checkable: true, checked: cur <= 0 })
+        for (const t of list) items.push({ id: type + ":" + t.id, text: trackLabel(t), checkable: true, checked: t.id === cur })
+        return [{ title: type === "sub" ? "Subtitles" : "Audio", items: items }]
+    }
+    function cycle(type) {
+        const list = type === "sub" ? subTracks : audioTracks
+        if (!list.length) return
+        const cur = type === "sub" ? mp.sid : mp.aid
+        const i = list.findIndex(t => t.id === cur)
+        if (type === "sub" && i === list.length - 1) { mp.setProp("sid", "no"); toast.show("Subtitles off"); return }
+        const t = list[(i + 1) % list.length]
+        mp.setProp(type === "sub" ? "sid" : "aid", String(t.id))
+        toast.show((type === "sub" ? "Subtitles: " : "Audio: ") + trackLabel(t))
+    }
+    AppMenu {
+        id: subMenu
+        flat: true
+        dark: true
+        accent: Theme.accent
+        popupType: Popup.Item
+        onTriggered: id => mp.setProp("sid", id.split(":")[1])
+    }
+    AppMenu {
+        id: audioMenu
+        flat: true
+        dark: true
+        accent: Theme.accent
+        popupType: Popup.Item
+        onTriggered: id => mp.setProp("aid", id.split(":")[1])
+    }
+
+    // ---- Up Next ----
+    Rectangle {
+        id: upNext
+        visible: false
+        property int secs: 10
+        function start() { secs = 10; visible = true; countdown.start() }
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 40
+        width: 320
+        height: col.implicitHeight + 32
+        radius: Theme.glassRadius
+        color: Qt.rgba(0.1, 0.1, 0.11, 0.92)
+        Timer {
+            id: countdown
+            interval: 1000
+            repeat: true
+            onTriggered: { if (--upNext.secs <= 0) { stop(); upNext.visible = false; pv.ending = false; pv.playNext() } }
+        }
+        Column {
+            id: col
+            x: 16; y: 16
+            width: parent.width - 32
+            spacing: 10
+            GLabel { text: "Up next in " + upNext.secs + " s"; color: "white"; font.bold: true; font.pixelSize: Theme.title }
+            Row {
+                spacing: 10
+                PushButton { primary: true; text: "Play Now"; onClicked: { countdown.stop(); upNext.visible = false; pv.ending = false; pv.playNext() } }
+                PushButton { text: "Stop"; tip: "Back to the library"; onClicked: { countdown.stop(); upNext.visible = false; pv.stop() } }
+            }
+        }
+    }
+
+    Toast {
+        id: toast
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: 80
+    }
+
+    // ---- keyboard ----
+    focus: active
+    Keys.onPressed: e => {
+        if (!pv.active) return
+        const k = e.key
+        let done = true
+        if (k === Qt.Key_Space || k === Qt.Key_K) togglePause()
+        else if (k === Qt.Key_Left || k === Qt.Key_J) seekBy(-10)
+        else if (k === Qt.Key_Right || k === Qt.Key_L) seekBy(10)
+        else if (k === Qt.Key_Up) { mp.setProp("volume", String(Math.min(130, mp.volume + 5))); toast.show("Volume " + Math.round(Math.min(130, mp.volume + 5)) + "%") }
+        else if (k === Qt.Key_Down) { mp.setProp("volume", String(Math.max(0, mp.volume - 5))); toast.show("Volume " + Math.round(Math.max(0, mp.volume - 5)) + "%") }
+        else if (k === Qt.Key_M) mp.setProp("mute", mp.muted ? "no" : "yes")
+        else if (k === Qt.Key_F) toggleFullScreen()
+        else if (k === Qt.Key_C) setAutoCrop(!autoCrop, true)
+        else if (k === Qt.Key_S) cycle("sub")
+        else if (k === Qt.Key_A) cycle("audio")
+        else if (k === Qt.Key_N) playNext()
+        else if (k === Qt.Key_Escape) {
+            const w = pv.Window.window
+            if (w && w.visibility === Window.FullScreen) w.showNormal(); else stop()
+        } else done = false
+        if (done) { e.accepted = true; poke() }
+    }
+}

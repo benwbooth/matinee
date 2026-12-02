@@ -231,6 +231,13 @@ impl Scheduler {
                 tasks.insert(d.name, rt);
             }
         }
+        // Scratch servers on a copy of the live database (client tests):
+        // nothing scheduled, so no clean-up, grabs or imports touch the real
+        // drive. Tasks still run when asked.
+        if std::env::var_os("MATINEE_NO_TASKS").is_some() {
+            tracing::warn!("MATINEE_NO_TASKS: the scheduler is off");
+            return Ok(());
+        }
         tokio::spawn(async move { state.scheduler.clone().run_loop(state).await });
         Ok(())
     }

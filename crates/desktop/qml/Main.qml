@@ -1,0 +1,436 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Window
+import QtCore as QC
+import GlobalMenu
+import Matinee
+
+// The Matinee window: places on the left (Home, Movies, Shows, Sports),
+// posters in the middle, a title's page over them, and the player over
+// everything while something plays.
+ApplicationWindow {
+    id: win
+
+    // The window's size, and whether it was maximized, come back at the next
+    // start (where it goes is arbor's: Wayland apps can't place themselves).
+    QC.Settings {
+        id: windowPlace
+        category: "window"
+        location: QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/window.ini"
+        property int width: 0
+        property int height: 0
+        property bool maximized: false
+        property bool restored: false
+        property bool maximizeWhenShown: false
+        function note() {
+            if (!restored) return
+            if (win.visibility === Window.Maximized) maximized = true
+            else if (win.visibility === Window.Windowed) { maximized = false; width = win.width; height = win.height }
+        }
+        Component.onCompleted: {
+            if (width >= win.minimumWidth && height >= win.minimumHeight) { win.width = width; win.height = height }
+            if (maximized) { if (win.visible) win.showMaximized(); else maximizeWhenShown = true }
+            restored = true
+        }
+    }
+    Connections {
+        target: win
+        function onWidthChanged() { windowPlace.note() }
+        function onHeightChanged() { windowPlace.note() }
+        function onVisibilityChanged() { windowPlace.note() }
+        function onVisibleChanged() {
+            if (win.visible && windowPlace.maximizeWhenShown) { windowPlace.maximizeWhenShown = false; win.showMaximized() }
+        }
+    }
+    // The toolbar is the title bar (the shared window chrome, as in all of
+    // Ben's apps).
+    flags: Qt.Window | Qt.FramelessWindowHint
+    visible: true
+    width: 1280
+    height: 820
+    minimumWidth: 760
+    minimumHeight: 520
+    title: player.active && player.info ? player.info.title + " — Matinee" : "Matinee"
+    color: player.active ? "black" : Theme.window
+
+    Matinee { id: m }
+
+    // ---- state ----
+    readonly property var settings: JSON.parse(m.settingsJson || "{}")
+    readonly property var me: JSON.parse(m.meJson || "{}")
+    property string page: "home"               // home, movies, shows, sports, search
+    property var titleStack: []                // title ids opened, newest last
+    readonly property int openTitle: titleStack.length ? titleStack[titleStack.length - 1] : 0
+    readonly property bool anySheet: signIn.visible || settingsSheet.visible || helpWindow.visible || welcome.visible || aboutSheet.visible
+
+    function putSetting(k, v) { const s = Object.assign({}, settings); s[k] = v; m.saveSettings(JSON.stringify(s)) }
+    function go(p) { page = p; titleStack = []; if (p === "search") Qt.callLater(() => search.forceActiveFocus()) }
+    function openItem(item) {
+        if (!item || !item.id) return
+        titleStack = titleStack.concat([item.id])
+    }
+    function back() { if (titleStack.length) titleStack = titleStack.slice(0, -1) }
+    function playItem(item) {
+        if (item.locked) { toast.show("Ask a grown-up to let you watch this one."); return }
+        play(item.episode_id ? { episode_id: item.episode_id, title_id: item.id } : { title_id: item.id })
+    }
+    function play(req) { player.play(req) }
+    function reload() {
+        if (page === "home") homeView.reload()
+        else libraryView.reload()
+        if (openTitle) titleView.load()
+    }
+
+    Binding { target: Theme; property: "mode"; value: win.settings.appearance || "auto" }
+    Component.onCompleted: {
+        App.m = m
+        Async.onError = e => toast.show(e, [], true)
+        try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") || "{}") || {} } catch (e) {}
+        m.setIconTheme(Theme.dark)
+        m.start()
+        if (testing) testTimer.start()
+    }
+    Connections { target: Theme; function onDarkChanged() { m.setIconTheme(Theme.dark) } }
+    Connections {
+        target: m
+        function onSignedInChanged() {
+            if (m.signedIn) {
+                signIn.close()
+                homeView.reload()
+                libraryView.reload()
+                if (!win.settings.welcomed && !win.testing) welcome.open()
+            } else if (!m.starting) {
+                if (player.active) player.stop()
+                signIn.open()
+            }
+        }
+        function onStartingChanged() { if (!m.starting && !m.signedIn) signIn.open() }
+        function onNotify(level, message) { toast.show(message, [], level === "error") }
+    }
+    Connections { target: Qt.application; function onAboutToQuit() { if (player.active) player.stop(false) } }
+    onClosing: if (player.active) player.stop(false)
+
+    // ---- menus (global menu bar + ☰) ----
+    function mk(id, text, icon, enabled) { return { id: id, text: text, icon: icon, enabled: enabled !== false, shortcut: Help.key(id) } }
+    readonly property var menuModel: [
+        { title: "Matinee", items: [
+            mk("about", "About Matinee", "help-about"),
+            { separator: true },
+            mk("settings", "Settings…", "preferences-system|configure"),
+            mk("signout", "Sign Out", "system-log-out", m.signedIn),
+            { separator: true },
+            mk("quit", "Quit Matinee", "application-exit")
+        ] },
+        { title: "Go", items: [
+            mk("home", "Home", "go-home"),
+            mk("movies", "Movies", "video-x-generic"),
+            mk("shows", "Shows", "video-television|video-x-generic"),
+            mk("sports", "Sports", "applications-games|trophy"),
+            { separator: true },
+            mk("search", "Search", "edit-find|system-search"),
+            mk("back", "Back", "go-previous", titleStack.length > 0),
+            mk("refresh", "Load Again", "view-refresh")
+        ] },
+        { title: "View", items: [
+            Object.assign(mk("sidebar", "Sidebar", "sidebar-show|view-left-pane"), { checkable: true, checked: sidebarShown }),
+            mk("fullscreenwin", "Full Screen", "view-fullscreen")
+        ] },
+        { title: "Help", items: [
+            mk("help", "Matinee Help", "help-contents|help-about"),
+            mk("shortcutlist", "Keyboard Shortcuts", "input-keyboard|preferences-desktop-keyboard"),
+            mk("welcome", "Welcome Tour", "help-hint|help-about")
+        ] }
+    ]
+    property bool sidebarShown: true
+    function act(id) {
+        switch (id) {
+        case "about": aboutSheet.open(); break
+        case "settings": settingsSheet.open(); break
+        case "signout": m.signOut(); break
+        case "quit": Qt.quit(); break
+        case "home": go("home"); break
+        case "movies": go("movies"); break
+        case "shows": go("shows"); break
+        case "sports": go("sports"); break
+        case "search": go("search"); break
+        case "back": back(); break
+        case "refresh": reload(); break
+        case "sidebar": sidebarShown = !sidebarShown; break
+        case "fullscreenwin": win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen(); break
+        case "close": win.close(); break
+        case "help": helpWindow.openAt(0); break
+        case "shortcutlist": helpWindow.openAt(1); break
+        case "welcome": welcome.open(); break
+        }
+    }
+    GlobalMenuBar { id: globalMenu; window: win; model: win.menuModel; onTriggered: id => win.act(id) }
+    onVisibleChanged: if (visible) Qt.callLater(globalMenu.attach)
+    AppMenu {
+        id: appMenu
+        model: win.menuModel
+        onTriggered: id => win.act(id)
+        accent: Theme.accent
+        dark: Theme.dark
+        popupType: Popup.Item
+    }
+
+    // ---- keyboard (not while playing: the player has its own keys) ----
+    Repeater {
+        model: ["home", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
+        delegate: Item {
+            required property string modelData
+            Shortcut {
+                sequences: (Help.entry(parent.modelData) || { keys: [] }).keys
+                enabled: !win.anySheet && !player.active
+                onActivated: win.act(parent.modelData)
+            }
+        }
+    }
+    Shortcut { sequences: ["Esc", "Backspace"]; enabled: !win.anySheet && !player.active && win.titleStack.length > 0 && !search.activeFocus; onActivated: win.back() }
+
+    // ---- the window ----
+    Item {
+        id: shell
+        anchors.fill: parent
+        // A thousandth of a pixel: text never lands exactly on a half
+        // device pixel at 130% (round letters dropped a pixel).
+        anchors.topMargin: 0.001
+        transform: Translate { x: 0.001 }
+        visible: !player.active
+
+        // Toolbar.
+        Rectangle {
+            id: toolbar
+            width: parent.width
+            height: Theme.toolbarHeight
+            color: Theme.toolbar
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.separator }
+            // Drag to move, double-click to maximize, right-click for the
+            // window menu; minimize, maximize and close at the right end.
+            ChromeTitleArea { anchors.fill: parent; window: win; menuDark: Theme.dark; menuAccent: Theme.accent }
+            ChromeButtons {
+                id: winButtons
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                window: win
+                fg: Theme.fg
+                bg: Theme.toolbar
+            }
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+                GButton {
+                    iconName: "sidebar-show|view-left-pane"
+                    tip: "Show or hide the sidebar"
+                    checked: win.sidebarShown
+                    onClicked: win.sidebarShown = !win.sidebarShown
+                }
+                GButton {
+                    iconName: "go-previous"
+                    enabled: win.titleStack.length > 0
+                    tip: Help.tip("Back", "back")
+                    onClicked: win.back()
+                }
+                GLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    leftPadding: 6
+                    text: ({ home: "Home", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search" })[win.page]
+                    font.bold: true
+                    font.pixelSize: Theme.title
+                }
+            }
+            Row {
+                anchors.right: winButtons.left
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+                GField {
+                    id: search
+                    width: Math.round(220 * Theme.pt)
+                    iconName: "edit-find|system-search"
+                    placeholderText: "Search"
+                    tip: Help.tip("Find a title by name", "search")
+                    clearable: true
+                    onTextChanged: if (text !== "" && win.page !== "search") { win.page = "search"; win.titleStack = [] }
+                    Keys.onEscapePressed: { text = ""; win.go("home") }
+                }
+                GButton {
+                    id: menuButton
+                    iconName: "open-menu|application-menu"
+                    tip: "Menu"
+                    onClicked: appMenu.openBelow(menuButton)
+                }
+            }
+        }
+
+        // Sidebar.
+        Rectangle {
+            id: sidebar
+            anchors.top: toolbar.bottom
+            anchors.bottom: parent.bottom
+            width: win.sidebarShown ? Math.round(190 * Theme.pt) : 0
+            visible: width > 0
+            color: Theme.sidebar
+            clip: true
+            Behavior on width { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+            Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.separator }
+            Column {
+                x: 10
+                y: 12
+                width: parent.width - 20
+                spacing: 2
+                GLabel { leftPadding: 8; text: "Library"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
+                Repeater {
+                    model: [
+                        { id: "home", text: "Home", icon: "go-home", tip: "What you're watching and what's new" },
+                        { id: "movies", text: "Movies", icon: "video-x-generic", tip: "Every movie" },
+                        { id: "shows", text: "Shows", icon: "video-television|video-x-generic", tip: "Every show" },
+                        { id: "sports", text: "Sports", icon: "applications-games|trophy", tip: "Leagues and events" }
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: parent.width
+                        height: Theme.sidebarRow
+                        radius: Theme.radius
+                        readonly property bool current: win.page === modelData.id
+                        color: current ? Theme.selectedInactive : rowHover.hovered ? Theme.hover : "transparent"
+                        HoverHandler { id: rowHover }
+                        TapHandler { onTapped: win.go(parent.modelData.id) }
+                        Row {
+                            x: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+                            GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                            GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                        GTip { visible: rowHover.hovered; text: Help.tip(parent.modelData.tip, parent.modelData.id) }
+                    }
+                }
+            }
+            // Who is signed in, at the bottom.
+            Row {
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 12
+                x: 18
+                spacing: 8
+                visible: m.signedIn
+                Rectangle {
+                    width: 24; height: 24; radius: 12
+                    color: Theme.accent
+                    GLabel { anchors.centerIn: parent; text: (win.me.display_name || "?").charAt(0).toUpperCase(); color: "white"; font.bold: true; font.pixelSize: Theme.small }
+                }
+                GLabel { anchors.verticalCenter: parent.verticalCenter; text: win.me.display_name || ""; color: Theme.fgSecondary; width: sidebar.width - 60 }
+            }
+        }
+
+        // Content.
+        Item {
+            id: content
+            anchors.top: toolbar.bottom
+            anchors.bottom: parent.bottom
+            anchors.left: sidebar.right
+            anchors.right: parent.right
+            clip: true
+
+            HomeView {
+                id: homeView
+                anchors.fill: parent
+                visible: win.page === "home" && win.openTitle === 0
+                onOpen: i => win.openItem(i)
+                onPlay: i => win.playItem(i)
+            }
+            LibraryView {
+                id: libraryView
+                anchors.fill: parent
+                visible: win.page !== "home" && win.openTitle === 0
+                kind: ({ movies: "movie", shows: "series", sports: "sports", search: "" })[win.page] || ""
+                query: win.page === "search" ? search.text : ""
+                onOpen: i => win.openItem(i)
+                onPlay: i => win.playItem(i)
+            }
+            TitleView {
+                id: titleView
+                anchors.fill: parent
+                visible: win.openTitle !== 0
+                titleId: win.openTitle
+                onPlay: req => win.play(req)
+                onBack: win.back()
+            }
+        }
+        Toast {
+            id: toast
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 24
+            z: 50
+        }
+    }
+
+    PlayerView {
+        id: player
+        anchors.fill: parent
+        visible: active
+        onClosed: {
+            if (win.visibility === Window.FullScreen) win.showNormal()
+            // What was watched moved on: show it.
+            if (win.page === "home") homeView.reload()
+            if (win.openTitle) titleView.load()
+        }
+    }
+
+    // ---- sheets ----
+    SignInSheet { id: signIn }
+    SettingsSheet { id: settingsSheet }
+    HelpWindow { id: helpWindow }
+    Welcome { id: welcome; onFinished: win.putSetting("welcomed", true) }
+    Sheet {
+        id: aboutSheet
+        title: "Matinee"
+        message: "Your home media library on the desktop: browse, play straight from the server with mpv, pick up where you left off.\nVersion " + Qt.application.version
+        buttons: [ PushButton { primary: true; text: "OK"; onClicked: aboutSheet.close() } ]
+    }
+
+    // ---- test hook: MATINEE_TEST steps, then --screenshot ----
+    readonly property string testSpec: m.env("MATINEE_TEST")
+    readonly property string shotPath: m.env("MATINEE_SCREENSHOT")
+    readonly property bool testing: testSpec !== "" || shotPath !== ""
+    property var testSteps: testSpec ? testSpec.split(";").filter(s => s) : []
+    property int testWait: 4
+    Timer {
+        id: testTimer
+        interval: 250
+        repeat: true
+        onTriggered: {
+            if (win.testWait > 0) { win.testWait--; return }
+            if (m.starting) return
+            if (!win.testSteps.length) {
+                stop()
+                if (win.shotPath) m.grabWindows(win.shotPath)
+                Qt.quit()
+                return
+            }
+            const s = win.testSteps.shift()
+            const [cmd, arg] = [s.split("=")[0], s.split("=").slice(1).join("=")]
+            console.log("matinee test:", s)
+            win.testWait = 4
+            switch (cmd) {
+            case "page": win.go(arg); break
+            case "title": win.titleStack = [Number(arg)]; break
+            case "search": search.text = arg; break
+            case "play": win.play(JSON.parse(arg)); break
+            case "act": win.act(arg); break
+            case "crop": player.setAutoCrop(true, false); break
+            case "controls": player.poke(); break
+            case "mpv": { const i = arg.indexOf(":"); player.setMpv(arg.slice(0, i), arg.slice(i + 1)); break }
+            case "wait": win.testWait = Number(arg || 8); break
+            case "shot": m.grabWindows(win.shotPath.replace(".png", "-" + arg + ".png")); break
+            case "sheet": { const sh = { settings: settingsSheet, help: helpWindow, welcome: welcome, signin: signIn, about: aboutSheet }; sh[arg].open(); break }
+            }
+        }
+    }
+
+    // Resizing from the edges (no system frame).
+    ChromeResizeEdges { anchors.fill: parent; z: 10000; window: win }
+}

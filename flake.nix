@@ -3,12 +3,18 @@
 
   # Same nixpkgs as screentime (wasm-bindgen-cli 0.2.129, pinned in crates/web).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # The desktop client: the same nixpkgs revision as grove and sheaf, so it
+  # uses the Qt build the desktop's style and platform plugins were made for.
+  inputs.nixpkgs-qt.url = "github:NixOS/nixpkgs/ab5c18fdedfc8f9bbc9d773f10a540790e2787a7";
 
   outputs =
-    { self, nixpkgs, ... }:
+    { self, nixpkgs, nixpkgs-qt, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+      qtPkgsFor = pkgs: nixpkgs-qt.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+      qtFor = q: with q.qt6; [ qtbase qtdeclarative qtsvg qtwayland qtimageformats ];
+      qtEnvFor = q: q.qt6.env "qt-matinee-${q.qt6.qtbase.version}" ((builtins.tail (qtFor q)) ++ [ q.libGL ]);
     in
     {
       packages = forAllSystems (
@@ -152,6 +158,44 @@
             doCheck = false;
           };
 
+          # The desktop client (crates/desktop): Qt Quick + libmpv, built
+          # with the desktop's nixpkgs (its Qt), in the same persistent
+          # target directory scheme.
+          desktop =
+            let
+              q = qtPkgsFor pkgs;
+              qtEnv = qtEnvFor q;
+            in
+            q.rustPlatform.buildRustPackage {
+              pname = "matinee-desktop";
+              version = "0.1.0";
+              src = pkgs.lib.cleanSource ./.;
+              cargoDeps = q.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+              nativeBuildInputs = [ q.pkg-config q.qt6.wrapQtAppsHook q.qt6.qtbase q.rsync q.flock q.makeWrapper q.mold ];
+              buildInputs = qtFor q ++ [ qtEnv q.libGL q.mpv-unwrapped ];
+              env.QMAKE = "${qtEnv}/bin/qmake";
+              preBuild = ''
+                # (Qt's setup hook sets QMAKE to qtbase's alone.)
+                export QMAKE=${qtEnv}/bin/qmake
+              '';
+              buildPhase = persistentCargo "matinee-desktop" "--profile dev -p matinee-desktop";
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 target/debug/matinee-desktop $out/bin/matinee-desktop
+                install -Dm644 crates/desktop/icons/matinee.svg $out/share/icons/hicolor/scalable/apps/matinee.svg
+                install -Dm644 crates/desktop/data/matinee.desktop $out/share/applications/matinee.desktop
+                runHook postInstall
+              '';
+              doCheck = false;
+              dontWrapQtApps = true;
+              postFixup = ''
+                wrapQtApp $out/bin/matinee-desktop \
+                  --set-default MATINEE_FONT_DIR ${q.inter}/share/fonts/truetype \
+                  --suffix XDG_DATA_DIRS : ${q.whitesur-icon-theme}/share
+              '';
+              meta.mainProgram = "matinee-desktop";
+            };
+
           # The server as a container image: nix build .#docker && docker load < result
           docker = pkgs.dockerTools.buildLayeredImage {
             name = "matinee";
@@ -189,6 +233,25 @@
         default = pkgs.mkShell {
           packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer wasm-bindgen-cli lld ];
         };
+        # `nix develop .#desktop`: Rust with the desktop's Qt and libmpv.
+        desktop =
+          let
+            q = qtPkgsFor pkgs;
+            qtEnv = qtEnvFor q;
+          in
+          q.mkShell {
+            packages = [ q.cargo q.rustc q.clippy q.rustfmt q.pkg-config qtEnv q.libGL q.xvfb-run q.imagemagick ];
+            buildInputs = [ q.mpv-unwrapped ];
+            QMAKE = "${qtEnv}/bin/qmake";
+            # Link with this shell's compiler (a system clang links against the
+            # system glibc and the binary can't load this nixpkgs' Qt).
+            "CARGO_TARGET_${q.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" = "cc";
+            shellHook = ''
+              export NIX_LDFLAGS="''${NIX_LDFLAGS//"-rpath $out/lib"/}"
+              export MATINEE_FONT_DIR=''${MATINEE_FONT_DIR:-${q.inter}/share/fonts/truetype}
+              export XDG_DATA_DIRS="${q.whitesur-icon-theme}/share:''${XDG_DATA_DIRS:-}"
+            '';
+          };
       });
     };
 }
