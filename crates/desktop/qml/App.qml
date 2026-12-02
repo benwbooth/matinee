@@ -9,6 +9,9 @@ QtObject {
     // Main.qml sets this to its toast.
     property var toaster: null
     function toast(msg, isError) { if (toaster) toaster(msg, isError === true) }
+    // Main.qml sets this: opens the TMDB/OMDb key guide (service, done(settings)).
+    property var keyGuider: null
+    function keyGuide(service, done) { if (keyGuider) keyGuider(service, done) }
     function size(b) {
         b = Number(b || 0)
         if (b >= 1e12) return (b / 1e12).toFixed(1) + " TB"

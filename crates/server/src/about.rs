@@ -71,7 +71,49 @@ pub struct About {
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/titles/{id}/about", get(about))
+    Router::new().route("/api/titles/{id}/about", get(about)).route("/api/keys/check", axum::routing::post(check_key))
+}
+
+#[derive(serde::Deserialize)]
+struct KeyCheck {
+    /// tmdb or omdb
+    service: String,
+    key: String,
+}
+
+/// Whether a TMDB or OMDb key works (the setup guides check before saving).
+async fn check_key(_owner: crate::auth::Owner, Json(k): Json<KeyCheck>) -> AppResult<Json<String>> {
+    let key = k.key.trim();
+    if key.is_empty() {
+        return Err(crate::error::bad("Paste the key first."));
+    }
+    if key.starts_with("eyJ") {
+        return Err(crate::error::bad("That's TMDB's long Read Access Token: use the short API Key above it on the same page."));
+    }
+    let enc: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+    let (url, name) = match k.service.as_str() {
+        "tmdb" => (format!("{TMDB}/configuration?api_key={enc}"), "TMDB"),
+        "omdb" => (format!("https://www.omdbapi.com/?i=tt0111161&apikey={enc}"), "OMDb"),
+        _ => return Err(crate::error::bad("Which service?")),
+    };
+    let res = HTTP.get(&url).send().await.map_err(|e| crate::error::bad(format!("Couldn't reach {name}: {}", e.without_url())))?;
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    if k.service == "omdb" {
+        if body.get("Response").and_then(Value::as_str) == Some("True") {
+            return Ok(Json("The OMDb key works.".into()));
+        }
+        let why = s(&body, "Error");
+        if why.to_lowercase().contains("not activated") {
+            return Err(crate::error::bad("OMDb hasn't activated this key yet: click the link in the email OMDb sent, then try again."));
+        }
+        return Err(crate::error::bad(if why.is_empty() { "OMDb didn't accept that key.".to_owned() } else { format!("OMDb says: {why}") }));
+    }
+    if status.is_success() {
+        Ok(Json("The TMDB key works.".into()))
+    } else {
+        Err(crate::error::bad("TMDB didn't accept that key. Copy the API Key from themoviedb.org › Settings › API (the short one)."))
+    }
 }
 
 static HTTP: LazyLock<reqwest::Client> =

@@ -346,11 +346,14 @@ Item {
                 visible: App.role === "owner" && tv.about !== null && tv.about.missing_keys.length > 0
                 text: (tv.about && tv.about.missing_keys.indexOf("tmdb") >= 0 ? "A free TMDB key adds every service it streams on (Netflix, Prime Video…). " : "")
                     + (tv.about && tv.about.missing_keys.indexOf("omdb") >= 0 ? "A free OMDb key adds Rotten Tomatoes and Metacritic for shows. " : "")
-                    + "Server Settings › Library."
+                    + "Click to get one; it takes a few minutes and is free."
                 color: Theme.fgTertiary
                 font.pixelSize: Theme.caption
                 wrapMode: Text.Wrap
                 elide: Text.ElideNone
+                font.underline: keyHint.hovered
+                HoverHandler { id: keyHint; cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: App.keyGuide(tv.about.missing_keys.indexOf("tmdb") >= 0 ? "tmdb" : "omdb", () => tv.load()) }
             }
 
             // Seasons and episodes.

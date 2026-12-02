@@ -227,6 +227,12 @@ Item {
                 }
                 tip: row.kind === "number" && row.opts ? "From " + row.opts.min + " to " + row.opts.max + (row.opts.unit ? " " + row.opts.unit : "") : ""
             }
+            PushButton {
+                visible: row.setting.key === "tmdb.api_key" || row.setting.key === "omdb.api_key"
+                text: row.setting.value === "set" ? "Change Key…" : "Get a Key…"
+                tip: "Step by step: get a free key and check it works"
+                onClicked: App.keyGuide(row.setting.key.split(".")[0], list => { sv.list = list })
+            }
             GLabel { visible: row.kind === "number" && row.opts && row.opts.unit; text: row.opts ? row.opts.unit || "" : ""; color: Theme.fgTertiary; font.pixelSize: Theme.caption }
             GSwitch {
                 visible: row.kind === "toggle"

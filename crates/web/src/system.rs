@@ -727,7 +727,7 @@ pub(crate) fn SettingsTab(
                 view! {
                     <div class="card settings-card">
                         <h3>{section}</h3>
-                        {these.into_iter().map(|s| view! { <SettingRow setting=s edits=edits/> }).collect_view()}
+                        {these.into_iter().map(|s| view! { <SettingRow setting=s edits=edits settings=settings/> }).collect_view()}
                     </div>
                 }
             })
@@ -795,7 +795,9 @@ pub(crate) fn SettingsTab(
 }
 
 #[component]
-fn SettingRow(setting: Setting, edits: RwSignal<SettingsUpdate>) -> impl IntoView {
+fn SettingRow(setting: Setting, edits: RwSignal<SettingsUpdate>, settings: RwSignal<Option<Vec<Setting>>>) -> impl IntoView {
+    let guide_open = RwSignal::new(false);
+    let guide = key_guide_for(&setting.key);
     let key = setting.key.clone();
     let id = format!("set-{}", key.replace('.', "-"));
     let current = move |key: &str, original: &serde_json::Value| edits.with(|e| e.get(key).cloned()).unwrap_or_else(|| original.clone());
@@ -888,6 +890,12 @@ fn SettingRow(setting: Setting, edits: RwSignal<SettingsUpdate>) -> impl IntoVie
             </div>
             <div class="setting-control">
                 {input}
+                {guide.map(|g| view! {
+                    <button class="ghost mini-guide" title=format!("Step by step: get a free {} key and check it works", g.name) on:click=move |_| guide_open.set(true)>
+                        {if setting.value.as_str() == Some("set") { "Change key…" } else { "Get a key…" }}
+                    </button>
+                    {move || guide_open.get().then(|| view! { <KeyGuide guide=g settings=settings on_close=Callback::new(move |_| guide_open.set(false))/> })}
+                })}
                 {(!is_default).then(|| view! {
                     <button class="link" title=format!("Back to the default ({shown_default})") on:click=reset>"Reset"</button>
                 })}
@@ -1034,6 +1042,107 @@ pub(crate) fn TokensCard() -> impl IntoView {
                     }
                 }).collect_view())}
             </ul>
+        </div>
+    }
+}
+
+/// A step-by-step guide to a free API key Matinee can use.
+#[derive(Clone, Copy)]
+pub(crate) struct Guide {
+    pub service: &'static str,
+    pub key: &'static str,
+    pub name: &'static str,
+    pub gives: &'static str,
+    pub url: &'static str,
+    pub url_label: &'static str,
+    pub steps: &'static [&'static str],
+}
+
+pub(crate) const GUIDES: &[Guide] = &[
+    Guide {
+        service: "tmdb",
+        key: "tmdb.api_key",
+        name: "TMDB",
+        gives: "The full cast with photos, who made it, where it streams (Netflix, Prime Video…) and a richer Discover page.",
+        url: "https://www.themoviedb.org/settings/api",
+        url_label: "Open TMDB's API page",
+        steps: &[
+            "Sign up at themoviedb.org (free) and confirm the email it sends you.",
+            "Open your API settings (the button below) and click “Create” or “Request an API key”. Pick “Developer”.",
+            "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “localhost”, and a sentence such as “Personal media server”.",
+            "Copy the “API Key” (32 letters and numbers). Not the much longer “API Read Access Token”.",
+            "Paste it below and click Check and Save.",
+        ],
+    },
+    Guide {
+        service: "omdb",
+        key: "omdb.api_key",
+        name: "OMDb",
+        gives: "Rotten Tomatoes and Metacritic scores beside IMDb's on title pages.",
+        url: "https://www.omdbapi.com/apikey.aspx",
+        url_label: "Open OMDb's key page",
+        steps: &[
+            "Open OMDb's key page (the button below), choose “FREE! (1,000 daily limit)”, and fill in your email, name and “Personal media server” as the use.",
+            "OMDb emails you the key with an activation link. Click the link first: the key doesn't work until you do.",
+            "Copy the key (8 letters and numbers) from the email.",
+            "Paste it below and click Check and Save.",
+        ],
+    },
+];
+
+pub(crate) fn key_guide_for(key: &str) -> Option<Guide> {
+    GUIDES.iter().copied().find(|g| g.key == key)
+}
+
+#[component]
+pub(crate) fn KeyGuide(guide: Guide, settings: RwSignal<Option<Vec<Setting>>>, on_close: Callback<()>) -> impl IntoView {
+    let ctx = ctx();
+    let key = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let result = RwSignal::new(None::<(bool, String)>);
+    let check = move |_| {
+        let k = key.get_untracked().trim().to_owned();
+        busy.set(true);
+        result.set(None);
+        spawn_local(async move {
+            match api::check_key(guide.service, &k).await {
+                Ok(msg) => {
+                    let mut update = SettingsUpdate::new();
+                    update.insert(guide.key.to_owned(), serde_json::Value::String(k));
+                    match api::update_settings(&update).await {
+                        Ok(s) => {
+                            settings.set(Some(s));
+                            ctx.say(format!("{msg} Saved."), true);
+                            on_close.run(());
+                        }
+                        Err(e) => result.set(Some((false, e.to_string()))),
+                    }
+                }
+                Err(e) => result.set(Some((false, e.to_string()))),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <div class="overlay dialog-overlay" on:click=move |_| on_close.run(())>
+            <div class="dialog card key-guide" on:click=|ev| ev.stop_propagation()>
+                <h2>{format!("Get a free {} key", guide.name)}</h2>
+                <p class="muted">{guide.gives}</p>
+                <ol class="guide-steps">
+                    {guide.steps.iter().map(|st| view! { <li>{*st}</li> }).collect_view()}
+                </ol>
+                <p><a class="button-like" href=guide.url target="_blank" rel="noopener">{guide.url_label}" ↗"</a></p>
+                <label>{format!("Your {} key", guide.name)}
+                    <input autocomplete="off" spellcheck="false" placeholder="Paste it here" prop:value=move || key.get() on:input=move |ev| key.set(event_target_value(&ev))/>
+                </label>
+                {move || result.get().map(|(ok, m)| view! { <p class=if ok { "small" } else { "small error" }>{m}</p> })}
+                <div class="row dialog-buttons">
+                    <button class="ghost" on:click=move |_| on_close.run(())>"Cancel"</button>
+                    <button class="primary" disabled=move || busy.get() || key.with(|k| k.trim().is_empty()) on:click=check>
+                        {move || if busy.get() { "Checking…" } else { "Check and Save" }}
+                    </button>
+                </div>
+            </div>
         </div>
     }
 }

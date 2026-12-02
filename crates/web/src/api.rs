@@ -164,6 +164,11 @@ pub async fn settings() -> ApiResult<Vec<Setting>> {
     get("/api/settings").await
 }
 
+/// Try a TMDB or OMDb key before saving it; Ok is a message saying it works.
+pub async fn check_key(service: &str, key: &str) -> ApiResult<String> {
+    json(send("POST", "/api/keys/check", &serde_json::json!({ "service": service, "key": key })).await?).await
+}
+
 pub async fn update_settings(update: &SettingsUpdate) -> ApiResult<Vec<Setting>> {
     json(send("PATCH", "/api/settings", update).await?).await
 }

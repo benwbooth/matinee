@@ -62,7 +62,7 @@ ApplicationWindow {
     property string page: "home"               // home, discover, movies, shows, sports, search
     property var titleStack: []                // title ids opened, newest last
     readonly property int openTitle: titleStack.length ? titleStack[titleStack.length - 1] : 0
-    readonly property bool anySheet: signIn.visible || sourcesSheet.visible || settingsSheet.visible || helpWindow.visible || welcome.visible || aboutSheet.visible
+    readonly property bool anySheet: signIn.visible || sourcesSheet.visible || settingsSheet.visible || helpWindow.visible || welcome.visible || aboutSheet.visible || keyGuide.visible
 
     function putSetting(k, v) { const s = Object.assign({}, settings); s[k] = v; m.saveSettings(JSON.stringify(s)) }
     function go(p) { page = p; titleStack = []; if (p === "search") Qt.callLater(() => search.forceActiveFocus()) }
@@ -87,6 +87,7 @@ ApplicationWindow {
     Component.onCompleted: {
         App.m = m
         App.toaster = (msg, isError) => toast.show(msg, [], isError)
+        App.keyGuider = (service, done) => keyGuide.openFor(service, done)
         Async.onError = e => toast.show(e, [], true)
         try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") || "{}") || {} } catch (e) {}
         m.setIconTheme(Theme.dark)
@@ -179,6 +180,35 @@ ApplicationWindow {
         case "help": helpWindow.openAt(0); break
         case "shortcutlist": helpWindow.openAt(1); break
         case "welcome": welcome.open(); break
+        case "account": if (m.signedIn) accountMenu.openAt(meButton, 0, -accountMenu.implicitHeight - 6); break
+        }
+    }
+    // The account menu (your name, lower left).
+    function setIncognito(on) {
+        Async.send(m, "POST", "/api/me/private", { on: on }, me => {
+            m.setMe(JSON.stringify(me))
+            toast.show(on ? "Incognito is on: nothing you watch here is saved." : "Incognito is off: watching is saved again.")
+        })
+    }
+    AppMenu {
+        id: accountMenu
+        flat: true
+        accent: Theme.accent
+        dark: Theme.dark
+        popupType: Popup.Item
+        model: [{ title: "Account", items: [
+            Object.assign(mk("incognito", "Incognito", "view-hidden|view-private"), { checkable: true, checked: win.me.private === true, enabled: App.role === "owner" || App.role === "adult" }),
+            { separator: true },
+            Object.assign(mk("server", "Server Settings…", "preferences-system|configure"), { enabled: App.role === "owner" }),
+            mk("settings", "App Settings…", "preferences-desktop|configure"),
+            { separator: true },
+            mk("signin", "Switch Server or Account…", "system-switch-user|user-identity"),
+            mk("signout", "Sign Out", "system-log-out")
+        ] }]
+        onTriggered: id => {
+            if (id === "incognito") win.setIncognito(!(win.me.private === true))
+            else if (id === "signin") signIn.open()
+            else win.act(id)
         }
     }
     GlobalMenuBar { id: globalMenu; window: win; model: win.menuModel; onTriggered: id => win.act(id) }
@@ -265,41 +295,18 @@ ApplicationWindow {
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
-                // Incognito: nothing watched on this device goes into history,
-                // resume points or Continue Watching (owners and adults).
+                // Incognito is on: a small red eye (click to turn it off). Turned on
+                // from the account menu (your name, lower left).
                 AbstractButton {
                     id: incognito
-                    visible: App.role === "owner" || App.role === "adult"
-                    readonly property bool on: win.me.private === true
+                    visible: win.me.private === true
                     anchors.verticalCenter: parent.verticalCenter
-                    height: Theme.controlHeight
-                    width: incoRow.implicitWidth + 22
+                    width: Theme.controlHeight; height: Theme.controlHeight
                     hoverEnabled: true
-                    background: Rectangle {
-                        radius: height / 2
-                        color: incognito.on ? (incognito.hovered ? "#7a1830" : "#5b1222") : (incognito.hovered ? Theme.hover : "transparent")
-                        border.width: incognito.on ? 1 : 0
-                        border.color: Qt.rgba(1, 0.47, 0.55, 0.45)
-                    }
-                    contentItem: Row {
-                        id: incoRow
-                        spacing: 6
-                        leftPadding: 2
-                        GIcon { anchors.verticalCenter: parent.verticalCenter; name: Theme.glyph("view-hidden|view-private"); size: 15; tint: incognito.on ? "#ffb3bd" : Theme.fgSecondary }
-                        GLabel { anchors.verticalCenter: parent.verticalCenter; text: "Incognito"; color: incognito.on ? "#ffb3bd" : Theme.fgSecondary; font.weight: incognito.on ? Font.Bold : Font.Normal }
-                    }
-                    onClicked: {
-                        const on = !incognito.on
-                        Async.send(m, "POST", "/api/me/private", { on: on }, me => {
-                            m.setMe(JSON.stringify(me))
-                            toast.show(on ? "Incognito is on: nothing you watch here is saved." : "Incognito is off: watching is saved again.")
-                        })
-                    }
-                    GTip {
-                        visible: incognito.hovered
-                        text: incognito.on ? "Incognito is on: nothing you watch on this computer goes into your history, resume points or Continue Watching. Click to turn it off."
-                                           : "Incognito: watch on this computer without it going into your history, resume points or Continue Watching."
-                    }
+                    background: Rectangle { radius: height / 2; color: incognito.hovered ? "#5b1222" : "transparent" }
+                    contentItem: Item { GIcon { anchors.centerIn: parent; name: Theme.glyph("view-hidden|view-private"); size: 16; tint: "#ff8a99" } }
+                    onClicked: win.setIncognito(false)
+                    GTip { visible: incognito.hovered; text: "Incognito is on: nothing you watch here goes into your history. Click to turn it off." }
                 }
                 GField {
                     id: search
@@ -394,19 +401,34 @@ ApplicationWindow {
                     }
                 }
             }
-            // Who is signed in, at the bottom.
-            Row {
+            // Who is signed in, at the bottom: click for the account menu.
+            AbstractButton {
+                id: meButton
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 12
-                x: 18
-                spacing: 8
+                anchors.bottomMargin: 8
+                x: 8
+                width: parent.width - 16
+                height: Math.round(40 * Theme.pt)
                 visible: m.signedIn
-                Rectangle {
-                    width: 24; height: 24; radius: 12
-                    color: Theme.accent
-                    GLabel { anchors.centerIn: parent; text: (win.me.display_name || "?").charAt(0).toUpperCase(); color: "white"; font.bold: true; font.pixelSize: Theme.small }
+                hoverEnabled: true
+                background: Rectangle { radius: Theme.radius; color: meButton.down || accountMenu.visible ? Theme.pressed : meButton.hovered ? Theme.hover : "transparent" }
+                contentItem: Row {
+                    spacing: 8
+                    leftPadding: 8
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 26; height: 26; radius: 13
+                        color: Theme.accent
+                        GLabel { anchors.centerIn: parent; text: (win.me.display_name || "?").charAt(0).toUpperCase(); color: "white"; font.bold: true; font.pixelSize: Theme.small }
+                    }
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        GLabel { text: win.me.display_name || ""; width: sidebar.width - 80; font.weight: Font.DemiBold }
+                        GLabel { text: win.me.private ? "Incognito" : (App.role === "owner" ? "Owner" : App.role === "adult" ? "Adult" : App.role === "kid" ? "Kid" : ""); color: win.me.private ? "#ffb3bd" : Theme.fgTertiary; font.pixelSize: Theme.caption }
+                    }
                 }
-                GLabel { anchors.verticalCenter: parent.verticalCenter; text: win.me.display_name || ""; color: Theme.fgSecondary; width: sidebar.width - 60 }
+                onClicked: accountMenu.openAt(meButton, 0, -accountMenu.implicitHeight - 6)
+                GTip { visible: meButton.hovered && !accountMenu.visible; text: "Your account: Incognito, settings, sign out" }
             }
         }
 
@@ -485,6 +507,7 @@ ApplicationWindow {
     SignInSheet { id: signIn }
     SourcesSheet { id: sourcesSheet; onStream: req => win.play(req) }
     SettingsSheet { id: settingsSheet }
+    KeyGuide { id: keyGuide }
     HelpWindow { id: helpWindow }
     Welcome { id: welcome; onFinished: win.putSetting("welcomed", true) }
     Sheet {
@@ -519,6 +542,7 @@ ApplicationWindow {
             win.testWait = 4
             switch (cmd) {
             case "page": win.go(arg); break
+            case "keyguide": keyGuide.openFor(arg); break
             case "title": win.titleStack = [Number(arg)]; break
             case "search": search.text = arg; break
             case "play": win.play(JSON.parse(arg)); break

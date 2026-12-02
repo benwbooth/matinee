@@ -60,6 +60,9 @@ pub fn AllDownloads(#[prop(optional)] prefill: String) -> impl IntoView {
     let category = RwSignal::new(String::new());
     let cloud_only = RwSignal::new(false);
     let results = RwSignal::new(Vec::<Value>::new());
+    // Matinee's own torrents only (the same switch as the Torrents tab, on by default).
+    let mine_only = RwSignal::new(crate::torrents::mine_only_saved());
+    let mine = RwSignal::new(None);
     let alive = StoredValue::new(true);
     on_cleanup(move || alive.set_value(false));
     let load = move || async move {
@@ -70,7 +73,11 @@ pub fn AllDownloads(#[prop(optional)] prefill: String) -> impl IntoView {
     };
     spawn_local(async move {
         if let Ok(a) = get("/api/downloads/debrid/account").await { account.set(a); }
+        let mut n = 0;
         while alive.get_value() {
+            // Matinee's torrents, asked again each minute (new grabs).
+            if n % 30 == 0 { if let Some(m) = crate::torrents::fetch_mine().await { mine.set(Some(m)); } }
+            n += 1;
             load().await;
             sleep(2000).await;
         }
@@ -105,6 +112,13 @@ pub fn AllDownloads(#[prop(optional)] prefill: String) -> impl IntoView {
         let f = filter.get();
         listing.with(|l| l.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
             .into_iter()
+            .filter(|i| {
+                if sv(i, "source") != "qbittorrent" || !mine_only.get() {
+                    return true;
+                }
+                // Not known yet: show everything rather than an empty list.
+                mine.with(|m| m.as_ref().is_none_or(|m| crate::torrents::is_mine(m, sv(i, "id").trim_start_matches("qbit:"), &sv(i, "category"))))
+            })
             .filter(|i| match f.as_str() {
                 "active" => matches!(sv(i, "class").as_str(), "dl" | "cloud" | "stalled" | "checking"),
                 "done" => matches!(sv(i, "class").as_str(), "done" | "up"),
@@ -128,6 +142,10 @@ pub fn AllDownloads(#[prop(optional)] prefill: String) -> impl IntoView {
                 </div>
                 <span class="muted small">{move || listing.with(|l| l.get("speed").map(|s| format!("Now: {} · {}", sv(s, "effective"), sv(s, "reason")))).unwrap_or_default()}</span>
                 <span class="grow"></span>
+                <label class="mine-switch" title="On: only the torrents Matinee grabbed, streams and its media categories. Off: everything in qBittorrent.">
+                    <input type="checkbox" prop:checked=move || mine_only.get() on:change=move |ev| { let on = event_target_checked(&ev); mine_only.set(on); crate::torrents::save_mine_only(on); }/>
+                    <span>"Matinee's torrents only"</span>
+                </label>
                 <button class="ghost" title="Make this browser open magnet links in Matinee" on:click=move |_| {
                     if register_magnet_handler() { ctx.say("This browser will ask to open magnet links with Matinee.", true); } else { ctx.say("This browser won't let Matinee handle magnet links.", false); }
                 }>"Open magnet links here"</button>

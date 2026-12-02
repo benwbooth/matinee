@@ -49,6 +49,7 @@ Item {
         request = req
         upNext.visible = false
         const body = Object.assign({ caps: caps() }, req)
+        console.warn("matinee play: asking", JSON.stringify(req))
         Async.send(App.m, "POST", "/api/play", body, i => {
             if (request !== req) return
             // Not cached yet: Premiumize fetches it into the cloud (nothing
@@ -60,6 +61,7 @@ Item {
     }
     Timer { id: fetchRetry; interval: 4000; onTriggered: if (pv.fetching && pv.request) pv.play(pv.request) }
     function start(i) {
+        console.warn("matinee play: got", i.method, i.url, "start", i.start, "resume", i.resume)
         info = i
         offset = i.hls ? i.start : 0
         cropBox = null
@@ -80,6 +82,7 @@ Item {
     }
     function load() {
         if (!info) return
+        console.warn("matinee play: loading", App.m.url(info.url))
         mp.command(JSON.stringify(["loadfile", App.m.url(info.url), "replace"]))
     }
     // Saved subtitles (and, for remuxed streams, the file's own) as tracks.
@@ -190,7 +193,12 @@ Item {
 
     // ---- the picture ----
     Rectangle { anchors.fill: parent; color: "black" }
-    MpvPlayer { id: mp }
+    MpvPlayer {
+        id: mp
+        // mpv's warnings and errors go to the log (journal), so a video that
+        // won't start says why.
+        onLogMessage: (level, text) => console.warn("matinee mpv " + level + ": " + text)
+    }
     // The picture. Auto Crop sizes and moves it so the bars fall outside
     // this clipped box (as the web player does with CSS): no mpv reconfig,
     // so nothing flickers and hardware decoding stays on.
@@ -201,7 +209,7 @@ Item {
         MpvGlView {
             id: view
             handle: mp.handle
-            onReadyChanged: if (ready) pv.load()
+            onReadyChanged: { console.warn("matinee play: picture ready", ready); if (ready) pv.load() }
             readonly property var c: pv.cropBox
             // The part of the picture to show, scaled to fit the box.
             readonly property real k: c ? Math.min(frame.width / (c.w * pv.videoAspect), frame.height / c.h) : 1

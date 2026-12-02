@@ -155,6 +155,31 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
+/// The "Matinee's torrents only" switch, saved per browser (on by default).
+pub fn mine_only_saved() -> bool {
+    storage().and_then(|s| s.get_item(MINE_KEY).ok().flatten()).as_deref() != Some("false")
+}
+
+pub fn save_mine_only(on: bool) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(MINE_KEY, if on { "true" } else { "false" });
+    }
+}
+
+/// Matinee's categories and torrent hashes (lowercase).
+pub async fn fetch_mine() -> Option<(Vec<String>, HashSet<String>)> {
+    let v = crate::api::get::<Value>("/api/downloads/mine").await.ok()?;
+    let cats = v.get("categories").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let hashes = v.get("hashes").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_lowercase)).collect()).unwrap_or_default();
+    Some((cats, hashes))
+}
+
+/// Is this torrent Matinee's?
+pub fn is_mine(mine: &(Vec<String>, HashSet<String>), hash: &str, category: &str) -> bool {
+    let (cats, hashes) = mine;
+    hashes.contains(&hash.to_lowercase()) || cats.iter().any(|c| category == *c || category.starts_with(&format!("{c}/")))
+}
+
 impl Ui {
     fn new() -> Ui {
         let columns = storage()
@@ -184,7 +209,7 @@ impl Ui {
             menu: RwSignal::new(None),
             prefs: RwSignal::new(None),
             sidebar_open: RwSignal::new(false),
-            mine_only: RwSignal::new(storage().and_then(|s| s.get_item(MINE_KEY).ok().flatten()).as_deref() != Some("false")),
+            mine_only: RwSignal::new(mine_only_saved()),
             mine: RwSignal::new(None),
         }
     }
@@ -192,19 +217,15 @@ impl Ui {
     /// Which torrents are Matinee's (asked again now and then: new grabs).
     pub fn load_mine(self) {
         spawn_local(async move {
-            if let Ok(v) = crate::api::get::<Value>("/api/downloads/mine").await {
-                let cats = v.get("categories").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-                let hashes = v.get("hashes").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_lowercase)).collect()).unwrap_or_default();
-                self.mine.set(Some((cats, hashes)));
+            if let Some(m) = fetch_mine().await {
+                self.mine.set(Some(m));
             }
         });
     }
 
     pub fn set_mine_only(self, on: bool) {
         self.mine_only.set(on);
-        if let Some(s) = storage() {
-            let _ = s.set_item(MINE_KEY, if on { "true" } else { "false" });
-        }
+        save_mine_only(on);
     }
 
     pub fn save_columns(self) {
@@ -252,10 +273,7 @@ impl Ui {
         }
         if self.mine_only.get() {
             let ours = self.mine.with(|m| match m {
-                Some((cats, hashes)) => {
-                    let tc = s(t, "category");
-                    hashes.contains(&hash.to_lowercase()) || cats.iter().any(|c| tc == *c || tc.starts_with(&format!("{c}/")))
-                }
+                Some(m) => is_mine(m, hash, &s(t, "category")),
                 // Not known yet: show everything rather than an empty list.
                 None => true,
             });

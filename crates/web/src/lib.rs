@@ -608,30 +608,51 @@ fn Shell() -> impl IntoView {
             </div>
         })
     };
+    // Your name, top right: a menu with Incognito, your profile, switching
+    // profile and signing out. While Incognito is on, a small red eye beside it.
+    let menu_open = RwSignal::new(false);
+    let set_private = move |on: bool| spawn_local(async move {
+        match api::set_private(on).await {
+            Ok(me) => { ctx.me.set(Some(me)); ctx.say(if on { "Incognito is on: nothing you watch here is saved." } else { "Incognito is off: watching is saved again." }, true) }
+            Err(e) => ctx.fail(e),
+        }
+    });
     let me_button = move || {
         ctx.me.get().map(|me| {
+            let on = me.private;
+            let may = matches!(me.role, Role::Owner | Role::Adult);
             view! {
-                {matches!(me.role, Role::Owner | Role::Adult).then(|| {
-                    let on = me.private;
-                    view! {
-                        <button class="private-badge" class:off=!on
-                            title=if on { "Incognito is on: nothing you watch on this device goes into your history, resume points or Continue Watching. Click to turn it off." }
-                                  else { "Incognito: watch on this device without it going into your history, resume points or Continue Watching. Click to turn it on." }
-                            on:click=move |_| spawn_local(async move {
-                                match api::set_private(!on).await {
-                                    Ok(me) => { ctx.me.set(Some(me)); ctx.say(if on { "Incognito is off: watching is saved again." } else { "Incognito is on: nothing you watch here is saved." }, true) }
-                                    Err(e) => ctx.fail(e),
-                                }
-                            })>
-                            <Icon path=EYE_OFF/>
-                            <span>"Incognito"</span>
-                        </button>
-                    }
+                {on.then(|| view! {
+                    <button class="private-badge" title="Incognito is on: nothing you watch on this device goes into your history, resume points or Continue Watching. Click to turn it off."
+                        on:click=move |_| set_private(false)>
+                        <Icon path=EYE_OFF/>
+                    </button>
                 })}
-                <button class="me-button" title="Switch profile" on:click=move |_| ctx.picker.set(true)>
-                    <span class="avatar small">{avatar_emoji(&me.avatar)}</span>
-                    <span class="me-name">{me.display_name.clone()}</span>
-                </button>
+                <div class="me-wrap">
+                    <button class="me-button" class:open=move || menu_open.get() title="Your account: Incognito, profile, sign out" on:click=move |_| menu_open.update(|o| *o = !*o)>
+                        <span class="avatar small">{avatar_emoji(&me.avatar)}</span>
+                        <span class="me-name">{me.display_name.clone()}</span>
+                    </button>
+                    {move || menu_open.get().then(|| view! {
+                        <div class="menu-catcher" on:click=move |_| menu_open.set(false)></div>
+                        <div class="me-menu" role="menu" on:click=move |_| menu_open.set(false)>
+                            {may.then(|| view! {
+                                <button role="menuitemcheckbox" aria-checked=on.to_string() on:click=move |_| set_private(!on)
+                                    title="Watch on this device without it going into your history, resume points or Continue Watching">
+                                    <Icon path=EYE_OFF/><span class="grow">"Incognito"</span>{on.then(|| view! { <span class="check">"✓"</span> })}
+                                </button>
+                                <hr/>
+                            })}
+                            <button role="menuitem" on:click=move |_| ctx.page.set(Page::Account)>"Profile and devices"</button>
+                            <button role="menuitem" on:click=move |_| ctx.picker.set(true)>"Switch profile"</button>
+                            <hr/>
+                            <button role="menuitem" class="danger" on:click=move |_| spawn_local(async move {
+                                let _ = api::logout().await;
+                                ctx.signed_out();
+                            })>"Sign out"</button>
+                        </div>
+                    })}
+                </div>
             }
         })
     };

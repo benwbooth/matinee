@@ -72,33 +72,40 @@ Item {
     function stateText(s, live) { return live ? "Live now" : ({ downloaded: "On the drive", missing: "Missing", upcoming: "Coming", airing: "On air", unmonitored: "Not followed" })[s] || s }
     function timeOf(e) { return e.all_day ? "" : Qt.formatTime(new Date(e.start), "h:mm AP") }
 
-    // ---- bar ----
-    Row {
+    // A compact chip with a time, measured, so month cells fit as many as they can.
+    Chip { id: chipProbe; visible: false; compact: true; width: 120; ev: ({ title: "X", start: "2026-01-01T13:00:00Z", all_day: false, status: "", live: false, title_id: 0 }) }
+
+    // ---- bar (wraps onto a second line when narrow) ----
+    Flow {
         id: bar
         x: 24; y: 14
+        width: parent.width - 48
         spacing: 10
         Segmented {
             model: [{ text: "Day", tip: "One day" }, { text: "Week", tip: "Monday to Sunday" }, { text: "Month", tip: "The whole month" }, { text: "Agenda", tip: "A list of what's coming, from last week on" }]
             current: ["day", "week", "month", "agenda"].indexOf(cv.mode)
             onPicked: i => cv.mode = ["day", "week", "month", "agenda"][i]
         }
-        GButton { visible: cv.mode !== "agenda"; iconName: "go-previous"; flat: false; tip: "Back"; onClicked: cv.step(-1) }
-        GButton { visible: cv.mode !== "agenda"; text: "Today"; flat: false; tip: "Back to today"; onClicked: cv.anchor = new Date() }
-        GButton { visible: cv.mode !== "agenda"; iconName: "go-next"; flat: false; tip: "On"; onClicked: cv.step(1) }
-        GLabel { anchors.verticalCenter: parent.verticalCenter; leftPadding: 6; text: cv.heading; font.pixelSize: Theme.title; font.bold: true }
-    }
-    Row {
-        anchors.right: parent.right
-        anchors.rightMargin: 24
-        y: 20
-        spacing: 14
-        Repeater {
-            model: [["downloaded", "On the drive"], ["missing", "Missing"], ["upcoming", "Coming"], ["airing", "On air"]]
-            Row {
-                spacing: 5
-                required property var modelData
-                Rectangle { width: 9; height: 9; radius: 4.5; color: cv.stateColor(modelData[0], false); anchors.verticalCenter: parent.verticalCenter }
-                GLabel { text: modelData[1]; color: Theme.fgSecondary; font.pixelSize: Theme.caption }
+        Row {
+            spacing: 6
+            visible: cv.mode !== "agenda"
+            GButton { iconName: "go-previous"; flat: false; tip: "Back"; onClicked: cv.step(-1) }
+            GButton { text: "Today"; flat: false; tip: "Back to today"; onClicked: cv.anchor = new Date() }
+            GButton { iconName: "go-next"; flat: false; tip: "On"; onClicked: cv.step(1) }
+        }
+        GLabel { height: Theme.controlHeight; leftPadding: 6; rightPadding: 18; text: cv.heading; font.pixelSize: Theme.title; font.bold: true; verticalAlignment: Text.AlignVCenter; elide: Text.ElideNone }
+        Row {
+            height: Theme.controlHeight
+            spacing: 14
+            Repeater {
+                model: [["downloaded", "On the drive"], ["missing", "Missing"], ["upcoming", "Coming"], ["airing", "On air"]]
+                Row {
+                    spacing: 5
+                    anchors.verticalCenter: parent.verticalCenter
+                    required property var modelData
+                    Rectangle { width: 9; height: 9; radius: 4.5; color: cv.stateColor(modelData[0], false); anchors.verticalCenter: parent.verticalCenter }
+                    GLabel { text: modelData[1]; color: Theme.fgSecondary; font.pixelSize: Theme.caption; elide: Text.ElideNone }
+                }
             }
         }
     }
@@ -117,7 +124,7 @@ Item {
             property var ev: ({})
             property bool compact: false
             width: parent ? parent.width : 100
-            height: compact ? Math.round(20 * Theme.pt) : chipCol.implicitHeight + 10
+            height: chipCol.implicitHeight + (compact ? 6 : 10)
             radius: 6
             color: chipHover.hovered ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
             HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
@@ -128,8 +135,8 @@ Item {
                 x: 10
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width - 14
-                GLabel { width: parent.width; text: (chip.compact && cv.timeOf(chip.ev) ? cv.timeOf(chip.ev) + " " : "") + chip.ev.title; font.pixelSize: Theme.small; font.weight: Font.DemiBold }
-                GLabel { visible: !chip.compact; width: parent.width; text: [cv.timeOf(chip.ev), chip.ev.subtitle].filter(x => x).join(" · "); color: Theme.fgSecondary; font.pixelSize: Theme.caption }
+                GLabel { width: parent.width; text: chip.ev.title; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 2 }
+                GLabel { visible: text !== ""; width: parent.width; text: chip.compact ? cv.timeOf(chip.ev) : [cv.timeOf(chip.ev), chip.ev.subtitle].filter(x => x).join(" · "); color: Theme.fgSecondary; font.pixelSize: Theme.caption; wrapMode: chip.compact ? Text.NoWrap : Text.Wrap; maximumLineCount: 2 }
             }
             GTip { visible: chipHover.hovered; text: chip.ev.title + (chip.ev.subtitle ? " · " + chip.ev.subtitle : "") + "\n" + cv.stateText(chip.ev.status, chip.ev.live) + (cv.timeOf(chip.ev) ? " · " + cv.timeOf(chip.ev) : "") }
         }
@@ -258,16 +265,25 @@ Item {
                             x: 4; y: 24
                             width: parent.width - 8
                             spacing: 2
-                            readonly property int fit: Math.max(0, Math.floor((parent.height - 28) / Math.round(22 * Theme.pt)))
+                            // As many chips as fit, keeping a line for "+N more" when some don't.
+                            readonly property int avail: parent.height - 28
+                            readonly property int chipH: chipProbe.height + 2
+                            readonly property int moreH: Math.round(18 * Theme.pt)
+                            readonly property int n: parent.evs.length
+                            readonly property int shown: n * chipH <= avail ? n : Math.max(0, Math.floor((avail - moreH) / chipH))
                             Repeater {
-                                model: parent.parent.evs.slice(0, Math.max(0, parent.fit - (parent.parent.evs.length > parent.fit ? 1 : 0)))
+                                model: parent.parent.evs.slice(0, parent.shown)
                                 delegate: Chip { required property var modelData; ev: modelData; compact: true; width: parent.width }
                             }
                             GLabel {
-                                readonly property int hidden: parent.parent.evs.length - Math.max(0, parent.fit - (parent.parent.evs.length > parent.fit ? 1 : 0))
+                                id: moreLabel
+                                readonly property int hidden: parent.n - parent.shown
                                 visible: hidden > 0
                                 leftPadding: 6
                                 text: "+" + hidden + " more"
+                                font.underline: moreHover.hovered
+                                HoverHandler { id: moreHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler { onTapped: { cv.anchor = moreLabel.parent.parent.day; cv.mode = "day" } }
                                 color: Theme.blue
                                 font.pixelSize: Theme.caption
                             }
