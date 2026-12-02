@@ -88,6 +88,8 @@ ApplicationWindow {
         try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") || "{}") || {} } catch (e) {}
         m.setIconTheme(Theme.dark)
         m.start()
+        // Nothing saved yet (first start): straight to signing in.
+        Qt.callLater(() => { if (!m.starting && !m.signedIn) signIn.open() })
         if (testing) testTimer.start()
     }
     Connections { target: Theme; function onDarkChanged() { m.setIconTheme(Theme.dark) } }
@@ -423,6 +425,7 @@ ApplicationWindow {
             case "act": win.act(arg); break
             case "crop": player.setAutoCrop(true, false); break
             case "controls": player.poke(); break
+            case "signin": { const [u, pw, dn] = arg.split(":"); Async.call(m, k => m.signIn(k, m.env("MATINEE_SERVER"), u, pw, dn || ""), r => console.log("matinee test: signed in:", r.ok, r.error)); break }
             case "mpv": { const i = arg.indexOf(":"); player.setMpv(arg.slice(0, i), arg.slice(i + 1)); break }
             case "wait": win.testWait = Number(arg || 8); break
             case "shot": m.grabWindows(win.shotPath.replace(".png", "-" + arg + ".png")); break

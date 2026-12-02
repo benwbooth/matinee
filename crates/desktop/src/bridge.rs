@@ -53,9 +53,14 @@ pub mod ffi {
         /// Read the saved server and sign-in and check them.
         #[qinvokable]
         fn start(self: Pin<&mut Matinee>);
-        /// Sign in; the answer comes as asyncReply(key, ...).
+        /// Sign in; the answer comes as asyncReply(key, ...). With a
+        /// display name: set the server up (its first account, the owner).
         #[qinvokable]
-        fn sign_in(self: Pin<&mut Matinee>, key: &QString, server: &QString, user: &QString, password: &QString);
+        fn sign_in(self: Pin<&mut Matinee>, key: &QString, server: &QString, user: &QString, password: &QString, display_name: &QString);
+        /// Whether a server answers and still needs its first account
+        /// (GET /api/setup there): asyncReply(key, {ok, data: {needs_setup}}).
+        #[qinvokable]
+        fn probe(self: Pin<&mut Matinee>, key: &QString, server: &QString);
         #[qinvokable]
         fn sign_out(self: Pin<&mut Matinee>);
         /// Any API call: method, path ("/api/library/home"), JSON body ("" none).
@@ -169,18 +174,35 @@ impl ffi::Matinee {
         );
     }
 
-    pub fn sign_in(self: Pin<&mut Self>, key: &QString, server: &QString, user: &QString, password: &QString) {
+    pub fn probe(self: Pin<&mut Self>, key: &QString, server: &QString) {
         let server = api::normalize_server(&server.to_string());
-        let (user, password, key) = (user.to_string(), password.to_string(), key.to_string());
+        let key = key.to_string();
+        let qt = self.qt_thread();
+        api::spawn(
+            move || api::call_as("GET", "/api/setup", None, &server, ""),
+            move |r| {
+                let _ = qt.queue(move |mut m: Pin<&mut ffi::Matinee>| m.as_mut().async_reply(qs(&key), qs(&r.to_json())));
+            },
+        );
+    }
+
+    pub fn sign_in(self: Pin<&mut Self>, key: &QString, server: &QString, user: &QString, password: &QString, display_name: &QString) {
+        let server = api::normalize_server(&server.to_string());
+        let (user, password, key, display) = (user.to_string(), password.to_string(), key.to_string(), display_name.to_string());
         let qt = self.qt_thread();
         api::spawn(
             move || {
                 if let Ok(mut a) = api::auth().write() {
                     a.token.clear();
                 }
-                let device = format!("Matinee for Linux on {}", host_name());
-                let body = json!({ "username": user, "password": password, "device": device });
-                let r = api::call("POST", "/api/login", Some(&body), Some(&server));
+                let r = if display.trim().is_empty() {
+                    let device = format!("Matinee for Linux on {}", host_name());
+                    let body = json!({ "username": user, "password": password, "device": device });
+                    api::call("POST", "/api/login", Some(&body), Some(&server))
+                } else {
+                    let body = json!({ "username": user, "display_name": display.trim(), "password": password });
+                    api::call("POST", "/api/setup", Some(&body), Some(&server))
+                };
                 if let (true, Some(token)) = (r.ok(), r.cookie.as_deref()) {
                     if let Err(e) = session::store_token(&server, &user, token) {
                         eprintln!("matinee: couldn't keep the sign-in: {e:#}");
