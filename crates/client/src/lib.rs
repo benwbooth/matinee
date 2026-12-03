@@ -49,6 +49,27 @@ pub fn normalize_server(s: &str) -> String {
     }
 }
 
+/// Why a request didn't get through, in words: reqwest's own top line
+/// ("error sending request") says nothing, the cause underneath does.
+fn offline_message(e: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(s) = src {
+        let t = s.to_string();
+        if !t.is_empty() && !causes.contains(&t) {
+            causes.push(t);
+        }
+        src = s.source();
+    }
+    let why = causes.last().cloned().unwrap_or_else(|| e.to_string());
+    let hint = if e.is_timeout() || e.is_connect() {
+        " Matinee's address only works on your home Wi-Fi."
+    } else {
+        ""
+    };
+    format!("Can't reach the server: {why}.{hint}")
+}
+
 /// A server's error reply in words (its own message when it sent a short one).
 pub fn plain_error(status: u16, body: &str) -> String {
     let body = body.trim();
@@ -236,7 +257,7 @@ impl MatineeClient {
             req = req.header("Content-Type", "application/json").body(b);
         }
         let fut = async move {
-            let resp = req.send().await.map_err(|e| MatineeError::Offline { message: e.without_url().to_string() })?;
+            let resp = req.send().await.map_err(|e| MatineeError::Offline { message: offline_message(&e) })?;
             let status = resp.status().as_u16();
             let cookie = resp
                 .headers()
