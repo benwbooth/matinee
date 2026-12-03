@@ -73,7 +73,9 @@ struct BrowseQuery {
 
 async fn browse(State(state): State<AppState>, user: User, Query(q): Query<BrowseQuery>) -> AppResult<Json<LibraryPage>> {
     let v = crate::family::viewer(&state, &user).await?;
-    let mut where_ = vec!["1 = 1".to_owned()];
+    // Your library: what was added (monitored) or has files, not titles only
+    // looked up from Search or Discover (in_library = 0).
+    let mut where_ = vec!["(t.in_library = 1 OR t.monitored = 1 OR EXISTS (SELECT 1 FROM media_files f WHERE f.title_id = t.id))".to_owned()];
     let mut binds: Vec<String> = Vec::new();
     // ?1 is the viewer; the filters take ?2, ?3...
     if let Some(k) = q.kind.as_deref().filter(|k| ["movie", "series", "sports"].contains(k)) {

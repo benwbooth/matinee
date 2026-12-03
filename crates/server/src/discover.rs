@@ -61,6 +61,9 @@ async fn open(State(state): State<AppState>, user: User, Json(r): Json<OpenReque
         }
     }
     let fail = |e: anyhow::Error| crate::error::bad(format!("Couldn't look that up: {e:#}"));
+    // Looked up, not added: a title made here stays out of the library
+    // until someone presses Add (which monitors it).
+    let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM titles").fetch_one(&state.db).await?;
     let id = if r.kind == "movie" {
         let tmdb = match r.tmdb_id.filter(|x| *x > 0) {
             Some(t) => t,
@@ -95,6 +98,9 @@ async fn open(State(state): State<AppState>, user: User, Json(r): Json<OpenReque
         let req = crate::acquire::series::AddSeries { tvdb, monitored: Some(false), monitor: "none".into(), ..Default::default() };
         crate::acquire::series::add_series(&state, &req).await.map_err(fail)?
     };
+    if id > newest {
+        sqlx::query("UPDATE titles SET in_library = 0 WHERE id = ? AND monitored = 0").bind(id).execute(&state.db).await?;
+    }
     Ok(Json(id))
 }
 
