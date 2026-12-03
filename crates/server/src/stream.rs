@@ -493,6 +493,15 @@ async fn vod_bounds(path: &str, mode: &str, duration: f64) -> Option<Vec<f64>> {
             let p = PathBuf::from(path);
             tokio::task::spawn_blocking(move || crate::mkv::keyframes(&p)).await.ok()??
         }
+        // A debrid file: its header and Cues in byte ranges, so the phone
+        // gets a whole-film playlist it can seek in (not a growing one).
+        "remux" => {
+            let url = path.to_owned();
+            let rt = tokio::runtime::Handle::current();
+            let http = STREAM_HTTP.clone();
+            let found = tokio::task::spawn_blocking(move || crate::mkv::keyframes_in(&mut crate::mkv::RangeReader::new(&url, http, rt)));
+            tokio::time::timeout(std::time::Duration::from_secs(20), found).await.ok()?.ok()??
+        }
         _ => return None,
     };
     b.retain(|t| *t < duration - 0.05);

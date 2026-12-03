@@ -96,7 +96,13 @@ fn body_at<R: Read + Seek>(r: &mut R, pos: u64, want: u32, limit: u64) -> Option
 /// The video's keyframe times in seconds, sorted, from the file's Cues.
 /// `None` when it isn't Matroska or has no usable index.
 pub fn keyframes(path: &Path) -> Option<Vec<f64>> {
-    let mut r = BufReader::new(File::open(path).ok()?);
+    keyframes_in(&mut BufReader::new(File::open(path).ok()?))
+}
+
+/// The same from anything seekable: a file, or an HTTP file read in byte
+/// ranges (`RangeReader`, for debrid streams).
+pub fn keyframes_in<R: Read + Seek>(r: &mut R) -> Option<Vec<f64>> {
+    let mut r = r;
     // EBML header, then the Segment.
     let _ = read_id(&mut r)?;
     let head = read_size(&mut r)?;
@@ -180,6 +186,78 @@ pub fn keyframes(path: &Path) -> Option<Vec<f64>> {
     (times.len() >= 2).then_some(times)
 }
 
+/// An HTTP file read with Range requests, a block at a time (kept), for
+/// reading a remote Matroska file's header and Cues without downloading it.
+/// Blocking: call from `spawn_blocking` inside the Tokio runtime.
+pub struct RangeReader {
+    url: String,
+    http: reqwest::Client,
+    rt: tokio::runtime::Handle,
+    pos: u64,
+    blocks: std::collections::HashMap<u64, Vec<u8>>,
+    /// Requests made; a limit keeps a file without Cues from being read whole.
+    requests: usize,
+}
+
+const BLOCK: u64 = 1 << 20;
+
+impl RangeReader {
+    pub fn new(url: &str, http: reqwest::Client, rt: tokio::runtime::Handle) -> Self {
+        Self { url: url.to_owned(), http, rt, pos: 0, blocks: Default::default(), requests: 0 }
+    }
+
+    fn block(&mut self, n: u64) -> std::io::Result<&Vec<u8>> {
+        if !self.blocks.contains_key(&n) {
+            if self.requests >= 24 {
+                return Err(std::io::Error::other("too many range requests"));
+            }
+            self.requests += 1;
+            let (from, to) = (n * BLOCK, n * BLOCK + BLOCK - 1);
+            let req = self.http.get(&self.url).header(reqwest::header::RANGE, format!("bytes={from}-{to}"));
+            let bytes = self
+                .rt
+                .block_on(async move {
+                    let r = req.send().await?.error_for_status()?;
+                    if r.status() != reqwest::StatusCode::PARTIAL_CONTENT && from > 0 {
+                        // A server ignoring Range would send the whole file.
+                        return Ok(Vec::new());
+                    }
+                    Ok::<_, reqwest::Error>(r.bytes().await?.to_vec())
+                })
+                .map_err(std::io::Error::other)?;
+            let mut v = bytes;
+            v.truncate(BLOCK as usize);
+            self.blocks.insert(n, v);
+        }
+        Ok(&self.blocks[&n])
+    }
+}
+
+impl Read for RangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (n, off) = (self.pos / BLOCK, (self.pos % BLOCK) as usize);
+        let block = self.block(n)?;
+        if off >= block.len() {
+            return Ok(0);
+        }
+        let len = buf.len().min(block.len() - off);
+        buf[..len].copy_from_slice(&block[off..off + len]);
+        self.pos += len as u64;
+        Ok(len)
+    }
+}
+
+impl Seek for RangeReader {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.pos = match to {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d).ok_or_else(|| std::io::Error::other("seek before start"))?,
+            SeekFrom::End(_) => return Err(std::io::Error::other("no seeking from the end")),
+        };
+        Ok(self.pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +290,26 @@ mod real_file {
         let t0 = std::time::Instant::now();
         let k = super::keyframes(std::path::Path::new(&p)).expect("keyframes");
         println!("{} keyframes in {:?}; first {:?}; last {:?}", k.len(), t0.elapsed(), &k[..k.len().min(12)], k.last());
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    /// MATINEE_TEST_MKV_URL=<an .mkv over HTTP> cargo test -p matinee-server range_keyframes -- --ignored
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn range_keyframes() {
+        let url = std::env::var("MATINEE_TEST_MKV_URL").expect("MATINEE_TEST_MKV_URL");
+        let rt = tokio::runtime::Handle::current();
+        let t0 = std::time::Instant::now();
+        let (times, requests) = tokio::task::spawn_blocking(move || {
+            let mut r = super::RangeReader::new(&url, reqwest::Client::new(), rt);
+            (super::keyframes_in(&mut r), r.requests)
+        })
+        .await
+        .unwrap();
+        let times = times.expect("keyframes");
+        println!("{} keyframes, last {:.1}s, {requests} requests, {:?}", times.len(), times.last().unwrap(), t0.elapsed());
+        assert!(times.len() > 100);
     }
 }
