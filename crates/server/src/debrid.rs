@@ -299,6 +299,11 @@ pub async fn forget_private(state: &AppState, key: &str, link: &str, hash: &str)
 }
 
 async fn drop_private(state: &AppState, key: &str, id: i64) {
+    drop_row(state, key, id, true).await
+}
+
+/// Removes a transfer from Premiumize (its cloud copy too) and from Matinee.
+async fn drop_row(state: &AppState, key: &str, id: i64, private_only: bool) {
     if let Ok(rows) = rows(state, &format!("WHERE id = {id}")).await
         && let Some(row) = rows.into_iter().next()
     {
@@ -312,7 +317,34 @@ async fn drop_private(state: &AppState, key: &str, id: i64) {
             let _ = api.delete_item(key, f).await;
         }
     }
-    let _ = sqlx::query("DELETE FROM debrid_downloads WHERE id = ? AND private = 1").bind(id).execute(&state.db).await;
+    let sql = if private_only { "DELETE FROM debrid_downloads WHERE id = ? AND private = 1" } else { "DELETE FROM debrid_downloads WHERE id = ?" };
+    let _ = sqlx::query(sql).bind(id).execute(&state.db).await;
+}
+
+/// Cloud fetches made for streaming: one stuck at nothing for half an hour
+/// (no seeders) is given up, and a finished one leaves the cloud after a day
+/// (Premiumize's cache keeps the release, so streaming it again is instant).
+pub async fn sweep_streams(state: &AppState) -> String {
+    let key = key(state);
+    if key.is_empty() {
+        return String::new();
+    }
+    let now = chrono::Utc::now();
+    let stuck = (now - chrono::Duration::minutes(30)).to_rfc3339();
+    let old = (now - chrono::Duration::hours(24)).to_rfc3339();
+    let ids: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM debrid_downloads WHERE category = ? AND ((state = 'cloud' AND cloud_progress <= 0 AND created_at < ?) OR created_at < ?)",
+    )
+    .bind(crate::torrent_stream::CATEGORY)
+    .bind(&stuck)
+    .bind(&old)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for (id,) in &ids {
+        drop_row(state, &key, *id, false).await;
+    }
+    if ids.is_empty() { String::new() } else { format!("; removed {} stream fetch(es) from Premiumize", ids.len()) }
 }
 
 /// Incognito transfers nobody went on to play: removed after a day.

@@ -128,6 +128,12 @@ pub struct Me {
     /// Private mode is on for this device: nothing watched here is recorded.
     #[serde(default)]
     pub private: bool,
+    /// Subtitles by default: "off" or "on" (in `subtitle_language`).
+    #[serde(default)]
+    pub subtitles: String,
+    /// ISO 639-2 ("eng"); empty = the server's first subtitle language.
+    #[serde(default)]
+    pub subtitle_language: String,
 }
 
 /// A profile in the picker (`GET /api/profiles`, signed in on this device).
@@ -191,6 +197,11 @@ pub struct UserUpdate {
     pub password: Option<String>,
     pub pin: Option<String>,
     pub disabled: Option<bool>,
+    /// "off" or "on" (`PATCH /api/me`).
+    #[serde(default)]
+    pub subtitles: Option<String>,
+    #[serde(default)]
+    pub subtitle_language: Option<String>,
 }
 
 /// `POST /api/me/password`.

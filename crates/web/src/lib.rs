@@ -1352,6 +1352,7 @@ fn EditUser(user: UserRow, done: Callback<()>) -> impl IntoView {
                 password: (!p.is_empty()).then_some(p),
                 pin: (!n.is_empty()).then_some(n),
                 disabled: None,
+                ..Default::default()
             },
             "Saved.".into(),
         );

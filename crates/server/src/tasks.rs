@@ -171,7 +171,8 @@ pub fn defs() -> &'static [TaskDef] {
             interval: |_| 5 * 60,
             run: |s| Box::pin(async move {
                 let private = crate::debrid::sweep_private(&s).await;
-                crate::torrent_stream::sweep(&s).await.map(|m| m + &private)
+                let streams = crate::debrid::sweep_streams(&s).await;
+                crate::torrent_stream::sweep(&s).await.map(|m| m + &private + &streams)
             }),
             log_success: false,
         },

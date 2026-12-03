@@ -262,7 +262,8 @@ async fn list(State(state): State<AppState>, _owner: Owner) -> AppResult<Json<Li
             })
             .collect()
     });
-    for r in debrid::rows(&state, "").await? {
+    // Cloud fetches made for streaming aren't downloads: they don't show here.
+    for r in debrid::rows(&state, "").await?.into_iter().filter(|r| r.category != crate::torrent_stream::CATEGORY) {
         let live = state.debrid.progress(r.id);
         let done = live.map(|l| l.0 as f64).unwrap_or(r.done_bytes as f64);
         let speed = live.map(|l| l.1).unwrap_or(0.0);

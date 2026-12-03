@@ -45,6 +45,8 @@ struct UserRecord {
     disabled: bool,
     created_at: String,
     last_seen: Option<String>,
+    subtitles: String,
+    subtitle_language: String,
 }
 
 impl UserRecord {
@@ -61,6 +63,8 @@ impl UserRecord {
             avatar: self.avatar.clone(),
             has_pin: self.pin_hash.is_some(),
             private: false,
+            subtitles: self.subtitles.clone(),
+            subtitle_language: self.subtitle_language.clone(),
         }
     }
 
@@ -86,7 +90,7 @@ impl UserRecord {
 }
 
 const USER_COLUMNS: &str =
-    "id, username, display_name, role, avatar, password_hash, pin_hash, disabled, created_at, last_seen";
+    "id, username, display_name, role, avatar, password_hash, pin_hash, disabled, created_at, last_seen, subtitles, subtitle_language";
 
 async fn user_by_id(db: &SqlitePool, id: i64) -> AppResult<UserRecord> {
     sqlx::query_as(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?"))
@@ -289,6 +293,20 @@ async fn update_me(State(state): State<AppState>, user: User, Json(req): Json<Us
             .bind(user.id)
             .execute(&state.db)
             .await?;
+    }
+    // Subtitles by default: anyone sets their own (kids too).
+    if let Some(mode) = req.subtitles {
+        if mode != "off" && mode != "on" {
+            return Err(crate::error::bad("Subtitles are \"off\" or \"on\"."));
+        }
+        sqlx::query("UPDATE users SET subtitles = ? WHERE id = ?").bind(mode).bind(user.id).execute(&state.db).await?;
+    }
+    if let Some(lang) = req.subtitle_language {
+        let lang = lang.trim().to_lowercase();
+        if lang.len() > 8 || !lang.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+            return Err(crate::error::bad("That isn't a language code."));
+        }
+        sqlx::query("UPDATE users SET subtitle_language = ? WHERE id = ?").bind(lang).bind(user.id).execute(&state.db).await?;
     }
     me(State(state), user).await
 }
