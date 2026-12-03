@@ -125,6 +125,26 @@ pub struct PlayTarget {
     /// subtitle streams); text ones are drawn by the app.
     #[cfg_attr(feature = "uniffi", uniffi(default = None))]
     pub burn_subtitle: Option<u32>,
+    /// A release to stream from Premiumize instead of a library file.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub source: Option<PlaySource>,
+    /// Nothing about this playback is recorded (owners and adults).
+    #[cfg_attr(feature = "uniffi", uniffi(default = false))]
+    pub incognito: bool,
+    /// Only if Premiumize already has `source`: never fetched or torrented.
+    #[cfg_attr(feature = "uniffi", uniffi(default = false))]
+    pub debrid_only: bool,
+}
+
+/// A release from an indexer search (`Source` in matinee-core).
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct PlaySource {
+    pub title: String,
+    pub magnet: Option<String>,
+    pub download: Option<String>,
+    pub infohash: Option<String>,
+    pub indexer_id: i64,
 }
 
 pub fn play_request(t: &PlayTarget) -> PlayRequest {
@@ -138,6 +158,15 @@ pub fn play_request(t: &PlayTarget) -> PlayRequest {
         burn_subtitle: t.burn_subtitle.map(|s| s as usize),
         // A whole-film playlist: AVPlayer shows a growing one as live.
         vod_hls: true,
+        source: t.source.as_ref().map(|s| matinee_core::SourceRef {
+            title: s.title.clone(),
+            magnet: s.magnet.clone(),
+            download: s.download.clone(),
+            infohash: s.infohash.clone(),
+            indexer_id: s.indexer_id,
+        }),
+        private: t.incognito,
+        debrid_only: t.debrid_only,
         ..Default::default()
     }
 }

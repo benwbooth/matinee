@@ -1259,11 +1259,17 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
             }
             Err(e) => why_not_debrid = e.to_string(),
         }
+        if req.debrid_only {
+            return Err(bad(format!("Premiumize doesn't have that one ready ({why_not_debrid}). Pick one marked Ready.")));
+        }
         // Not cached: Premiumize fetches it into the cloud (cloud only:
         // nothing is ever written to the drive) and the player asks again
         // until it's there. Streaming never downloads through qBittorrent
         // while there's a Premiumize account.
         return Err(fetch_to_cloud(state, &src, &link, why_not_debrid, user, private).await);
+    }
+    if req.debrid_only {
+        return Err(bad("Streams here come from Premiumize only: add its key in Server Settings › Downloads."));
     }
     // No Premiumize account: stream the torrent while qBittorrent downloads it
     // in order (removed again once nothing plays it, torrent_stream::sweep).

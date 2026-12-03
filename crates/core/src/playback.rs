@@ -54,6 +54,10 @@ pub struct PlayRequest {
     /// its times the video's own (AVPlayer shows a growing one as live).
     #[serde(default)]
     pub vod_hls: bool,
+    /// Stream `source` only if Premiumize already has it: never fetch it
+    /// into the cloud or stream the torrent.
+    #[serde(default)]
+    pub debrid_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
