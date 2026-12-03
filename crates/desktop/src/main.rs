@@ -6,6 +6,9 @@
 //!                                      window when there is one: Hearth's
 //!                                      Upcoming menu uses this)
 //!   matinee-desktop --show             bring the running window forward
+//!                                      (any start does: one Matinee per
+//!                                      person; a second one hands over
+//!                                      and quits)
 //!   matinee-desktop --screenshot FILE  (tests) grab the window and quit;
 //!                                      MATINEE_TEST="page=library;wait" runs
 //!                                      steps first (qml/Main.qml testSteps)
@@ -39,6 +42,8 @@ fn main() {
                 }
                 i += 1;
             }
+            // `title=ID` (as the test steps write it) is the same as --title ID.
+            a if a.starts_with("title=") && a[6..].parse::<i64>().is_ok() => std::env::set_var("MATINEE_OPEN_TITLE", &a[6..]),
             // Bring the running window forward (or open it).
             "--show" => std::env::set_var("MATINEE_OPEN_TITLE", "0"),
             "--help" | "-h" => {

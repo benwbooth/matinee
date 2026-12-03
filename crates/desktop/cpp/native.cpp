@@ -4,6 +4,8 @@
 #include <QtCore/QProcessEnvironment>
 
 #include <QtCore/QDir>
+#include <QtCore/QLockFile>
+#include <QtCore/QThread>
 #include <QtCore/QFile>
 #include <QtCore/QUrl>
 #include <QtCore/QUrlQuery>
@@ -195,26 +197,41 @@ void matinee_set_icon_theme(bool dark)
     QIcon::setFallbackThemeName(QStringLiteral("hicolor"));
 }
 
-// One Matinee per person: `matinee-desktop --title ID` (Hearth's Upcoming
-// menu) hands the title to the running window over a socket in
-// $XDG_RUNTIME_DIR and quits. Not in tests (they must never reach the
-// real window).
-static QString ipcPath()
+// One Matinee per person (Ben: "only one matinee allowed to run at a
+// time"). A start while one runs hands over what it was asked for (the
+// launcher's activation token, then `title N` or `show`) on a socket in
+// $XDG_RUNTIME_DIR and quits; the running one shows, raises and focuses its
+// window (xdg-activation on Wayland: Qt uses XDG_ACTIVATION_TOKEN when the
+// window asks to be activated). A lock file next to the socket keeps two
+// starts at the same moment from both opening. Tests never take part
+// (MATINEE_TEST, --screenshot; a private XDG_RUNTIME_DIR has its own).
+static QString runtimeDir()
 {
     QString dir = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
-    if (dir.isEmpty()) dir = QDir::tempPath();
-    return dir + QStringLiteral("/matinee-desktop.sock");
+    return dir.isEmpty() ? QDir::tempPath() : dir;
 }
+static QString ipcPath() { return runtimeDir() + QStringLiteral("/matinee-desktop.sock"); }
 static bool testing()
 {
     return !qgetenv("MATINEE_TEST").isEmpty() || !qgetenv("MATINEE_SCREENSHOT").isEmpty();
 }
-static bool handToRunning(const QByteArray& msg)
+static QList<QByteArray> handOverMessages()
+{
+    QList<QByteArray> out;
+    for (const char* v : { "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID" }) {
+        const QByteArray t = qgetenv(v);
+        if (!t.isEmpty() && !t.contains('\n')) out << QByteArray("env ") + v + ' ' + t;
+    }
+    const QByteArray title = qgetenv("MATINEE_OPEN_TITLE");
+    out << (title.toInt() > 0 ? "title " + title : QByteArray("show"));
+    return out;
+}
+static bool handToRunning()
 {
     QLocalSocket s;
     s.connectToServer(ipcPath());
     if (!s.waitForConnected(500)) return false;
-    s.write(msg + '\n');
+    for (const QByteArray& m : handOverMessages()) s.write(m + '\n');
     s.flush();
     s.waitForBytesWritten(1000);
     s.disconnectFromServer();
@@ -225,17 +242,30 @@ static void listenForOthers(QQmlApplicationEngine* engine)
     QLocalServer::removeServer(ipcPath());
     auto* server = new QLocalServer(engine);
     server->setSocketOptions(QLocalServer::UserAccessOption);
-    if (!server->listen(ipcPath())) return;
+    if (!server->listen(ipcPath())) {
+        qWarning("matinee: can't listen on %s: %s", qPrintable(ipcPath()), qPrintable(server->errorString()));
+        return;
+    }
     QObject::connect(server, &QLocalServer::newConnection, server, [server, engine] {
         while (QLocalSocket* c = server->nextPendingConnection()) {
             QObject::connect(c, &QLocalSocket::disconnected, c, &QObject::deleteLater);
             QObject::connect(c, &QLocalSocket::readyRead, c, [c, engine] {
                 while (c->canReadLine()) {
                     const QByteArray line = c->readLine().trimmed();
-                    if (!line.startsWith("title ") || engine->rootObjects().isEmpty()) continue;
-                    bool ok = false;
-                    const int id = line.mid(6).toInt(&ok);
-                    if (ok) QMetaObject::invokeMethod(engine->rootObjects().first(), "openFromOutside", Q_ARG(QVariant, id));
+                    if (engine->rootObjects().isEmpty()) return;
+                    QObject* root = engine->rootObjects().first();
+                    if (line.startsWith("env ")) {
+                        // The new start's activation token: this window may take the focus.
+                        const QList<QByteArray> kv = line.mid(4).split(' ');
+                        if (kv.size() == 2 && (kv[0] == "XDG_ACTIVATION_TOKEN" || kv[0] == "DESKTOP_STARTUP_ID"))
+                            qputenv(kv[0].constData(), kv[1]);
+                    } else if (line == "show") {
+                        QMetaObject::invokeMethod(root, "openFromOutside", Q_ARG(QVariant, 0));
+                    } else if (line.startsWith("title ")) {
+                        bool ok = false;
+                        const int id = line.mid(6).toInt(&ok);
+                        if (ok) QMetaObject::invokeMethod(root, "openFromOutside", Q_ARG(QVariant, id));
+                    }
                 }
             });
         }
@@ -244,8 +274,20 @@ static void listenForOthers(QQmlApplicationEngine* engine)
 
 int matinee_run(const QString& url, const QString& importPath)
 {
-    const QByteArray openTitle = qgetenv("MATINEE_OPEN_TITLE");
-    if (!testing() && !openTitle.isEmpty() && handToRunning("title " + openTitle)) return 0;
+    // Already running: hand over and quit. The lock is held for this
+    // process's life; while another start holds it (still starting up),
+    // keep trying to reach it for a few seconds.
+    static QLockFile* lock = nullptr;
+    if (!testing()) {
+        if (handToRunning()) return 0;
+        lock = new QLockFile(runtimeDir() + QStringLiteral("/matinee-desktop.lock"));
+        lock->setStaleLockTime(0);
+        for (int i = 0; !lock->tryLock(0); i++) {
+            if (handToRunning()) return 0;
+            if (i >= 30) { qWarning("matinee: another Matinee holds the lock but doesn't answer; starting anyway"); break; }
+            QThread::msleep(200);
+        }
+    }
     qmlRegisterType<GlobalMenuBar>("GlobalMenu", 1, 0, "GlobalMenuBar");
     qmlRegisterType<MpvGlView>("MatineeMpv", 1, 0, "MpvGlView");
     auto* engine = new QQmlApplicationEngine;

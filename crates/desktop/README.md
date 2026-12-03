@@ -18,8 +18,12 @@ menus and controls are the shared kit from sheaf/hearth (`qml/G*.qml`,
   the app makes this person's private JSON calendar feed (only when there is
   none yet) and writes its address to
   `~/.config/matinee-desktop/calendar-feed.json` (0600); signing out deletes
-  both. `matinee-desktop --title ID` opens a title in the running window
-  (a socket in `$XDG_RUNTIME_DIR`, never in tests).
+  both. One Matinee per person: a start while one runs hands
+  over (the launcher's activation token, then `--title ID`/`title=ID` or just
+  show) on `$XDG_RUNTIME_DIR/matinee-desktop.sock` and quits; the running one
+  raises and focuses its window. `matinee-desktop.lock` there stops two
+  starts at once. Tests (`MATINEE_TEST`, `--screenshot`) never take part, and
+  a private `XDG_RUNTIME_DIR` has its own.
 - `cpp/native.cpp`: the app, a network access manager that adds the
   cookie to artwork requests (with a disk cache), idle inhibit over D-Bus.
 
