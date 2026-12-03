@@ -944,7 +944,7 @@ fn Account() -> impl IntoView {
             <div class="row"><button class="primary">"Save"</button></div>
         </form>
         {can_manage_secrets.then(|| view! { <PrivateCard/> })}
-        <HistoryCard may_clear=can_manage_secrets/>
+        <HistoryCard may_clear=matches!(role, Role::Owner | Role::Adult)/>
         <LayoutCard/>
         <family::NotificationsCard/>
         {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/><system::TokensCard/> })}

@@ -244,8 +244,9 @@ ApplicationWindow {
         dark: Theme.dark
         popupType: Popup.Item
         model: [{ title: "Account", items: [
-            Object.assign(mk("incognito", "Incognito", "view-hidden|view-private"), { checkable: true, checked: win.me.private === true, enabled: App.role === "owner" || App.role === "adult" }),
-            { separator: true },
+            // Kids (and guests) get no Incognito: their watching always counts.
+            Object.assign(mk("incognito", "Incognito", "view-hidden|view-private"), { checkable: true, checked: win.me.private === true, inWindow: App.role === "owner" || App.role === "adult" }),
+            { separator: true, inWindow: App.role === "owner" || App.role === "adult" },
             Object.assign(mk("server", "Server Settings…", "preferences-system|configure"), { enabled: App.role === "owner" }),
             mk("settings", "App Settings…", "preferences-desktop|configure"),
             { separator: true },
