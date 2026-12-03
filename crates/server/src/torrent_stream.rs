@@ -336,7 +336,7 @@ pub(crate) fn content_type(name: &str) -> &'static str {
 }
 
 /// "bytes=a-b" / "bytes=a-" / "bytes=-n" → [start, end] inclusive.
-fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
     let r = h.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (a, b) = r.split_once('-')?;
     let (start, end) = match (a.trim(), b.trim()) {

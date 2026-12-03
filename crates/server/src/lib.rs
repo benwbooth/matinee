@@ -25,6 +25,7 @@ pub mod logs;
 pub mod notify;
 pub mod premiumize;
 pub mod qbit;
+pub mod remote_cache;
 pub mod requests;
 pub mod retention;
 pub mod settings;
