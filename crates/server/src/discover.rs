@@ -99,6 +99,61 @@ pub const ROWS: &[(&str, &str)] = &[
     ("top_series", "Top rated shows"),
 ];
 
+/// Genre rows after the main ones: (key, title, movie or series, Cinemeta's
+/// genre name, TMDB's genre id for that kind).
+pub const GENRE_ROWS: &[(&str, &str, &str, &str, i64)] = &[
+    ("genre_action", "Action movies", "movie", "Action", 28),
+    ("genre_comedy", "Comedies", "movie", "Comedy", 35),
+    ("genre_scifi", "Science fiction", "movie", "Sci-Fi", 878),
+    ("genre_thriller", "Thrillers", "movie", "Thriller", 53),
+    ("genre_horror", "Horror", "movie", "Horror", 27),
+    ("genre_crime_shows", "Crime shows", "series", "Crime", 80),
+    ("genre_comedy_shows", "Comedy shows", "series", "Comedy", 35),
+    ("genre_drama_shows", "Drama shows", "series", "Drama", 18),
+    ("genre_scifi_shows", "Sci-fi and fantasy shows", "series", "Sci-Fi", 10765),
+    ("genre_animation", "Animated movies", "movie", "Animation", 16),
+    ("genre_animated_shows", "Animated shows", "series", "Animation", 16),
+    ("genre_family", "Family movies", "movie", "Family", 10751),
+    ("genre_romance", "Romance", "movie", "Romance", 10749),
+    ("genre_mystery", "Mysteries", "movie", "Mystery", 9648),
+    ("genre_adventure", "Adventure", "movie", "Adventure", 12),
+    ("genre_fantasy", "Fantasy", "movie", "Fantasy", 14),
+    ("genre_war", "War", "movie", "War", 10752),
+    ("genre_western", "Westerns", "movie", "Western", 37),
+    ("genre_history", "History", "movie", "History", 36),
+    ("genre_documentary", "Documentaries", "movie", "Documentary", 99),
+    ("genre_docuseries", "Docuseries", "series", "Documentary", 99),
+    ("genre_reality", "Reality TV", "series", "Reality-TV", 10764),
+];
+
+/// The rows Discover shows: the main ones as `discover.rows` says (empty =
+/// all), then the genre rows (all of them unless that list names some).
+fn shown_rows(state: &AppState) -> Vec<(&'static str, &'static str)> {
+    let enabled = state.settings.list("discover.rows");
+    let on = |k: &str| enabled.is_empty() || enabled.iter().any(|e| e == k);
+    let names_genres = enabled.iter().any(|e| e.starts_with("genre_"));
+    let mut out: Vec<(&str, &str)> = ROWS.iter().filter(|(k, _)| on(k)).copied().collect();
+    out.extend(GENRE_ROWS.iter().filter(|g| !names_genres || on(g.0)).map(|g| (g.0, g.1)));
+    out
+}
+
+fn known_row(key: &str) -> bool {
+    ROWS.iter().any(|(k, _)| *k == key) || GENRE_ROWS.iter().any(|g| g.0 == key)
+}
+
+/// TMDB's TV genres aren't the movie ones: the TV id for a genre name, if TV has it.
+fn tv_genre_id(name: &str) -> Option<i64> {
+    let n = name.to_lowercase();
+    Some(match n.as_str() {
+        "action" | "adventure" | "action & adventure" => 10759,
+        "science fiction" | "fantasy" | "sci-fi & fantasy" => 10765,
+        "war" | "war & politics" => 10768,
+        "animation" => 16, "comedy" => 35, "crime" => 80, "documentary" => 99, "drama" => 18, "family" => 10751,
+        "mystery" => 9648, "western" => 37, "kids" => 10762, "news" => 10763, "reality" => 10764, "soap" => 10766, "talk" => 10767,
+        _ => return None,
+    })
+}
+
 static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> = LazyLock::new(Default::default);
 static DIRECT: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().user_agent(crate::indexers::USER_AGENT).build().expect("HTTP client"));
 /// Catalog addresses being fetched in the background right now.
@@ -148,10 +203,9 @@ fn refresh_later(state: &AppState, url: &str) {
 /// Keeps every row's first page fetched (task discover_warm), so Discover
 /// opens at once.
 pub async fn warm(state: &AppState) -> anyhow::Result<String> {
-    let enabled = state.settings.list("discover.rows");
     let mut failed = Vec::new();
     let mut n = 0;
-    for (k, _) in ROWS.iter().filter(|(k, _)| enabled.is_empty() || enabled.iter().any(|e| e == k)) {
+    for (k, _) in shown_rows(state) {
         // Fetched now when missing; an old copy refreshes in the background.
         match row_items(state, k, 1, None).await {
             Ok(_) => n += 1,
@@ -226,13 +280,30 @@ fn from_tmdb(v: &Value, default_kind: &str) -> Option<DiscoverItem> {
 /// One page of a row (TMDB: 20 a page; Cinemeta: up to 100, skip-based).
 async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) -> anyhow::Result<Vec<DiscoverItem>> {
     let tk = tmdb_key(state);
+    // A genre row: that genre's popular movies or shows.
+    if let Some(&(_, _, kind, cinemeta, tmdb)) = GENRE_ROWS.iter().find(|g| g.0 == key) {
+        if !tk.is_empty() {
+            let (path, k) = if kind == "movie" { ("discover/movie", "movie") } else { ("discover/tv", "tv") };
+            let v = fetch(state, &format!("{TMDB}/{path}?sort_by=popularity.desc&vote_count.gte=40&with_genres={tmdb}&page={page}&api_key={tk}")).await?;
+            return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, k)).collect());
+        }
+        let skip = (page - 1).max(0) * 50;
+        let enc: String = url::form_urlencoded::byte_serialize(cinemeta.as_bytes()).collect();
+        let extra = if skip > 0 { format!("genre={enc}&skip={skip}") } else { format!("genre={enc}") };
+        let v = fetch(state, &format!("{CINEMETA}/catalog/{kind}/top/{extra}.json")).await?;
+        return Ok(v.get("metas").and_then(Value::as_array).into_iter().flatten().map(from_cinemeta).take(50).collect());
+    }
     if !tk.is_empty() {
         let genre_id = genre.and_then(|g| TMDB_GENRES.iter().find(|(_, n)| n.eq_ignore_ascii_case(g)).map(|(id, _)| *id));
+        let tv_genre = genre.and_then(tv_genre_id);
+        if genre.is_some() && key.ends_with("_series") && tv_genre.is_none() {
+            return Ok(Vec::new());
+        }
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let (path, kind) = match key {
             "trending" => ("trending/all/week".to_owned(), "movie"),
             "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "movie"),
-            "popular_series" => (format!("discover/tv?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "tv"),
+            "popular_series" => (format!("discover/tv?sort_by=popularity.desc{}", tv_genre.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "tv"),
             "upcoming_movies" => (format!("discover/movie?sort_by=popularity.desc&primary_release_date.gte={today}"), "movie"),
             "upcoming_series" => (format!("discover/tv?sort_by=popularity.desc&first_air_date.gte={today}"), "tv"),
             "top_movies" => ("movie/top_rated".to_owned(), "movie"),
@@ -383,15 +454,13 @@ async fn annotate(state: &AppState, user: &User, items: Vec<DiscoverItem>) -> Ap
 /// The rows the owner turned on, first page each (plus the person's watchlist).
 async fn rows(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<DiscoverRow>>> {
     crate::family::viewer(&state, &user).await?;
-    let enabled = state.settings.list("discover.rows");
     let mut out = Vec::new();
     let wl = crate::lists::watchlist_items(&state, user.id).await?;
     if !wl.is_empty() {
         out.push(DiscoverRow { key: "watchlist".into(), title: "Your watchlist".into(), items: annotate(&state, &user, wl).await? });
     }
-    let jobs: Vec<_> = ROWS
-        .iter()
-        .filter(|(k, _)| enabled.is_empty() || enabled.iter().any(|e| e == k))
+    let jobs: Vec<_> = shown_rows(&state)
+        .into_iter()
         .map(|(k, t)| {
             let state = state.clone();
             let (k, t) = (k.to_string(), t.to_string());
@@ -433,7 +502,7 @@ async fn row_page(State(state): State<AppState>, user: User, Path(key): Path<Str
         let wl = crate::lists::watchlist_items(&state, user.id).await?;
         return Ok(Json(annotate(&state, &user, wl).await?));
     }
-    if !ROWS.iter().any(|(k, _)| *k == key) {
+    if !known_row(&key) {
         return Err(AppError::NotFound);
     }
     let items = row_items(&state, &key, q.page.unwrap_or(1).max(1), q.genre.as_deref().filter(|g| !g.is_empty())).await.map_err(|e| crate::error::bad(format!("Couldn't load that list: {e:#}")))?;

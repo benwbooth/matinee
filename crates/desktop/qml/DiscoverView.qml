@@ -24,6 +24,7 @@ Item {
     function reload() {
         rows = null
         Async.get(App.m, "/api/discover", r => rows = r || [], e => { rows = []; Async.onError(e) })
+        if (!genres.length) Async.get(App.m, "/api/discover/genres", g => genres = g || [], () => {})
     }
     Component.onCompleted: if (App.m && App.m.signedIn) reload()
     onQueryChanged: searchTimer.restart()
@@ -90,7 +91,16 @@ Item {
             browsePage = page + 1
         }, e => { browseLoading = false; browseDone = true; Async.onError(e) })
     }
-    function setGenre(g) { browseGenre = g; browseItems = []; browsePage = 1; browseDone = false; more() }
+    // A genre from the bar at the top: its popular movies (or shows).
+    function browseGenreOf(g, shows) {
+        browsing = { key: shows ? "popular_series" : "popular_movies", title: g, genre: true }
+        browseGenre = g
+        browseItems = []
+        browsePage = 1
+        browseDone = false
+        more()
+    }
+    function setGenre(g) { if (browsing && browsing.genre) browsing = Object.assign({}, browsing, { title: g || "Everything popular" }); browseGenre = g; browseItems = []; browsePage = 1; browseDone = false; more() }
 
     // ---- the page: rows (or search results) ----
     ListView {
@@ -102,6 +112,40 @@ Item {
         spacing: 26
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        // Genres, across the top (hidden while searching).
+        header: Item {
+            width: list.width
+            height: dv.results === null && dv.genres.length ? genreBar.height + 18 : 0
+            visible: height > 0
+            ListView {
+                id: genreBar
+                x: 24
+                width: parent.width - 48
+                height: Theme.controlHeight + 4
+                orientation: ListView.Horizontal
+                spacing: 8
+                clip: true
+                model: dv.genres
+                delegate: AbstractButton {
+                    id: gchip
+                    required property var modelData
+                    height: Theme.controlHeight
+                    width: gText.implicitWidth + 28
+                    hoverEnabled: true
+                    background: Rectangle {
+                        radius: height / 2
+                        color: gchip.down ? Theme.accent : gchip.hovered ? Qt.rgba(0.75, 0.09, 0.18, 0.35) : Theme.field
+                        border.width: 1
+                        border.color: gchip.hovered ? Qt.rgba(0.88, 0.14, 0.25, 0.6) : "transparent"
+                    }
+                    contentItem: GLabel { id: gText; text: gchip.modelData; horizontalAlignment: Text.AlignHCenter; color: "white"; font.weight: Font.DemiBold }
+                    onClicked: dv.browseGenreOf(gchip.modelData, false)
+                    GTip { visible: gchip.hovered; text: "Popular " + gchip.modelData.toLowerCase() + " movies and shows" }
+                }
+            }
+            KineticWheel { anchors.fill: genreBar; flickable: genreBar; horizontal: true }
+            RowArrows { flickable: genreBar; buttonSize: Theme.controlHeight }
+        }
         model: dv.results !== null ? [{ key: "results", title: dv.results.length ? "Results for “" + dv.query.trim() + "”" : "Nothing found for “" + dv.query.trim() + "”", items: dv.results }]
              : (dv.rows || [])
         delegate: Column {
@@ -179,6 +223,13 @@ Item {
             spacing: 10
             GButton { iconName: "go-previous"; flat: false; tip: "Back to Discover"; onClicked: dv.browsing = null }
             GLabel { text: dv.browsing ? dv.browsing.title : ""; font.pixelSize: Theme.title; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+            Segmented {
+                visible: dv.browsing !== null && dv.browsing.genre === true
+                anchors.verticalCenter: parent.verticalCenter
+                model: [{ text: "Movies", tip: "Popular movies in this genre" }, { text: "Shows", tip: "Popular shows in this genre" }]
+                current: dv.browsing && dv.browsing.key === "popular_series" ? 1 : 0
+                onPicked: i => dv.browseGenreOf(dv.browseGenre, i === 1)
+            }
         }
         ListView {
             id: chips

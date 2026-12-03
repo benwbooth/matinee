@@ -215,7 +215,14 @@ pub fn AskHost(asking: RwSignal<Option<DiscoverItem>>, on_done: Callback<()>) ->
 pub fn Discover() -> impl IntoView {
     let ctx = ctx();
     let rows = RwSignal::new(None::<Vec<DiscoverRow>>);
-    let browsing = RwSignal::new(None::<(String, String)>);
+    // (row key, title, genre: set when opened from the genre bar).
+    let browsing = RwSignal::new(None::<(String, String, String)>);
+    let genres = RwSignal::new(Vec::<String>::new());
+    spawn_local(async move {
+        if let Ok(g) = api::discover_genres().await {
+            genres.set(g);
+        }
+    });
     let asking = RwSignal::new(None::<DiscoverItem>);
     let q = RwSignal::new(String::new());
     let results = RwSignal::new(None::<Vec<DiscoverItem>>);
@@ -246,7 +253,7 @@ pub fn Discover() -> impl IntoView {
     };
     view! {
         {move || match browsing.get() {
-            Some((key, title)) => view! { <Browse key=key title=title asking=asking on_back=Callback::new(move |_| browsing.set(None))/> }.into_any(),
+            Some((key, title, genre)) => view! { <Browse key=key title=title genre=genre asking=asking on_back=Callback::new(move |_| browsing.set(None))/> }.into_any(),
             None => view! {
                 <h1>"Discover"</h1>
                 <form class="row discover-search" on:submit=move |ev| { ev.prevent_default(); search(); }>
@@ -254,6 +261,14 @@ pub fn Discover() -> impl IntoView {
                         on:input=move |ev| { q.set(event_target_value(&ev)); if q.get_untracked().is_empty() { results.set(None) } }/>
                     <button class="primary">"Search"</button>
                 </form>
+                {move || (results.get().is_none() && !genres.get().is_empty()).then(|| view! {
+                    <div class="chips scroll genre-bar" aria-label="Genres">
+                        {genres.get().into_iter().map(|g| { let (g2, g3) = (g.clone(), g.clone()); view! {
+                            <button class="chip" title=format!("Popular {} movies and shows", g2.to_lowercase())
+                                on:click=move |_| browsing.set(Some(("popular_movies".into(), g3.clone(), g3.clone())))>{g}</button>
+                        } }).collect_view()}
+                    </div>
+                })}
                 {move || results.get().map(|r| view! {
                     <section class="lib-row">
                         <h2>"Results"</h2>
@@ -276,7 +291,7 @@ pub fn Discover() -> impl IntoView {
                             <section class="lib-row">
                                 <div class="sr-section-head">
                                     <h2>{row.title.clone()}</h2>
-                                    <button class="ghost small" title="Everything in this row, with a genre filter" on:click=move |_| browsing.set(Some((key.clone(), title.clone())))>"See all ›"</button>
+                                    <button class="ghost small" title="Everything in this row, with a genre filter" on:click=move |_| browsing.set(Some((key.clone(), title.clone(), String::new())))>"See all ›"</button>
                                 </div>
                                 <crate::library::HScroll class="sr-row">{row.items.into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</crate::library::HScroll>
                             </section>
@@ -291,15 +306,20 @@ pub fn Discover() -> impl IntoView {
 
 /// A whole row as a grid: genre filter and Load more.
 #[component]
-fn Browse(key: String, title: String, asking: RwSignal<Option<DiscoverItem>>, on_back: Callback<()>) -> impl IntoView {
+fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: RwSignal<Option<DiscoverItem>>, on_back: Callback<()>) -> impl IntoView {
     let ctx = ctx();
     let items = RwSignal::new(Vec::<DiscoverItem>::new());
     let page = RwSignal::new(1i64);
-    let genre = RwSignal::new(String::new());
+    // Opened from the genre bar: the title follows the genre, and Movies / Shows switch.
+    let genre_mode = !genre.is_empty();
+    let shows = RwSignal::new(key == "popular_series");
+    let title = RwSignal::new(title);
+    let genre = RwSignal::new(genre);
     let genres = RwSignal::new(Vec::<String>::new());
     let loading = RwSignal::new(false);
     let done = RwSignal::new(false);
     let key = StoredValue::new(key);
+    let set_kind = move |s: bool| { shows.set(s); key.set_value(if s { "popular_series".into() } else { "popular_movies".into() }); };
     let fetch = move |reset: bool| {
         if reset {
             page.set(1);
@@ -336,13 +356,19 @@ fn Browse(key: String, title: String, asking: RwSignal<Option<DiscoverItem>>, on
     view! {
         <div class="row-head">
             <button class="ghost" on:click=move |_| on_back.run(())>"‹ Discover"</button>
-            <h1 class="grow">{title}</h1>
+            <h1 class="grow">{move || title.get()}</h1>
+            {genre_mode.then(|| view! {
+                <div class="segmented">
+                    <button class:selected=move || !shows.get() on:click=move |_| { set_kind(false); fetch(true); }>"Movies"</button>
+                    <button class:selected=move || shows.get() on:click=move |_| { set_kind(true); fetch(true); }>"Shows"</button>
+                </div>
+            })}
         </div>
         {(key.get_value() != "watchlist").then(|| view! {
             <div class="chips scroll genre-chips">
-                <button class="chip" class:active=move || genre.get().is_empty() on:click=move |_| { genre.set(String::new()); fetch(true); }>"All"</button>
+                <button class="chip" class:active=move || genre.get().is_empty() on:click=move |_| { genre.set(String::new()); if genre_mode { title.set("Everything popular".into()) } fetch(true); }>"All"</button>
                 {move || genres.get().into_iter().map(|g| { let (g2, g3) = (g.clone(), g.clone()); view! {
-                    <button class="chip" class:active=move || genre.get() == g2 on:click=move |_| { genre.set(g3.clone()); fetch(true); }>{g}</button>
+                    <button class="chip" class:active=move || genre.get() == g2 on:click=move |_| { genre.set(g3.clone()); if genre_mode { title.set(g3.clone()) } fetch(true); }>{g}</button>
                 } }).collect_view()}
             </div>
         })}

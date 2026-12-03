@@ -155,7 +155,7 @@ const DEFS: &[Def] = &[
         key: "discover.rows",
         section: "Discover",
         label: "Rows on Discover",
-        help: "Which rows Discover shows, in order, one per line: trending, popular_movies, popular_series, upcoming_movies, upcoming_series, top_movies, top_series. Empty shows them all.",
+        help: "Which rows Discover shows, one per line: trending, popular_movies, popular_series, upcoming_movies, upcoming_series, top_movies, top_series, and genre rows such as genre_action, genre_comedy, genre_scifi, genre_horror, genre_crime_shows, genre_reality, genre_documentary. Empty shows them all; naming no genre_ row keeps every genre row.",
         kind: || SettingKind::List,
         default: || json!([]),
     },
