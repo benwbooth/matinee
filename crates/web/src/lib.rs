@@ -39,6 +39,9 @@ const LAYOUT_KEY: &str = "matinee.layout";
 /// What a phone's bottom bar shows (in this order) when there are too many pages.
 const PHONE_BAR: [Page; 5] = [Page::Home, Page::Search, Page::Discover, Page::Requests, Page::Calendar];
 
+/// Where the sign-in page is shown (see the Effect in App).
+const LOGIN_PATH: &str = "/matinee/login";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Checking,
@@ -343,6 +346,25 @@ fn App() -> impl IntoView {
                 ctx.signed_out();
                 ctx.say(e.to_string(), false);
             }
+        }
+    });
+    // Sign-in lives at /matinee/login. KeePassium treats every
+    // *.benwbooth-nixos.duckdns.org service as one site and ranks logins by path, so
+    // each home service signs in at its own /<service>/login and their logins never
+    // tie. The /add?link=… magnet address is left alone until it has been read.
+    Effect::new(move |_| {
+        let stage = ctx.stage.get();
+        let Some(w) = web_sys::window() else { return };
+        let loc = w.location();
+        let path = loc.pathname().unwrap_or_default();
+        let target = match stage {
+            Stage::SignedOut if path != LOGIN_PATH && path != "/add" => LOGIN_PATH,
+            Stage::SignedIn | Stage::Setup if path == LOGIN_PATH => "/",
+            _ => return,
+        };
+        let url = format!("{target}{}", loc.hash().unwrap_or_default());
+        if let Ok(h) = w.history() {
+            let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
         }
     });
     view! {
