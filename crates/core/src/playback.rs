@@ -50,6 +50,10 @@ pub struct PlayRequest {
     /// adults only; a kid's watching is always recorded).
     #[serde(default)]
     pub private: bool,
+    /// The client wants a whole-film (VOD) HLS playlist: seekable anywhere,
+    /// its times the video's own (AVPlayer shows a growing one as live).
+    #[serde(default)]
+    pub vod_hls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +87,9 @@ pub struct PlayInfo {
     /// start asked for). Direct play seeks there itself.
     #[serde(default)]
     pub resume: f64,
+    /// A whole-film HLS playlist: its times are the video's (`start` is 0).
+    #[serde(default)]
+    pub vod: bool,
     pub duration: f64,
     pub audio: Vec<MediaTrack>,
     pub audio_selected: usize,

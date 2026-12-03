@@ -49,8 +49,8 @@ pub fn normalize_server(s: &str) -> String {
     }
 }
 
-/// Why a request didn't get through, in words: reqwest's own top line
-/// ("error sending request") says nothing, the cause underneath does.
+/// Why a request didn't get through: reqwest's own top line ("error sending
+/// request") says nothing, the cause underneath does.
 fn offline_message(e: &reqwest::Error) -> String {
     let mut causes = Vec::new();
     let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
@@ -61,13 +61,8 @@ fn offline_message(e: &reqwest::Error) -> String {
         }
         src = s.source();
     }
-    let why = causes.last().cloned().unwrap_or_else(|| e.to_string());
-    let hint = if e.is_timeout() || e.is_connect() {
-        " Matinee's address only works on your home Wi-Fi."
-    } else {
-        ""
-    };
-    format!("Can't reach the server: {why}.{hint}")
+    // The app puts it in context ("Can't reach Matinee… (why)").
+    causes.last().cloned().unwrap_or_else(|| e.to_string())
 }
 
 /// A server's error reply in words (its own message when it sent a short one).
@@ -126,6 +121,10 @@ pub struct PlayTarget {
     /// Audio stream (among audio streams).
     pub audio: Option<u32>,
     pub max_height: u32,
+    /// A picture subtitle (PGS, VobSub) to burn into the video (among
+    /// subtitle streams); text ones are drawn by the app.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub burn_subtitle: Option<u32>,
 }
 
 pub fn play_request(t: &PlayTarget) -> PlayRequest {
@@ -136,6 +135,9 @@ pub fn play_request(t: &PlayTarget) -> PlayRequest {
         start: t.start,
         caps: apple_caps(t.max_height),
         audio: t.audio.map(|a| a as usize),
+        burn_subtitle: t.burn_subtitle.map(|s| s as usize),
+        // A whole-film playlist: AVPlayer shows a growing one as live.
+        vod_hls: true,
         ..Default::default()
     }
 }

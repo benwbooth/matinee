@@ -155,6 +155,239 @@ pub struct Session {
     pub feed: Option<String>,
     /// Played privately: its progress isn't recorded.
     pub private: bool,
+    /// A whole-film HLS playlist (ffmpeg restarted where the player asks).
+    pub vod: Option<Vod>,
+}
+
+/// A VOD session: the segments, known up front (the file's keyframes for a
+/// remux, every 4 s for a transcode), and what's needed to start ffmpeg at
+/// any one of them. Times stay the video's own (-copyts).
+pub struct Vod {
+    /// Segment starts, then the end (segments + 1 entries).
+    pub bounds: Vec<f64>,
+    probe: Probe,
+    path: String,
+    audio: usize,
+    mode: String,
+    req: PlayRequest,
+    /// The encoder attempt that worked (GPU, VAAPI, CPU), kept for restarts.
+    attempt: std::sync::atomic::AtomicUsize,
+    /// The segment the running ffmpeg started at.
+    from: Mutex<usize>,
+    restarting: tokio::sync::Mutex<()>,
+    /// Every ffmpeg run so far: (first segment, when it started).
+    runs: Mutex<Vec<(usize, std::time::SystemTime)>>,
+    /// Each track's timescale (from init.mp4), for fixing segment times.
+    scales: std::sync::OnceLock<Vec<u32>>,
+}
+
+/// The MP4 boxes in `b[start..end]`: (type, box start, box end).
+fn mp4_boxes(b: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i + 8 <= end {
+        let size = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        let kind = [b[i + 4], b[i + 5], b[i + 6], b[i + 7]];
+        let size = if size == 0 { end - i } else { size };
+        if size < 8 || i + size > end {
+            break;
+        }
+        out.push((kind, i, i + size));
+        i += size;
+    }
+    out
+}
+
+/// The tracks' timescales in an init segment (mdhd, track order).
+fn mp4_timescales(init: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (k, s, e) in mp4_boxes(init, 0, init.len()) {
+        if &k != b"moov" {
+            continue;
+        }
+        for (k, s, e) in mp4_boxes(init, s + 8, e) {
+            if &k != b"trak" {
+                continue;
+            }
+            for (k, s, e) in mp4_boxes(init, s + 8, e) {
+                if &k != b"mdia" {
+                    continue;
+                }
+                for (k, s, _) in mp4_boxes(init, s + 8, e) {
+                    if &k == b"mdhd" {
+                        let off = s + 12 + if init[s + 8] == 1 { 16 } else { 8 };
+                        if off + 4 <= init.len() {
+                            out.push(u32::from_be_bytes([init[off], init[off + 1], init[off + 2], init[off + 3]]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Moves a segment onto the film's clock: ffmpeg starts every run's
+/// fragments at 0, so each track's decode time (tfdt) gets `base` seconds
+/// added (the time of the segment its run started at).
+fn mp4_shift(seg: &mut [u8], base: f64, scales: &[u32]) {
+    let len = seg.len();
+    for (k, s, e) in mp4_boxes(seg, 0, len) {
+        if &k != b"moof" {
+            continue;
+        }
+        for (k, s, e) in mp4_boxes(seg, s + 8, e) {
+            if &k != b"traf" {
+                continue;
+            }
+            let kids = mp4_boxes(seg, s + 8, e);
+            let track = kids.iter().find(|(k, ..)| k == b"tfhd").map(|(_, s, _)| u32::from_be_bytes([seg[s + 12], seg[s + 13], seg[s + 14], seg[s + 15]]));
+            let Some(scale) = track.and_then(|t| scales.get(t.saturating_sub(1) as usize)) else { continue };
+            let add = (base * *scale as f64).round() as u64;
+            if let Some((_, s, _)) = kids.iter().find(|(k, ..)| k == b"tfdt") {
+                let s = *s;
+                if seg[s + 8] == 1 {
+                    let v = u64::from_be_bytes(seg[s + 12..s + 20].try_into().unwrap()) + add;
+                    seg[s + 12..s + 20].copy_from_slice(&v.to_be_bytes());
+                } else {
+                    let v = u32::from_be_bytes(seg[s + 12..s + 16].try_into().unwrap()) as u64 + add;
+                    if let Ok(v) = u32::try_from(v) {
+                        seg[s + 12..s + 16].copy_from_slice(&v.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Seconds per segment of a VOD transcode (keyframes forced on this grid).
+const VOD_SEGMENT: f64 = 4.0;
+
+fn seg_name(n: usize) -> String {
+    format!("seg{n:05}.m4s")
+}
+
+impl Vod {
+    /// The playlist: every segment of the film, then the end.
+    fn playlist(&self) -> String {
+        let durs: Vec<f64> = self.bounds.windows(2).map(|w| (w[1] - w[0]).max(0.001)).collect();
+        let target = durs.iter().cloned().fold(1.0f64, f64::max).ceil() as u64;
+        let mut s = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n");
+        for (i, d) in durs.iter().enumerate() {
+            s.push_str(&format!("#EXTINF:{d:.6},\n{}\n", seg_name(i)));
+        }
+        s.push_str("#EXT-X-ENDLIST\n");
+        s
+    }
+
+    /// Where ffmpeg seeks to start at segment `n`. A remux copies from the
+    /// keyframe at or before the seek, but asked for exactly a keyframe's
+    /// time the demuxer lands one earlier: aim mid-way into the segment. A
+    /// transcode seeks exactly (it decodes from there).
+    fn seek_for(&self, n: usize) -> f64 {
+        if self.mode == "remux" { (self.bounds[n] + self.bounds[n + 1]) / 2.0 } else { self.bounds[n] }
+    }
+
+    /// A served segment on the film's clock (see `mp4_shift`): its run is
+    /// the latest one that started at or before it and before it was written.
+    fn fix_segment(&self, dir: &std::path::Path, n: usize, bytes: &mut [u8]) {
+        let scales = self.scales.get_or_init(|| std::fs::read(dir.join("init.mp4")).map(|b| mp4_timescales(&b)).unwrap_or_default());
+        let written = std::fs::metadata(dir.join(seg_name(n))).and_then(|m| m.modified()).ok();
+        let run = self.runs.lock().unwrap().iter().rev().find(|(from, started)| *from <= n && written.is_none_or(|w| *started <= w)).map(|r| r.0);
+        if let Some(from) = run {
+            mp4_shift(bytes, self.bounds[from], scales);
+        }
+    }
+
+    /// The segment a time falls in.
+    fn segment_at(&self, t: f64) -> usize {
+        let n = self.bounds.len().saturating_sub(1);
+        self.bounds[..n].partition_point(|b| *b <= t + 0.0005).saturating_sub(1)
+    }
+}
+
+/// The segments for a VOD stream of `path`, if it can have one.
+async fn vod_bounds(path: &str, mode: &str, duration: f64) -> Option<Vec<f64>> {
+    if duration <= 0.0 {
+        return None;
+    }
+    let mut b: Vec<f64> = match mode {
+        "transcode" => (0..(duration / VOD_SEGMENT).ceil() as usize).map(|i| i as f64 * VOD_SEGMENT).collect(),
+        "remux" if !path.starts_with("http") => {
+            let p = PathBuf::from(path);
+            tokio::task::spawn_blocking(move || crate::mkv::keyframes(&p)).await.ok()??
+        }
+        _ => return None,
+    };
+    b.retain(|t| *t < duration - 0.05);
+    if b.first().copied() != Some(0.0) && b.first().is_some_and(|f| *f > 0.0) {
+        // Video starting a hair late: the first segment still starts at 0.
+        b.insert(0, 0.0);
+    }
+    b.push(duration);
+    (b.len() >= 2).then_some(b)
+}
+
+/// ffmpeg's arguments for one run of a VOD session, from segment `seg` at `t`.
+fn vod_args(a: &mut Vec<String>, seg: usize, t: f64, mode: &str) {
+    let out = a.pop().unwrap_or_default();
+    a.insert(4, "-copyts".into());
+    let set = |a: &mut Vec<String>, k: &str, v: String| {
+        if let Some(i) = a.iter().position(|x| x == k) {
+            a[i + 1] = v;
+        }
+    };
+    // Every keyframe starts a segment (they're the playlist's boundaries).
+    set(a, "-hls_time", "0.1".into());
+    if mode == "transcode" {
+        set(a, "-g", "100000".into());
+        set(a, "-keyint_min", "100000".into());
+        // The encoder's clock starts at the seek (copyts or not), which is
+        // a segment start: a keyframe every VOD_SEGMENT from there.
+        let _ = t;
+        a.extend(["-force_key_frames".into(), format!("expr:gte(t,n_forced*{VOD_SEGMENT})"), "-sc_threshold".into(), "0".into()]);
+    }
+    // No edit list: every run's init.mp4 comes out the same (the player
+    // loads it once), whatever the run's first timestamp.
+    a.extend(["-hls_segment_options".into(), "use_editlist=0".into()]);
+    a.extend(["-start_number".into(), seg.to_string(), out]);
+}
+
+impl Session {
+    /// Segment `n` is there and made by the running ffmpeg (one left by an
+    /// earlier run is on a slightly different clock: never mixed in).
+    fn vod_ready(&self, v: &Vod, n: usize) -> bool {
+        let Some((from, started)) = v.runs.lock().unwrap().last().copied() else { return false };
+        n >= from && std::fs::metadata(self.dir.join(seg_name(n))).and_then(|m| m.modified()).is_ok_and(|w| w >= started)
+    }
+
+    /// Makes sure ffmpeg is making segment `n`: when it's behind where the
+    /// running ffmpeg started, or well past where it got, start it again there.
+    async fn vod_ensure(&self, v: &Vod, n: usize) -> AppResult<()> {
+        if self.vod_ready(v, n) {
+            return Ok(());
+        }
+        let alive = |s: &Session| s.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let from = *v.from.lock().unwrap();
+        let near = n >= from && (n == from || (1..=4).any(|k| n >= k && self.vod_ready(v, n - k)));
+        if near && alive(self) {
+            return Ok(());
+        }
+        let _g = v.restarting.lock().await;
+        if self.vod_ready(v, n) || (*v.from.lock().unwrap() == n && alive(self)) {
+            return Ok(());
+        }
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.start_kill();
+        }
+        let first = v.attempt.load(std::sync::atomic::Ordering::Relaxed);
+        v.runs.lock().unwrap().push((n, std::time::SystemTime::now()));
+        let (child, _, attempt) = start_ffmpeg_with(&v.probe, &v.path, v.seek_for(n), v.audio, &v.mode, &self.dir, &v.req, Some(VodStart { seg: n, fresh: false, first_attempt: first })).await?;
+        v.attempt.store(attempt, std::sync::atomic::Ordering::Relaxed);
+        *self.child.lock().unwrap() = Some(child);
+        *v.from.lock().unwrap() = n;
+        Ok(())
+    }
 }
 
 impl Session {
@@ -367,15 +600,36 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
     a
 }
 
+/// Where a VOD session's ffmpeg starts: segment `seg`; `fresh` empties the
+/// folder first (a restart keeps the segments already made).
+#[derive(Clone, Copy)]
+struct VodStart {
+    seg: usize,
+    fresh: bool,
+    first_attempt: usize,
+}
+
 /// Start ffmpeg, GPU first, falling back; returns once the playlist exists.
 #[allow(clippy::too_many_arguments)]
 async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, dir: &std::path::Path, req: &PlayRequest) -> AppResult<(tokio::process::Child, String)> {
+    start_ffmpeg_with(p, path, start, audio, mode, dir, req, None).await.map(|(c, h, _)| (c, h))
+}
+
+/// Start ffmpeg (for a VOD session: at a segment, ready once that segment
+/// exists); returns the encoder attempt that worked too.
+#[allow(clippy::too_many_arguments)]
+async fn start_ffmpeg_with(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, dir: &std::path::Path, req: &PlayRequest, vod: Option<VodStart>) -> AppResult<(tokio::process::Child, String, usize)> {
     let attempts = if mode == "remux" { 1 } else { 3 };
     let mut last_err = String::new();
-    for attempt in 0..attempts {
-        let _ = tokio::fs::remove_dir_all(dir).await;
+    for attempt in vod.map(|v| v.first_attempt.min(attempts - 1)).unwrap_or(0)..attempts {
+        if vod.is_none_or(|v| v.fresh) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
         tokio::fs::create_dir_all(dir).await?;
-        let args = ffmpeg_args(p, path, start, audio, mode, dir, req, attempt);
+        let mut args = ffmpeg_args(p, path, start, audio, mode, dir, req, attempt);
+        if let Some(v) = vod {
+            vod_args(&mut args, v.seg, start, mode);
+        }
         let mut child = tokio::process::Command::new(ffmpeg())
             .args(&args)
             .stdin(Stdio::null())
@@ -384,7 +638,10 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| anyhow::anyhow!("can't run ffmpeg: {e}"))?;
-        let playlist = dir.join("index.m3u8");
+        let playlist = match vod {
+            Some(v) => dir.join(seg_name(v.seg)),
+            None => dir.join("index.m3u8"),
+        };
         // A torrent may still be fetching the opening pieces: give it time, and a
         // slow start there isn't the encoder's fault (no falling back for it).
         let torrent = path.contains("/api/stream/feed/");
@@ -397,7 +654,7 @@ async fn start_ffmpeg(p: &Probe, path: &str, start: f64, audio: usize, mode: &st
                     (_, 1) => "GPU, VAAPI",
                     _ => "CPU",
                 };
-                return Ok((child, how.into()));
+                return Ok((child, how.into(), attempt));
             }
             if let Ok(Some(_)) = child.try_wait() {
                 let mut err = String::new();
@@ -458,6 +715,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
             private,
+            vod: None,
         }));
     }
     crate::family::check_play(&state, &user, title_id, episode_id).await?;
@@ -504,6 +762,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
     } else {
         ("direct", "Playing the file as it is".to_owned())
     };
+    let mut vod_on = false;
     let (url, hls, how, stream_start) = if mode == "direct" && remote {
         state.sessions.insert(Arc::new(Session {
             id: session_id.clone(),
@@ -517,13 +776,44 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
             private,
+            vod: None,
         }));
         (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
     } else if mode == "direct" {
         (format!("/api/stream/file/{file_id}"), false, "direct".to_owned(), 0.0)
     } else {
         let dir = state.config.data_dir.join("transcode").join(&session_id);
-        let (child, how) = start_ffmpeg(&p, &path, start, audio, mode, &dir, &req).await?;
+        // A whole-film playlist when the client wants one and the segments
+        // can be known up front; ffmpeg starts at the one holding `start`.
+        let bounds = if req.vod_hls { vod_bounds(&path, mode, p.duration).await } else { None };
+        let (child, how, vod) = match bounds {
+            Some(bounds) => {
+                let mut v = Vod {
+                    bounds,
+                    probe: p.clone(),
+                    path: path.clone(),
+                    audio,
+                    mode: mode.to_owned(),
+                    req: req.clone(),
+                    attempt: std::sync::atomic::AtomicUsize::new(0),
+                    from: Mutex::new(0),
+                    restarting: tokio::sync::Mutex::new(()),
+                    runs: Mutex::new(Vec::new()),
+                    scales: std::sync::OnceLock::new(),
+                };
+                let seg = v.segment_at(start);
+                v.runs.lock().unwrap().push((seg, std::time::SystemTime::now()));
+                let (child, how, attempt) = start_ffmpeg_with(&p, &path, v.seek_for(seg), audio, mode, &dir, &req, Some(VodStart { seg, fresh: true, first_attempt: 0 })).await?;
+                v.attempt = std::sync::atomic::AtomicUsize::new(attempt);
+                v.from = Mutex::new(seg);
+                (child, how, Some(v))
+            }
+            None => {
+                let (child, how) = start_ffmpeg(&p, &path, start, audio, mode, &dir, &req).await?;
+                (child, how, None)
+            }
+        };
+        vod_on = vod.is_some();
         state.sessions.insert(Arc::new(Session {
             id: session_id.clone(),
             user: user.id,
@@ -536,8 +826,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             torrent: torrent.clone(),
             feed: Some(feed.clone()),
             private,
+            vod,
         }));
-        (format!("/api/hls/{session_id}/index.m3u8"), true, how, start)
+        // A VOD stream's times are the video's: it "starts" at 0.
+        (format!("/api/hls/{session_id}/index.m3u8"), true, how, if vod_on { 0.0 } else { start })
     };
     let audio_tracks = p
         .audio
@@ -639,6 +931,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         hls,
         start: stream_start,
         resume: start,
+        vod: vod_on,
         duration: p.duration,
         audio: audio_tracks,
         audio_selected: audio,
@@ -1003,10 +1296,34 @@ pub async fn hls_file_of(s: &Session, name: &str) -> AppResult<Response> {
         return Err(AppError::NotFound);
     }
     s.touch();
+    if let Some(v) = &s.vod {
+        if name == "index.m3u8" {
+            return Ok(([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "no-cache")], v.playlist()).into_response());
+        }
+        if let Some(n) = name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok()) {
+            if n + 1 >= v.bounds.len() {
+                return Err(AppError::NotFound);
+            }
+            s.vod_ensure(v, n).await?;
+        }
+    }
     let file = s.dir.join(name);
     let deadline = Instant::now() + Duration::from_secs(20);
+    let vod_seg = s.vod.as_ref().zip(name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok()));
     loop {
-        if let Ok(bytes) = tokio::fs::read(&file).await {
+        if let Some((v, n)) = vod_seg
+            && !s.vod_ready(v, n)
+        {
+            if Instant::now() > deadline {
+                return Err(AppError::NotFound);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
+        if let Ok(mut bytes) = tokio::fs::read(&file).await {
+            if let (Some(v), Some(n)) = (&s.vod, name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok())) {
+                v.fix_segment(&s.dir, n, &mut bytes);
+            }
             let ctype = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp4" };
             return Ok(([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")], bytes).into_response());
         }

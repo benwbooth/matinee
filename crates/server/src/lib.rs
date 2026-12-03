@@ -1,6 +1,7 @@
 //! Matinee server: accounts and the web UI for now; streaming, downloads,
 //! requests and the rest arrive phase by phase (docs/DESIGN.md).
 
+pub mod mkv;
 pub mod accounts;
 pub mod acquire;
 pub mod auth;
