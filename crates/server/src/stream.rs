@@ -179,6 +179,47 @@ pub struct Vod {
     runs: Mutex<Vec<(usize, std::time::SystemTime)>>,
     /// Each track's timescale (from init.mp4), for fixing segment times.
     scales: std::sync::OnceLock<Vec<u32>>,
+    /// Text subtitles, offered in the master playlist (AVKit's own menu).
+    pub subs: std::sync::OnceLock<Vec<VodSub>>,
+    /// For the master playlist: bits per second and picture size.
+    bandwidth: u64,
+    size: (u32, u32),
+}
+
+/// A text subtitle as an HLS rendition: its name, language and WebVTT.
+pub struct VodSub {
+    pub name: String,
+    pub language: String,
+    pub default: bool,
+    pub forced: bool,
+    pub url: String,
+}
+
+/// A VOD transcode's bits per second (as ffmpeg_args picks), for the master playlist.
+fn vod_bitrate(p: &Probe, req: &PlayRequest) -> u64 {
+    let h = vod_size(p, req).1;
+    let b: u64 = if h >= 2000 { 20_000_000 } else if h >= 1000 { 8_000_000 } else if h >= 700 { 4_000_000 } else { 2_000_000 };
+    (if req.caps.max_bitrate > 0 { b.min(req.caps.max_bitrate * 9 / 10) } else { b }) + 200_000
+}
+
+/// A VOD transcode's picture size (as ffmpeg_args scales it).
+fn vod_size(p: &Probe, req: &PlayRequest) -> (u32, u32) {
+    let h = if req.caps.max_height > 0 { req.caps.max_height.min(p.height).max(360) } else { p.height.min(2160) };
+    let w = if p.height > 0 { ((p.width as u64 * h as u64 / p.height as u64) as u32) & !1 } else { 0 };
+    (w, h)
+}
+
+/// RFC 5646 language tags for HLS (ffmpeg's are ISO 639-2: "eng").
+fn bcp47(lang: &str) -> String {
+    let l = lang.to_lowercase();
+    let two = match l.as_str() {
+        "eng" => "en", "spa" => "es", "fre" | "fra" => "fr", "ger" | "deu" => "de", "ita" => "it", "por" => "pt", "jpn" => "ja",
+        "kor" => "ko", "chi" | "zho" => "zh", "dut" | "nld" => "nl", "rus" => "ru", "swe" => "sv", "nor" | "nob" => "no", "dan" => "da",
+        "fin" => "fi", "pol" => "pl", "tur" => "tr", "ara" => "ar", "heb" => "he", "hin" => "hi", "gre" | "ell" => "el", "cze" | "ces" => "cs",
+        "hun" => "hu", "tha" => "th", "vie" => "vi", "ind" => "id", "ukr" => "uk", "rum" | "ron" => "ro",
+        _ => "",
+    };
+    if two.is_empty() { if l.is_empty() || l == "und" { "und".into() } else { l } } else { two.into() }
 }
 
 /// The MP4 boxes in `b[start..end]`: (type, box start, box end).
@@ -297,6 +338,44 @@ impl Vod {
         if let Some(from) = run {
             mp4_shift(bytes, self.bounds[from], scales);
         }
+    }
+
+    /// The master playlist: the video (the whole-film playlist) and every
+    /// text subtitle, so AVKit's own subtitle menu offers them.
+    fn master(&self) -> String {
+        let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        let subs = self.subs.get().map(Vec::as_slice).unwrap_or(&[]);
+        let mut names = std::collections::HashSet::new();
+        for (k, sub) in subs.iter().enumerate() {
+            let mut name = sub.name.replace('"', "'");
+            if !names.insert(name.clone()) {
+                name = format!("{name} ({})", k + 1);
+                names.insert(name.clone());
+            }
+            s.push_str(&format!(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT=YES,FORCED={},URI=\"sub{k}.m3u8\"\n",
+                bcp47(&sub.language),
+                if sub.default { "YES" } else { "NO" },
+                if sub.forced { "YES" } else { "NO" },
+            ));
+        }
+        let (w, h) = self.size;
+        let res = if w > 0 && h > 0 { format!(",RESOLUTION={w}x{h}") } else { String::new() };
+        let group = if subs.is_empty() { String::new() } else { ",SUBTITLES=\"subs\"".into() };
+        s.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}{res}{group}\nindex.m3u8\n", self.bandwidth.max(500_000)));
+        s
+    }
+
+    /// A subtitle rendition: the whole film's WebVTT as one segment.
+    fn sub_playlist(&self, k: usize) -> Option<String> {
+        let sub = self.subs.get()?.get(k)?;
+        let dur = self.bounds.last().copied().unwrap_or(0.0);
+        let sep = if sub.url.contains('?') { '&' } else { '?' };
+        Some(format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{dur:.3},\n{}{sep}hls=true\n#EXT-X-ENDLIST\n",
+            dur.ceil() as u64,
+            sub.url
+        ))
     }
 
     /// The segment a time falls in.
@@ -806,6 +885,9 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
                     restarting: tokio::sync::Mutex::new(()),
                     runs: Mutex::new(Vec::new()),
                     scales: std::sync::OnceLock::new(),
+                    subs: std::sync::OnceLock::new(),
+                    bandwidth: if mode == "remux" { p.bitrate } else { vod_bitrate(&p, &req) },
+                    size: if mode == "remux" { (p.width, p.height) } else { vod_size(&p, &req) },
                 };
                 let seg = v.segment_at(start);
                 v.runs.lock().unwrap().push((seg, std::time::SystemTime::now()));
@@ -835,7 +917,8 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             vod,
         }));
         // A VOD stream's times are the video's: it "starts" at 0.
-        (format!("/api/hls/{session_id}/index.m3u8"), true, how, if vod_on { 0.0 } else { start })
+        let playlist = if vod_on { "master.m3u8" } else { "index.m3u8" };
+        (format!("/api/hls/{session_id}/{playlist}"), true, how, if vod_on { 0.0 } else { start })
     };
     let audio_tracks = p
         .audio
@@ -900,6 +983,34 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
     if remote {
         let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
         extract_remote_subs(path.clone(), remote_subs_dir(&state, &path), text);
+    }
+    // A whole-film stream offers its text subtitles in the master playlist
+    // (AVKit's own menu); the file's own are read out now, in one pass, so
+    // picking one shows it straight away.
+    if vod_on {
+        if let Some(s) = state.sessions.get(&session_id)
+            && let Some(v) = &s.vod
+        {
+            let list = subtitles
+                .iter()
+                .filter(|t| !t.image)
+                .filter_map(|t| {
+                    let name = if !t.title.is_empty() {
+                        t.title.clone()
+                    } else if !t.language.is_empty() {
+                        crate::subtitles::language_name(&t.language).to_owned()
+                    } else {
+                        format!("Subtitles {}", t.index + 1)
+                    };
+                    t.url.clone().map(|url| VodSub { name, language: t.language.clone(), default: t.default, forced: t.forced, url })
+                })
+                .collect();
+            let _ = v.subs.set(list);
+        }
+        if !remote {
+            let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
+            extract_local_subs(path.clone(), state.config.data_dir.join("subtitles"), file_id, text);
+        }
     }
     let t = match title_id {
         Some(t) => sqlx::query("SELECT title, poster, fanart FROM titles WHERE id = ?").bind(t).fetch_optional(&state.db).await?,
@@ -1149,7 +1260,7 @@ async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)
         // Still coming (a torrent has to finish first); try again next time.
         return Err(AppError::NotFound);
     }
-    vtt_response(&url, n, &cache, q.offset).await
+    vtt_response(&url, n, &cache, q.offset, q.hls).await
 }
 
 /// Where a remote file's subtitles go: by file (the link without its query), so
@@ -1188,6 +1299,36 @@ fn extract_remote_subs(url: String, dir: PathBuf, subs: Vec<usize>) {
     });
 }
 
+/// A file's text subtitles as WebVTT, all in one read of the file, into the
+/// cache the subtitle endpoint uses (`<file id>-<n>.vtt`).
+fn extract_local_subs(path: String, dir: PathBuf, file_id: i64, subs: Vec<usize>) {
+    let missing: Vec<usize> = subs.into_iter().filter(|n| !dir.join(format!("{file_id}-{n}.vtt")).exists()).collect();
+    let key = dir.join(format!("{file_id}-all"));
+    if missing.is_empty() || !SUB_JOBS.lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let mut cmd = tokio::process::Command::new(ffmpeg());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i", &path]);
+        for n in &missing {
+            cmd.args(["-map", &format!("0:s:{n}"), "-f", "webvtt", "-y"]).arg(dir.join(format!("{file_id}-{n}.part")));
+        }
+        if cmd.kill_on_drop(true).output().await.is_ok_and(|o| o.status.success()) {
+            for n in &missing {
+                let done = dir.join(format!("{file_id}-{n}.vtt"));
+                if !done.exists() {
+                    let _ = tokio::fs::rename(dir.join(format!("{file_id}-{n}.part")), done).await;
+                }
+            }
+        }
+        for n in &missing {
+            let _ = tokio::fs::remove_file(dir.join(format!("{file_id}-{n}.part"))).await;
+        }
+        SUB_JOBS.lock().unwrap().remove(&key);
+    });
+}
+
 async fn stop(State(state): State<AppState>, user: User, Path(session): Path<String>) -> StatusCode {
     if state.sessions.get(&session).is_some_and(|s| s.user == user.id || user.role == Role::Owner) {
         state.sessions.stop(&session);
@@ -1212,6 +1353,18 @@ async fn direct(State(state): State<AppState>, user: User, Path(id): Path<i64>, 
 struct SubQuery {
     #[serde(default)]
     offset: f64,
+    /// For an HLS subtitle playlist (iOS): the timestamp map AVPlayer wants.
+    #[serde(default)]
+    hls: bool,
+}
+
+/// WebVTT for an HLS subtitle rendition: cue times are the film's, as the
+/// VOD stream's are, so time 0 maps to media time 0.
+pub fn hls_vtt(body: &str) -> String {
+    let mut lines = body.splitn(2, '\n');
+    let head = lines.next().unwrap_or("WEBVTT").trim_end();
+    let rest = lines.next().unwrap_or("");
+    format!("{head}\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n{rest}")
 }
 
 async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path<(i64, String)>, q: axum::extract::Query<SubQuery>) -> AppResult<Response> {
@@ -1219,11 +1372,11 @@ async fn subtitle(State(state): State<AppState>, user: User, Path((id, n)): Path
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
     let path = file_path(&state, id).await?;
     let cache = state.config.data_dir.join("subtitles").join(format!("{id}-{n}.vtt"));
-    vtt_response(&path, n, &cache, q.offset).await
+    vtt_response(&path, n, &cache, q.offset, q.hls).await
 }
 
 /// Extracts subtitle stream `n` as WebVTT (cached), shifted for streams starting at `offset`.
-pub async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset: f64) -> AppResult<Response> {
+pub async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset: f64, hls: bool) -> AppResult<Response> {
     if tokio::fs::metadata(cache).await.is_err() {
         tokio::fs::create_dir_all(cache.parent().unwrap()).await?;
         // Write beside it and rename, so a second request never reads half a file.
@@ -1247,6 +1400,7 @@ pub async fn vtt_response(input: &str, n: usize, cache: &std::path::Path, offset
     }
     let body = tokio::fs::read_to_string(cache).await?;
     let body = if offset > 0.0 { shift_vtt(&body, offset) } else { body };
+    let body = if hls { hls_vtt(&body) } else { body };
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
 }
 
@@ -1297,14 +1451,21 @@ async fn hls_file(State(state): State<AppState>, user: User, Path((session, name
 
 /// A playlist or segment of a session; waits a little for ones still being written.
 pub async fn hls_file_of(s: &Session, name: &str) -> AppResult<Response> {
-    let valid = name == "index.m3u8" || name == "init.mp4" || (name.starts_with("seg") && name.ends_with(".m4s") && name[3..name.len() - 4].chars().all(|c| c.is_ascii_digit()));
+    let valid = name == "index.m3u8" || name == "master.m3u8" || (name.starts_with("sub") && name.ends_with(".m3u8")) || name == "init.mp4" || (name.starts_with("seg") && name.ends_with(".m4s") && name[3..name.len() - 4].chars().all(|c| c.is_ascii_digit()));
     if !valid {
         return Err(AppError::NotFound);
     }
     s.touch();
     if let Some(v) = &s.vod {
+        let m3u8 = |body: String| ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "no-cache")], body).into_response();
         if name == "index.m3u8" {
-            return Ok(([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "no-cache")], v.playlist()).into_response());
+            return Ok(m3u8(v.playlist()));
+        }
+        if name == "master.m3u8" {
+            return Ok(m3u8(v.master()));
+        }
+        if let Some(k) = name.strip_prefix("sub").and_then(|x| x.strip_suffix(".m3u8")).and_then(|x| x.parse::<usize>().ok()) {
+            return v.sub_playlist(k).map(m3u8).ok_or(AppError::NotFound);
         }
         if let Some(n) = name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok()) {
             if n + 1 >= v.bounds.len() {

@@ -78,7 +78,7 @@ pub fn align(reference: &[(i64, i64)], cues: &[Cue]) -> Vec<i64> {
 
 /// Syncs a saved subtitle file in place. Returns what it did, in words.
 pub async fn sync_file(state: &AppState, v: &Video, sub_id: i64) -> anyhow::Result<String> {
-    let path: String = sqlx::query_scalar("SELECT path FROM subtitle_files WHERE id = ?").bind(sub_id).fetch_one(&state.db).await?;
+    let (path, sub_lang): (String, String) = sqlx::query_as("SELECT path, language FROM subtitle_files WHERE id = ?").bind(sub_id).fetch_one(&state.db).await?;
     let body = tokio::fs::read_to_string(&path).await?;
     let ass = text::format_of(&body) == "ass";
     let cues = cues_of(&body);
@@ -110,16 +110,28 @@ pub async fn sync_file(state: &AppState, v: &Video, sub_id: i64) -> anyhow::Resu
     // 2. Check it against the words actually said (Whisper): where the two
     // disagree by more than 1.5 s (a scene cut differently, music the speech
     // finder mistook for talking), the words win.
+    // The words are compared in the subtitle's language: English subtitles
+    // on speech in another language (Korean, say) are checked against
+    // Whisper's English translation of it; other pairs have no common words
+    // and keep the timing found from the speech.
     if reference == "whisper" && super::whisper::model(state).is_some() {
         let audio_lang = probe.as_ref().and_then(|p| p.audio.first()).and_then(|(_, a)| super::files::lang3(&crate::stream::tag(a, "language")));
-        match super::whisper::transcript(state, v, audio_lang.as_deref(), false).await {
-            Ok(heard) => {
-                if let Some(words) = super::whisper::deltas(&cues, &heard) {
-                    let fixed = combine(&mut deltas, &words, 1500);
-                    against = if fixed == 0 { format!("{against}, checked against the words spoken") } else { format!("{against}; {fixed} lines corrected by the words spoken") };
+        let sub_lang = super::files::lang3(&sub_lang).unwrap_or_default();
+        let same = audio_lang.as_deref().is_none_or(|a| a == sub_lang) || sub_lang.is_empty() || sub_lang == "und";
+        let translate = !same && sub_lang == "eng";
+        if same || translate {
+            match super::whisper::transcript(state, v, audio_lang.as_deref(), translate).await {
+                Ok(heard) => {
+                    if let Some(words) = super::whisper::deltas(&cues, &heard) {
+                        let fixed = combine(&mut deltas, &words, 1500);
+                        let how = if translate { "the words spoken, translated into English" } else { "the words spoken" };
+                        against = if fixed == 0 { format!("{against}, checked against {how}") } else { format!("{against}; {fixed} lines corrected by {how}") };
+                    }
                 }
+                Err(e) => tracing::info!("Whisper for {}: {e:#}", v.path),
             }
-            Err(e) => tracing::info!("Whisper for {}: {e:#}", v.path),
+        } else {
+            against = format!("{against} (the speech isn't in the subtitle's language, so lined up by when people speak)");
         }
     }
     // 3. A line shown in silence just before someone speaks starts with them.

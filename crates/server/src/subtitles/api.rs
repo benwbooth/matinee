@@ -208,6 +208,9 @@ async fn saved(state: &AppState, id: i64) -> AppResult<(String, i64)> {
 #[serde(default)]
 struct OffsetQuery {
     offset: f64,
+    /// For an HLS subtitle playlist (iOS): the timestamp map AVPlayer wants.
+    #[serde(default)]
+    hls: bool,
 }
 
 /// A saved subtitle as WebVTT, for the player.
@@ -226,6 +229,7 @@ async fn vtt(State(state): State<AppState>, _user: User, Path(id): Path<String>,
         out.push_str(&format!("{} --> {}\n{}\n\n", s(c.start_ms), s(c.end_ms), c.text));
     }
     let out = if q.offset > 0.0 { crate::stream::shift_vtt(&out, q.offset) } else { out };
+    let out = if q.hls { crate::stream::hls_vtt(&out) } else { out };
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], out).into_response())
 }
 
