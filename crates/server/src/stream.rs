@@ -1049,7 +1049,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             subs_dir: remote.then(|| remote_subs_dir(&state, &path)),
         }));
         // A VOD stream's times are the video's: it "starts" at 0.
-        let playlist = if vod_on { "master.m3u8" } else { "index.m3u8" };
+        // The media playlist itself: iOS refused the master playlist with
+        // subtitle renditions (CoreMedia -12927), so the app draws the
+        // subtitles; master.m3u8 stays served for players that want it.
+        let playlist = "index.m3u8";
         (format!("/api/hls/{session_id}/{playlist}"), true, how, if vod_on { 0.0 } else { start })
     };
     let audio_tracks = p
