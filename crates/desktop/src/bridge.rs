@@ -133,6 +133,9 @@ impl ffi::Matinee {
             Some(me) => {
                 self.as_mut().set_me_json(qs(&me.to_string()));
                 self.as_mut().set_signed_in(true);
+                // Hearth's Upcoming menu (its calendar feed address).
+                let (server, role) = (server.to_string(), me["role"].as_str().unwrap_or_default().to_string());
+                std::thread::spawn(move || session::hand_calendar_to_hearth(&server, &role));
             }
             None => {
                 self.as_mut().set_signed_in(false);
@@ -245,9 +248,15 @@ impl ffi::Matinee {
         // Ends the session on the server too.
         std::thread::spawn(move || {
             if !token.is_empty() {
+                // The feed this device made for Hearth goes with the sign-in
+                // (nobody else was given its address).
+                if session::calendar_feed_file().exists() {
+                    let _ = api::call_as("DELETE", "/api/calendar/feed", None, &server, &token);
+                }
                 let _ = api::call_as("POST", "/api/logout", None, &server, &token);
             }
             session::forget_token(&server);
+            session::forget_calendar_feed();
         });
     }
 

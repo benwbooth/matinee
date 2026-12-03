@@ -72,8 +72,6 @@ fn main() {
         .include_dir("include")
         .qt_module("Quick")
         .qt_module("QuickControls2")
-        // The tray icon (Qt.labs.platform needs a QApplication).
-        .qt_module("Widgets")
         // Posters and artwork from the server, signed in (cpp/native.cpp).
         .qt_module("Network")
         .qt_module("DBus")

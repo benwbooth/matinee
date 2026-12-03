@@ -14,10 +14,13 @@ menus and controls are the shared kit from sheaf/hearth (`qml/G*.qml`,
   there is none or `MATINEE_NO_KEYRING` is set).
 - `src/mpv.rs`: libmpv driven from Rust (`MpvPlayer`), plus async property
   reads (`fetch` → `propertyReply`) for Auto Crop.
-- `qml/TrayCalendar.qml`: the tray icon's calendar (Main.qml's
-  `SystemTrayIcon`, Qt.labs.platform: a StatusNotifierItem on Hearth). Closing
-  the window keeps Matinee in the tray; Quit is in the tray's menu.
-- `cpp/native.cpp`: the app (a QApplication, for the tray), a network access manager that adds the
+- `src/session.rs` also hands Hearth's Upcoming menu its calendar: signed in,
+  the app makes this person's private JSON calendar feed (only when there is
+  none yet) and writes its address to
+  `~/.config/matinee-desktop/calendar-feed.json` (0600); signing out deletes
+  both. `matinee-desktop --title ID` opens a title in the running window
+  (a socket in `$XDG_RUNTIME_DIR`, never in tests).
+- `cpp/native.cpp`: the app, a network access manager that adds the
   cookie to artwork requests (with a disk cache), idle inhibit over D-Bus.
 
 Build: `nix develop .#desktop -c cargo build -p matinee-desktop` (the
@@ -37,9 +40,7 @@ imports touch the real drive), create a throwaway owner through
     matinee-desktop --screenshot out.png
 
 Steps (qml/Main.qml testSteps): `page=`, `title=ID`, `search=`, `play={json}`,
-`crop`, `controls`, `mpv=prop:value`, `act=`, `sheet=`, `wait=N`, `shot=NAME`,
-`hide` (the main window), `tray=day|week|month` (the tray's calendar),
-`traypick=YYYY-MM-DD` (its day).
+`crop`, `controls`, `mpv=prop:value`, `act=`, `sheet=`, `wait=N`, `shot=NAME`.
 Playback needs GL: run under `xvfb-run` with `QT_QPA_PLATFORM=xcb` and the
 nixpkgs-qt Mesa (`LD_LIBRARY_PATH=<mesa>/lib __GLX_VENDOR_LIBRARY_NAME=mesa
 LIBGL_DRIVERS_PATH=<mesa>/lib/dri MATINEE_PLAYER_HWDEC=no`), and point

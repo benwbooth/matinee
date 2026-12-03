@@ -107,3 +107,54 @@ pub fn forget_token(server: &str) {
         });
     }
 }
+
+/// Where Hearth's menu bar finds this person's calendar: the private JSON
+/// feed address (`{"server", "json"}`, 0600). The feed token is the key, so
+/// Hearth needs no sign-in of its own.
+pub fn calendar_feed_file() -> PathBuf {
+    config_dir().join("calendar-feed.json")
+}
+
+/// Signed in: make sure Hearth has a calendar feed address. Makes one only
+/// when this person has none yet (a new one would stop an existing one that
+/// a phone or calendar app may use). Runs on a worker thread.
+pub fn hand_calendar_to_hearth(server: &str, role: &str) {
+    if role == "guest" {
+        return;
+    }
+    let path = calendar_feed_file();
+    let saved: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let info = crate::api::call("GET", "/api/calendar/feed", None, None);
+    if !info.ok() {
+        return;
+    }
+    let exists = info.data["exists"].as_bool().unwrap_or(false);
+    if exists && saved.as_ref().is_some_and(|s| s["server"].as_str() == Some(server)) {
+        return;
+    }
+    if exists {
+        // Made elsewhere (the web app's Calendar page): its address was shown
+        // once there and can't be read back; leave it working.
+        return;
+    }
+    let made = crate::api::call("POST", "/api/calendar/feed", None, None);
+    let Some(url) = made.data["json"].as_str().filter(|u| made.ok() && !u.is_empty()) else { return };
+    let _ = write_private(&path, &json!({ "server": server, "json": url }).to_string());
+}
+
+pub fn forget_calendar_feed() {
+    let _ = std::fs::remove_file(calendar_feed_file());
+}
+
+fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.new");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}

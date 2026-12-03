@@ -13,13 +13,14 @@
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusPendingCallWatcher>
 #include <QtDBus/QDBusPendingReply>
+#include <QtNetwork/QLocalServer>
+#include <QtNetwork/QLocalSocket>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkDiskCache>
 #include <QtNetwork/QNetworkRequest>
 #include <QtQml/QQmlNetworkAccessManagerFactory>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
-#include <QtWidgets/QApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QPainter>
 #include <QtGui/QWindow>
@@ -149,12 +150,7 @@ void matinee_create_app()
     static int argc = 1;
     static char name[] = "matinee-desktop";
     static char* argv[] = { name, nullptr };
-    // QApplication, not QGuiApplication: the tray icon (Qt.labs.platform
-    // SystemTrayIcon) falls back to widgets where the desktop has no
-    // StatusNotifierItem host. Closing the window keeps Matinee in the tray
-    // (Main.qml quits itself when there is none).
-    new QApplication(argc, argv);
-    QGuiApplication::setQuitOnLastWindowClosed(false);
+    new QGuiApplication(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("matinee-desktop"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Matinee"));
     QGuiApplication::setApplicationVersion(QStringLiteral(MATINEE_VERSION));
@@ -199,8 +195,57 @@ void matinee_set_icon_theme(bool dark)
     QIcon::setFallbackThemeName(QStringLiteral("hicolor"));
 }
 
+// One Matinee per person: `matinee-desktop --title ID` (Hearth's Upcoming
+// menu) hands the title to the running window over a socket in
+// $XDG_RUNTIME_DIR and quits. Not in tests (they must never reach the
+// real window).
+static QString ipcPath()
+{
+    QString dir = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
+    if (dir.isEmpty()) dir = QDir::tempPath();
+    return dir + QStringLiteral("/matinee-desktop.sock");
+}
+static bool testing()
+{
+    return !qgetenv("MATINEE_TEST").isEmpty() || !qgetenv("MATINEE_SCREENSHOT").isEmpty();
+}
+static bool handToRunning(const QByteArray& msg)
+{
+    QLocalSocket s;
+    s.connectToServer(ipcPath());
+    if (!s.waitForConnected(500)) return false;
+    s.write(msg + '\n');
+    s.flush();
+    s.waitForBytesWritten(1000);
+    s.disconnectFromServer();
+    return true;
+}
+static void listenForOthers(QQmlApplicationEngine* engine)
+{
+    QLocalServer::removeServer(ipcPath());
+    auto* server = new QLocalServer(engine);
+    server->setSocketOptions(QLocalServer::UserAccessOption);
+    if (!server->listen(ipcPath())) return;
+    QObject::connect(server, &QLocalServer::newConnection, server, [server, engine] {
+        while (QLocalSocket* c = server->nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QObject::deleteLater);
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c, engine] {
+                while (c->canReadLine()) {
+                    const QByteArray line = c->readLine().trimmed();
+                    if (!line.startsWith("title ") || engine->rootObjects().isEmpty()) continue;
+                    bool ok = false;
+                    const int id = line.mid(6).toInt(&ok);
+                    if (ok) QMetaObject::invokeMethod(engine->rootObjects().first(), "openFromOutside", Q_ARG(QVariant, id));
+                }
+            });
+        }
+    });
+}
+
 int matinee_run(const QString& url, const QString& importPath)
 {
+    const QByteArray openTitle = qgetenv("MATINEE_OPEN_TITLE");
+    if (!testing() && !openTitle.isEmpty() && handToRunning("title " + openTitle)) return 0;
     qmlRegisterType<GlobalMenuBar>("GlobalMenu", 1, 0, "GlobalMenuBar");
     qmlRegisterType<MpvGlView>("MatineeMpv", 1, 0, "MpvGlView");
     auto* engine = new QQmlApplicationEngine;
@@ -209,6 +254,7 @@ int matinee_run(const QString& url, const QString& importPath)
     if (!importPath.isEmpty()) engine->addImportPath(importPath);
     engine->load(QUrl(url));
     if (engine->rootObjects().isEmpty()) return 1;
+    if (!testing()) listenForOthers(engine);
     restoreLaunchEnv();
     return QGuiApplication::exec();
 }

@@ -2,6 +2,10 @@
 //! mpv (direct play of every file, Auto Crop, resume points).
 //!
 //!   matinee-desktop                    open the window
+//!   matinee-desktop --title ID         open that title (in the running
+//!                                      window when there is one: Hearth's
+//!                                      Upcoming menu uses this)
+//!   matinee-desktop --show             bring the running window forward
 //!   matinee-desktop --screenshot FILE  (tests) grab the window and quit;
 //!                                      MATINEE_TEST="page=library;wait" runs
 //!                                      steps first (qml/Main.qml testSteps)
@@ -29,6 +33,14 @@ fn main() {
                 }
                 i += 1;
             }
+            "--title" => {
+                if let Some(id) = args.get(i + 1).filter(|a| a.parse::<i64>().is_ok()) {
+                    std::env::set_var("MATINEE_OPEN_TITLE", id);
+                }
+                i += 1;
+            }
+            // Bring the running window forward (or open it).
+            "--show" => std::env::set_var("MATINEE_OPEN_TITLE", "0"),
             "--help" | "-h" => {
                 println!("matinee-desktop\n\nBrowse and play your Matinee library. Press F1 in the window for help and shortcuts.");
                 return;
