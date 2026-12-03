@@ -304,7 +304,8 @@ pub fn Discover() -> impl IntoView {
     }
 }
 
-/// A whole row as a grid: genre filter and Load more.
+/// A whole row as a grid with a genre filter, loading more as you scroll
+/// (like Seerr), with Load more as a fallback.
 #[component]
 fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: RwSignal<Option<DiscoverItem>>, on_back: Callback<()>) -> impl IntoView {
     let ctx = ctx();
@@ -319,6 +320,16 @@ fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: R
     let loading = RwSignal::new(false);
     let done = RwSignal::new(false);
     let key = StoredValue::new(key);
+    let sentinel = NodeRef::<leptos::html::Div>::new();
+    // Watches the end of the grid; re-observed after every page, so a page
+    // that doesn't fill the screen loads the next one straight away.
+    let observer = StoredValue::new_local(None::<web_sys::IntersectionObserver>);
+    let reobserve = move || {
+        if let (Some(o), Some(el)) = (observer.get_value(), sentinel.get_untracked()) {
+            o.disconnect();
+            o.observe(&el);
+        }
+    };
     let set_kind = move |s: bool| { shows.set(s); key.set_value(if s { "popular_series".into() } else { "popular_movies".into() }); };
     let fetch = move |reset: bool| {
         if reset {
@@ -342,12 +353,42 @@ fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: R
                         }
                     });
                 }
-                Err(e) => ctx.fail(e),
+                Err(e) => {
+                    ctx.fail(e);
+                    done.set(true);
+                }
             }
             loading.set(false);
+            reobserve();
         });
     };
     fetch(true);
+    Effect::new(move |_| {
+        use wasm_bindgen::JsCast;
+        let Some(el) = sentinel.get() else { return };
+        if observer.get_value().is_some() {
+            return;
+        }
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            let seen = entries.iter().any(|e| e.unchecked_into::<web_sys::IntersectionObserverEntry>().is_intersecting());
+            if seen && !loading.get_untracked() && !done.get_untracked() && key.get_value() != "watchlist" {
+                page.update(|p| *p += 1);
+                fetch(false);
+            }
+        });
+        let opts = web_sys::IntersectionObserverInit::new();
+        opts.set_root_margin("800px");
+        if let Ok(o) = web_sys::IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &opts) {
+            o.observe(&el);
+            observer.set_value(Some(o));
+        }
+        cb.forget();
+    });
+    on_cleanup(move || {
+        if let Some(o) = observer.get_value() {
+            o.disconnect();
+        }
+    });
     spawn_local(async move {
         if let Ok(g) = api::discover_genres().await {
             genres.set(g);
@@ -373,7 +414,7 @@ fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: R
             </div>
         })}
         <div class="discover-grid">{move || items.get().into_iter().map(|i| view! { <DiscoverCard item=i asking=asking/> }).collect_view()}</div>
-        <div class="row center">
+        <div class="row center" node_ref=sentinel>
             {move || (!done.get() && key.get_value() != "watchlist").then(|| view! {
                 <button class="ghost" disabled=move || loading.get() on:click=move |_| { page.update(|p| *p += 1); fetch(false); }>
                     {move || if loading.get() { "Loading\u{2026}" } else { "Load more" }}

@@ -161,6 +161,20 @@ fn known_row(key: &str) -> bool {
     ROWS.iter().any(|(k, _)| *k == key) || GENRE_ROWS.iter().any(|g| g.0 == key)
 }
 
+/// TMDB's movie genres aren't the TV ones: the movie ids (`a|b` = either)
+/// for a genre name, if movies have it. TV's combined genres ("Sci-Fi &
+/// Fantasy") are both movie genres, as Seerr shows them.
+fn movie_genre_ids(name: &str) -> Option<String> {
+    let n = name.to_lowercase();
+    Some(match n.as_str() {
+        "sci-fi & fantasy" => "878|14".into(),
+        "action & adventure" => "28|12".into(),
+        "war & politics" => "10752".into(),
+        "kids" => "10751".into(),
+        _ => return TMDB_GENRES.iter().find(|(id, g)| **id < 10759 && g.eq_ignore_ascii_case(name)).map(|(id, _)| id.to_string()),
+    })
+}
+
 /// TMDB's TV genres aren't the movie ones: the TV id for a genre name, if TV has it.
 fn tv_genre_id(name: &str) -> Option<i64> {
     let n = name.to_lowercase();
@@ -302,6 +316,10 @@ async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) 
     let tk = tmdb_key(state);
     // A genre row: that genre's popular movies or shows.
     if let Some(&(_, _, kind, cinemeta, tmdb)) = GENRE_ROWS.iter().find(|g| g.0 == key) {
+        // Another genre picked in its See all: that genre's popular ones of the same kind.
+        if genre.is_some() {
+            return Box::pin(row_items(state, if kind == "movie" { "popular_movies" } else { "popular_series" }, page, genre)).await;
+        }
         if !tk.is_empty() {
             let (path, k) = if kind == "movie" { ("discover/movie", "movie") } else { ("discover/tv", "tv") };
             let v = fetch(state, &format!("{TMDB}/{path}?sort_by=popularity.desc&vote_count.gte=40&with_genres={tmdb}&page={page}&api_key={tk}")).await?;
@@ -314,15 +332,18 @@ async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) 
         return Ok(v.get("metas").and_then(Value::as_array).into_iter().flatten().map(from_cinemeta).take(50).collect());
     }
     if !tk.is_empty() {
-        let genre_id = genre.and_then(|g| TMDB_GENRES.iter().find(|(_, n)| n.eq_ignore_ascii_case(g)).map(|(id, _)| *id));
+        let genre_id = genre.and_then(movie_genre_ids);
         let tv_genre = genre.and_then(tv_genre_id);
         if genre.is_some() && key.ends_with("_series") && tv_genre.is_none() {
+            return Ok(Vec::new());
+        }
+        if genre.is_some() && key.ends_with("_movies") && genre_id.is_none() {
             return Ok(Vec::new());
         }
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let (path, kind) = match key {
             "trending" => ("trending/all/week".to_owned(), "movie"),
-            "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "movie"),
+            "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={}", g.replace('|', "%7C"))).unwrap_or_default()), "movie"),
             "popular_series" => (format!("discover/tv?sort_by=popularity.desc{}", tv_genre.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "tv"),
             "upcoming_movies" => (format!("discover/movie?sort_by=popularity.desc&primary_release_date.gte={today}"), "movie"),
             "upcoming_series" => (format!("discover/tv?sort_by=popularity.desc&first_air_date.gte={today}"), "tv"),
