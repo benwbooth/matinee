@@ -18,6 +18,7 @@ Item {
         { id: "general", title: "General", about: "The server's name and address, and notifications on your phone", sections: ["General", "Notifications"] },
         { id: "getting", title: "Getting new things", about: "How Matinee looks for and grabs what you add: how often, which sites, where details come from", sections: ["Acquisition", "Indexers", "Metadata"] },
         { id: "downloads", title: "Downloads", about: "Premiumize, qBittorrent, when downloads run and how fast", sections: ["Downloads", "Premiumize", "qBittorrent"] },
+        { id: "streams", title: "Streaming", about: "How big and how sharp the streams you're offered are, on a phone and on a computer", sections: ["Streams"] },
         { id: "naming", title: "File names", about: "Where things go on the drive and how files and folders are named", sections: ["Naming"] },
         { id: "subtitles", title: "Subtitles", about: "Which languages, finding them, and syncing them to the speech", sections: ["Subtitles"] },
         { id: "cleanup", title: "Clean-up", about: "When watched files are deleted, and what happens when the drive fills up", sections: ["Clean-up"] },

@@ -826,6 +826,12 @@ struct SourcesQuery {
     /// A new search, not the one kept from the last few minutes (Search Again).
     #[serde(default)]
     fresh: bool,
+    /// phone or computer: leave out releases over that device's size limit
+    /// and put its preferred quality first (Server Settings › Streams).
+    device: Option<String>,
+    /// Show the ones over the size limit too.
+    #[serde(default)]
+    all: bool,
 }
 
 /// What to search for one movie or episode, and how to tell its releases.
@@ -1017,7 +1023,7 @@ fn start_search(state: &AppState, key: &str, p: Plan) -> Arc<Search> {
     let (state, j) = (state.clone(), job.clone());
     tokio::spawn(async move {
         let publish = |sources: Vec<Source>, errors: Vec<(String, String)>, searched: Vec<String>, done: bool| {
-            *j.reply.lock().unwrap() = SourcesReply { sources, errors, searched, done };
+            *j.reply.lock().unwrap() = SourcesReply { sources, errors, searched, done, ..Default::default() };
             if done {
                 *j.finished.lock().unwrap() = Some(Instant::now());
             }
@@ -1084,7 +1090,42 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
         }
     }
     let reply = job.reply.lock().unwrap().clone();
-    Ok(Json(reply))
+    Ok(Json(fit_device(&state, reply, q.device.as_deref(), q.all)))
+}
+
+/// Streams for one device: the ones over its size limit left out (counted in
+/// `hidden`), then Instant ones (Premiumize has them) first, the preferred
+/// quality before lower ones, higher ones after; otherwise the usual ranking.
+fn fit_device(state: &AppState, mut reply: SourcesReply, device: Option<&str>, all: bool) -> SourcesReply {
+    let prefix = match device {
+        Some("phone") => "streams.phone",
+        Some("computer") => "streams.computer",
+        _ => return reply,
+    };
+    let max_gb = state.settings.number(&format!("{prefix}_max_gb"));
+    let want: u32 = state.settings.text(&format!("{prefix}_quality")).parse().unwrap_or(1080);
+    if max_gb > 0 {
+        reply.max_gb = Some(max_gb as f64);
+        if !all {
+            let limit = max_gb as u64 * 1_000_000_000;
+            let before = reply.sources.len();
+            reply.sources.retain(|s| s.size == 0 || s.size <= limit);
+            reply.hidden = before - reply.sources.len();
+        }
+    }
+    reply.sources.sort_by_key(|s| (!s.cached, quality_rank(s.resolution, want)));
+    reply
+}
+
+/// 0: the quality wanted; 1: lower but watchable (720p and up), best first;
+/// 2: higher; 3: unknown or below 720p.
+fn quality_rank(res: u32, want: u32) -> (u8, u32) {
+    match res {
+        r if r == want => (0, 0),
+        r if r >= 720 && r < want => (1, want - r),
+        r if r > want => (2, r - want),
+        _ => (3, 0),
+    }
 }
 
 // ---------- Owner: indexer management ----------
@@ -1695,7 +1736,7 @@ async fn manual_search(State(state): State<AppState>, _: Owner, q: Q<ManualSearc
     let mut sources: Vec<Source> = found.into_iter().map(to_source).collect();
     mark_cached(&state, &mut sources).await;
     sources.sort_by_key(|s| -s.seeders.unwrap_or(0));
-    Ok(Json(SourcesReply { sources, errors, searched, done: true }))
+    Ok(Json(SourcesReply { sources, errors, searched, done: true, ..Default::default() }))
 }
 
 #[derive(Deserialize)]
@@ -1822,7 +1863,14 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod vpn_tests {
-    use super::is_internal;
+    use super::{is_internal, quality_rank};
+
+    #[test]
+    fn preferred_quality_first_then_lower_then_higher() {
+        let mut r = vec![2160, 480, 720, 1080, 0, 1440];
+        r.sort_by_key(|x| quality_rank(*x, 1080));
+        assert_eq!(r, vec![1080, 720, 1440, 2160, 480, 0]);
+    }
 
     #[test]
     fn house_addresses_skip_the_vpn_and_sites_dont() {

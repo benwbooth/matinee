@@ -215,6 +215,10 @@ pub struct SourcesReply {
     pub searched: Vec<String>,
     /// Every indexer has answered (false: more may come; ask again).
     pub done: bool,
+    /// Releases over this device's size limit, left out (`all=true` shows them).
+    pub hidden: usize,
+    /// The size limit used, in GB (none: everything shown).
+    pub max_gb: Option<f64>,
 }
 
 /// What to stream instead of a file on the drive.

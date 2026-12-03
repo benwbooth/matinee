@@ -12,6 +12,7 @@ Item {
     property string error: ""
     property int busy: -1
     property bool instantOnly: false
+    property bool showBig: false         // also the ones over the size limit (Server Settings › Streaming)
     signal stream(var req)
     signal playFile(var req)
 
@@ -24,12 +25,14 @@ Item {
         reply = null
         error = ""
         instantOnly = false
+        showBig = false
         poll.stop()
         if (target) ask(fresh === true)
     }
     function ask(fresh) {
         const t = target
         const q = (t.episode_id ? "episode_id=" + t.episode_id : "title_id=" + t.title_id) + (fresh ? "&fresh=true" : "")
+                  + "&device=computer" + (sp.showBig ? "&all=true" : "")
         Async.get(App.m, "/api/sources?" + q, r => {
             if (sp.target !== t) return
             sp.reply = r
@@ -62,6 +65,13 @@ Item {
             }
         }
         GLabel { width: parent.width; text: sp.target ? sp.target.label : ""; color: Theme.fgSecondary; font.pixelSize: Theme.small; visible: text !== "" }
+        GSwitch {
+            visible: sp.reply !== null && (sp.reply.hidden > 0 || sp.showBig)
+            text: sp.showBig ? "Showing bigger ones" : "Show " + (sp.reply ? sp.reply.hidden : 0) + " over " + (sp.reply ? sp.reply.max_gb : 0) + " GB"
+            tip: "Streams over the computer's size limit (Server Settings › Streaming) are hidden: full Blu-ray copies take long to start and fill the drive."
+            checked: sp.showBig
+            onToggled: { sp.showBig = checked; sp.ask(false) }
+        }
         GSwitch {
             visible: sp.reply !== null && sp.reply.sources.some(s => s.cached)
             text: "Instant only"

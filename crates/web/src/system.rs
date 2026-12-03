@@ -649,6 +649,7 @@ const GROUPS: &[(&str, &str, &str, &[&str])] = &[
     ("general", "General", "The server's name and address, and notifications on your phone", &["General", "Notifications"]),
     ("getting", "Getting new things", "How Matinee looks for and grabs what you add: how often, which sites, where details come from", &["Acquisition", "Indexers", "Metadata"]),
     ("downloads", "Downloads", "Premiumize, qBittorrent, when downloads run and how fast", &["Downloads", "Premiumize", "qBittorrent"]),
+    ("streams", "Streaming", "How big and how sharp the streams you're offered are, on a phone and on a computer", &["Streams"]),
     ("naming", "File names", "Where things go on the drive and how files and folders are named", &["Naming"]),
     ("subtitles", "Subtitles", "Which languages, finding them, and syncing them to the speech", &["Subtitles"]),
     ("cleanup", "Clean-up", "When watched files are deleted, and what happens when the drive fills up", &["Clean-up"]),
