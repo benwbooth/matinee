@@ -244,6 +244,9 @@ pub(crate) struct Ctx {
     live: RwSignal<Option<Event>>,
     /// What the full-screen player is playing, if open.
     pub(crate) player: RwSignal<Option<player::Target>>,
+    /// Bumped whenever this person's resume points or watched marks change
+    /// (on any device): Home and title pages reload on it.
+    pub(crate) watch_rev: RwSignal<u64>,
 }
 
 impl Ctx {
@@ -268,6 +271,7 @@ impl Ctx {
         let owner = me.role == Role::Owner;
         self.me.set(Some(me));
         self.stage.set(Stage::SignedIn);
+        follow_watch(self);
         if owner {
             system::connect_live(self);
         }
@@ -304,6 +308,36 @@ impl Ctx {
     }
 }
 
+/// Keeps a long poll open on /api/watch/changes while signed in, so what's
+/// watched on another device shows here within a second. Started once.
+fn follow_watch(ctx: Ctx) {
+    thread_local!(static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if RUNNING.with(|r| r.replace(true)) {
+        return;
+    }
+    spawn_local(async move {
+        let mut since: Option<u64> = None;
+        loop {
+            if ctx.stage.get_untracked() != Stage::SignedIn {
+                torrents::store::sleep(2000).await;
+                since = None;
+                continue;
+            }
+            let url = match since { Some(r) => format!("/api/watch/changes?since={r}"), None => "/api/watch/changes".to_owned() };
+            match api::get::<serde_json::Value>(&url).await.ok().and_then(|v| v["rev"].as_u64()) {
+                Some(rev) => {
+                    if since.is_some_and(|s| s != rev) {
+                        ctx.watch_rev.update(|n| *n += 1);
+                    }
+                    since = Some(rev);
+                }
+                // Server away, or asleep tab: try again shortly.
+                None => torrents::store::sleep(5000).await,
+            }
+        }
+    });
+}
+
 pub(crate) fn ctx() -> Ctx {
     expect_context()
 }
@@ -320,6 +354,7 @@ fn App() -> impl IntoView {
         picker: RwSignal::new(false),
         live: RwSignal::new(None),
         player: RwSignal::new(None),
+        watch_rev: RwSignal::new(0),
     };
     provide_context(ctx);
     let _resize = window_event_listener(leptos::ev::resize, move |_| {

@@ -158,12 +158,16 @@ fn Row(row: HomeRow) -> impl IntoView {
 pub fn HomeRows() -> impl IntoView {
     let ctx = ctx();
     let rows = RwSignal::new(None::<Vec<HomeRow>>);
-    spawn_local(async move {
-        match get::<Vec<HomeRow>>("/api/library/home").await {
-            Ok(r) => rows.set(Some(r)),
-            Err(ApiError::Message(_)) => rows.set(Some(Vec::new())),
-            Err(e) => ctx.fail(e),
-        }
+    // Loads now, and again whenever something is watched (here or elsewhere).
+    Effect::new(move |_| {
+        ctx.watch_rev.track();
+        spawn_local(async move {
+            match get::<Vec<HomeRow>>("/api/library/home").await {
+                Ok(r) => rows.set(Some(r)),
+                Err(ApiError::Message(_)) => rows.set(Some(Vec::new())),
+                Err(e) => ctx.fail(e),
+            }
+        });
     });
     view! {
         {move || rows.get().map(|r| if r.is_empty() {
@@ -291,6 +295,25 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             Err(e) => ctx.fail(e),
         }
     });
+    // Watched marks and resume points changed (on any device): reload them.
+    let reload = move || spawn_local(async move {
+        if let Ok(d) = get::<TitleDetail>(&format!("/api/titles/{id}")).await {
+            detail.set(Some(d));
+        }
+    });
+    Effect::new(move |first: Option<()>| {
+        ctx.watch_rev.track();
+        if first.is_some() {
+            reload();
+        }
+    });
+    // POST /api/watched, then reload (the change feed also tells other devices).
+    let mark = move |body: serde_json::Value| spawn_local(async move {
+        match crate::api::mark_watched(&body).await {
+            Ok(()) => reload(),
+            Err(e) => ctx.fail(e),
+        }
+    });
     let back = move |_| {
         if let Some(w) = web_sys::window() {
             let _ = w.history().map(|h| h.back());
@@ -314,10 +337,10 @@ pub fn TitlePage(id: i64) -> impl IntoView {
             let today = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()[..10].to_owned();
             // Play: the movie, or the episode in progress, else the first unwatched one on the drive.
             let play_target: Option<(crate::player::Target, String)> = if c.kind == "movie" {
-                (c.files > 0).then(|| (crate::player::Target { title_id: Some(c.id), ..Default::default() }, if d.position > 30 && !d.played { "▶ Resume".to_owned() } else { "▶ Play".to_owned() }))
+                (c.files > 0).then(|| (crate::player::Target { title_id: Some(c.id), ..Default::default() }, if d.position >= 10 { "▶ Resume".to_owned() } else { "▶ Play".to_owned() }))
             } else {
                 let on_drive = |e: &&EpisodeRow| e.file.is_some() && e.season > 0;
-                d.episodes.iter().filter(on_drive).find(|e| e.position > 30 && !e.played)
+                d.episodes.iter().filter(on_drive).find(|e| e.position >= 10)
                     .map(|e| (e, "Resume"))
                     .or_else(|| d.episodes.iter().filter(on_drive).find(|e| !e.played).map(|e| (e, "Play")))
                     .or_else(|| d.episodes.iter().find(|e| e.file.is_some()).map(|e| (e, "Play")))
@@ -434,6 +457,21 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                             match r { Ok(()) => on_list.set(!on), Err(e) => ctx.fail(e) }
                                         });
                                     }>{move || if on_list.get() { "✓ Watchlist" } else { "＋ Watchlist" }}</button>
+                                {(!c.locked && (c.kind == "movie" || !d.episodes.is_empty())).then(|| {
+                                    let movie = c.kind == "movie";
+                                    let all = if movie { d.played } else { c.watched >= 1.0 };
+                                    let tip = match (movie, all) {
+                                        (true, false) => "Mark the movie watched (on all your devices)",
+                                        (true, true) => "Watched: click to mark it not watched (its resume point goes too)",
+                                        (false, false) => "Mark every episode watched (not the specials)",
+                                        (false, true) => "All watched: click to mark every episode not watched",
+                                    };
+                                    view! {
+                                        <button class="ghost" class:on=all title=tip on:click=move |_| mark(serde_json::json!({ "title_id": id, "played": !all }))>
+                                            {if all { "✓ Watched" } else { "Mark watched" }}
+                                        </button>
+                                    }
+                                })}
                                 <button class="ghost" title="Report a problem with this (no sound, bad subtitles...)" on:click=move |_| reporting.set(true)>"⚑ Report"</button>
                                 {ctx.is_owner().then(|| { let name = c.title.clone(); view! {
                                     <button class="ghost danger" title="Block: can't be requested, and kids won't see it"
@@ -467,20 +505,41 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                     <button class:active=move || season.get() == Some(s) on:click=move |_| season.set(Some(s))>{if s == 0 { "Specials".to_owned() } else if c.kind == "sports" { s.to_string() } else { format!("Season {s}") }}</button>
                                 } }).collect_view()}
                             </div>
+                            {(!c_locked).then(|| { let eps = episodes.clone(); view! {
+                                <div class="row season-actions">
+                                    {move || season.get().map(|s| {
+                                        let all = eps.iter().filter(|e| e.season == s).all(|e| e.played);
+                                        let label = if s == 0 { "specials".to_owned() } else { format!("season {s}") };
+                                        view! {
+                                            <button class="ghost mini" title=if all { format!("Mark {label} not watched") } else { format!("Mark every episode of {label} watched") }
+                                                on:click=move |_| mark(serde_json::json!({ "title_id": id, "season": s, "played": !all }))>
+                                                {if all { format!("✓ {} watched", if s == 0 { "Specials".to_owned() } else { format!("Season {s}") }) } else { format!("Mark {label} watched") }}
+                                            </button>
+                                        }
+                                    })}
+                                </div>
+                            } })}
                             <ul class="episodes">
                                 {move || episodes.iter().filter(|e| Some(e.season) == season.get()).cloned().map(|e| view! {
                                     <li class="episode" class:missing=e.file.is_none()>
                                         <span class="ep-num">{e.number}</span>
                                         <div class="grow">
-                                            <div class="ep-title">{e.name.clone()}{e.played.then(|| view! { <span class="watched" title="Watched">" ✓"</span> })}</div>
+                                            <div class="ep-title">{e.name.clone()}</div>
                                             <div class="muted small">
                                                 {e.air_date.as_deref().map(fmt_date)}
                                                 {(e.runtime > 0).then(|| format!(" · {}", fmt_runtime(e.runtime)))}
                                                 {e.file.as_ref().map(|f| format!(" · {} {}{}", f.resolution, f.quality, if f.hdr.is_empty() { String::new() } else { format!(" {}", f.hdr) }))}
                                             </div>
                                             {(!e.overview.is_empty()).then(|| view! { <p class="ep-overview">{e.overview.clone()}</p> })}
-                                            {(e.position > 0 && !e.played).then(|| view! { <div class="poster-progress inline"><div style=format!("width: {:.0}%", (e.position as f64 / (e.runtime.max(1) * 60) as f64 * 100.0).min(100.0))></div></div> })}
+                                            {(e.position > 0).then(|| view! { <div class="poster-progress inline"><div style=format!("width: {:.0}%", (e.position as f64 / (e.runtime.max(1) * 60) as f64 * 100.0).min(100.0))></div></div> })}
                                         </div>
+                                        {(!c_locked).then(|| { let (ep, played) = (e.id, e.played); view! {
+                                            <button class="ghost ep-watched" class:on=played
+                                                title=if played { "Watched: click to mark it not watched" } else { "Mark watched. Shift-click: this and every episode before it" }
+                                                on:click=move |ev: leptos::ev::MouseEvent| mark(serde_json::json!({ "episode_id": ep, "played": !played, "up_to": !played && ev.shift_key() }))>
+                                                {if played { "✓" } else { "○" }}
+                                            </button>
+                                        } })}
                                         {match e.file.is_some() {
                                             true if c_locked => view! { <span class="pill">"🔒"</span> }.into_any(),
                                             true => { let ep = e.id; view! { <button class="ghost ep-play" title="Play this episode" on:click=move |_| ctx.player.set(Some(crate::player::Target { episode_id: Some(ep), ..Default::default() }))>"▶"</button> }.into_any() }

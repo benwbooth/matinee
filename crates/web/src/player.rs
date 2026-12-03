@@ -188,6 +188,9 @@ pub fn Player(target: Target) -> impl IntoView {
     let online = RwSignal::new(Vec::<MediaTrack>::new());
     let online_for = StoredValue::new(String::new());
 
+    // The last position sent: reports that wouldn't change it are skipped (a
+    // paused tab left open elsewhere mustn't overwrite newer progress).
+    let reported = StoredValue::new(-1.0f64);
     let close = move || {
         alive.set_value(false);
         if let Some(v) = video.get_untracked() {
@@ -195,8 +198,12 @@ pub fn Player(target: Target) -> impl IntoView {
         }
         if let Some(i) = info.get_untracked() {
             let session = i.session.clone();
+            // The last resume point goes with the stop, so it can't arrive
+            // after the stream is gone.
+            let pos = now.get_untracked();
+            let at = if loading.get_untracked() || (pos - reported.get_value()).abs() < 1.0 { String::new() } else { format!("?file_id={}&position={pos}&duration={}", i.file_id, i.duration) };
             spawn_local(async move {
-                if let Ok(r) = Request::delete(&format!("/api/play/{session}")).build() {
+                if let Ok(r) = Request::delete(&format!("/api/play/{session}{at}")).build() {
                     let _ = r.send().await;
                 }
             });
@@ -211,9 +218,44 @@ pub fn Player(target: Target) -> impl IntoView {
 
     let report = move |ended: bool| {
         let Some(i) = info.get_untracked() else { return };
-        let body = ProgressReport { file_id: i.file_id, position: now.get_untracked(), duration: i.duration, ended, session: Some(i.session.clone()) };
+        let position = now.get_untracked();
+        if !ended && (loading.get_untracked() || (position - reported.get_value()).abs() < 1.0) {
+            return;
+        }
+        reported.set_value(position);
+        let body = ProgressReport { file_id: i.file_id, position, duration: i.duration, ended, session: Some(i.session.clone()) };
         spawn_local(async move { post_empty("/api/progress", &body).await });
     };
+    // Leaving the page or hiding it (phone locked, app switched): send where
+    // we are with a beacon, which the browser delivers even as the page goes.
+    let beacon = move || {
+        let Some(i) = info.get_untracked() else { return };
+        let position = now.get_untracked();
+        if loading.get_untracked() || (position - reported.get_value()).abs() < 1.0 {
+            return;
+        }
+        let body = ProgressReport { file_id: i.file_id, position, duration: i.duration, ended: false, session: Some(i.session.clone()) };
+        let Ok(text) = serde_json::to_string(&body) else { return };
+        let opts = web_sys::BlobPropertyBag::new();
+        opts.set_type("application/json");
+        let parts = js_sys::Array::of1(&text.into());
+        if let (Some(w), Ok(blob)) = (web_sys::window(), web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts))
+            && w.navigator().send_beacon_with_opt_blob("/api/progress", Some(&blob)).unwrap_or(false)
+        {
+            reported.set_value(position);
+        }
+    };
+    let hide = window_event_listener(leptos::ev::pagehide, move |_| beacon());
+    // visibilitychange is fired at the document and bubbles to the window.
+    let vis = window_event_listener_untyped("visibilitychange", move |_| {
+        if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Hidden) {
+            beacon();
+        }
+    });
+    on_cleanup(move || {
+        hide.remove();
+        vis.remove();
+    });
 
     // Ask the server for a stream (first time, or after audio/subtitle/far seek).
     let load = move |t: Target, audio: Option<usize>, burn: Option<usize>, start: Option<f64>| {
@@ -496,6 +538,8 @@ pub fn Player(target: Target) -> impl IntoView {
     });
 
     let go_episode = move |ep: i64| {
+        report(false);
+        reported.set_value(-1.0);
         up_next.set(None);
         let t = Target { episode_id: Some(ep), ..Default::default() };
         current.set_value(t.clone());
@@ -548,6 +592,8 @@ pub fn Player(target: Target) -> impl IntoView {
         <div class="player" node_ref=stage class:idle=move || !controls.get() on:mousemove=move |_| poke() on:click=move |_| poke()>
             <video node_ref=video class="player-video" playsinline=true autoplay=true
                 on:ended=on_ended
+                on:pause=move |_| report(false)
+                on:seeked=move |_| if !loading.get_untracked() { report(false) }
                 on:waiting=move |_| loading.set(true)
                 on:playing=move |_| { loading.set(false); recoveries.set_value(0); }
                 on:canplay=move |_| loading.set(false)

@@ -90,6 +90,11 @@ async fn send<B: Serialize>(method: &str, url: &str, body: &B) -> ApiResult<Resp
     Ok(resp)
 }
 
+/// Mark watched / not watched (POST /api/watched).
+pub(crate) async fn mark_watched(body: &serde_json::Value) -> ApiResult<()> {
+    send("POST", "/api/watched", body).await.map(drop)
+}
+
 pub async fn setup_state() -> ApiResult<SetupState> {
     get("/api/setup").await
 }
