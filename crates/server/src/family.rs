@@ -274,7 +274,7 @@ async fn forget_play(State(state): State<AppState>, user: User, Path(id): Path<i
     let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as("SELECT title_id, episode_id FROM plays WHERE id = ? AND user_id = ?").bind(id).bind(user.id).fetch_optional(&state.db).await?;
     let Some((title_id, episode_id)) = row else { return Err(AppError::NotFound) };
     sqlx::query("DELETE FROM plays WHERE id = ? AND user_id = ?").bind(id).bind(user.id).execute(&state.db).await?;
-    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ? AND played = 0 AND ((? IS NOT NULL AND episode_id = ?) OR (? IS NULL AND title_id = ? AND episode_id IS NULL))")
+    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ? AND ((? IS NOT NULL AND episode_id = ?) OR (? IS NULL AND title_id = ? AND episode_id IS NULL))")
         .bind(user.id)
         .bind(episode_id)
         .bind(episode_id)
@@ -282,6 +282,7 @@ async fn forget_play(State(state): State<AppState>, user: User, Path(id): Path<i
         .bind(title_id)
         .execute(&state.db)
         .await?;
+    state.watch.bump(user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -289,7 +290,8 @@ async fn forget_play(State(state): State<AppState>, user: User, Path(id): Path<i
 async fn clear_history(State(state): State<AppState>, user: User) -> AppResult<StatusCode> {
     may_clear(&user)?;
     sqlx::query("DELETE FROM plays WHERE user_id = ?").bind(user.id).execute(&state.db).await?;
-    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ? AND played = 0").bind(user.id).execute(&state.db).await?;
+    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ?").bind(user.id).execute(&state.db).await?;
+    state.watch.bump(user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 

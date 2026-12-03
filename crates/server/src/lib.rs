@@ -33,6 +33,7 @@ pub mod subtitles;
 pub mod tags;
 pub mod tasks;
 pub mod torrent_stream;
+pub mod watch;
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
@@ -55,6 +56,7 @@ pub struct AppState {
     pub downloads: downloads::Downloads,
     pub sessions: stream::Sessions,
     pub indexers: indexers::Indexers,
+    pub watch: watch::WatchFeed,
 }
 
 impl AppState {
@@ -76,6 +78,7 @@ impl AppState {
             downloads: downloads::Downloads::default(),
             sessions: stream::Sessions::default(),
             indexers: indexers::Indexers::default(),
+            watch: watch::WatchFeed::default(),
         })
     }
 
@@ -149,6 +152,7 @@ pub fn router(state: AppState) -> Router {
         .merge(issues::routes())
         .merge(retention::routes())
         .merge(calendar::routes())
+        .merge(watch::routes())
         // Unknown API paths are 404s, never the web UI's index.html.
         .route("/api/{*rest}", axum::routing::any(|| async { error::AppError::NotFound }))
         .with_state(state);

@@ -137,13 +137,13 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
     let uid = user.id;
     let mut rows = Vec::new();
 
-    // Continue watching: started but not finished, newest first.
+    // Continue watching: started but not finished (rewatches too), newest first.
     let resume = sqlx::query(
         "SELECT w.position, w.last_played, w.title_id, w.episode_id, e.title_id AS series_id, e.season, e.number, e.name,
                 EXISTS (SELECT 1 FROM media_files f WHERE f.present = 1 AND
                         (f.episode_id = w.episode_id OR (w.episode_id IS NULL AND f.title_id = w.title_id AND f.episode_id IS NULL))) AS playable
          FROM watch_state w LEFT JOIN episodes e ON e.id = w.episode_id
-         WHERE w.user_id = ? AND w.played = 0 AND w.position > 0 ORDER BY w.last_played DESC LIMIT 20",
+         WHERE w.user_id = ? AND w.position > 0 ORDER BY w.last_played DESC LIMIT 20",
     )
     .bind(uid)
     .fetch_all(&state.db)

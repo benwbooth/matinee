@@ -952,11 +952,13 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         Some(s) => s.max(0.0),
         None => {
             let pos: Option<i64> = match (episode_id, title_id) {
-                (Some(e), _) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND episode_id = ? AND played = 0").bind(user.id).bind(e).fetch_optional(&state.db).await?,
-                (None, Some(t)) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND title_id = ? AND played = 0").bind(user.id).bind(t).fetch_optional(&state.db).await?,
+                (Some(e), _) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND episode_id = ?").bind(user.id).bind(e).fetch_optional(&state.db).await?,
+                (None, Some(t)) => sqlx::query_scalar("SELECT position FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?,
                 _ => None,
             };
-            pos.filter(|p| *p > 30).map(|p| p as f64).unwrap_or(0.0)
+            // A rewatch of something watched resumes too (its position is
+            // kept with the watched mark); every saved point resumes.
+            pos.filter(|p| *p >= RESUME_MIN as i64).map(|p| p as f64).unwrap_or(0.0)
         }
     };
     let default_audio = p.audio.iter().position(|(_, s)| disposition(s, "default")).unwrap_or(0);
@@ -1494,8 +1496,25 @@ fn extract_local_subs(path: String, dir: PathBuf, file_id: i64, subs: Vec<usize>
     });
 }
 
-async fn stop(State(state): State<AppState>, user: User, Path(session): Path<String>) -> StatusCode {
-    if state.sessions.get(&session).is_some_and(|s| s.user == user.id || user.role == Role::Owner) {
+/// Where the player was when it closed, sent with the stop so the last
+/// resume point can't arrive after the session is gone.
+#[derive(serde::Deserialize, Default)]
+struct StopAt {
+    file_id: Option<i64>,
+    position: Option<f64>,
+    duration: Option<f64>,
+}
+
+async fn stop(State(state): State<AppState>, user: User, Path(session): Path<String>, axum::extract::Query(at): axum::extract::Query<StopAt>) -> StatusCode {
+    if let Some(s) = state.sessions.get(&session).filter(|s| s.user == user.id || user.role == Role::Owner) {
+        if s.user == user.id
+            && let Some(position) = at.position
+        {
+            let r = ProgressReport { file_id: at.file_id.unwrap_or(0), position, duration: at.duration.unwrap_or(0.0), ended: false, session: Some(session.clone()) };
+            if let Err(e) = record_progress(&state, &user, &r).await {
+                tracing::warn!("last resume point of {session}: {e:?}");
+            }
+        }
         state.sessions.stop(&session);
     }
     StatusCode::NO_CONTENT
@@ -1675,6 +1694,11 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
     if let Some(s) = r.session.as_deref().and_then(|id| state.sessions.get(id)) {
         s.touch();
     }
+    record_progress(&state, &user, &r).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn record_progress(state: &AppState, user: &User, r: &ProgressReport) -> AppResult<()> {
     let session = r.session.as_deref().and_then(|id| state.sessions.get(id));
     let (title_id, episode_id): (Option<i64>, Option<i64>) = match session.clone().filter(|s| s.remote.is_some()) {
         Some(s) => (s.title_id, s.episode_id),
@@ -1685,15 +1709,21 @@ async fn progress(State(state): State<AppState>, user: User, Json(r): Json<Progr
     };
     if !user.tracked() || session.as_ref().is_some_and(|s| s.private) {
         // Private mode, or played privately: playback works, but nothing about it is kept.
-        return Ok(StatusCode::NO_CONTENT);
+        return Ok(());
     }
-    save_progress(&state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;
-    crate::family::record_play(&state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, "", r.position).await;
-    Ok(StatusCode::NO_CONTENT)
+    save_progress(state, user.id, title_id, episode_id, r.position, r.duration, r.ended).await?;
+    crate::family::record_play(state, user.id, if episode_id.is_some() { None } else { title_id }, episode_id, "", r.position).await;
+    Ok(())
 }
 
+/// Resume points start here (seconds); less counts as not started.
+pub const RESUME_MIN: f64 = 10.0;
+
 /// Records how far someone got: watched at 90% (or the end), else the
-/// position once past 10 seconds.
+/// position once past 10 seconds. A rewatch of something already watched
+/// keeps its watched mark while its new position is saved (Continue
+/// Watching shows it; finishing it again counts another play). Every
+/// device of the person's hears of the change (watch::WatchFeed).
 pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>, episode_id: Option<i64>, position: f64, duration: f64, ended: bool) -> AppResult<()> {
     let r = ProgressReport { file_id: 0, position, duration, ended, session: None };
     let watched = r.ended || (r.duration > 0.0 && r.position / r.duration >= 0.9);
@@ -1715,10 +1745,10 @@ pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>
         .bind(&now)
         .execute(&state.db)
         .await?;
-    } else if r.position >= 10.0 {
+    } else if r.position >= RESUME_MIN {
         sqlx::query(&format!(
             "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, last_played) VALUES (?, ?, ?, 0, ?, ?)
-             ON CONFLICT {conflict} DO UPDATE SET position = excluded.position, played = 0, last_played = excluded.last_played"
+             ON CONFLICT {conflict} DO UPDATE SET position = excluded.position, last_played = excluded.last_played"
         ))
         .bind(user_id)
         .bind(t)
@@ -1727,7 +1757,10 @@ pub async fn save_progress(state: &AppState, user_id: i64, title_id: Option<i64>
         .bind(&now)
         .execute(&state.db)
         .await?;
+    } else {
+        return Ok(());
     }
+    state.watch.bump(user_id);
     Ok(())
 }
 
