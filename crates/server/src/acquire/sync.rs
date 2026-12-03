@@ -404,12 +404,40 @@ pub async fn search(state: &AppState) -> anyhow::Result<String> {
 
 /// Searches for one title's episodes (or a movie), judges what's found and
 /// records or grabs the pick. Used by the steady search and for re-searches.
+/// Torrentio's releases for these queries (each IMDb id + episode once).
+async fn torrentio_for(state: &AppState, queries: &[Query]) -> Vec<Release> {
+    let mut asked = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for q in queries {
+        let Some(imdb) = q.imdb.as_deref().filter(|i| i.starts_with("tt")) else { continue };
+        // A season-wide query asks for its first episode: Torrentio lists
+        // season packs with every episode of the season.
+        let ep = match (q.season, q.episode) {
+            (Some(s), Some(e)) => Some((s, e)),
+            (Some(s), None) => Some((s, 1)),
+            _ => None,
+        };
+        if !asked.insert((imdb.to_owned(), ep)) {
+            continue;
+        }
+        match indexers::torrentio::search(state, imdb, ep).await {
+            Ok(r) => out.extend(r),
+            Err(e) => tracing::info!("torrentio for {imdb}: {e:#}"),
+        }
+    }
+    out
+}
+
 pub async fn search_one(state: &AppState, cat: &Catalog, tid: i64, eps: &[i64]) -> anyhow::Result<(usize, usize)> {
     let Some(t) = cat.titles.get(&tid) else { return Ok((0, 0)) };
     let ep_refs: Vec<&catalog::Episode> = eps.iter().filter_map(|e| cat.episodes.get(e)).collect();
     let whole_season = ep_refs.len() > 1;
     let queries = queries_for(cat, t, &ep_refs, whole_season);
-    let (found, _, _) = indexers::search_with(state, &queries, SearchOpts { purpose: Purpose::Automatic, source: "matinee", only: None }).await;
+    let (mut found, _, _) = indexers::search_with(state, &queries, SearchOpts { purpose: Purpose::Automatic, source: "matinee", only: None }).await;
+    // Torrentio too (as the Stream button does): an index of many more
+    // torrent sites, which often has what the configured indexers don't
+    // (a BBC series' new episodes, say). Looked up by IMDb id.
+    found.extend(torrentio_for(state, &queries).await);
     let picks = consider(state, cat, found).await;
     let out = act(state, cat, picks, "search").await;
     let keys: Vec<String> = if eps.is_empty() { vec![format!("t:{tid}")] } else { eps.iter().map(|e| format!("e:{e}")).collect() };
