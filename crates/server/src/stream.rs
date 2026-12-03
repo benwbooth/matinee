@@ -332,6 +332,12 @@ async fn vod_bounds(path: &str, mode: &str, duration: f64) -> Option<Vec<f64>> {
 fn vod_args(a: &mut Vec<String>, seg: usize, t: f64, mode: &str) {
     let out = a.pop().unwrap_or_default();
     a.insert(4, "-copyts".into());
+    if mode == "remux" {
+        // The copied video starts at the keyframe before the seek; without
+        // this the re-encoded audio would start at the seek itself, and each
+        // track counted from 0 puts the sound up to a segment early.
+        a.insert(4, "-noaccurate_seek".into());
+    }
     let set = |a: &mut Vec<String>, k: &str, v: String| {
         if let Some(i) = a.iter().position(|x| x == k) {
             a[i + 1] = v;
