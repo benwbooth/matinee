@@ -157,6 +157,67 @@ pub struct Session {
     pub private: bool,
     /// A whole-film HLS playlist (ffmpeg restarted where the player asks).
     pub vod: Option<Vod>,
+    /// A debrid (or torrent) stream: its folder is in memory, played pieces
+    /// are deleted as they go, and ffmpeg waits when it gets far ahead.
+    pub ram: bool,
+    /// The last segment the player asked for (RAM sessions).
+    played: std::sync::atomic::AtomicUsize,
+    /// ffmpeg is stopped (SIGSTOP) for being far enough ahead.
+    paused: std::sync::atomic::AtomicBool,
+    /// Its subtitles' folder (in memory, named by a random id), shared by the
+    /// sessions of the same link; gone with the last of them.
+    pub subs_dir: Option<PathBuf>,
+}
+
+/// Where a session's pieces go: debrid (and torrent) streams in memory
+/// only, named by the session's random id; files on the drive on the disk.
+fn session_dir(state: &AppState, id: &str, remote: bool) -> PathBuf {
+    if remote { state.config.ram_dir.join(id) } else { state.config.data_dir.join("transcode").join(id) }
+}
+
+/// Pieces kept behind the one playing (a short step back needs no restart).
+const RAM_BEHIND: usize = 3;
+/// How far ahead ffmpeg may get before it waits, and where it goes on.
+const RAM_AHEAD_STOP: usize = 30;
+const RAM_AHEAD_GO: usize = 15;
+
+impl Session {
+    /// A RAM session's segment was asked for: older ones go (memory only
+    /// holds what's about to play), and ffmpeg goes on if it was waiting.
+    fn ram_played(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.played.store(n, Relaxed);
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if let Some(k) = name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok())
+                    && (k + RAM_BEHIND < n || (self.vod.is_some() && k > n + RAM_AHEAD_STOP * 3))
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        self.ram_pace();
+    }
+
+    /// Stops ffmpeg (SIGSTOP) when it's far ahead of the player, lets it go
+    /// on (SIGCONT) once the player catches up: memory holds a few minutes.
+    fn ram_pace(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let played = self.played.load(Relaxed);
+        let newest = std::fs::read_dir(&self.dir)
+            .map(|d| d.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok())).max().unwrap_or(0))
+            .unwrap_or(0);
+        let ahead = newest.saturating_sub(played);
+        let pid = self.child.lock().unwrap().as_ref().and_then(|c| c.id());
+        let Some(pid) = pid else { return };
+        if ahead > RAM_AHEAD_STOP && !self.paused.swap(true, Relaxed) {
+            unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        } else if ahead < RAM_AHEAD_GO && self.paused.swap(false, Relaxed) {
+            unsafe { libc::kill(pid as i32, libc::SIGCONT) };
+        }
+    }
 }
 
 /// A VOD session: the segments, known up front (the file's keyframes for a
@@ -207,6 +268,42 @@ fn vod_size(p: &Probe, req: &PlayRequest) -> (u32, u32) {
     let h = if req.caps.max_height > 0 { req.caps.max_height.min(p.height).max(360) } else { p.height.min(2160) };
     let w = if p.height > 0 { ((p.width as u64 * h as u64 / p.height as u64) as u32) & !1 } else { 0 };
     (w, h)
+}
+
+/// The CODECS attribute for a master playlist, from an init segment's
+/// sample entries ("avc1.640028,mp4a.40.2"; HEVC as hvc1.1.6.L150.90).
+/// AVPlayer stalls on a master playlist without it.
+fn mp4_codecs(init: &[u8]) -> Option<String> {
+    let find = |tag: &[u8]| init.windows(4).position(|w| w == tag);
+    let mut out = Vec::new();
+    if let Some(i) = find(b"avcC") {
+        let b = init.get(i + 4..i + 8)?;
+        out.push(format!("avc1.{:02X}{:02X}{:02X}", b[1], b[2], b[3]));
+    } else if let Some(i) = find(b"hvcC") {
+        let b = init.get(i + 4..i + 17)?;
+        let space = ["", "A", "B", "C"][(b[1] >> 6) as usize];
+        let tier = if b[1] & 0x20 != 0 { "H" } else { "L" };
+        let profile = b[1] & 0x1F;
+        let compat = u32::from_be_bytes([b[2], b[3], b[4], b[5]]).reverse_bits();
+        let mut cons: Vec<u8> = b[6..12].to_vec();
+        while cons.last() == Some(&0) {
+            cons.pop();
+        }
+        let tag = if find(b"hev1").is_some() && find(b"hvc1").is_none() { "hev1" } else { "hvc1" };
+        let mut s = format!("{tag}.{space}{profile}.{compat:X}.{tier}{}", b[12]);
+        for c in cons {
+            s.push_str(&format!(".{c:X}"));
+        }
+        out.push(s);
+    }
+    if find(b"mp4a").is_some() {
+        out.push("mp4a.40.2".into());
+    } else if find(b"ec-3").is_some() {
+        out.push("ec-3".into());
+    } else if find(b"ac-3").is_some() {
+        out.push("ac-3".into());
+    }
+    (!out.is_empty()).then(|| out.join(","))
 }
 
 /// RFC 5646 language tags for HLS (ffmpeg's are ISO 639-2: "eng").
@@ -342,7 +439,7 @@ impl Vod {
 
     /// The master playlist: the video (the whole-film playlist) and every
     /// text subtitle, so AVKit's own subtitle menu offers them.
-    fn master(&self) -> String {
+    fn master(&self, dir: &std::path::Path) -> String {
         let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
         let subs = self.subs.get().map(Vec::as_slice).unwrap_or(&[]);
         let mut names = std::collections::HashSet::new();
@@ -353,16 +450,16 @@ impl Vod {
                 names.insert(name.clone());
             }
             s.push_str(&format!(
-                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",LANGUAGE=\"{}\",DEFAULT={},AUTOSELECT=YES,FORCED={},URI=\"sub{k}.m3u8\"\n",
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",LANGUAGE=\"{}\",DEFAULT=NO,AUTOSELECT=NO,FORCED={},URI=\"sub{k}.m3u8\"\n",
                 bcp47(&sub.language),
-                if sub.default { "YES" } else { "NO" },
                 if sub.forced { "YES" } else { "NO" },
             ));
         }
         let (w, h) = self.size;
         let res = if w > 0 && h > 0 { format!(",RESOLUTION={w}x{h}") } else { String::new() };
         let group = if subs.is_empty() { String::new() } else { ",SUBTITLES=\"subs\"".into() };
-        s.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}{res}{group}\nindex.m3u8\n", self.bandwidth.max(500_000)));
+        let codecs = std::fs::read(dir.join("init.mp4")).ok().and_then(|b| mp4_codecs(&b)).map(|c| format!(",CODECS=\"{c}\"")).unwrap_or_default();
+        s.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}{codecs}{res}{group}\nindex.m3u8\n", self.bandwidth.max(500_000)));
         s
     }
 
@@ -470,6 +567,7 @@ impl Session {
         let (child, _, attempt) = start_ffmpeg_with(&v.probe, &v.path, v.seek_for(n), v.audio, &v.mode, &self.dir, &v.req, Some(VodStart { seg: n, fresh: false, first_attempt: first })).await?;
         v.attempt.store(attempt, std::sync::atomic::Ordering::Relaxed);
         *self.child.lock().unwrap() = Some(child);
+        self.paused.store(false, std::sync::atomic::Ordering::Relaxed);
         *v.from.lock().unwrap() = n;
         Ok(())
     }
@@ -519,11 +617,33 @@ impl Sessions {
                 let _ = c.start_kill();
             }
             let _ = std::fs::remove_dir_all(&s.dir);
+            // The link's subtitles go with the last session playing it.
+            if let Some(d) = &s.subs_dir
+                && !self.map.lock().unwrap().values().any(|o| o.subs_dir.as_ref() == Some(d))
+            {
+                let _ = std::fs::remove_dir_all(d);
+                forget_subs_dir(d);
+            }
         }
     }
 
     /// Stop sessions nobody asked anything of for two minutes.
+    /// Keeps RAM sessions' ffmpeg paced (it may get ahead between requests).
+    pub fn start_pacer(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let ram: Vec<Arc<Session>> = me.map.lock().unwrap().values().filter(|s| s.ram).cloned().collect();
+                for s in ram {
+                    s.ram_pace();
+                }
+            }
+        });
+    }
+
     pub fn start_reaper(&self) {
+        self.start_pacer();
         let me = self.clone();
         tokio::spawn(async move {
             loop {
@@ -791,7 +911,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         state.sessions.insert(Arc::new(Session {
             id: session_id.clone(),
             user: user.id,
-            dir: state.config.data_dir.join("transcode").join(&session_id),
+            dir: session_dir(&state, &session_id, remote),
             child: Mutex::new(None),
             last_access: Mutex::new(Instant::now()),
             remote: Some(path.clone()),
@@ -801,6 +921,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             feed: Some(feed.clone()),
             private,
             vod: None,
+            ram: remote,
+            played: std::sync::atomic::AtomicUsize::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            subs_dir: remote.then(|| remote_subs_dir(&state, &path)),
         }));
     }
     crate::family::check_play(&state, &user, title_id, episode_id).await?;
@@ -852,7 +976,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         state.sessions.insert(Arc::new(Session {
             id: session_id.clone(),
             user: user.id,
-            dir: state.config.data_dir.join("transcode").join(&session_id),
+            dir: session_dir(&state, &session_id, remote),
             child: Mutex::new(None),
             last_access: Mutex::new(Instant::now()),
             remote: Some(path.clone()),
@@ -862,12 +986,16 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             feed: Some(feed.clone()),
             private,
             vod: None,
+            ram: remote,
+            played: std::sync::atomic::AtomicUsize::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            subs_dir: remote.then(|| remote_subs_dir(&state, &path)),
         }));
         (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
     } else if mode == "direct" {
         (format!("/api/stream/file/{file_id}"), false, "direct".to_owned(), 0.0)
     } else {
-        let dir = state.config.data_dir.join("transcode").join(&session_id);
+        let dir = session_dir(&state, &session_id, remote);
         // A whole-film playlist when the client wants one and the segments
         // can be known up front; ffmpeg starts at the one holding `start`.
         let bounds = if req.vod_hls { vod_bounds(&path, mode, p.duration).await } else { None };
@@ -915,6 +1043,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             feed: Some(feed.clone()),
             private,
             vod,
+            ram: remote,
+            played: std::sync::atomic::AtomicUsize::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            subs_dir: remote.then(|| remote_subs_dir(&state, &path)),
         }));
         // A VOD stream's times are the video's: it "starts" at 0.
         let playlist = if vod_on { "master.m3u8" } else { "index.m3u8" };
@@ -1039,7 +1171,12 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         Some(t) => sqlx::query_scalar("SELECT auto_crop FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?.unwrap_or(false),
         None => false,
     };
-    tracing::info!(file = file_id, mode, how = %how, "playing {path}: {reason}");
+    // Incognito: the journal doesn't learn what was played either.
+    if private {
+        tracing::info!(mode, how = %how, "playing privately");
+    } else {
+        tracing::info!(file = file_id, mode, how = %how, "playing {path}: {reason}");
+    }
     Ok(PlayInfo {
         session: session_id,
         method: mode.into(),
@@ -1266,10 +1403,20 @@ async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)
 /// Where a remote file's subtitles go: by file (the link without its query), so
 /// they outlive the session (seeks and track changes start new ones).
 fn remote_subs_dir(state: &AppState, url: &str) -> PathBuf {
-    use sha2::Digest;
-    let key = url.split('?').next().unwrap_or(url);
-    let hash = hex::encode(&sha2::Sha256::digest(key.as_bytes())[..10]);
-    state.config.data_dir.join("subtitles").join(format!("remote-{hash}"))
+    // In memory, named by a random id (never the link or the file's name);
+    // which link it belongs to is known only to this running server.
+    let key = url.split('?').next().unwrap_or(url).to_owned();
+    let mut m = SUB_DIRS.lock().unwrap();
+    let id = m.entry(key).or_insert_with(|| crate::auth::new_token()[..16].to_owned()).clone();
+    state.config.ram_dir.join(format!("subs-{id}"))
+}
+
+/// Link → its subtitles' random folder id (memory only).
+static SUB_DIRS: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+fn forget_subs_dir(dir: &std::path::Path) {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    SUB_DIRS.lock().unwrap().retain(|_, id| format!("subs-{id}") != name);
 }
 
 static SUB_JOBS: std::sync::LazyLock<Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(Default::default);
@@ -1462,7 +1609,7 @@ pub async fn hls_file_of(s: &Session, name: &str) -> AppResult<Response> {
             return Ok(m3u8(v.playlist()));
         }
         if name == "master.m3u8" {
-            return Ok(m3u8(v.master()));
+            return Ok(m3u8(v.master(&s.dir)));
         }
         if let Some(k) = name.strip_prefix("sub").and_then(|x| x.strip_suffix(".m3u8")).and_then(|x| x.parse::<usize>().ok()) {
             return v.sub_playlist(k).map(m3u8).ok_or(AppError::NotFound);
@@ -1488,8 +1635,12 @@ pub async fn hls_file_of(s: &Session, name: &str) -> AppResult<Response> {
             continue;
         }
         if let Ok(mut bytes) = tokio::fs::read(&file).await {
-            if let (Some(v), Some(n)) = (&s.vod, name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok())) {
+            let seg_n = name.strip_prefix("seg").and_then(|x| x.strip_suffix(".m4s")).and_then(|x| x.parse::<usize>().ok());
+            if let (Some(v), Some(n)) = (&s.vod, seg_n) {
                 v.fix_segment(&s.dir, n, &mut bytes);
+            }
+            if s.ram && let Some(n) = seg_n {
+                s.ram_played(n);
             }
             let ctype = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp4" };
             return Ok(([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")], bytes).into_response());

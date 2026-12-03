@@ -103,6 +103,9 @@ async fn serve(logs: Logs) -> Result<()> {
     Scheduler::start(state.clone()).await?;
     matinee_server::qbit::Qbit::start(state.clone());
     matinee_server::debrid::Debrid::start(state.clone());
+    // Debrid streams' memory folder starts empty (nothing left from before).
+    let _ = std::fs::remove_dir_all(&state.config.ram_dir);
+    let _ = std::fs::create_dir_all(&state.config.ram_dir);
     state.sessions.start_reaper();
     matinee_server::indexers::Indexers::start(state.clone());
     matinee_server::acquire::start(&state).await;

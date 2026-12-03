@@ -11,6 +11,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The built web UI. Defaults to `../share/matinee/web` next to the executable.
     pub web_dir: Option<PathBuf>,
+    /// Memory-only folder (tmpfs) for debrid streams (`MATINEE_RAM_DIR`,
+    /// default /dev/shm): nothing of them ever goes on a disk.
+    pub ram_dir: PathBuf,
 }
 
 impl Config {
@@ -25,7 +28,8 @@ impl Config {
         let data_dir = var("MATINEE_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
             db_file(&db_url).and_then(|f| f.parent().map(PathBuf::from)).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into())
         });
-        Config { listen: var("MATINEE_LISTEN").unwrap_or_else(|| "0.0.0.0:8797".into()), db_url, data_dir, web_dir }
+        let ram_dir = var("MATINEE_RAM_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/dev/shm/matinee"));
+        Config { listen: var("MATINEE_LISTEN").unwrap_or_else(|| "0.0.0.0:8797".into()), db_url, data_dir, web_dir, ram_dir }
     }
 }
 
