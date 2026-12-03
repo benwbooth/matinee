@@ -218,11 +218,6 @@ pub fn Discover() -> impl IntoView {
     // (row key, title, genre: set when opened from the genre bar).
     let browsing = RwSignal::new(None::<(String, String, String)>);
     let genres = RwSignal::new(Vec::<String>::new());
-    spawn_local(async move {
-        if let Ok(g) = api::discover_genres().await {
-            genres.set(g);
-        }
-    });
     let asking = RwSignal::new(None::<DiscoverItem>);
     let q = RwSignal::new(String::new());
     let results = RwSignal::new(None::<Vec<DiscoverItem>>);
@@ -237,7 +232,20 @@ pub fn Discover() -> impl IntoView {
             }
         })
     };
-    load();
+    // Rows and genres again whenever Incognito switches: Erotica (the last
+    // row and the last genre) is only there while it's on.
+    let private = Memo::new(move |_| ctx.me.with(|m| m.as_ref().is_some_and(|m| m.private)));
+    Effect::new(move |_| {
+        if !private.get() && browsing.with_untracked(|b| b.as_ref().is_some_and(|(k, _, g)| k == "genre_erotica" || g == "Erotica")) {
+            browsing.set(None);
+        }
+        load();
+        spawn_local(async move {
+            if let Ok(g) = api::discover_genres().await {
+                genres.set(g);
+            }
+        });
+    });
     let search = move || {
         let term = q.get_untracked();
         if term.trim().len() < 2 {

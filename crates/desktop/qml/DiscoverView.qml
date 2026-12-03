@@ -24,7 +24,7 @@ Item {
     function reload() {
         rows = null
         Async.get(App.m, "/api/discover", r => rows = r || [], e => { rows = []; Async.onError(e) })
-        if (!genres.length) Async.get(App.m, "/api/discover/genres", g => genres = g || [], () => {})
+        Async.get(App.m, "/api/discover/genres", g => genres = g || [], () => {})
     }
     Component.onCompleted: if (App.m && App.m.signedIn) reload()
     onQueryChanged: searchTimer.restart()

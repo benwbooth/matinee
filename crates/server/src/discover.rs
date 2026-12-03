@@ -146,19 +146,39 @@ pub const GENRE_ROWS: &[(&str, &str, &str, &str, i64)] = &[
     ("genre_reality", "Reality TV", "series", "Reality-TV", 10764),
 ];
 
+/// Erotica: only for a grown-up with Incognito on, and only from TMDB
+/// (Cinemeta has no such genre). Always the last row and the last genre.
+pub const EROTICA: (&str, &str) = ("genre_erotica", "Erotica");
+/// TMDB keywords: erotic, erotic movie, erotic film, erotica, erotic
+/// thriller, erotic romance, erotic comedy (TMDB has no erotica genre).
+const EROTICA_KEYWORDS: &str = "256466%7C190370%7C343572%7C325693%7C207767%7C298666%7C302868";
+
+/// Incognito is on for this grown-up's device.
+fn incognito(user: &User) -> bool {
+    !user.tracked()
+}
+
+fn is_erotica(genre: Option<&str>) -> bool {
+    genre.is_some_and(|g| g.eq_ignore_ascii_case(EROTICA.1))
+}
+
 /// The rows Discover shows: the main ones as `discover.rows` says (empty =
-/// all), then the genre rows (all of them unless that list names some).
-fn shown_rows(state: &AppState) -> Vec<(&'static str, &'static str)> {
+/// all), then the genre rows (all of them unless that list names some),
+/// then Erotica while Incognito is on.
+fn shown_rows(state: &AppState, incognito: bool) -> Vec<(&'static str, &'static str)> {
     let enabled = state.settings.list("discover.rows");
     let on = |k: &str| enabled.is_empty() || enabled.iter().any(|e| e == k);
     let names_genres = enabled.iter().any(|e| e.starts_with("genre_"));
     let mut out: Vec<(&str, &str)> = ROWS.iter().filter(|(k, _)| on(k)).copied().collect();
     out.extend(GENRE_ROWS.iter().filter(|g| !names_genres || on(g.0)).map(|g| (g.0, g.1)));
+    if incognito && !tmdb_key(state).is_empty() {
+        out.push(EROTICA);
+    }
     out
 }
 
-fn known_row(key: &str) -> bool {
-    ROWS.iter().any(|(k, _)| *k == key) || GENRE_ROWS.iter().any(|g| g.0 == key)
+fn known_row(key: &str, incognito: bool) -> bool {
+    ROWS.iter().any(|(k, _)| *k == key) || GENRE_ROWS.iter().any(|g| g.0 == key) || (incognito && key == EROTICA.0)
 }
 
 /// TMDB's movie genres aren't the TV ones: the movie ids (`a|b` = either)
@@ -239,7 +259,7 @@ fn refresh_later(state: &AppState, url: &str) {
 pub async fn warm(state: &AppState) -> anyhow::Result<String> {
     let mut failed = Vec::new();
     let mut n = 0;
-    for (k, _) in shown_rows(state) {
+    for (k, _) in shown_rows(state, false) {
         // Fetched now when missing; an old copy refreshes in the background.
         match row_items(state, k, 1, None).await {
             Ok(_) => n += 1,
@@ -314,6 +334,21 @@ fn from_tmdb(v: &Value, default_kind: &str) -> Option<DiscoverItem> {
 /// One page of a row (TMDB: 20 a page; Cinemeta: up to 100, skip-based).
 async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) -> anyhow::Result<Vec<DiscoverItem>> {
     let tk = tmdb_key(state);
+    // Erotica (its row, or picked as a genre): popular movies with TMDB's
+    // erotic keywords, narrowed by another genre picked in its See all.
+    if key == EROTICA.0 || is_erotica(genre) {
+        if tk.is_empty() || key.ends_with("_series") {
+            return Ok(Vec::new());
+        }
+        let also = if key == EROTICA.0 { genre.filter(|g| !is_erotica(Some(g))) } else { None };
+        let with_genres = match also.map(movie_genre_ids) {
+            Some(None) => return Ok(Vec::new()),
+            Some(Some(g)) => format!("&with_genres={}", g.replace('|', "%7C")),
+            None => String::new(),
+        };
+        let v = fetch(state, &format!("{TMDB}/discover/movie?sort_by=popularity.desc&vote_count.gte=40&with_keywords={EROTICA_KEYWORDS}{with_genres}&page={page}&api_key={tk}")).await?;
+        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, "movie")).collect());
+    }
     // A genre row: that genre's popular movies or shows.
     if let Some(&(_, _, kind, cinemeta, tmdb)) = GENRE_ROWS.iter().find(|g| g.0 == key) {
         // Another genre picked in its See all: that genre's popular ones of the same kind.
@@ -500,7 +535,7 @@ async fn rows(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<D
     if !wl.is_empty() {
         out.push(DiscoverRow { key: "watchlist".into(), title: "Your watchlist".into(), items: annotate(&state, &user, wl).await? });
     }
-    let jobs: Vec<_> = shown_rows(&state)
+    let jobs: Vec<_> = shown_rows(&state, incognito(&user))
         .into_iter()
         .map(|(k, t)| {
             let state = state.clone();
@@ -543,18 +578,21 @@ async fn row_page(State(state): State<AppState>, user: User, Path(key): Path<Str
         let wl = crate::lists::watchlist_items(&state, user.id).await?;
         return Ok(Json(annotate(&state, &user, wl).await?));
     }
-    if !known_row(&key) {
+    if !known_row(&key, incognito(&user)) || (is_erotica(q.genre.as_deref()) && !incognito(&user)) {
         return Err(AppError::NotFound);
     }
     let items = row_items(&state, &key, q.page.unwrap_or(1).max(1), q.genre.as_deref().filter(|g| !g.is_empty())).await.map_err(|e| crate::error::bad(format!("Couldn't load that list: {e:#}")))?;
     Ok(Json(annotate(&state, &user, items).await?))
 }
 
-async fn genres(State(state): State<AppState>, _user: User) -> AppResult<Json<Vec<String>>> {
+async fn genres(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<String>>> {
     if !tmdb_key(&state).is_empty() {
         let mut g: Vec<String> = TMDB_GENRES.values().map(|s| s.to_string()).collect();
         g.sort();
         g.dedup();
+        if incognito(&user) {
+            g.push(EROTICA.1.into());
+        }
         return Ok(Json(g));
     }
     let manifest = fetch(&state, &format!("{CINEMETA}/manifest.json")).await.map_err(|e| crate::error::bad(format!("Couldn't load genres: {e:#}")))?;

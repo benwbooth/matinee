@@ -521,6 +521,13 @@ ApplicationWindow {
                 onOpenTitle: id => win.openTitleId(id, false)
                 onStreamTitle: id => win.openTitleId(id, true)
                 onVisibleChanged: if (visible && rows === null && m.signedIn) reload()
+                // Erotica (the last row and genre) only shows while Incognito is on.
+                readonly property bool incognito: win.me.private === true
+                onIncognitoChanged: {
+                    if (!incognito && browsing && (browsing.key === "genre_erotica" || browseGenre === "Erotica")) browsing = null
+                    if (rows !== null && m.signedIn) reload()
+                    else genres = []
+                }
             }
             CalendarView { id: calendarView; anchors.fill: parent; visible: win.page === "calendar" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
             HistoryView { id: historyView; anchors.fill: parent; visible: win.page === "history" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
