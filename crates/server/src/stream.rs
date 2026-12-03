@@ -571,6 +571,20 @@ impl Session {
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.start_kill();
         }
+        if self.ram {
+            // The last run's pieces can't be served on this run's clock, and
+            // the pacer would count them as "far ahead" and stop the new
+            // ffmpeg before its first piece (a seek back then hung 20 s).
+            if let Ok(entries) = std::fs::read_dir(&self.dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    if name.to_string_lossy().starts_with("seg") {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            self.played.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
         let first = v.attempt.load(std::sync::atomic::Ordering::Relaxed);
         v.runs.lock().unwrap().push((n, std::time::SystemTime::now()));
         let (child, _, attempt) = start_ffmpeg_with(&v.probe, &v.path, v.seek_for(n), v.audio, &v.mode, &self.dir, &v.req, Some(VodStart { seg: n, fresh: false, first_attempt: first })).await?;
