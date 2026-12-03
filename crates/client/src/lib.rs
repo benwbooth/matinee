@@ -182,7 +182,7 @@ impl MatineeClient {
     /// Signs in; the session is kept here and returned.
     pub async fn login(&self, username: String, password: String, device: String) -> Result<String, MatineeError> {
         let body = serde_json::to_string(&LoginRequest { username, password, device }).map_err(|e| MatineeError::Failed { message: e.to_string() })?;
-        let (status, cookie, text) = self.send("POST", "/api/login", Some(body)).await?;
+        let (status, cookie, text) = self.send("POST", "/api/login", Some((body, "application/json"))).await?;
         if !(200..300).contains(&status) {
             return Err(MatineeError::Failed { message: plain_error(status, &text) });
         }
@@ -194,10 +194,21 @@ impl MatineeClient {
     /// A GET, DELETE or POST to the API (`path` like "/api/library/home");
     /// `body` is JSON. The reply's JSON ("" for none).
     pub async fn call(&self, method: String, path: String, body: Option<String>) -> Result<String, MatineeError> {
-        let (status, cookie, text) = self.send(&method, &path, body).await?;
+        let (status, cookie, text) = self.send(&method, &path, body.map(|b| (b, "application/json"))).await?;
         if let Some(c) = cookie {
             *self.token.lock().unwrap() = c;
         }
+        match status {
+            200..=299 => Ok(text),
+            401 => Err(MatineeError::SignIn),
+            _ => Err(MatineeError::Failed { message: plain_error(status, &text) }),
+        }
+    }
+
+    /// A form POST (`form` like "hashes=abc&deleteFiles=false"), for
+    /// qBittorrent's API through `/api/qbit/...`. The reply's text.
+    pub async fn form(&self, path: String, form: String) -> Result<String, MatineeError> {
+        let (status, _, text) = self.send("POST", &path, Some((form, "application/x-www-form-urlencoded"))).await?;
         match status {
             200..=299 => Ok(text),
             401 => Err(MatineeError::SignIn),
@@ -244,7 +255,7 @@ impl MatineeClient {
 }
 
 impl MatineeClient {
-    async fn send(&self, method: &str, path: &str, body: Option<String>) -> Result<(u16, Option<String>, String), MatineeError> {
+    async fn send(&self, method: &str, path: &str, body: Option<(String, &str)>) -> Result<(u16, Option<String>, String), MatineeError> {
         if self.server.is_empty() {
             return Err(MatineeError::Failed { message: "No server set.".into() });
         }
@@ -255,8 +266,8 @@ impl MatineeClient {
         if !token.is_empty() {
             req = req.header("Cookie", format!("{COOKIE}={token}"));
         }
-        if let Some(b) = body {
-            req = req.header("Content-Type", "application/json").body(b);
+        if let Some((b, ctype)) = body {
+            req = req.header("Content-Type", ctype).body(b);
         }
         let fut = async move {
             let resp = req.send().await.map_err(|e| MatineeError::Offline { message: offline_message(&e) })?;
