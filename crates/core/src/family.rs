@@ -52,9 +52,13 @@ pub struct GrantRequest {
 }
 
 /// One viewing session, for the parent's activity page.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayRecord {
+    /// The play's own id (to remove it from your history).
+    pub id: i64,
     pub title_id: Option<i64>,
+    pub episode_id: Option<i64>,
     pub title: String,
     pub poster: Option<String>,
     pub episode: Option<String>,

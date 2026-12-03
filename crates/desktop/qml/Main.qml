@@ -182,6 +182,7 @@ ApplicationWindow {
             mk("sports", "Sports", "applications-games|trophy"),
             { separator: true },
             mk("calendar", "Calendar", "view-calendar|office-calendar"),
+            mk("history", "History", "document-open-recent"),
             mk("requests", "Requests", "mail-message|dialog-question"),
             Object.assign(mk("downloads", "Downloads", "folder-download|download"), { enabled: App.role === "owner" }),
             Object.assign(mk("server", "Server Settings", "preferences-system|configure"), { enabled: App.role === "owner" }),
@@ -213,6 +214,7 @@ ApplicationWindow {
         case "shows": go("shows"); break
         case "sports": go("sports"); break
         case "calendar": go("calendar"); break
+        case "history": go("history"); break
         case "requests": go("requests"); break
         case "downloads": if (App.role === "owner") go("downloads"); break
         case "server": if (App.role === "owner") go("server"); break
@@ -330,7 +332,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     leftPadding: 6
                     text: ({ home: "Home", discover: "Discover", movies: "Movies", shows: "Shows", sports: "Sports", search: "Search",
-                             calendar: "Calendar", requests: "Requests", downloads: "Downloads", server: "Server Settings" })[win.page]
+                             calendar: "Calendar", history: "History", requests: "Requests", downloads: "Downloads", server: "Server Settings" })[win.page]
                     font.bold: true
                     font.pixelSize: Theme.title
                 }
@@ -422,6 +424,7 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { id: "calendar", text: "Calendar", icon: "view-calendar|office-calendar", tip: "Episodes, movies and games coming up", owner: false },
+                        { id: "history", text: "History", icon: "document-open-recent|appointment-recurring", tip: "What you watched, and Clear History", owner: false },
                         { id: "requests", text: "Requests", icon: "mail-message|dialog-question", tip: "What the family asked for", owner: false },
                         { id: "downloads", text: "Downloads", icon: "folder-download|download", tip: "What qBittorrent and Premiumize are fetching", owner: true },
                         { id: "server", text: "Server Settings", icon: "preferences-system|configure", tip: "Everything the server does, explained", owner: true }
@@ -506,6 +509,7 @@ ApplicationWindow {
                 onVisibleChanged: if (visible && rows === null && m.signedIn) reload()
             }
             CalendarView { id: calendarView; anchors.fill: parent; visible: win.page === "calendar" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
+            HistoryView { id: historyView; anchors.fill: parent; visible: win.page === "history" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
             RequestsView { id: requestsView; anchors.fill: parent; visible: win.page === "requests" && win.openTitle === 0 }
             DownloadsView { id: downloadsView; anchors.fill: parent; visible: win.page === "downloads" && win.openTitle === 0 }
             ServerSettingsView { id: serverView; anchors.fill: parent; visible: win.page === "server" && win.openTitle === 0 }

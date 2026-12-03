@@ -254,17 +254,61 @@ async fn remove_grant(State(state): State<AppState>, _: Owner, Path(id): Path<i6
 
 /// What someone watched lately (the parent's activity page).
 async fn activity(State(state): State<AppState>, _: Owner, Path(uid): Path<i64>) -> AppResult<Json<Vec<PlayRecord>>> {
+    Ok(Json(plays_of(&state, uid).await?))
+}
+
+/// Your own history (newest first).
+async fn my_history(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<PlayRecord>>> {
+    Ok(Json(plays_of(&state, user.id).await?))
+}
+
+/// Clearing history: grown-ups only (a parent's activity page relies on a kid's).
+fn may_clear(user: &User) -> AppResult<()> {
+    if crate::auth::User::may_go_private(user.role) { Ok(()) } else { Err(AppError::Forbidden) }
+}
+
+/// Removes one play from your history, and its resume point if unfinished
+/// (so it leaves Continue Watching too). Watched marks stay.
+async fn forget_play(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<StatusCode> {
+    may_clear(&user)?;
+    let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as("SELECT title_id, episode_id FROM plays WHERE id = ? AND user_id = ?").bind(id).bind(user.id).fetch_optional(&state.db).await?;
+    let Some((title_id, episode_id)) = row else { return Err(AppError::NotFound) };
+    sqlx::query("DELETE FROM plays WHERE id = ? AND user_id = ?").bind(id).bind(user.id).execute(&state.db).await?;
+    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ? AND played = 0 AND ((? IS NOT NULL AND episode_id = ?) OR (? IS NULL AND title_id = ? AND episode_id IS NULL))")
+        .bind(user.id)
+        .bind(episode_id)
+        .bind(episode_id)
+        .bind(episode_id)
+        .bind(title_id)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clears your whole history and Continue Watching. Watched marks stay.
+async fn clear_history(State(state): State<AppState>, user: User) -> AppResult<StatusCode> {
+    may_clear(&user)?;
+    sqlx::query("DELETE FROM plays WHERE user_id = ?").bind(user.id).execute(&state.db).await?;
+    sqlx::query("UPDATE watch_state SET position = 0 WHERE user_id = ? AND played = 0").bind(user.id).execute(&state.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn plays_of(state: &AppState, uid: i64) -> AppResult<Vec<PlayRecord>> {
+    // Episode plays keep only the episode: the show comes through it.
     let rows = sqlx::query(
-        "SELECT p.*, t.title, t.poster, e.season, e.number, e.name AS episode_name FROM plays p
-         LEFT JOIN titles t ON t.id = p.title_id LEFT JOIN episodes e ON e.id = p.episode_id
-         WHERE p.user_id = ? ORDER BY p.started_at DESC LIMIT 200",
+        "SELECT p.id, COALESCE(p.title_id, e.title_id) AS title_id, p.episode_id, p.device, p.started_at, p.last_seen, p.position,
+                t.title, t.poster, e.season, e.number, e.name AS episode_name FROM plays p
+         LEFT JOIN episodes e ON e.id = p.episode_id LEFT JOIN titles t ON t.id = COALESCE(p.title_id, e.title_id)
+         WHERE p.user_id = ? ORDER BY p.last_seen DESC LIMIT 300",
     )
     .bind(uid)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(
+    Ok(
         rows.iter()
             .map(|r| PlayRecord {
+                id: r.get("id"),
+                episode_id: r.get("episode_id"),
                 title_id: r.get("title_id"),
                 title: r.get::<Option<String>, _>("title").unwrap_or_default(),
                 poster: r.get("poster"),
@@ -275,7 +319,7 @@ async fn activity(State(state): State<AppState>, _: Owner, Path(uid): Path<i64>)
                 position: r.get("position"),
             })
             .collect(),
-    ))
+    )
 }
 
 /// Notes a play for the activity page (one row per session; progress updates it).
@@ -312,6 +356,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/family/{uid}/rules", get(get_rules).put(put_rules))
         .route("/api/family/{uid}/grants", get(list_grants))
         .route("/api/family/{uid}/activity", get(activity))
+        .route("/api/me/history", get(my_history).delete(clear_history))
+        .route("/api/me/history/{id}", delete(forget_play))
         .route("/api/family/grants", post(add_grant))
         .route("/api/family/grants/{id}", delete(remove_grant))
 }

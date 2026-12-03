@@ -844,6 +844,71 @@ fn AvatarChoice(selected: RwSignal<String>) -> impl IntoView {
 }
 
 #[component]
+fn HistoryCard(may_clear: bool) -> impl IntoView {
+    let ctx = ctx();
+    let list = RwSignal::new(None::<Vec<PlayRecord>>);
+    let shown = RwSignal::new(20usize);
+    let load = move || spawn_local(async move {
+        match api::my_history().await {
+            Ok(l) => list.set(Some(l)),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    load();
+    let forget = move |id: i64| spawn_local(async move {
+        match api::forget_play(id).await {
+            Ok(()) => list.update(|l| if let Some(l) = l { l.retain(|p| p.id != id) }),
+            Err(e) => ctx.fail(e),
+        }
+    });
+    let clear = move |_| {
+        let ok = web_sys::window().and_then(|w| w.confirm_with_message("Clear your whole history? Continue Watching is emptied too; what you've marked as watched stays. This can't be undone.").ok()).unwrap_or(false);
+        if !ok { return; }
+        spawn_local(async move {
+            match api::clear_history().await {
+                Ok(()) => { list.set(Some(Vec::new())); ctx.say("History cleared.", true); }
+                Err(e) => ctx.fail(e),
+            }
+        });
+    };
+    view! {
+        <div class="card">
+            <div class="row">
+                <h3 class="grow">"Your history"</h3>
+                {move || (may_clear && list.with(|l| l.as_ref().is_some_and(|l| !l.is_empty()))).then(|| view! {
+                    <button class="danger" title="Remove everything here and empty Continue Watching (watched marks stay)" on:click=clear>"Clear history"</button>
+                })}
+            </div>
+            <p class="muted small">"What you watched, newest first. Nothing watched in Incognito shows here."</p>
+            {move || match list.get() {
+                None => view! { <p class="muted small">"Loading\u{2026}"</p> }.into_any(),
+                Some(l) if l.is_empty() => view! { <p class="muted small">"Nothing in your history."</p> }.into_any(),
+                Some(l) => {
+                    let total = l.len();
+                    view! {
+                        <ul class="activity-list">{l.into_iter().take(shown.get()).map(|p| { let id = p.id; let tid = p.title_id; view! {
+                            <li>
+                                <span class="activity-poster">{p.poster.clone().map(|i| view! { <img src=crate::library::img(&i, 100) alt="" loading="lazy"/> })}</span>
+                                <span class="grow">
+                                    {match tid {
+                                        Some(t) => view! { <a href=format!("#title/{t}")>{p.title.clone()}</a> }.into_any(),
+                                        None => view! { <span>{p.title.clone()}</span> }.into_any(),
+                                    }}
+                                    {p.episode.clone().map(|e| view! { <span class="muted small">{format!(" · {e}")}</span> })}
+                                    <div class="muted small">{crate::when(&p.last_seen)}{(!p.device.is_empty()).then(|| format!(" · {}", p.device))}{(p.position > 0.0).then(|| format!(" · up to {} min", (p.position / 60.0).round() as i64))}</div>
+                                </span>
+                                {may_clear.then(|| view! { <button class="ghost mini" title="Remove from your history (and Continue Watching)" on:click=move |_| forget(id)>"×"</button> })}
+                            </li>
+                        } }).collect_view()}</ul>
+                        {(total > shown.get()).then(|| view! { <div class="row center"><button class="ghost" on:click=move |_| shown.update(|n| *n += 50)>"Show more"</button></div> })}
+                    }.into_any()
+                }
+            }}
+        </div>
+    }
+}
+
+#[component]
 fn Account() -> impl IntoView {
     let ctx = ctx();
     let me = ctx.me.get_untracked().expect("signed in");
@@ -879,6 +944,7 @@ fn Account() -> impl IntoView {
             <div class="row"><button class="primary">"Save"</button></div>
         </form>
         {can_manage_secrets.then(|| view! { <PrivateCard/> })}
+        <HistoryCard may_clear=can_manage_secrets/>
         <LayoutCard/>
         <family::NotificationsCard/>
         {can_manage_secrets.then(|| view! { <PasswordCard/><PinCard has_pin=me.has_pin/><system::TokensCard/> })}

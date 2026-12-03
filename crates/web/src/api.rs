@@ -154,6 +154,18 @@ pub async fn update_user(id: i64, update: &UserUpdate) -> ApiResult<UserRow> {
     json(send("PATCH", &format!("/api/users/{id}"), update).await?).await
 }
 
+pub async fn my_history() -> ApiResult<Vec<PlayRecord>> {
+    get("/api/me/history").await
+}
+
+pub async fn forget_play(id: i64) -> ApiResult<()> {
+    send("DELETE", &format!("/api/me/history/{id}"), &()).await.map(drop)
+}
+
+pub async fn clear_history() -> ApiResult<()> {
+    send("DELETE", "/api/me/history", &()).await.map(drop)
+}
+
 pub async fn delete_user(id: i64) -> ApiResult<()> {
     send("DELETE", &format!("/api/users/{id}"), &()).await.map(drop)
 }
