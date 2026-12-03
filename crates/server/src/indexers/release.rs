@@ -220,49 +220,57 @@ pub fn matches_anime(p: &Parsed, names: &[String], year: Option<i64>, season: Op
     }
 }
 
-/// Ranking for streaming: instant first, then picture quality, then health.
+/// Ranking for streaming, the way Torrentio (Stremio) ordered them, which
+/// Ben found put the ones he wanted on top: instant (on Premiumize) first,
+/// then by resolution, then by seeders within each resolution. The most
+/// seeded release is usually the standard, sensibly sized one most people
+/// pick; remuxes and odd encodes have few seeders and sink. Source (Remux,
+/// BluRay, WEB-DL…), HDR and the rest only break ties between equal seeds.
 pub fn score(p: &Parsed, cached: bool, seeders: Option<i64>, size: u64, pack: bool) -> i64 {
+    // Tiers far apart so seeders (at most 1_000_000 here) never cross them.
     let mut s = 0i64;
     if cached {
-        s += 1_000_000;
+        s += 1_000_000_000;
     }
     s += match p.resolution {
-        2160 => 40_000,
-        1080 => 30_000,
-        720 => 20_000,
-        576 | 480 => 10_000,
-        0 => 15_000,
-        _ => 5_000,
+        2160 => 40_000_000,
+        1080 => 30_000_000,
+        720 => 20_000_000,
+        576 | 480 => 10_000_000,
+        0 => 15_000_000,
+        _ => 5_000_000,
     };
+    // Screeners, cam copies and the like: last.
+    if p.low_quality {
+        s -= 300_000_000;
+    }
+    let seeds = seeders.unwrap_or(0).clamp(0, 100_000);
+    // Nothing to download it from: below every resolution.
+    if !cached && seeds == 0 {
+        s -= 100_000_000;
+    }
+    // Ten points a seeder; the tie-breaks below stay under ten.
+    s += seeds * 10;
     s += match p.source.as_str() {
-        "Remux" => 3_000,
-        "BluRay" => 2_500,
-        "WEB-DL" => 2_000,
-        "WEBRip" => 1_500,
-        "HDTV" => 800,
+        "Remux" => 5,
+        "BluRay" => 4,
+        "WEB-DL" => 3,
+        "WEBRip" => 2,
+        "HDTV" => 1,
         _ => 0,
     };
     if !p.hdr.is_empty() {
-        s += 500;
+        s += 2;
     }
     if p.proper {
-        s += 100;
+        s += 1;
     }
-    if p.low_quality {
-        s -= 200_000;
+    // Single episodes and known sizes over packs and unknown sizes.
+    if pack {
+        s -= 3;
     }
     if size == 0 {
-        s -= 1_000;
-    }
-    // Single episodes beat packs a little (smaller, starts sooner).
-    if pack {
-        s -= 300;
-    }
-    // Seeders matter most when it isn't cached.
-    let seeds = seeders.unwrap_or(0).clamp(0, 10_000);
-    s += if cached { seeds.min(50) } else { (seeds as f64).sqrt() as i64 * 20 };
-    if !cached && seeds == 0 {
-        s -= 50_000;
+        s -= 3;
     }
     s
 }
@@ -270,6 +278,22 @@ pub fn score(p: &Parsed, cached: bool, seeders: Option<i64>, size: u64, pack: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_rank_like_torrentio() {
+        let rank = |name: &str, cached: bool, seeds: i64| score(&parse(name), cached, Some(seeds), 5_000_000_000, false);
+        // Within a resolution, the popular web release beats a barely seeded remux.
+        assert!(rank("Show.S01E01.1080p.WEB-DL.DDP5.1-GRP", false, 400) > rank("Show.S01E01.1080p.BluRay.REMUX.AVC-GRP", false, 12));
+        // Resolution still comes before seeders.
+        assert!(rank("Show.S01E01.2160p.WEB-DL-GRP", false, 5) > rank("Show.S01E01.1080p.WEB-DL-GRP", false, 5000));
+        // Instant (Premiumize) before everything else; among instant ones, seeders too.
+        assert!(rank("Show.S01E01.720p.WEB-DL-GRP", true, 1) > rank("Show.S01E01.2160p.WEB-DL-GRP", false, 900));
+        assert!(rank("Show.S01E01.1080p.WEB-DL-A", true, 300) > rank("Show.S01E01.1080p.BluRay.REMUX-B", true, 20));
+        // Equal seeders: the source breaks the tie.
+        assert!(rank("Show.S01E01.1080p.BluRay.x264-A", false, 50) > rank("Show.S01E01.1080p.WEBRip.x264-B", false, 50));
+        // No seeders and not instant: below any resolution that can play.
+        assert!(rank("Show.S01E01.480p.WEB-DL-GRP", false, 3) > rank("Show.S01E01.2160p.WEB-DL-GRP", false, 0));
+    }
 
     #[test]
     fn anime_absolute_numbers() {
