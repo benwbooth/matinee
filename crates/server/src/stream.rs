@@ -1002,7 +1002,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             paused: std::sync::atomic::AtomicBool::new(false),
             subs_dir: remote.then(|| remote_subs_dir(&state, &path)),
         }));
-        (format!("/api/stream/remote/{session_id}"), false, "direct".to_owned(), 0.0)
+        // The session's secret rides along: AVPlayer (iOS) leaves the
+        // sign-in cookie off some of its byte-range loads, and a 401 there
+        // made seeking fail.
+        (format!("/api/stream/remote/{session_id}?k={feed}"), false, "direct".to_owned(), 0.0)
     } else if mode == "direct" {
         (format!("/api/stream/file/{file_id}"), false, "direct".to_owned(), 0.0)
     } else {
@@ -1405,9 +1408,23 @@ fn remote_session(state: &AppState, user: &User, id: &str) -> AppResult<(Arc<Ses
     Ok((s, url))
 }
 
+/// `?k=`: the session's own secret, standing in for the sign-in.
+#[derive(serde::Deserialize)]
+struct StreamKey {
+    k: Option<String>,
+}
+
 /// The debrid file, passed through with byte ranges (so the browser can seek, and canvas crop works).
-async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<String>, req: Request) -> AppResult<Response> {
-    let (s, url) = remote_session(&state, &user, &id)?;
+async fn remote_file(State(state): State<AppState>, user: Result<User, AppError>, Path(id): Path<String>, axum::extract::Query(key): axum::extract::Query<StreamKey>, req: Request) -> AppResult<Response> {
+    let keyed = state.sessions.get(&id).filter(|s| key.k.is_some() && s.feed.is_some() && s.feed == key.k);
+    let (s, url) = match keyed {
+        Some(s) => {
+            s.touch();
+            let url = s.remote.clone().ok_or(AppError::NotFound)?;
+            (s, url)
+        }
+        None => remote_session(&state, &user?, &id)?,
+    };
     if let Some(t) = s.torrent.clone() {
         let s2 = s.clone();
         return Ok(crate::torrent_stream::serve(state, t, req.headers(), move || s2.touch()));
