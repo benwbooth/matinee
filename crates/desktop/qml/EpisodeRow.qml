@@ -11,6 +11,9 @@ Rectangle {
     signal stream(var ep)
     // Clicked (the streams panel shows this episode's streams).
     signal picked(var ep)
+    // Watched mark changed by hand; upTo: this and every episode before it.
+    signal mark(var ep, bool played, bool upTo)
+    property bool canMark: true
     property bool canStream: false
     property bool selected: false
     readonly property bool playable: !!ep.file && ep.file.present !== false
@@ -58,7 +61,7 @@ Rectangle {
             wrapMode: Text.Wrap
         }
         Rectangle {
-            visible: r.frac > 0 && !r.ep.played
+            visible: r.frac > 0
             width: Math.min(parent.width, 220)
             height: 3
             radius: 1.5
@@ -78,15 +81,20 @@ Rectangle {
             font.pixelSize: Theme.small
             text: [r.ep.air_date ? Qt.formatDate(new Date(r.ep.air_date + "T12:00:00"), "d MMM yyyy") : "", App.duration(r.ep.runtime)].filter(x => x).join("  ·  ")
         }
-        GLabel {
-            anchors.verticalCenter: parent.verticalCenter
-            visible: r.ep.played === true
-            text: "✓"
-            color: Theme.accent
-            font.bold: true
+        GButton {
+            visible: r.canMark && !r.ep.played && hover.hovered && !(r.ep.season === 0)
+            text: "Up to here"
+            tip: "Mark this episode and every one before it watched (catching up)"
+            onClicked: r.mark(r.ep, true, true)
         }
         GButton {
-            visible: r.playable && hover.hovered && r.frac > 0 && !r.ep.played
+            visible: r.canMark
+            text: r.ep.played ? "✓" : "○"
+            tip: r.ep.played ? "Watched: click to mark it not watched" : "Mark watched"
+            onClicked: r.mark(r.ep, !r.ep.played, false)
+        }
+        GButton {
+            visible: r.playable && hover.hovered && r.frac > 0
             iconName: "media-skip-backward"
             tip: "Play from the start"
             onClicked: r.playFromStart(r.ep)
@@ -94,7 +102,7 @@ Rectangle {
         GButton {
             visible: r.playable
             iconName: "media-playback-start"
-            tip: r.frac > 0 && !r.ep.played ? "Resume" : "Play"
+            tip: r.frac > 0 ? "Resume" : "Play"
             onClicked: r.play(r.ep)
         }
         GButton {

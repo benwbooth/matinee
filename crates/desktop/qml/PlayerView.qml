@@ -147,9 +147,12 @@ Item {
             return
         }
         if (!info) return
-        if (!ending) report(false)
+        // The last resume point goes with the stop, so it can't arrive after
+        // the stream is gone.
+        const at = !ending && total > 0 && position > 0 && Math.abs(position - lastReport) >= 1
+            ? "?file_id=" + info.file_id + "&position=" + position + "&duration=" + total : ""
         const s = info.session
-        Async.send(App.m, "DELETE", "/api/play/" + s, null, null, () => {})
+        Async.send(App.m, "DELETE", "/api/play/" + s + at, null, null, () => {})
         mp.command(JSON.stringify(["stop"]))
         App.m.inhibitIdle(false)
         info = null

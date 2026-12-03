@@ -47,6 +47,25 @@ Item {
         })
     }
     onTitleIdChanged: load()
+    // Watched marks and resume points again, keeping the season and scroll
+    // (something was watched or marked, here or on another device).
+    function refresh() {
+        if (!titleId || !detail) return
+        const id = titleId
+        Async.get(App.m, "/api/titles/" + id, d => { if (id === titleId) detail = d }, () => {})
+    }
+    Connections { target: App; function onWatchRevChanged() { tv.refresh() } }
+    // POST /api/watched: {title_id | episode_id, season?, played, up_to?}.
+    function mark(body) {
+        Async.send(App.m, "POST", "/api/watched", body, () => tv.refresh())
+    }
+    readonly property bool allWatched: {
+        if (!detail) return false
+        if (!isShow) return detail.played === true
+        const eps = (detail.episodes || []).filter(e => e.season > 0)
+        return eps.length > 0 && eps.every(e => e.played)
+    }
+    readonly property bool seasonWatched: episodes.length > 0 && episodes.every(e => e.played)
 
     readonly property var card: detail ? detail.card : ({})
     readonly property bool isShow: detail !== null && (detail.episodes || []).length > 0
@@ -62,7 +81,7 @@ Item {
     readonly property var nextEpisode: {
         if (!detail) return null
         const eps = (detail.episodes || []).filter(e => e.file && e.season > 0)
-        return eps.find(e => e.position > 0 && !e.played) || eps.find(e => !e.played) || eps[0] || null
+        return eps.find(e => e.position > 0) || eps.find(e => !e.played) || eps[0] || null
     }
     readonly property bool hasFile: (detail && (detail.files || []).some(f => f.present)) || nextEpisode !== null
     readonly property string playText: {
@@ -71,7 +90,7 @@ Item {
             const code = App.episodeCode(nextEpisode.season, nextEpisode.number)
             return (nextEpisode.position > 0 ? "Resume " : "Play ") + code
         }
-        return detail && detail.position > 0 && !detail.played ? "Resume" : "Play"
+        return detail && detail.position > 0 ? "Resume" : "Play"
     }
     function streamMovie() {
         if (!detail || sidePanel) return
@@ -174,7 +193,7 @@ Item {
                             onClicked: tv.playMain()
                         }
                         PushButton {
-                            visible: !tv.isShow && tv.detail !== null && tv.detail.position > 0 && !tv.detail.played
+                            visible: !tv.isShow && tv.detail !== null && tv.detail.position > 0
                             text: "From the Start"
                             tip: "Play from the beginning"
                             onClicked: tv.play({ title_id: tv.titleId, start: 0 })
@@ -185,6 +204,13 @@ Item {
                             text: tv.hasFile ? "Other Releases" : "▶ Stream"
                             tip: "Releases from your indexers: stream one now or download it"
                             onClicked: tv.streamMovie()
+                        }
+                        PushButton {
+                            visible: tv.detail !== null && !tv.card.locked && (!tv.isShow ? tv.card.kind === "movie" : true)
+                            text: tv.allWatched ? "✓ Watched" : "Mark Watched"
+                            tip: tv.allWatched ? (tv.isShow ? "All watched: click to mark every episode not watched" : "Watched: click to mark it not watched (its resume point goes too)")
+                                               : (tv.isShow ? "Mark every episode watched (not the specials)" : "Mark the movie watched (on all your devices)")
+                            onClicked: tv.mark({ title_id: tv.titleId, played: !tv.allWatched })
                         }
                         PushButton {
                             visible: tv.detail !== null && !tv.detail.monitored && tv.grownUp && tv.card.kind !== "sports"
@@ -368,6 +394,12 @@ Item {
                     tip: "Pick a season"
                     onActivated: i => tv.season = tv.seasons[i]
                 }
+                PushButton {
+                    visible: !tv.card.locked && tv.episodes.length > 0
+                    text: tv.seasonWatched ? "✓ Watched" : "Mark Season Watched"
+                    tip: tv.seasonWatched ? "Mark every episode of this season not watched" : "Mark every episode of this season watched"
+                    onClicked: tv.mark({ title_id: tv.titleId, season: tv.season, played: !tv.seasonWatched })
+                }
             }
             Column {
                 width: parent.width
@@ -382,6 +414,8 @@ Item {
                         onPlay: e => tv.play({ episode_id: e.id, title_id: tv.titleId })
                         onPlayFromStart: e => tv.play({ episode_id: e.id, title_id: tv.titleId, start: 0 })
                         canStream: tv.grownUp
+                        canMark: !tv.card.locked
+                        onMark: (e, played, upTo) => tv.mark({ episode_id: e.id, played: played, up_to: upTo })
                         selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
                         onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file) tv.play({ episode_id: e.id, title_id: tv.titleId }) }
                         onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })

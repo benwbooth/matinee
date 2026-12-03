@@ -31,12 +31,18 @@ Item {
     property bool loading: false
     property string error: ""
 
-    function reload() {
-        loading = true
+    // Something was watched or marked (here or on another device): new rows,
+    // keeping the scroll position.
+    Connections { target: App; function onWatchRevChanged() { home.reload(true) } }
+    onSignedInChanged: if (signedIn) App.followWatch()
+    Component.onCompleted: if (signedIn && App.m && App.m.signedIn) App.followWatch()
+    function reload(quiet) {
+        App.followWatch()
+        if (quiet !== true) loading = true
         Async.get(App.m, "/api/library/home", r => {
             rows = (r || []).filter(x => x.items && x.items.length); loading = false; error = ""
             // The banner grew in above where the list was: show it.
-            Qt.callLater(list.positionViewAtBeginning)
+            if (quiet !== true) Qt.callLater(list.positionViewAtBeginning)
         },
                   e => { loading = false; error = e })
     }

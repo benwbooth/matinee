@@ -3,7 +3,28 @@ import QtQuick
 
 // What every view needs: the controller (set by Main.qml) and small helpers.
 QtObject {
+    id: app
     property var m: null
+    // Bumped whenever this person's resume points or watched marks change on
+    // any device (long poll on /api/watch/changes): views reload on it.
+    property int watchRev: 0
+    property var watchSince: null
+    property bool following: false
+    function followWatch() {
+        if (following || !m || !m.signedIn) return
+        following = true
+        pollWatch()
+    }
+    function pollWatch() {
+        if (!m || !m.signedIn) { following = false; watchSince = null; return }
+        const path = "/api/watch/changes" + (watchSince === null ? "" : "?since=" + watchSince)
+        Async.get(m, path, r => {
+            if (watchSince !== null && r.rev !== watchSince) watchRev++
+            watchSince = r.rev
+            pollWatch()
+        }, () => watchRetry.start())
+    }
+    property Timer watchRetry: Timer { interval: 5000; onTriggered: app.pollWatch() }
     // The signed-in profile's role: owner, adult, kid or guest.
     property string role: ""
     // Main.qml sets this to its toast.
