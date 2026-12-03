@@ -1185,6 +1185,9 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         Some(t) => sqlx::query_scalar("SELECT auto_crop FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?.unwrap_or(false),
         None => false,
     };
+    let subtitle_language = wanted_subtitles(&state, user.id).await;
+    let audio_lang = p.audio.get(audio).map(|(_, s)| tag(s, "language")).unwrap_or_default();
+    let subtitle_pick = pick_subtitle(&subtitles, &subtitle_language, &audio_lang);
     // Incognito: the journal doesn't learn what was played either.
     if private {
         tracing::info!(mode, how = %how, "playing privately");
@@ -1216,7 +1219,48 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         auto_crop,
         width: p.width,
         height: p.height,
+        subtitle_pick,
+        subtitle_language,
     })
+}
+
+/// The person's subtitle language when they want subtitles on ("eng"), else
+/// "". Their own choice, else the server's first subtitle language.
+pub async fn wanted_subtitles(state: &AppState, user_id: i64) -> String {
+    let row: Option<(String, String)> = sqlx::query_as("SELECT subtitles, subtitle_language FROM users WHERE id = ?").bind(user_id).fetch_optional(&state.db).await.ok().flatten();
+    match row {
+        Some((on, lang)) if on == "on" => {
+            let lang = if lang.trim().is_empty() { state.settings.list("subtitles.languages").into_iter().next().unwrap_or_else(|| "eng".into()) } else { lang };
+            crate::subtitles::files::lang3(&lang).unwrap_or(lang)
+        }
+        _ => String::new(),
+    }
+}
+
+/// The subtitle to start with. With a language wanted: the file's own text
+/// track in it (full before forced, plain before SDH, the file's default
+/// first), then a saved one, then a picture one. Without: forced subtitles
+/// in the audio's language (the foreign bits of an English film). Never the
+/// file's default track just for being default (a MULTi release flags its
+/// French subtitles default).
+pub fn pick_subtitle(subs: &[MediaTrack], want: &str, audio_lang: &str) -> Option<usize> {
+    let lang_of = |t: &MediaTrack| crate::subtitles::files::lang3(&t.language).unwrap_or_default();
+    let sdh = |t: &MediaTrack| {
+        let l = t.title.to_lowercase();
+        l.contains("sdh") || l.contains("hearing") || l.split(|c: char| !c.is_alphanumeric()).any(|w| w == "hi" || w == "cc")
+    };
+    let rank = |t: &MediaTrack| (t.image, t.codec == "saved", t.forced, sdh(t), !t.default, t.index);
+    if !want.is_empty() {
+        let mut best: Vec<&MediaTrack> = subs.iter().filter(|t| lang_of(t) == want).collect();
+        best.sort_by_key(|t| rank(t));
+        // Forced-only is not "subtitles on": None, and the player looks
+        // online for a full one.
+        return best.iter().find(|t| !t.forced).map(|t| t.index);
+    }
+    let audio = crate::subtitles::files::lang3(audio_lang).unwrap_or_default();
+    let mut forced: Vec<&MediaTrack> = subs.iter().filter(|t| t.forced && (audio.is_empty() || lang_of(t) == audio || lang_of(t).is_empty())).collect();
+    forced.sort_by_key(|t| rank(t));
+    forced.first().map(|t| t.index)
 }
 
 
@@ -1777,6 +1821,31 @@ mod tests {
                 {"codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
             ]
         }))
+    }
+
+    fn sub(index: usize, language: &str, title: &str, codec: &str, default: bool, forced: bool) -> MediaTrack {
+        MediaTrack { index, language: language.into(), title: title.into(), codec: codec.into(), channels: None, default, forced, url: None, image: codec == "hdmv_pgs_subtitle" }
+    }
+
+    #[test]
+    fn subtitle_picks() {
+        // A MULTi release: French flagged default, English full + SDH + forced.
+        let multi = vec![
+            sub(2, "fre", "VFQ", "subrip", true, false),
+            sub(3, "eng", "English (forced)", "subrip", false, true),
+            sub(4, "eng", "English SDH", "subrip", false, false),
+            sub(5, "eng", "English", "subrip", false, false),
+            sub(6, "eng", "", "hdmv_pgs_subtitle", false, false),
+        ];
+        assert_eq!(pick_subtitle(&multi, "eng", "eng"), Some(5), "plain English text, not the French default");
+        assert_eq!(pick_subtitle(&multi, "", "eng"), Some(3), "off: forced for the audio's language");
+        assert_eq!(pick_subtitle(&multi, "", "fre"), None);
+        // Only French and forced English: nothing (the player looks online).
+        let fr = vec![sub(2, "fre", "", "subrip", true, false), sub(3, "en", "", "subrip", false, true)];
+        assert_eq!(pick_subtitle(&fr, "eng", "eng"), None);
+        // Picture subtitles still count when there's nothing else; saved after the file's own.
+        assert_eq!(pick_subtitle(&[sub(6, "eng", "", "hdmv_pgs_subtitle", false, false), sub(2000, "eng", "", "saved", false, false)], "eng", "eng"), Some(2000));
+        assert_eq!(pick_subtitle(&[sub(6, "English", "", "hdmv_pgs_subtitle", false, false)], "eng", "eng"), Some(6));
     }
 
     #[test]

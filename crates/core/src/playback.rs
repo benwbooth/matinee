@@ -111,6 +111,17 @@ pub struct PlayInfo {
     /// Video size, for crop maths.
     pub width: u32,
     pub height: u32,
+    /// The subtitle to start with (an `index` in `subtitles`), from the
+    /// person's preference: the best track in their language when they have
+    /// subtitles on, else forced subtitles for the audio's language. None:
+    /// start without (or, with `subtitle_language` set, look online).
+    #[serde(default)]
+    pub subtitle_pick: Option<usize>,
+    /// The person's subtitle language (ISO 639-2, "eng") when they have
+    /// subtitles on, else empty. With no `subtitle_pick`, players search
+    /// online subtitles straight away and start the best one in it.
+    #[serde(default)]
+    pub subtitle_language: String,
 }
 
 /// `POST /api/progress`.

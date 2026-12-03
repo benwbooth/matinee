@@ -114,6 +114,10 @@ Item {
         const resume = request && request.start !== undefined && request.start !== null ? request.start : (i.resume || 0)
         mp.setProp("http-header-fields", App.m.authHeader())
         mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume)))
+        // The person's subtitles from the start, never just the file's default
+        // track (a MULTi release flags French): the file's own picked track by
+        // its place among the file's subtitles (mpv's sid), else none for now.
+        mp.setProp("sid", String(embeddedSid(i)))
         // Brought back after a restart: plays until the first picture, then pauses.
         pauseOnPicture = startPaused
         startPaused = false
@@ -127,13 +131,39 @@ Item {
         console.warn("matinee play: loading", App.m.url(info.url))
         mp.command(JSON.stringify(["loadfile", App.m.url(info.url), "replace"]))
     }
-    // Saved subtitles (and, for remuxed streams, the file's own) as tracks.
+    function hasPick(i) { return i && i.subtitle_pick !== null && i.subtitle_pick !== undefined }
+    // mpv numbers a file's subtitle streams 1, 2, ... in order: the pick's
+    // number when it's one of the file's own and played as it is, else "no".
+    function embeddedSid(i) {
+        if (!hasPick(i) || i.method !== "direct") return "no"
+        const own = (i.subtitles || []).filter(s => s.codec !== "saved" && s.index < 1000).map(s => s.index).sort((a, b) => a - b)
+        const n = own.indexOf(i.subtitle_pick)
+        return n >= 0 ? n + 1 : "no"
+    }
+    // Saved subtitles (and, for remuxed streams, the file's own) as tracks;
+    // the picked one is switched on. With nothing in the person's language,
+    // the best one online is fetched and switched on straight away.
     function addSubtitles() {
+        let picked = hasPick(info) && embeddedSid(info) !== "no"
         for (const s of info.subtitles || []) {
             if (!s.url || s.image) continue
             if (info.method === "direct" && s.codec !== "saved") continue
-            mp.command(JSON.stringify(["sub-add", App.m.url(s.url), "auto", s.title || s.language || "Subtitles", s.language || ""]))
+            const mine = hasPick(info) && s.index === info.subtitle_pick
+            if (mine) picked = true
+            mp.command(JSON.stringify(["sub-add", App.m.url(s.url), mine ? "select" : "auto", s.title || s.language || "Subtitles", s.language || ""]))
         }
+        const want = info.subtitle_language || ""
+        if (picked || !want) return
+        const i = info
+        const q = i.method === "direct" && !(request && request.source) ? "file_id=" + i.file_id : "session=" + i.session
+        Async.get(App.m, "/api/subtitles/search?" + q, list => {
+            if (pv.info !== i || mp.sid > 0) return   // moved on, or picked by hand meanwhile
+            const best = (list || []).find(o => o.language === want && o.url)
+            if (!best) return
+            const off = i.start > 0 && i.hls ? "?offset=" + i.start.toFixed(3) : ""
+            mp.command(JSON.stringify(["sub-add", App.m.url(best.url + off), "select", best.title || "Online", best.language]))
+            toast.show("Subtitles: " + (best.title || "found online"))
+        }, () => {})
     }
     function report(ended) {
         if (!info || total <= 0 || (position <= 0 && !ended)) return

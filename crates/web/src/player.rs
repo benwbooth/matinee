@@ -330,6 +330,15 @@ pub fn Player(target: Target) -> impl IntoView {
                     if online_for.get_value() != key {
                         online_for.set_value(key);
                         online.set(Vec::new());
+                        // Start with the person's subtitles (picture ones would need the
+                        // video converted: those wait for a pick from the menu).
+                        let (pick, want) = info.get_untracked().map(|i| {
+                            let text = i.subtitle_pick.filter(|p| i.subtitles.iter().any(|s| s.index == *p && !s.image));
+                            (text, if text.is_some() { String::new() } else { i.subtitle_language.clone() })
+                        }).unwrap_or_default();
+                        if !burned.get_untracked() {
+                            subtitle.set(pick);
+                        }
                         let q = match info.get_untracked() {
                             Some(i) if i.method == "direct" && t.source.is_none() => format!("file_id={}", i.file_id),
                             Some(i) => format!("session={}", i.session),
@@ -339,7 +348,17 @@ pub fn Player(target: Target) -> impl IntoView {
                             if let Ok(r) = Request::get(&format!("/api/subtitles/search?{q}")).send().await {
                                 if r.ok() {
                                     if let Ok(list) = r.json::<Vec<MediaTrack>>().await {
+                                        // Nothing in the person's language in the file: the best
+                                        // one found online (the list comes best first).
+                                        let best = (!want.is_empty() && subtitle.get_untracked().is_none())
+                                            .then(|| list.iter().find(|s| s.language == want).map(|s| s.index))
+                                            .flatten();
                                         online.set(list);
+                                        if let Some(b) = best.filter(|_| alive.get_value()) {
+                                            subtitle.set(Some(b));
+                                            // Once its <track> is on the page.
+                                            set_timeout(move || if let Some(v) = video.get_untracked() { show_text_track(&v, &format!("sub-{b}")) }, std::time::Duration::from_millis(100));
+                                        }
                                     }
                                 }
                             }

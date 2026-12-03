@@ -161,7 +161,12 @@ async fn search(State(state): State<AppState>, user: User, q: Query<SearchQuery>
     }
     let url = if extra.is_empty() { format!("{OS_BASE}/subtitles/{kind}/{id}.json") } else { format!("{OS_BASE}/subtitles/{kind}/{id}/{}.json", extra.join("&")) };
     let reply: Value = http(&state)?.get(&url).send().await.map_err(|e| bad(format!("Can't reach OpenSubtitles ({})", e.without_url())))?.json().await.map_err(|e| bad(format!("OpenSubtitles answered oddly: {e}")))?;
-    let langs: Vec<String> = state.settings.list("subtitles.languages");
+    let mut langs: Vec<String> = state.settings.list("subtitles.languages");
+    // The person's own subtitle language too, if the server's list lacks it.
+    let mine = crate::stream::wanted_subtitles(&state, user.id).await;
+    if !langs.is_empty() && !mine.is_empty() && !langs.contains(&mine) {
+        langs.push(mine);
+    }
     let release = crate::indexers::release::parse(&filename);
     let mut found: Vec<(i64, MediaTrack)> = Vec::new();
     let mut offered = OFFERED.lock().unwrap();
