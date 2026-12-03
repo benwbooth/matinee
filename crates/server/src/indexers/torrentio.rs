@@ -1,7 +1,7 @@
 //! Torrentio (the Stremio add-on's public index of many torrent sites):
 //! answers in about a second with releases for an IMDb id, where a live
 //! search of the indexers takes ten seconds or more. Only a list of
-//! releases is fetched here (directly: it's not torrent traffic); playing
+//! releases is fetched here (through the VPN, like every indexer); playing
 //! one goes through Premiumize or qBittorrent as for any other release.
 
 use super::engine::Release;
@@ -10,8 +10,19 @@ use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-static HTTP: LazyLock<reqwest::Client> =
-    LazyLock::new(|| reqwest::Client::builder().user_agent(super::USER_AGENT).timeout(Duration::from_secs(8)).build().expect("HTTP client"));
+/// One client per proxy address (the setting can change while running).
+static HTTP: LazyLock<std::sync::Mutex<Option<(String, reqwest::Client)>>> = LazyLock::new(Default::default);
+
+fn client(state: &AppState) -> anyhow::Result<reqwest::Client> {
+    let proxy = state.settings.text("vpn.proxy_url");
+    let mut slot = HTTP.lock().unwrap();
+    if let Some((_, c)) = slot.as_ref().filter(|(p, _)| *p == proxy) {
+        return Ok(c.clone());
+    }
+    let c = reqwest::Client::builder().proxy(super::vpn_proxy(state)?).user_agent(super::USER_AGENT).timeout(Duration::from_secs(8)).build()?;
+    *slot = Some((proxy, c.clone()));
+    Ok(c)
+}
 
 /// Releases for a movie, or an episode (season and episode numbers).
 pub async fn search(state: &AppState, imdb: &str, episode: Option<(i64, i64)>) -> anyhow::Result<Vec<Release>> {
@@ -24,7 +35,7 @@ pub async fn search(state: &AppState, imdb: &str, episode: Option<(i64, i64)>) -
         Some((s, e)) => format!("{base}/stream/series/{imdb}:{s}:{e}.json"),
         None => format!("{base}/stream/movie/{imdb}.json"),
     };
-    let v: Value = HTTP.get(&url).send().await?.error_for_status()?.json().await?;
+    let v: Value = client(state)?.get(&url).send().await?.error_for_status()?.json().await?;
     Ok(v.get("streams").and_then(Value::as_array).into_iter().flatten().filter_map(release_of).collect())
 }
 

@@ -297,17 +297,36 @@ fn proxy_url(state: &AppState) -> anyhow::Result<String> {
     Ok(proxy)
 }
 
-/// With its own cookie jar (for signing in), directly: searching and signing
-/// in to torrent sites isn't torrent traffic.
-fn jar_client(_state: &AppState, jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(30)).cookie_provider(jar).build()?)
+/// Everything indexers do goes through the VPN proxy: searches, sign-ins,
+/// page reads and .torrent downloads, so torrent sites only ever see the
+/// VPN's address. Addresses inside the house (Docker names such as jackett
+/// or pia-vpn, localhost, private IPs) go direct: the VPN's DNS can't find
+/// them and they never leave the machine.
+pub fn vpn_proxy(state: &AppState) -> anyhow::Result<reqwest::Proxy> {
+    let proxy = url::Url::parse(&proxy_url(state)?)?;
+    Ok(reqwest::Proxy::custom(move |u| (!is_internal(u)).then(|| proxy.clone())))
+}
+
+/// A Docker name (no dot), localhost, or a private / link-local address.
+pub fn is_internal(u: &url::Url) -> bool {
+    match u.host() {
+        Some(url::Host::Domain(d)) => !d.contains('.') || d.ends_with(".local") || d.ends_with(".internal") || d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80,
+        None => true,
+    }
+}
+
+/// With its own cookie jar (for signing in), through the VPN.
+fn jar_client(state: &AppState, jar: Arc<reqwest::cookie::Jar>) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().proxy(vpn_proxy(state)?).user_agent(USER_AGENT).timeout(Duration::from_secs(30)).cookie_provider(jar).build()?)
 }
 
 /// Downloading a .torrent file: through the VPN, not following redirects
 /// (a download link may end at a magnet). Only used when there's no magnet.
 pub fn http_no_redirect(state: &AppState) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(proxy_url(state)?)?)
+        .proxy(vpn_proxy(state)?)
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -315,10 +334,10 @@ pub fn http_no_redirect(state: &AppState) -> anyhow::Result<reqwest::Client> {
 }
 
 /// An HTTP client for searching torrent sites and reading their pages:
-/// directly. Only .torrent downloads (`http_no_redirect`) and BitTorrent
-/// itself go through the VPN.
-pub fn http(_state: &AppState) -> anyhow::Result<reqwest::Client> {
+/// through the VPN (refused when no VPN proxy is set).
+pub fn http(state: &AppState) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .proxy(vpn_proxy(state)?)
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .cookie_store(true)
@@ -516,8 +535,9 @@ async fn load_indexer(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Option
     let tags: Vec<String> = row.try_get::<String, _>("tags").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let flare = (!flare_url.trim().is_empty() && (flare_tags.is_empty() || tags.iter().any(|t| flare_tags.iter().any(|f| f.eq_ignore_ascii_case(t))))).then(|| engine::Flare {
         url: flare_url.trim().to_owned(),
-        // Searching isn't torrent traffic: FlareSolverr browses directly.
-        proxy: String::new(),
+        // FlareSolverr browses through the VPN too, so the Cloudflare
+        // clearance it gets belongs to the address the searches come from.
+        proxy: state.settings.text("vpn.proxy_url"),
         timeout_ms: (state.settings.number("indexers.flaresolverr_timeout").clamp(10, 180) * 1000) as u64,
     });
     Some(Indexer { id, name: row.get("name"), def: (*def).clone(), settings, session, pace, debug, flare, clearance: state.indexers.clearance(id) })
@@ -1798,4 +1818,22 @@ pub fn routes() -> Router<AppState> {
         .route("/api/indexers/{id}/retry", post(retry))
         .merge(feed::routes())
         .merge(arrs::routes())
+}
+
+#[cfg(test)]
+mod vpn_tests {
+    use super::is_internal;
+
+    #[test]
+    fn house_addresses_skip_the_vpn_and_sites_dont() {
+        let i = |u: &str| is_internal(&url::Url::parse(u).unwrap());
+        assert!(i("http://jackett:9117/api"));
+        assert!(i("http://pia-vpn:9696/1/api"));
+        assert!(i("http://192.168.1.10:9117/"));
+        assert!(i("http://172.19.0.5/"));
+        assert!(i("http://localhost:8080/"));
+        assert!(!i("https://torrentio.strem.fun/stream/movie/tt1.json"));
+        assert!(!i("https://1337x.to/search/x/1/"));
+        assert!(!i("https://8.8.8.8/"));
+    }
 }

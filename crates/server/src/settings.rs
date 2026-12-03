@@ -115,7 +115,7 @@ const DEFS: &[Def] = &[
         key: "vpn.proxy_url",
         section: "VPN",
         label: "VPN proxy",
-        help: "Downloading .torrent files goes through this proxy inside the VPN (BitTorrent itself runs inside the VPN in qBittorrent). Searching torrent sites, Discover and subtitles go directly. Magnet links are used whenever a site offers one.",
+        help: "Everything Matinee does with torrent sites goes through this proxy inside the VPN: searches, signing in, Torrentio, FlareSolverr and .torrent downloads (BitTorrent itself runs inside the VPN in qBittorrent). Indexers at addresses inside the house (Jackett, Prowlarr) are reached directly. Discover and subtitles go directly. Empty: indexers are switched off rather than used without the VPN.",
         kind: || SettingKind::Text,
         default: || json!("http://pia-vpn:8888"),
     },

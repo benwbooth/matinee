@@ -69,7 +69,7 @@ pub struct Indexer {
     pub clearance: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
-/// Where FlareSolverr runs, and the proxy it should use (none for searches).
+/// Where FlareSolverr runs, and the proxy it browses through (the VPN's).
 #[derive(Clone, Debug)]
 pub struct Flare {
     pub url: String,
