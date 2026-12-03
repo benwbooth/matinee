@@ -12,9 +12,26 @@ Item {
     property string filter: "all"       // all, active, done, problems
     property bool mineOnly: true
     property var confirm: null           // item to remove
+    property var vpn: null               // GET /api/health/vpn (TorrentVpn)
 
     function reload() {
         Async.get(App.m, "/api/downloads", r => dl.listing = r, () => {})
+    }
+    function loadVpn() { Async.get(App.m, "/api/health/vpn", r => dl.vpn = r, () => {}) }
+    Timer { interval: 15000; repeat: true; running: dl.visible && App.m && App.m.signedIn; triggeredOnStart: true; onTriggered: dl.loadVpn() }
+    // The VPN indicator's tooltip: the server's explanation, then each fact.
+    function vpnDetails(v) {
+        if (!v) return ""
+        const lines = [v.explanation, ""]
+        lines.push("VPN: " + (v.vpn_up ? "connected" : v.vpn_state) + (v.region ? " to " + v.region : "") + (v.server ? " (" + v.server + ")" : ""))
+        if (v.exit_ip) lines.push("The internet sees: " + v.exit_ip + (v.exit_city || v.exit_country ? " (" + [v.exit_city, v.exit_country].filter(x => !!x).join(", ") + ")" : "")
+                                 + (v.ip_differs_from_home === true ? ", not your home address" : v.ip_differs_from_home === false ? " — your home address!" : ""))
+        lines.push("Kill switch: " + (v.kill_switch ? "on (nothing can leave outside the VPN)" : "not confirmed"))
+        lines.push("qBittorrent tied to the VPN only: " + (v.bound_to_vpn ? "yes" : "no"))
+        lines.push("Forwarded port: " + (v.forwarded_port || "none")
+                   + (v.listen_port ? " · qBittorrent listens on " + v.listen_port + (v.port_matches ? " (matches)" : " (doesn't match)") : ""))
+        lines.push("Others can connect in: " + (v.connectable ? "yes" : "no" + (v.qbit_status ? " (qBittorrent says " + v.qbit_status + ")" : "")))
+        return lines.join("\n")
     }
     function loadMine() { Async.get(App.m, "/api/downloads/mine", r => dl.mine = r, () => {}) }
     Timer { interval: 2000; repeat: true; running: dl.visible && App.m && App.m.signedIn; triggeredOnStart: true; onTriggered: dl.reload() }
@@ -64,6 +81,33 @@ Item {
                     { text: "Done", tip: "Finished or seeding" }, { text: "Problems", tip: "Errors and stalled ones" }]
             current: ["all", "active", "done", "problems"].indexOf(dl.filter)
             onPicked: i => dl.filter = ["all", "active", "done", "problems"][i]
+        }
+        // Torrent protection at a glance: green = VPN + kill switch + open
+        // port, amber = protected but slower, red = not protected / stopped.
+        Rectangle {
+            id: vpnPill
+            visible: dl.vpn !== null
+            height: Theme.controlHeight
+            width: vpnRow.implicitWidth + 20
+            radius: height / 2
+            readonly property color tone: !dl.vpn ? Theme.fgTertiary : dl.vpn.level === "info" ? Theme.good : dl.vpn.level === "warning" ? "#f5a623" : Theme.danger
+            color: Qt.rgba(tone.r, tone.g, tone.b, 0.14)
+            border.width: 1
+            border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.35)
+            Row {
+                id: vpnRow
+                anchors.centerIn: parent
+                spacing: 7
+                Rectangle { width: 8; height: 8; radius: 4; color: vpnPill.tone; anchors.verticalCenter: parent.verticalCenter }
+                GLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: dl.vpn ? dl.vpn.headline : ""
+                    font.pixelSize: Theme.small
+                    color: Theme.fg
+                }
+            }
+            HoverHandler { id: vpnHover }
+            GTip { visible: vpnHover.hovered; text: dl.vpnDetails(dl.vpn) }
         }
         GSwitch {
             height: Theme.controlHeight

@@ -180,6 +180,48 @@ pub struct VpnStatus {
     pub exit_ip: Option<String>,
 }
 
+/// Is torrent traffic protected? `GET /api/health/vpn` (owner): the VPN,
+/// its kill switch and forwarded port, and qBittorrent's side of it, each a
+/// plain fact plus a headline and explanation for the indicator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentVpn {
+    /// Info = all good, Warning = protected but slower, Error = not protected
+    /// or nothing downloads.
+    pub level: Level,
+    /// Short words for the indicator, e.g. "VPN on · port open".
+    pub headline: String,
+    /// A sentence or two in plain words for the tooltip.
+    pub explanation: String,
+    /// The tunnel is connected (and pia-vpn's status is fresh).
+    pub vpn_up: bool,
+    /// connecting, connected, down, or unknown.
+    pub vpn_state: String,
+    pub region: Option<String>,
+    pub server: Option<String>,
+    /// What the internet sees for torrent traffic (checked through the VPN).
+    pub exit_ip: Option<String>,
+    /// Two-letter country of the exit address, e.g. "CH".
+    pub exit_country: Option<String>,
+    pub exit_city: Option<String>,
+    /// The exit address isn't this home's own address.
+    pub ip_differs_from_home: Option<bool>,
+    /// pia-vpn proved at connect that traffic outside the tunnel is blocked.
+    pub kill_switch: bool,
+    pub kill_switch_checked_at: Option<String>,
+    /// The port PIA forwards to us.
+    pub forwarded_port: Option<u16>,
+    /// The port qBittorrent listens on.
+    pub listen_port: Option<u16>,
+    pub port_matches: bool,
+    /// qBittorrent is bound to the VPN interface (tun0) only.
+    pub bound_to_vpn: bool,
+    /// qBittorrent's own word: connected (peers reach it), firewalled, disconnected.
+    pub qbit_status: Option<String>,
+    /// Peers can connect in (qBittorrent says "connected").
+    pub connectable: bool,
+    pub checked_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackupFile {
     pub name: String,

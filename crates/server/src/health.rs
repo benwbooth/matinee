@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
-use matinee_core::{ContainerState, DiskUsage, HealthCheck, HealthReport, Level, Role, VpnStatus};
+use matinee_core::{ContainerState, DiskUsage, HealthCheck, HealthReport, Level, Role, TorrentVpn, VpnStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -28,7 +28,18 @@ struct Inner {
     disks: Vec<DiskUsage>,
     containers: Vec<ContainerState>,
     vpn: Option<VpnStatus>,
-    proxy_checked: Option<(DateTime<Utc>, Result<String, String>)>,
+    proxy_checked: Option<(DateTime<Utc>, Result<ExitInfo, String>)>,
+    /// This home's own public address (checked directly, with the proxy check).
+    home_ip: Option<String>,
+}
+
+/// Where the VPN proxy (and so qBittorrent, in the same network namespace)
+/// meets the internet.
+#[derive(Clone, Debug, Default)]
+struct ExitInfo {
+    ip: String,
+    country: Option<String>,
+    city: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -222,13 +233,30 @@ async fn check_proxy(state: &AppState) -> (Outcome, Option<String>) {
     let result = match previous {
         Some((at, r)) if Utc::now() - at < PROXY_EVERY => r,
         _ => {
-            let r = proxy_exit_ip(&state.settings.text("vpn.proxy_url")).await;
-            state.health.inner.lock().unwrap().proxy_checked = Some((Utc::now(), r.clone()));
+            let proxy = state.settings.text("vpn.proxy_url");
+            let (r, home) = tokio::join!(proxy_exit(&proxy), home_ip());
+            let mut inner = state.health.inner.lock().unwrap();
+            inner.proxy_checked = Some((Utc::now(), r.clone()));
+            if home.is_some() {
+                inner.home_ip = home;
+            }
             r
         }
     };
+    let home = state.health.inner.lock().unwrap().home_ip.clone();
     match result {
-        Ok(ip) => (ok("vpn_proxy", "VPN proxy", format!("Working; the internet sees {ip}")), Some(ip)),
+        Ok(e) if home.as_deref() == Some(e.ip.as_str()) => (
+            err("vpn_proxy", "VPN proxy", format!("Traffic through the VPN comes out at this home's own address {}: the VPN isn't hiding it", e.ip)),
+            Some(e.ip),
+        ),
+        Ok(e) => {
+            let place = match (&e.city, &e.country) {
+                (Some(c), Some(k)) => format!(" ({c}, {k})"),
+                (None, Some(k)) => format!(" ({k})"),
+                _ => String::new(),
+            };
+            (ok("vpn_proxy", "VPN proxy", format!("Working; the internet sees {}{place}", e.ip)), Some(e.ip))
+        }
         Err(e) => (err("vpn_proxy", "VPN proxy", format!("Not working: {e}. Indexer searches will fail")), None),
     }
 }
@@ -239,7 +267,7 @@ pub async fn proxy_works(state: &AppState) -> bool {
     match previous {
         Some((at, r)) if Utc::now() - at < TimeDelta::minutes(2) => r.is_ok(),
         _ => {
-            let r = proxy_exit_ip(&state.settings.text("vpn.proxy_url")).await;
+            let r = proxy_exit(&state.settings.text("vpn.proxy_url")).await;
             let ok = r.is_ok();
             state.health.inner.lock().unwrap().proxy_checked = Some((Utc::now(), r));
             ok
@@ -284,12 +312,20 @@ async fn check_indexers(state: &AppState) -> Vec<Outcome> {
     out
 }
 
-async fn proxy_exit_ip(proxy: &str) -> Result<String, String> {
+/// The exit address (and its place) through the VPN proxy: ipinfo.io, or
+/// just the address from ipify when ipinfo doesn't answer.
+async fn proxy_exit(proxy: &str) -> Result<ExitInfo, String> {
     let client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(proxy).map_err(|e| e.to_string())?)
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
+    let info: Option<Value> = async { client.get("https://ipinfo.io/json").send().await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(ip) = info.as_ref().and_then(|v| field(v, "ip")) {
+        let v = info.as_ref().unwrap();
+        return Ok(ExitInfo { ip, country: field(v, "country"), city: field(v, "city") });
+    }
     let ip = client
         .get("https://api.ipify.org")
         .send()
@@ -299,7 +335,15 @@ async fn proxy_exit_ip(proxy: &str) -> Result<String, String> {
         .text()
         .await
         .map_err(|e| e.to_string())?;
-    Ok(ip.trim().to_owned())
+    Ok(ExitInfo { ip: ip.trim().to_owned(), ..Default::default() })
+}
+
+/// This home's own public address (directly, not through the VPN), to make
+/// sure the VPN's exit isn't it.
+async fn home_ip() -> Option<String> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let ip = client.get("https://api.ipify.org").send().await.ok()?.error_for_status().ok()?.text().await.ok()?;
+    Some(ip.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -563,7 +607,7 @@ pub async fn run(state: &AppState) -> anyhow::Result<String> {
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/health", get(report)).route("/api/health/summary", get(summary))
+    Router::new().route("/api/health", get(report)).route("/api/health/summary", get(summary)).route("/api/health/vpn", get(torrent_vpn))
 }
 
 /// The full report: the owner, or an access token of the owner's (for the updater).
@@ -572,6 +616,119 @@ async fn report(State(state): State<AppState>, user: User) -> AppResult<Json<Hea
         return Err(AppError::Forbidden);
     }
     Ok(Json(state.health.report()))
+}
+
+/// Is torrent traffic protected? The VPN's last status (from the health
+/// run) and qBittorrent's side right now. Owner only, like Downloads.
+async fn torrent_vpn(State(state): State<AppState>, user: User) -> AppResult<Json<TorrentVpn>> {
+    if user.role != Role::Owner {
+        return Err(AppError::Forbidden);
+    }
+    Ok(Json(torrent_vpn_now(&state)))
+}
+
+pub fn torrent_vpn_now(state: &AppState) -> TorrentVpn {
+    use crate::qbit::{num, text};
+    let (vpn, exit, home, checked_at) = {
+        let inner = state.health.inner.lock().unwrap();
+        let exit = inner.proxy_checked.as_ref().and_then(|(_, r)| r.as_ref().ok().cloned());
+        let checked = inner.checks.iter().find(|c| c.name == "vpn").map(|c| c.checked_at.clone());
+        (inner.vpn.clone(), exit, inner.home_ip.clone(), checked)
+    };
+    // Read the status file afresh too, so the indicator follows a dropped
+    // tunnel within seconds rather than at the next health run.
+    let vpn = read_vpn_status(&state.settings.text("vpn.status_dir")).or(vpn);
+    let stale = vpn.as_ref().is_none_or(|v| age(v.updated_at.as_deref()).is_none_or(|a| a > VPN_STATUS_STALE));
+    let vpn_state = vpn.as_ref().map(|v| v.state.clone()).unwrap_or_else(|| "unknown".into());
+    let vpn_up = !stale && vpn_state == "connected";
+    let kill_switch = vpn.as_ref().is_some_and(|v| v.kill_switch_verified_at.is_some()) && vpn_up;
+    let forwarded_port = vpn.as_ref().and_then(|v| v.port).filter(|p| *p > 0).filter(|_| vpn_up);
+
+    let snap = state.qbit.snapshot();
+    let qbit_status = snap.connected.then(|| text(&snap.server_state, "connection_status")).filter(|s| !s.is_empty());
+    let listen_port = (!snap.preferences.is_empty()).then(|| num(&snap.preferences, "listen_port") as u16).filter(|p| *p > 0);
+    let bound_to_vpn = text(&snap.preferences, "current_network_interface") == "tun0";
+    let port_matches = forwarded_port.is_some() && forwarded_port == listen_port;
+    let connectable = qbit_status.as_deref() == Some("connected");
+    let ip_differs_from_home = match (&exit, &home) {
+        (Some(e), Some(h)) => Some(&e.ip != h),
+        _ => None,
+    };
+    let place = exit.as_ref().and_then(|e| e.country.clone()).or_else(|| vpn.as_ref().and_then(|v| v.region.clone()));
+
+    let (level, headline, explanation) = if !vpn_up {
+        (
+            Level::Error,
+            match vpn_state.as_str() {
+                "connecting" => "VPN connecting".to_owned(),
+                _ => "VPN down".to_owned(),
+            },
+            "The VPN tunnel isn't up, so the kill switch is holding all torrent traffic back: nothing downloads or uploads until it reconnects (it retries by itself). Your home address is never used.".to_owned(),
+        )
+    } else if ip_differs_from_home == Some(false) {
+        (Level::Error, "VPN not hiding you".into(), "Torrent traffic is coming out at this home's own internet address. Stop downloads and check the pia-vpn container.".into())
+    } else if !kill_switch || !bound_to_vpn {
+        (
+            Level::Error,
+            "Kill switch not confirmed".into(),
+            if !kill_switch {
+                "The VPN is up, but it didn't prove that traffic outside the tunnel is blocked. Restart the pia-vpn container.".into()
+            } else {
+                "qBittorrent isn't tied to the VPN connection (tun0). Set Options › Advanced › Network interface to tun0.".into()
+            },
+        )
+    } else if forwarded_port.is_none() {
+        (Level::Warning, "VPN on · no open port".into(), "Downloads are protected by the VPN, but no port is forwarded yet, so other people can't connect to you and torrents may be slower.".into())
+    } else if !port_matches {
+        (
+            Level::Warning,
+            "VPN on · port mismatch".into(),
+            format!(
+                "Downloads are protected, but qBittorrent listens on {} while the VPN forwards {}. The port updater fixes this within a minute.",
+                listen_port.map(|p| p.to_string()).unwrap_or_else(|| "an unknown port".into()),
+                forwarded_port.unwrap_or_default()
+            ),
+        )
+    } else if !connectable {
+        (
+            Level::Warning,
+            "VPN on · port not reachable".into(),
+            format!("Downloads are protected and port {} is forwarded, but qBittorrent says it's {}: other people can't reach it yet.", forwarded_port.unwrap_or_default(), qbit_status.clone().unwrap_or_else(|| "not reachable".into())),
+        )
+    } else {
+        (
+            Level::Info,
+            "VPN on · port open".into(),
+            format!(
+                "Every torrent goes through the VPN{}{}. If the VPN drops, the kill switch stops all torrent traffic. Port {} is forwarded, so other people can connect to you for faster downloads.",
+                place.as_ref().map(|p| format!(" ({p})")).unwrap_or_default(),
+                exit.as_ref().map(|e| format!(" and the internet sees {}, not your home", e.ip)).unwrap_or_default(),
+                forwarded_port.unwrap_or_default()
+            ),
+        )
+    };
+    TorrentVpn {
+        level,
+        headline,
+        explanation,
+        vpn_up,
+        vpn_state,
+        region: vpn.as_ref().and_then(|v| v.region.clone()),
+        server: vpn.as_ref().and_then(|v| v.server.clone()),
+        exit_ip: exit.as_ref().map(|e| e.ip.clone()),
+        exit_country: exit.as_ref().and_then(|e| e.country.clone()),
+        exit_city: exit.as_ref().and_then(|e| e.city.clone()),
+        ip_differs_from_home,
+        kill_switch,
+        kill_switch_checked_at: vpn.as_ref().and_then(|v| v.kill_switch_verified_at.clone()),
+        forwarded_port,
+        listen_port,
+        port_matches,
+        bound_to_vpn,
+        qbit_status,
+        connectable,
+        checked_at,
+    }
 }
 
 /// Just the overall level and which checks aren't fine; no details. For
