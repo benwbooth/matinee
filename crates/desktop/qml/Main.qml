@@ -603,6 +603,7 @@ ApplicationWindow {
             case "calmode": calendarView.mode = arg; break
             case "subpanel": player.showSubtitles(); break
             case "subscale": player.setSubScale(Number(arg)); break
+            case "size": { const [w, h] = arg.split("x").map(Number); win.width = w; win.height = h; break }
             case "genre": discoverView.browseGenreOf(arg.split(":")[0], arg.split(":")[1] === "shows"); break
             case "signin": { const [u, pw, dn] = arg.split(":"); Async.call(m, k => m.signIn(k, m.env("MATINEE_SERVER"), u, pw, dn || ""), r => console.log("matinee test: signed in:", r.ok, r.error)); break }
             case "mpv": { const i = arg.indexOf(":"); player.setMpv(arg.slice(0, i), arg.slice(i + 1)); break }

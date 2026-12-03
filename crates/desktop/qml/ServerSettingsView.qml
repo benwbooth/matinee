@@ -186,16 +186,19 @@ Item {
         // {"type": "number", "min": 1, "max": 9, "unit": "days"}, {"type": "choice", "options": [[value, label]]}...
         readonly property string kind: setting.kind ? setting.kind.type || "" : ""
         readonly property var opts: setting.kind || null
-        height: Math.max(text.implicitHeight, ctl.height) + 22
+        // Narrow: the control goes under its explanation, full width.
+        readonly property bool stacked: width < Math.round(560 * Theme.pt)
+        height: stacked ? text.implicitHeight + ctl.height + 30 : Math.max(text.implicitHeight, ctl.height) + 22
         Rectangle { visible: row.changed; x: -16; width: 3; height: parent.height - 10; y: 5; radius: 1.5; color: Theme.accent }
         Column {
             id: text
             y: 11
-            width: parent.width - ctl.width - 24
+            width: row.stacked ? parent.width : parent.width - ctl.width - 24
             spacing: 3
-            Row {
+            Flow {
+                width: parent.width
                 spacing: 6
-                GLabel { text: row.setting.label; font.weight: Font.DemiBold }
+                GLabel { width: Math.min(implicitWidth, parent.width); text: row.setting.label; font.weight: Font.DemiBold; wrapMode: Text.Wrap; elide: Text.ElideNone }
                 Rectangle {
                     visible: row.changed
                     height: 16; width: chg.implicitWidth + 12; radius: 8; color: Qt.rgba(0.75, 0.09, 0.18, 0.3)
@@ -211,9 +214,9 @@ Item {
         }
         Column {
             id: ctl
-            anchors.right: parent.right
-            y: 11
-            width: Math.round(280 * Theme.pt)
+            x: row.stacked ? 0 : parent.width - width
+            y: row.stacked ? text.y + text.implicitHeight + 8 : 11
+            width: row.stacked ? parent.width : Math.min(Math.round(280 * Theme.pt), Math.round(parent.width * 0.42))
             spacing: 4
             GField {
                 visible: row.kind === "text" || row.kind === "secret" || row.kind === "number"
