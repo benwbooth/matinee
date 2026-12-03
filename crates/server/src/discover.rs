@@ -71,10 +71,24 @@ async fn open(State(state): State<AppState>, user: User, Json(r): Json<OpenReque
         };
         crate::acquire::movies::add_movie(&state, &crate::acquire::movies::AddMovie { tmdb, monitored: Some(false), ..Default::default() }).await.map_err(fail)?
     } else {
-        let tvdb = match r.tvdb_id.filter(|x| *x > 0) {
+        // TMDB's own lists carry only TMDB's id: ask it for TheTVDB's and
+        // IMDb's (shows are added by TheTVDB's id, as Sonarr does).
+        let (mut tvdb_id, mut imdb_id) = (r.tvdb_id.filter(|x| *x > 0), r.imdb_id.clone().filter(|x| !x.is_empty()));
+        if tvdb_id.is_none() && let Some(t) = r.tmdb_id.filter(|x| *x > 0) {
+            let key = tmdb_key(&state);
+            if !key.is_empty()
+                && let Ok(v) = fetch(&state, &format!("{TMDB}/tv/{t}/external_ids?api_key={key}")).await
+            {
+                tvdb_id = v.get("tvdb_id").and_then(Value::as_i64).filter(|x| *x > 0);
+                if imdb_id.is_none() {
+                    imdb_id = v.get("imdb_id").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned);
+                }
+            }
+        }
+        let tvdb = match tvdb_id {
             Some(t) => t,
             None => {
-                let imdb = r.imdb_id.clone().ok_or_else(|| crate::error::bad("That show has no id to look up."))?;
+                let imdb = imdb_id.ok_or_else(|| crate::error::bad("That show has no id to look up."))?;
                 crate::acquire::metadata::search_titles(&state, "series", &format!("imdb:{imdb}")).await.map_err(fail)?.first().and_then(|m| m.tvdb_id).ok_or_else(|| crate::error::bad("Couldn't find that show."))?
             }
         };
