@@ -1418,11 +1418,20 @@ async fn remote_file(State(state): State<AppState>, user: User, Path(id): Path<S
     }
     let res = up.send().await.map_err(|e| anyhow::anyhow!("can't reach Premiumize: {}", e.without_url()))?;
     let mut out = Response::builder().status(res.status().as_u16());
-    for h in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::LAST_MODIFIED, header::ETAG] {
+    for h in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::LAST_MODIFIED, header::ETAG] {
         if let Some(v) = res.headers().get(h.as_str()) {
             out = out.header(h, v.as_bytes());
         }
     }
+    // Premiumize's CDN says application/octet-stream and no Accept-Ranges,
+    // and our URL has no extension: iOS (AVPlayer) then refuses the file
+    // ("Cannot Open"). Name the type from the file and offer byte ranges.
+    let name = url.split(['?', '#']).next().unwrap_or(&url).rsplit('/').next().unwrap_or("");
+    let ctype = match crate::torrent_stream::content_type(name) {
+        "application/octet-stream" => res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned(),
+        t => t.to_owned(),
+    };
+    out = out.header(header::CONTENT_TYPE, ctype).header(header::ACCEPT_RANGES, "bytes");
     Ok(out.body(Body::from_stream(res.bytes_stream())).map_err(anyhow::Error::from)?)
 }
 

@@ -323,7 +323,7 @@ pub async fn status(state: &AppState, hash: &str) -> Result<Value> {
     }))
 }
 
-fn content_type(name: &str) -> &'static str {
+pub(crate) fn content_type(name: &str) -> &'static str {
     match name.rsplit('.').next().map(|x| x.to_lowercase()).as_deref() {
         Some("mp4" | "m4v") => "video/mp4",
         Some("webm") => "video/webm",
