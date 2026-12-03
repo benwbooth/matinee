@@ -89,6 +89,7 @@ Item {
             if (!fresh.length) browseDone = true
             browseItems = browseItems.concat(fresh)
             browsePage = page + 1
+            Qt.callLater(grid.check)
         }, e => { browseLoading = false; browseDone = true; Async.onError(e) })
     }
     // A genre from the bar at the top: its popular movies (or shows).
@@ -281,7 +282,14 @@ Item {
                     onWatchlist: it => dv.watch(it)
                 }
             }
-            onContentYChanged: if (contentY + height > contentHeight - height) dv.more()
+            // Within a screen of the end: the next page. Also as pages
+            // arrive or the window grows: a page that doesn't fill a wide
+            // window gave no scrollbar, so it never loaded more (a genre's
+            // 2,000 shows looked like 20).
+            function check() { if (dv.browsing && contentY + height > contentHeight - height) dv.more() }
+            onContentYChanged: check()
+            onContentHeightChanged: Qt.callLater(check)
+            onHeightChanged: Qt.callLater(check)
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         }
         KineticWheel { anchors.fill: grid; flickable: grid; notch: 120 }
