@@ -72,9 +72,6 @@ Item {
     function stateText(s, live) { return live ? "Live now" : ({ downloaded: "On the drive", missing: "Missing", upcoming: "Coming", airing: "On air", unmonitored: "Not followed" })[s] || s }
     function timeOf(e) { return e.all_day ? "" : Qt.formatTime(new Date(e.start), "h:mm AP") }
 
-    // A compact chip with a time, measured, so month cells fit as many as they can.
-    Chip { id: chipProbe; visible: false; compact: true; width: 120; ev: ({ title: "X", start: "2026-01-01T13:00:00Z", all_day: false, status: "", live: false, title_id: 0 }) }
-
     // ---- bar (wraps onto a second line when narrow) ----
     Flow {
         id: bar
@@ -124,19 +121,34 @@ Item {
             property var ev: ({})
             property bool compact: false
             width: parent ? parent.width : 100
-            height: chipCol.implicitHeight + (compact ? 6 : 10)
+            readonly property real posterW: Math.round((compact ? 22 : 30) * Theme.pt)
+            height: Math.max(chipCol.implicitHeight, poster.visible ? poster.height : 0) + (compact ? 6 : 10)
             radius: 6
             color: chipHover.hovered ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
             HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: cv.openTitle(chip.ev.title_id) }
             Rectangle { width: 3; height: parent.height - 6; y: 3; x: 3; radius: 1.5; color: cv.stateColor(chip.ev.status, chip.ev.live) }
+            // The box art, small.
+            Rectangle {
+                id: poster
+                visible: !!chip.ev.poster
+                x: 9
+                anchors.verticalCenter: parent.verticalCenter
+                width: chip.posterW
+                height: Math.round(chip.posterW * 1.5)
+                radius: 3
+                color: Theme.field
+                clip: true
+                Image { anchors.fill: parent; source: chip.ev.poster ? App.img(chip.ev.poster, 90) : ""; fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize.width: 90 }
+            }
             Column {
                 id: chipCol
-                x: 10
+                x: poster.visible ? poster.x + poster.width + 6 : 10
                 anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - 14
-                GLabel { width: parent.width; text: chip.ev.title; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 2 }
-                GLabel { visible: text !== ""; width: parent.width; text: chip.compact ? cv.timeOf(chip.ev) : [cv.timeOf(chip.ev), chip.ev.subtitle].filter(x => x).join(" · "); color: Theme.fgSecondary; font.pixelSize: Theme.caption; wrapMode: chip.compact ? Text.NoWrap : Text.Wrap; maximumLineCount: 2 }
+                width: parent.width - x - 4
+                // Titles wrap as far as they need: the rows grow to fit.
+                GLabel { width: parent.width; text: chip.ev.title; font.pixelSize: Theme.small; font.weight: Font.DemiBold; wrapMode: Text.Wrap; elide: Text.ElideNone }
+                GLabel { visible: text !== ""; width: parent.width; text: chip.compact ? cv.timeOf(chip.ev) : [cv.timeOf(chip.ev), chip.ev.subtitle].filter(x => x).join(" · "); color: Theme.fgSecondary; font.pixelSize: Theme.caption; wrapMode: Text.Wrap; elide: Text.ElideNone }
             }
             GTip { visible: chipHover.hovered; text: chip.ev.title + (chip.ev.subtitle ? " · " + chip.ev.subtitle : "") + "\n" + cv.stateText(chip.ev.status, chip.ev.live) + (cv.timeOf(chip.ev) ? " · " + cv.timeOf(chip.ev) : "") }
         }
@@ -227,7 +239,7 @@ Item {
             }
         }
 
-        // ---- month: six weeks ----
+        // ---- month: six weeks; a week grows taller when a day needs the room ----
         Column {
             id: month
             visible: cv.mode === "month"
@@ -235,64 +247,79 @@ Item {
             width: parent.width - 48
             height: parent.height - 16
             spacing: 4
+            readonly property real cellW: (month.width - 24) / 7
+            // A week's height when nothing needs more: six fill the view.
+            readonly property real baseH: Math.max(Math.round(90 * Theme.pt), (month.height - 30) / 6)
             Row {
                 spacing: 4
                 Repeater {
                     model: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                    GLabel { required property var modelData; width: (month.width - 24) / 7; text: modelData; color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; horizontalAlignment: Text.AlignHCenter }
+                    GLabel { required property var modelData; width: month.cellW; text: modelData; color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; horizontalAlignment: Text.AlignHCenter }
                 }
             }
-            Grid {
-                columns: 7
-                spacing: 4
-                Repeater {
-                    model: cv.mode === "month" ? 42 : 0
-                    delegate: Rectangle {
-                        required property int index
-                        readonly property date day: cv.addDays(cv.range.from, index)
-                        readonly property bool inMonth: day.getMonth() === cv.anchor.getMonth()
-                        readonly property bool today: cv.iso(day) === cv.iso(new Date())
-                        readonly property var evs: cv.on(cv.iso(day))
-                        width: (month.width - 24) / 7
-                        height: (month.height - 30) / 6
-                        radius: 8
-                        color: today ? Qt.rgba(0.75, 0.09, 0.18, 0.14) : inMonth ? Theme.card : Qt.rgba(1, 1, 1, 0.015)
-                        border.width: today ? 1 : 0
-                        border.color: Qt.rgba(0.88, 0.14, 0.25, 0.5)
-                        clip: true
-                        GLabel { x: 8; y: 5; text: day.getDate(); font.bold: parent.today; color: parent.today ? Theme.accentBright : parent.inMonth ? Theme.fg : Theme.fgTertiary; font.pixelSize: Theme.small }
-                        Column {
-                            x: 4; y: 24
-                            width: parent.width - 8
-                            spacing: 2
-                            // As many chips as fit, keeping a line for "+N more" when some don't.
-                            readonly property int avail: parent.height - 28
-                            readonly property int chipH: chipProbe.height + 2
-                            readonly property int moreH: Math.round(18 * Theme.pt)
-                            readonly property int n: parent.evs.length
-                            readonly property int shown: n * chipH <= avail ? n : Math.max(0, Math.floor((avail - moreH) / chipH))
-                            Repeater {
-                                model: parent.parent.evs.slice(0, parent.shown)
-                                delegate: Chip { required property var modelData; ev: modelData; compact: true; width: parent.width }
+            Item {
+            width: parent.width
+            height: parent.height - 24
+            Flickable {
+                id: monthFlick
+                anchors.fill: parent
+                contentHeight: weeks.height
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                Column {
+                    id: weeks
+                    width: parent.width
+                    spacing: 4
+                    Repeater {
+                        model: cv.mode === "month" ? 6 : 0
+                        delegate: Row {
+                            id: weekRow
+                            required property int index
+                            spacing: 4
+                            property real tallest: 0
+                            function measure() {
+                                let t = 0
+                                for (let k = 0; k < cells.count; k++) { const c = cells.itemAt(k); if (c) t = Math.max(t, c.needed) }
+                                tallest = t
                             }
-                            GLabel {
-                                id: moreLabel
-                                readonly property int hidden: parent.n - parent.shown
-                                visible: hidden > 0
-                                leftPadding: 6
-                                text: "+" + hidden + " more"
-                                font.underline: moreHover.hovered
-                                HoverHandler { id: moreHover; cursorShape: Qt.PointingHandCursor }
-                                TapHandler { onTapped: { cv.anchor = moreLabel.parent.parent.day; cv.mode = "day" } }
-                                color: Theme.blue
-                                font.pixelSize: Theme.caption
+                            height: Math.max(month.baseH, tallest)
+                            Repeater {
+                                id: cells
+                                model: 7
+                                delegate: Rectangle {
+                                    required property int index
+                                    readonly property date day: cv.addDays(cv.range.from, weekRow.index * 7 + index)
+                                    readonly property bool inMonth: day.getMonth() === cv.anchor.getMonth()
+                                    readonly property bool today: cv.iso(day) === cv.iso(new Date())
+                                    readonly property var evs: cv.on(cv.iso(day))
+                                    readonly property real needed: chips.implicitHeight + 30
+                                    onNeededChanged: weekRow.measure()
+                                    Component.onCompleted: weekRow.measure()
+                                    width: month.cellW
+                                    height: weekRow.height
+                                    radius: 8
+                                    color: today ? Qt.rgba(0.75, 0.09, 0.18, 0.14) : inMonth ? Theme.card : Qt.rgba(1, 1, 1, 0.015)
+                                    border.width: today ? 1 : 0
+                                    border.color: Qt.rgba(0.88, 0.14, 0.25, 0.5)
+                                    GLabel { x: 8; y: 5; text: parent.day.getDate(); font.bold: parent.today; color: parent.today ? Theme.accentBright : parent.inMonth ? Theme.fg : Theme.fgTertiary; font.pixelSize: Theme.small }
+                                    Column {
+                                        id: chips
+                                        x: 4; y: 24
+                                        width: parent.width - 8
+                                        spacing: 2
+                                        Repeater {
+                                            model: parent.parent.evs
+                                            delegate: Chip { required property var modelData; ev: modelData; compact: true; width: chips.width }
+                                        }
+                                    }
+                                    TapHandler { onDoubleTapped: { cv.anchor = parent.day; cv.mode = "day" } }
+                                }
                             }
                         }
-                        TapHandler { onDoubleTapped: { cv.anchor = parent.day; cv.mode = "day" } }
-                        HoverHandler { id: mHover }
-                        GTip { visible: mHover.hovered && parent.evs.length > 0; text: "Double-click for the whole day" }
                     }
                 }
+            }
+            KineticWheel { anchors.fill: monthFlick; flickable: monthFlick; notch: 80 }
             }
         }
 
