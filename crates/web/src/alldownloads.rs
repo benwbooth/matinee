@@ -216,6 +216,16 @@ pub fn AllDownloads(#[prop(optional)] prefill: String) -> impl IntoView {
                                             {(!sv(&i, "category").is_empty()).then(|| format!(" · {}", sv(&i, "category")))}
                                         </div>
                                         {i.get("error").and_then(Value::as_str).map(|e| view! { <div class="small error">{e.to_owned()}</div> })}
+                                        // Where it is on the drive: the full path, to copy.
+                                        {(!sv(&i, "path").is_empty()).then(|| { let path = sv(&i, "path"); let copy = path.clone(); view! {
+                                            <div class="dl-path">
+                                                <code title="Where it is on the server's drive">{path}</code>
+                                                <button class="ghost mini" title="Copy the full path" on:click=move |_| {
+                                                    if let Some(w) = web_sys::window() { let _ = w.navigator().clipboard().write_text(&copy); }
+                                                    ctx.say("Path copied", true);
+                                                }>"Copy path"</button>
+                                            </div>
+                                        } })}
                                     </div>
                                     {pm.then(|| view! {
                                         <span class="nowrap">

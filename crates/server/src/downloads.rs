@@ -257,7 +257,8 @@ async fn list(State(state): State<AppState>, _owner: Owner) -> AppResult<Json<Li
                     category: text(t, "category"),
                     added: chrono::DateTime::from_timestamp(num(t, "added_on") as i64, 0).map(|d| d.to_rfc3339()).unwrap_or_default(),
                     error: None,
-                    path: text(t, "content_path"),
+                    // qBittorrent's own path, as it is on this machine (/downloads/… → /mnt/stuff/Downloads/…).
+                    path: crate::library::import::map_path(&state, &text(t, "content_path")),
                 }
             })
             .collect()
