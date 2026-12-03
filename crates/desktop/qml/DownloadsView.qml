@@ -33,6 +33,28 @@ Item {
         lines.push("Others can connect in: " + (v.connectable ? "yes" : "no" + (v.qbit_status ? " (qBittorrent says " + v.qbit_status + ")" : "")))
         return lines.join("\n")
     }
+    // The clipboard, through a hidden text editor (QML has no clipboard API).
+    TextEdit { id: clipboard; visible: false }
+    function copyPath(p) {
+        clipboard.text = p
+        clipboard.selectAll()
+        clipboard.copy()
+        App.toast("Copied " + p)
+    }
+    // The folder it's in, in the file manager (a folder download: its parent, showing it).
+    function showInFiles(p) {
+        const dir = p.replace(/\/+$/, "").replace(/\/[^\/]*$/, "") || "/"
+        Qt.openUrlExternally("file://" + dir.split("/").map(encodeURIComponent).join("/"))
+    }
+    component LinkButton: AbstractButton {
+        id: lb
+        property string tip: ""
+        hoverEnabled: true
+        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+        contentItem: GLabel { text: lb.text; color: Theme.blue; font.pixelSize: Theme.caption; font.underline: lb.hovered }
+        background: null
+        GTip { visible: lb.hovered && lb.tip !== ""; text: lb.tip }
+    }
     function loadMine() { Async.get(App.m, "/api/downloads/mine", r => dl.mine = r, () => {}) }
     Timer { interval: 2000; repeat: true; running: dl.visible && App.m && App.m.signedIn; triggeredOnStart: true; onTriggered: dl.reload() }
     Timer { interval: 60000; repeat: true; running: dl.visible && App.m && App.m.signedIn; triggeredOnStart: true; onTriggered: dl.loadMine() }
@@ -160,9 +182,10 @@ Item {
         bottomMargin: 20
         model: dl.items
         delegate: Rectangle {
+            id: dlRow
             required property var modelData
             width: list.width - 48
-            height: Math.round(62 * Theme.pt)
+            height: Math.max(Math.round(62 * Theme.pt), info.implicitHeight + 20)
             radius: 10
             color: rowHover.hovered ? Qt.rgba(1, 1, 1, 0.06) : Theme.card
             border.width: 1
@@ -186,6 +209,7 @@ Item {
                 HoverHandler { id: srcHover }
             }
             Column {
+                id: info
                 x: 54
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width - 54 - side.width - 24
@@ -211,6 +235,26 @@ Item {
                         : [modelData.state, Math.round((modelData.progress || 0) * 100) + "%",
                            modelData.size > 0 ? App.size(modelData.done) + " of " + App.size(modelData.size) : "",
                            dl.rate(modelData.speed), dl.eta(modelData.eta), modelData.category].filter(x => x).join("  ·  ")
+                }
+                // Where it is on the drive: the full path, Copy, Show in Files.
+                Row {
+                    visible: !!dlRow.modelData.path
+                    width: parent.width
+                    spacing: 10
+                    GLabel {
+                        id: pathText
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, parent.width - copyLink.width - showLink.width - 20)
+                        text: dlRow.modelData.path || ""
+                        color: Theme.fgTertiary
+                        font.pixelSize: Theme.caption
+                        font.family: "monospace"
+                        elide: Text.ElideMiddle
+                        HoverHandler { id: pathHover }
+                        GTip { visible: pathHover.hovered; text: dlRow.modelData.path || "" }
+                    }
+                    LinkButton { id: copyLink; text: "Copy"; tip: "Copy the full path"; onClicked: dl.copyPath(dlRow.modelData.path) }
+                    LinkButton { id: showLink; text: "Show in Files"; tip: "Open the folder it's in"; onClicked: dl.showInFiles(dlRow.modelData.path) }
                 }
             }
             Row {
