@@ -123,6 +123,7 @@ Item {
         startPaused = false
         mp.setProp("pause", "no")
         subPanel.applyStyle()
+        liftSubtitles()
         App.m.inhibitIdle(true)
         if (view.ready) load()
     }
@@ -344,6 +345,15 @@ Item {
 
     // ---- controls: shown on mouse movement, hidden after 3 s ----
     property bool controlsShown: true
+    // Subtitles move up out of the controls' way while they show (mpv's
+    // sub-margin-y counts in a 720-line frame).
+    function liftSubtitles() {
+        if (pv.height <= 0) return
+        const lift = controlsShown ? Math.round(bottom.height / pv.height * 720) : 22
+        mp.setProp("sub-margin-y", String(Math.max(22, lift)))
+    }
+    onControlsShownChanged: liftSubtitles()
+    onHeightChanged: liftSubtitles()
     function poke() { controlsShown = true; hideTimer.restart() }
     Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu) pv.controlsShown = false }
     readonly property bool anyMenu: subMenu.visible || audioMenu.visible || subPanel.visible
@@ -393,7 +403,8 @@ Item {
         id: bottom
         anchors.bottom: parent.bottom
         width: parent.width
-        height: 110
+        // Margin, seek bar, a clear gap, the buttons, margin (scaled like the buttons).
+        height: Math.round((16 + 24 + 22 + 48 + 16) * Theme.pt)
         opacity: pv.controlsShown ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 200 } }
@@ -404,13 +415,15 @@ Item {
         Row {
             id: seekRow
             x: 20
-            y: 30
+            y: Math.round(16 * Theme.pt)
+            height: Math.round(24 * Theme.pt)
             width: parent.width - 40
             spacing: 12
-            GLabel { anchors.verticalCenter: parent.verticalCenter; text: App.clock(pv.position); color: "white"; font.features: { "tnum": 1 } }
+            GLabel { id: elapsed; anchors.verticalCenter: parent.verticalCenter; text: App.clock(pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
             GSlider {
                 id: seek
-                width: parent.width - 150
+                // Whatever the two times leave (they grow with hours).
+                width: parent.width - elapsed.implicitWidth - remaining.implicitWidth - 2 * parent.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 from: 0
                 to: Math.max(1, pv.total)
@@ -420,12 +433,12 @@ Item {
                 onMoved: pv.poke()
                 onPressedChanged: if (!pressed) pv.seekTo(value)
             }
-            GLabel { anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(pv.total - pv.position); color: "white"; font.features: { "tnum": 1 } }
+            GLabel { id: remaining; anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(pv.total - pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
         }
         Row {
             x: 16
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 14
+            anchors.bottomMargin: Math.round(16 * Theme.pt)
             spacing: 6
             PlayerButton { kind: "back"; anchors.verticalCenter: parent.verticalCenter; tip: "Back 10 seconds  (←)"; onClicked: pv.seekBy(-10) }
             PlayerButton { kind: mp.paused ? "play" : "pause"; big: true; anchors.verticalCenter: parent.verticalCenter; tip: mp.paused ? "Play  (Space)" : "Pause  (Space)"; onClicked: pv.togglePause() }
@@ -446,7 +459,7 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: 16
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 14
+            anchors.bottomMargin: Math.round(16 * Theme.pt)
             spacing: 6
             PlayerButton {
                 id: subButton
@@ -529,7 +542,7 @@ Item {
         anchors.top: parent.top
         anchors.topMargin: 70
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 110
+        anchors.bottomMargin: bottom.height
         player: mp
         info: pv.info
         tracks: pv.tracks

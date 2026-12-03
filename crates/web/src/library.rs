@@ -95,7 +95,7 @@ pub fn Poster(card: TitleCard, #[prop(optional)] wide: bool) -> impl IntoView {
                 {(card.kind == "movie" && card.watched >= 1.0).then(|| view! { <span class="poster-check" title="Watched">"✓"</span> })}
                 {progress.filter(|p| *p < 1.0).map(|p| view! { <div class="poster-progress"><div style=format!("width: {:.0}%", p * 100.0)></div></div> })}
             </div>
-            <div class="poster-title ellipsis">{card.title.clone()}</div>
+            <div class="poster-title clamp2">{card.title.clone()}</div>
             <div class="poster-sub ellipsis muted">{card.subtitle.clone().unwrap_or_else(|| card.year.map(|y| y.to_string()).unwrap_or_default())}</div>
         </button>
     }
@@ -577,8 +577,8 @@ pub fn TitlePage(id: i64) -> impl IntoView {
                                             // A photo that won't load leaves the initials showing.
                                             <img loading="lazy" src=img(i, 185) alt="" onerror="this.remove()"/>
                                         })}</div>
-                                        <div class="ellipsis">{p.name.clone()}</div>
-                                        <div class="ellipsis muted small">{if p.character.is_empty() { p.role.clone() } else { p.character.clone() }}</div>
+                                        <div class="clamp2" title=p.name.clone()>{p.name.clone()}</div>
+                                        { let role = if p.character.is_empty() { p.role.clone() } else { p.character.clone() }; let shown = role.clone(); view! { <div class="clamp2 muted small" title=role>{shown}</div> } }
                                     </div>
                                 }).collect_view()}
                             </HScroll>

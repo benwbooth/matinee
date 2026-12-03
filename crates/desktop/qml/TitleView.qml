@@ -331,7 +331,8 @@ Item {
                 GLabel { text: "Cast"; font.bold: true; font.pixelSize: Theme.title }
                 Item {
                     width: parent.width
-                    height: Math.round(150 * Theme.pt)
+                    // Photo plus two lines of name and two of role.
+                    height: Math.round(84 * Theme.pt) + 12 + 4 * Math.ceil(Theme.small * 1.35)
                     ListView {
                         id: castList
                         anchors.fill: parent
@@ -359,8 +360,8 @@ Item {
                                 }
                                 Image { id: face; anchors.fill: parent; source: modelData.image ? App.img(modelData.image, 185) : ""; fillMode: Image.PreserveAspectCrop; asynchronous: true }
                             }
-                            GLabel { width: parent.width; text: modelData.name; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.small }
-                            GLabel { width: parent.width; text: modelData.role || ""; color: Theme.fgSecondary; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.caption }
+                            GLabel { width: parent.width; text: modelData.name; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.small; wrapMode: Text.Wrap; maximumLineCount: 2 }
+                            GLabel { width: parent.width; text: modelData.role || ""; color: Theme.fgSecondary; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.caption; wrapMode: Text.Wrap; maximumLineCount: 2 }
                         }
                     }
                     KineticWheel { anchors.fill: castList; flickable: castList; horizontal: true; notch: 140 }
