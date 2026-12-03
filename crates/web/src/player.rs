@@ -233,6 +233,7 @@ pub fn Player(target: Target) -> impl IntoView {
             force_transcode: false,
             source: t.source.clone(),
             private: t.private,
+            vod_hls: false,
         };
         seq.update_value(|n| *n += 1);
         let mine = seq.get_value();
