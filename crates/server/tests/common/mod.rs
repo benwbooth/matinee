@@ -17,7 +17,7 @@ pub struct App {
 pub async fn app() -> App {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("t.db").display());
-    let config = Config { listen: String::new(), db_url: url.clone(), data_dir: dir.path().to_owned(), web_dir: None };
+    let config = Config { listen: String::new(), db_url: url.clone(), data_dir: dir.path().to_owned(), web_dir: None, ram_dir: dir.path().join("ram") };
     let pool = open_db(&url).await.unwrap();
     let state = AppState::new(pool, config, Default::default()).await.unwrap();
     App { app: router(state.clone()), state, _dir: dir }
