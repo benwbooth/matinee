@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Window
 import QtCore as QC
+import Qt.labs.platform as Platform
 import GlobalMenu
 import Matinee
 
@@ -161,7 +162,77 @@ ApplicationWindow {
         function onNotify(level, message) { toast.show(message, [], level === "error") }
     }
     Connections { target: Qt.application; function onAboutToQuit() { win.saveSession(); win.quitting = true; if (player.active) player.stop(false) } }
-    onClosing: { saveSession(); quitting = true; if (player.active) player.stop(false) }
+    // Closing the window keeps Matinee in the tray (its calendar of what's
+    // coming); Quit (Ctrl+Q, the tray's menu) ends it. Without a tray it quits.
+    onClosing: close => {
+        saveSession()
+        if (player.active) player.stop(false)
+        if (tray.available && !testing && !quitting) {
+            close.accepted = false
+            win.hide()
+            if (!trayHint.shown && tray.supportsMessages) {
+                tray.showMessage("Matinee is still in the tray", "Click its icon to see what's coming up, or pick Quit Matinee from its menu to close it.", Platform.SystemTrayIcon.Information, 5000)
+                trayHint.shown = true
+            }
+            return
+        }
+        quitting = true
+        Qt.quit()
+    }
+
+    // ---- the tray: what's coming up, and the window back ----
+    QC.Settings {
+        id: trayHint
+        category: "tray"
+        location: QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/window.ini"
+        property bool shown: false
+    }
+    function showMain(page) {
+        if (windowPlace.maximized) win.showMaximized(); else win.show()
+        win.raise()
+        win.requestActivate()
+        if (page) go(page)
+    }
+    // Today's count for the tray's tooltip, every half hour.
+    property var trayToday: []
+    function loadTrayToday() {
+        if (!m.signedIn) { trayToday = []; return }
+        const d = new Date(), e = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)
+        Async.get(m, "/api/calendar?start=" + trayCalendar.iso(d) + "&end=" + trayCalendar.iso(e), r => {
+            const now = Date.now()
+            win.trayToday = (r || []).filter(x => x.all_day || new Date(x.start).getTime() + 60000 * Math.max(30, x.runtime || 0) > now)
+        }, () => {})
+    }
+    Timer { interval: 30 * 60000; repeat: true; running: m.signedIn && !win.testing; triggeredOnStart: true; onTriggered: win.loadTrayToday() }
+    Platform.SystemTrayIcon {
+        id: tray
+        visible: !win.testing
+        icon.name: "matinee"
+        tooltip: !m.signedIn ? "Matinee: not signed in"
+            : win.trayToday.length === 0 ? "Matinee: nothing more on today. Click to see what's coming up."
+            : "Matinee: " + (win.trayToday.length === 1 ? "1 thing" : win.trayToday.length + " things") + " on today, next " + win.trayToday[0].title + ". Click to see what's coming up."
+        onActivated: reason => {
+            if (reason === Platform.SystemTrayIcon.Trigger) {
+                if (trayCalendar.visible) trayCalendar.hide(); else trayCalendar.popup()
+            } else if (reason === Platform.SystemTrayIcon.DoubleClick || reason === Platform.SystemTrayIcon.MiddleClick) {
+                trayCalendar.hide()
+                win.showMain("")
+            }
+        }
+        menu: Platform.Menu {
+            Platform.MenuItem { text: "Coming Up…"; onTriggered: trayCalendar.popup() }
+            Platform.MenuItem { text: "Open Matinee"; onTriggered: win.showMain("") }
+            Platform.MenuItem { text: "Calendar"; onTriggered: win.showMain("calendar") }
+            Platform.MenuSeparator {}
+            Platform.MenuItem { text: "Quit Matinee"; onTriggered: { win.quitting = true; Qt.quit() } }
+        }
+    }
+    TrayCalendar {
+        id: trayCalendar
+        testing: win.testing
+        onOpenTitle: id => { hide(); win.showMain(""); win.openTitleId(id, false) }
+        onOpenMain: page => { hide(); win.showMain(page) }
+    }
 
     // ---- menus (global menu bar + ☰) ----
     function mk(id, text, icon, enabled) { return { id: id, text: text, icon: icon, enabled: enabled !== false, shortcut: Help.key(id) } }
@@ -601,6 +672,9 @@ ApplicationWindow {
             case "crop": player.setAutoCrop(true, false); break
             case "controls": player.poke(); break
             case "calmode": calendarView.mode = arg; break
+            case "tray": trayCalendar.mode = arg || "week"; trayCalendar.popup(); break
+            case "traypick": trayCalendar.anchor = new Date(arg + "T12:00:00"); break
+            case "hide": win.hide(); break
             case "subpanel": player.showSubtitles(); break
             case "subscale": player.setSubScale(Number(arg)); break
             case "size": { const [w, h] = arg.split("x").map(Number); win.width = w; win.height = h; break }

@@ -19,6 +19,7 @@
 #include <QtQml/QQmlNetworkAccessManagerFactory>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
+#include <QtWidgets/QApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QPainter>
 #include <QtGui/QWindow>
@@ -148,7 +149,12 @@ void matinee_create_app()
     static int argc = 1;
     static char name[] = "matinee-desktop";
     static char* argv[] = { name, nullptr };
-    new QGuiApplication(argc, argv);
+    // QApplication, not QGuiApplication: the tray icon (Qt.labs.platform
+    // SystemTrayIcon) falls back to widgets where the desktop has no
+    // StatusNotifierItem host. Closing the window keeps Matinee in the tray
+    // (Main.qml quits itself when there is none).
+    new QApplication(argc, argv);
+    QGuiApplication::setQuitOnLastWindowClosed(false);
     QGuiApplication::setApplicationName(QStringLiteral("matinee-desktop"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Matinee"));
     QGuiApplication::setApplicationVersion(QStringLiteral(MATINEE_VERSION));
