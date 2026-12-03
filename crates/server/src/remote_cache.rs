@@ -99,11 +99,16 @@ impl RemoteFile {
     /// Starts fetching blocks from `n` on (up to RUN of them, stopping at one
     /// already here or on its way) in one upstream request.
     fn fetch_from(self: &Arc<Self>, n: u64) {
+        self.fetch_run(n, RUN);
+    }
+
+    /// The same, up to `run` blocks.
+    fn fetch_run(self: &Arc<Self>, n: u64, run: u64) {
         let last = self.blocks();
         let (from, to) = {
             let mut i = self.inner.lock().unwrap();
             let mut k = n;
-            while k < last && k < n + RUN && !i.blocks.contains_key(&k) && !i.inflight.contains(&k) {
+            while k < last && k < n + run && !i.blocks.contains_key(&k) && !i.inflight.contains(&k) {
                 i.inflight.insert(k);
                 i.failed.remove(&k);
                 k += 1;
@@ -182,7 +187,13 @@ impl RemoteFile {
                 }
                 if !coming {
                     retried |= failed;
-                    self.fetch_from(n);
+                    // A cold spot (a seek): the block wanted comes on its
+                    // own, so it isn't waiting behind seven more; the next
+                    // ones come alongside in a second request.
+                    self.fetch_run(n, 1);
+                    if n + 1 < self.blocks() && !self.has(n + 1) {
+                        self.fetch_from(n + 1);
+                    }
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
