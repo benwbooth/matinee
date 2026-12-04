@@ -75,8 +75,6 @@ async fn consider(state: &AppState, cat: &Catalog, releases: Vec<Release>) -> Ve
             // The card part this release is, and whether that part is wanted.
             let part = super::sports::part_of_release(&r.title);
             eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.sports_want(e, part, true)).collect()
-        } else if eps.len() == 1 {
-            eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want_release(e)).collect()
         } else {
             eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want(e)).collect()
         };
@@ -350,7 +348,8 @@ fn queries_for(cat: &Catalog, t: &catalog::Title, eps: &[&catalog::Episode], sea
 }
 
 /// The steady search for wanted things, a few each hour: missing first, then
-/// upgrades; each one at most once a day (upgrades once a week).
+/// upgrades; each one at most once a day (upgrades once a week, the next
+/// episode before its air time every 6 hours).
 pub async fn search(state: &AppState) -> anyhow::Result<String> {
     if !any_on(state) {
         return Ok("Off".into());
@@ -362,8 +361,10 @@ pub async fn search(state: &AppState) -> anyhow::Result<String> {
     let cat = catalog::load(state).await?;
     let searched: HashMap<String, String> = sqlx::query_as("SELECT target, last_search FROM acquire_searched").fetch_all(&state.db).await?.into_iter().collect();
     let now = Utc::now();
-    let due = |key: &str, missing: bool| match searched.get(key).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) {
-        Some(t) => now - t.with_timezone(&Utc) > if missing { TimeDelta::hours(24) } else { TimeDelta::days(7) },
+    // Missing: once a day; an episode not aired yet (early): every 6 hours,
+    // since it may turn up any time now; upgrades: once a week.
+    let due = |key: &str, missing: bool, early: bool| match searched.get(key).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) {
+        Some(t) => now - t.with_timezone(&Utc) > if early { TimeDelta::hours(6) } else if missing { TimeDelta::hours(24) } else { TimeDelta::days(7) },
         None => true,
     };
     // Group TV by season so a whole missing season is one search.
@@ -377,12 +378,12 @@ pub async fn search(state: &AppState) -> anyhow::Result<String> {
         match e {
             None => {
                 let key = format!("t:{}", t.id);
-                if due(&key, missing) {
+                if due(&key, missing, false) {
                     groups.push((missing, key, t.id, Vec::new()));
                 }
             }
             Some(e) => {
-                if due(&format!("e:{}", e.id), missing) {
+                if due(&format!("e:{}", e.id), missing, !e.aired) {
                     let s = seasons.entry((t.id, e.season)).or_insert((true, Vec::new()));
                     s.0 &= missing;
                     s.1.push(e.id);

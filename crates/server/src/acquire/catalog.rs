@@ -62,11 +62,11 @@ pub struct Episode {
     pub name: String,
     pub air_date: Option<String>,
     pub aired: bool,
-    /// Not aired yet but due within a week: streaming services often put an
-    /// episode out days before its listed air time, and Sonarr took such a
-    /// release from the feeds (Dexter: Resurrection lands on Fridays, listed
-    /// for Sunday night).
-    pub due_soon: bool,
+    /// Not aired yet, but worth looking for: the episode before it in the
+    /// season has aired (or it's due within a week — a premiere, a whole
+    /// season at once). Episodes often come out before their listed air time
+    /// (Dexter: Resurrection lands on Fridays, listed for Sunday night).
+    pub early: bool,
     pub monitored: bool,
     pub runtime: Option<i64>,
     pub file_path: Option<String>,
@@ -188,7 +188,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
             absolute: r.get("absolute"),
             name: r.get("name"),
             aired: now_aired(air_utc.as_deref(), air.as_deref(), now),
-            due_soon: now_aired(air_utc.as_deref(), air.as_deref(), now + chrono::TimeDelta::days(7)),
+            early: !now_aired(air_utc.as_deref(), air.as_deref(), now) && now_aired(air_utc.as_deref(), air.as_deref(), now + chrono::TimeDelta::days(7)),
             air_date: air,
             monitored: r.get("monitored"),
             runtime: r.get::<Option<i64>, _>("runtime").filter(|x| *x > 0),
@@ -199,6 +199,17 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
         };
         by_title.entry(e.title_id).or_default().push(e.id);
         episodes.insert(e.id, e);
+    }
+    // The next episode after an aired one (same season) is early-wanted.
+    for ids in by_title.values() {
+        let mut eps: Vec<(i64, i64, i64, bool)> = ids.iter().filter_map(|i| episodes.get(i)).filter(|e| e.season > 0).map(|e| (e.season, e.number, e.id, e.aired)).collect();
+        eps.sort();
+        for w in eps.windows(2) {
+            if w[0].0 == w[1].0 && w[0].3 && !w[1].3
+                && let Some(e) = episodes.get_mut(&w[1].2) {
+                    e.early = true;
+                }
+        }
     }
     let mut files_by_episode = HashMap::new();
     let mut files_by_title = HashMap::new();
@@ -308,8 +319,12 @@ impl Catalog {
         if t.kind == "sports" {
             return self.wanted_parts(e).iter().find_map(|p| self.sports_want(e, p, any_better));
         }
-        if !t.monitored || !e.monitored || !e.aired {
+        if !t.monitored || !e.monitored || !(e.aired || (e.early && e.season > 0)) {
             return None;
+        }
+        // Not aired yet: only wanted while there's no file.
+        if !e.aired {
+            return self.episode_file(e).is_none().then_some(Want::Missing);
         }
         match self.episode_file(e) {
             None => Some(Want::Missing),
@@ -351,19 +366,6 @@ impl Catalog {
     }
 
     /// For judging new releases: a better score is an upgrade.
-    /// A release naming one episode: as Sonarr, a followed episode that is
-    /// out early (due within a week) is wanted too. Searches and the Wanted
-    /// list still wait for the air time.
-    pub fn episode_want_release(&self, e: &Episode) -> Option<Want> {
-        if !e.aired && e.due_soon && e.season > 0 && self.episode_file(e).is_none() {
-            let t = self.titles.get(&e.title_id)?;
-            if t.kind == "series" && t.monitored && e.monitored {
-                return Some(Want::Missing);
-            }
-        }
-        self.episode_want(e)
-    }
-
     pub fn episode_want(&self, e: &Episode) -> Option<Want> {
         self.episode_want_with(e, true)
     }
