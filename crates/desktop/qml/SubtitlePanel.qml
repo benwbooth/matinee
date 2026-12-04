@@ -87,15 +87,40 @@ Rectangle {
             note = "Timing saved to the file. " + msg
         }, e => { busy = false; note = e })
     }
+    // A text track inside the file on the drive: Auto Sync saves it beside
+    // the file first (as the iPhone app does), then syncs that copy.
+    readonly property int embeddedIndex: {
+        if (!current || current.external || !onDrive) return -1
+        if (["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].indexOf(current.codec) >= 0) return -1
+        return subs.filter(t => !t.external).indexOf(current)
+    }
+    readonly property bool canSync: savedId > 0 || embeddedIndex >= 0
     function autoSync() {
-        if (!savedId) return
+        if (savedId) { syncSaved(savedId, false); return }
+        if (embeddedIndex < 0 || !info) return
+        busy = true
+        note = "Saving the track beside the file…"
+        const file = info.file_id, title = info.title_id, lang = String(current.lang || "").toLowerCase()
+        Async.send(App.m, "POST", "/api/subtitles/file/" + file + "/extract", { track: embeddedIndex }, () => {
+            Async.get(App.m, "/api/subtitles/title/" + title, files => {
+                const f = (files || []).find(x => x.file_id === file)
+                const have = ((f && f.have) || []).filter(h => h.id > 0 && !h.embedded && (!lang || String(h.language).toLowerCase() === lang))
+                const pick = have.filter(h => h.provider === "extracted").sort((a, b) => b.id - a.id)[0] || have.sort((a, b) => b.id - a.id)[0]
+                if (!pick) { busy = false; note = "Couldn't find the saved copy to sync."; return }
+                syncSaved(pick.id, true)
+            }, e => { busy = false; note = e })
+        }, e => { busy = false; note = e })
+    }
+    // add: show the synced copy (a new subtitle file) once it's done.
+    function syncSaved(id, add) {
         busy = true
         note = "Syncing to the speech… (a minute or two the first time)"
-        Async.send(App.m, "POST", "/api/subtitles/saved/" + savedId + "/sync", null, msg => {
+        Async.send(App.m, "POST", "/api/subtitles/saved/" + id + "/sync", null, msg => {
             busy = false
             player.setProp("sub-delay", "0")
             delay = 0
-            player.command(JSON.stringify(["sub-reload", String(sid)]))
+            if (add) player.command(JSON.stringify(["sub-add", App.m.url("/api/subtitles/saved/" + id + "/vtt"), "select", "Synced", ""]))
+            else player.command(JSON.stringify(["sub-reload", String(sid)]))
             note = msg
         }, e => { busy = false; note = e })
     }
@@ -267,8 +292,8 @@ Rectangle {
                         primary: true
                         text: "Auto Sync"
                         visible: sp.grownUp
-                        enabled: sp.savedId > 0 && !sp.busy
-                        tip: sp.savedId > 0 ? "Line the subtitles up with the speech (and the words spoken) automatically" : "Only for subtitles saved next to the file: save one with Find More first"
+                        enabled: sp.canSync && !sp.busy
+                        tip: sp.canSync ? "Line the subtitles up with the speech (and the words spoken) automatically" : "For text subtitles from the drive, or ones found online and saved (Find More)"
                         onClicked: sp.autoSync()
                     }
                 }
