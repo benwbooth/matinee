@@ -465,6 +465,39 @@ pub async fn search_one(state: &AppState, cat: &Catalog, tid: i64, eps: &[i64]) 
     Ok(out)
 }
 
+/// Why a search grabbed nothing: the releases found for these episodes, each
+/// judged against the file on the drive (best first): (title, score,
+/// accepted, rejections), and the file's own score.
+pub async fn explain(state: &AppState, cat: &Catalog, tid: i64, eps: &[i64]) -> anyhow::Result<(Option<i64>, Vec<(String, i64, bool, Vec<String>)>)> {
+    let Some(t) = cat.titles.get(&tid) else { return Ok((None, Vec::new())) };
+    let Some(profile) = cat.profile(t) else { return Ok((None, Vec::new())) };
+    let ep_refs: Vec<&catalog::Episode> = eps.iter().filter_map(|e| cat.episodes.get(e)).collect();
+    let queries = queries_for(cat, t, &ep_refs, ep_refs.len() > 1);
+    let (mut found, _, _) = indexers::search_with(state, &queries, SearchOpts { purpose: Purpose::Automatic, source: "matinee", only: None }).await;
+    found.extend(torrentio_for(state, &queries).await);
+    let existing = ep_refs.first().and_then(|e| cat.episode_file_decision(e));
+    let mut sources: Vec<Source> = found.iter().cloned().map(indexers::to_source).collect();
+    indexers::mark_cached(state, &mut sources).await;
+    let runtime = ep_refs.first().and_then(|e| e.runtime).or(t.runtime);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (r, s) in found.iter().zip(sources) {
+        let Some((rt, reps)) = cat.match_release(&r.title) else { continue };
+        if rt != tid || !eps.iter().all(|e| reps.contains(e)) || !seen.insert(r.title.clone()) {
+            continue;
+        }
+        let c = Candidate { title: r.title.clone(), size: r.size, kind: if t.kind == "movie" { "movie".into() } else { "series".into() }, runtime, episodes: Some(reps.len() as i64), cached: s.cached, seeders: r.seeders, min_seeders: Some(1), ..Default::default() };
+        let mut d = engine::decide(&cat.rules, profile, &c, existing.as_ref());
+        if super::queue::blocklisted(state, tid, r).await {
+            d.rejections.push("blocklisted".into());
+            d.accepted = false;
+        }
+        out.push((r.title.clone(), d.score, d.accepted, d.rejections));
+    }
+    out.sort_by_key(|x| -x.1);
+    Ok((existing.map(|e| e.score), out))
+}
+
 /// Reads what the apps grabbed and sets it next to Matinee's picks.
 pub async fn compare(state: &AppState) -> anyhow::Result<String> {
     // Only grabs made since Matinee started picking count.

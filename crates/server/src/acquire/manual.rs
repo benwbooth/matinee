@@ -40,7 +40,18 @@ async fn search_now(State(state): State<AppState>, _: Owner, Json(t): Json<Targe
     let message = match (picked, grabbed) {
         (_, g) if g > 0 => "Found a better release: downloading it.".to_owned(),
         (p, _) if p > 0 => "Found a release (not downloading: downloads are off for this kind).".to_owned(),
-        _ => "Nothing better than what's on the drive.".to_owned(),
+        _ => {
+            // Say why: the best few found, against the file's score.
+            let (mine, found) = sync::explain(&state, &cat, t.title_id, &t.episode_ids).await.unwrap_or((None, Vec::new()));
+            let mut m = match mine { Some(s) => format!("Nothing better than what's on the drive (scores {s})."), None => "Nothing better found.".to_owned() };
+            if found.is_empty() {
+                m.push_str(" No releases found for it.");
+            }
+            for (title, score, ok, why) in found.iter().take(3) {
+                m.push_str(&format!("\n• {title}: {score}{}", if *ok { String::new() } else { format!(" — {}", why.join("; ")) }));
+            }
+            m
+        }
     };
     Ok(Json(json!({ "grabbed": grabbed, "message": message })))
 }
