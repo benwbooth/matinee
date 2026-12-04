@@ -114,7 +114,6 @@ pub struct PlayInfo {
     pub previous_source: Option<crate::SourceRef>,
     pub poster: Option<String>,
     pub fanart: Option<String>,
-    pub auto_crop: bool,
     /// Video size, for crop maths.
     pub width: u32,
     pub height: u32,

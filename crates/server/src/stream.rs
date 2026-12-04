@@ -699,27 +699,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/stream/remote/{session}/sub/{n}", get(remote_subtitle))
         .route("/api/hls/{session}/{name}", get(hls_file))
         .route("/api/progress", post(progress))
-        .route("/api/titles/{id}/autocrop", post(set_auto_crop))
-}
-
-#[derive(serde::Deserialize)]
-struct AutoCrop {
-    on: bool,
-}
-
-/// "Always auto crop" for this title, for this person.
-async fn set_auto_crop(State(state): State<AppState>, user: User, Path(id): Path<i64>, Json(req): Json<AutoCrop>) -> AppResult<StatusCode> {
-    crate::family::viewer(&state, &user).await?;
-    sqlx::query(
-        "INSERT INTO watch_state (user_id, title_id, auto_crop) VALUES (?, ?, ?)
-         ON CONFLICT (user_id, title_id) WHERE title_id IS NOT NULL DO UPDATE SET auto_crop = excluded.auto_crop",
-    )
-    .bind(user.id)
-    .bind(id)
-    .bind(req.on)
-    .execute(&state.db)
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A file on the drive this person may play (kids: by their family rules).
@@ -1216,10 +1195,6 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         }
         None => (None, None, None, None, None),
     };
-    let auto_crop: bool = match title_id {
-        Some(t) => sqlx::query_scalar("SELECT auto_crop FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?.unwrap_or(false),
-        None => false,
-    };
     let subtitle_language = wanted_subtitles(&state, user.id).await;
     let audio_lang = p.audio.get(audio).map(|(_, s)| tag(s, "language")).unwrap_or_default();
     let subtitle_pick = pick_subtitle(&subtitles, &subtitle_language, &audio_lang);
@@ -1253,7 +1228,6 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         previous_source,
         poster: t.as_ref().and_then(|r| r.get("poster")),
         fanart: t.as_ref().and_then(|r| r.get("fanart")),
-        auto_crop,
         width: p.width,
         height: p.height,
         subtitle_pick,
