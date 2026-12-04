@@ -75,6 +75,8 @@ async fn consider(state: &AppState, cat: &Catalog, releases: Vec<Release>) -> Ve
             // The card part this release is, and whether that part is wanted.
             let part = super::sports::part_of_release(&r.title);
             eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.sports_want(e, part, true)).collect()
+        } else if eps.len() == 1 {
+            eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want_release(e)).collect()
         } else {
             eps.iter().filter_map(|e| cat.episodes.get(e)).map(|e| cat.episode_want(e)).collect()
         };

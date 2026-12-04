@@ -62,6 +62,11 @@ pub struct Episode {
     pub name: String,
     pub air_date: Option<String>,
     pub aired: bool,
+    /// Not aired yet but due within a week: streaming services often put an
+    /// episode out days before its listed air time, and Sonarr took such a
+    /// release from the feeds (Dexter: Resurrection lands on Fridays, listed
+    /// for Sunday night).
+    pub due_soon: bool,
     pub monitored: bool,
     pub runtime: Option<i64>,
     pub file_path: Option<String>,
@@ -183,6 +188,7 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
             absolute: r.get("absolute"),
             name: r.get("name"),
             aired: now_aired(air_utc.as_deref(), air.as_deref(), now),
+            due_soon: now_aired(air_utc.as_deref(), air.as_deref(), now + chrono::TimeDelta::days(7)),
             air_date: air,
             monitored: r.get("monitored"),
             runtime: r.get::<Option<i64>, _>("runtime").filter(|x| *x > 0),
@@ -345,6 +351,19 @@ impl Catalog {
     }
 
     /// For judging new releases: a better score is an upgrade.
+    /// A release naming one episode: as Sonarr, a followed episode that is
+    /// out early (due within a week) is wanted too. Searches and the Wanted
+    /// list still wait for the air time.
+    pub fn episode_want_release(&self, e: &Episode) -> Option<Want> {
+        if !e.aired && e.due_soon && e.season > 0 && self.episode_file(e).is_none() {
+            let t = self.titles.get(&e.title_id)?;
+            if t.kind == "series" && t.monitored && e.monitored {
+                return Some(Want::Missing);
+            }
+        }
+        self.episode_want(e)
+    }
+
     pub fn episode_want(&self, e: &Episode) -> Option<Want> {
         self.episode_want_with(e, true)
     }
