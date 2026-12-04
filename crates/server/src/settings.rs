@@ -704,6 +704,14 @@ const DEFS: &[Def] = &[
         default: || json!("shadow"),
     },
     Def {
+        key: "acquire.uncached_route",
+        section: "Acquisition",
+        label: "Not on Premiumize yet",
+        help: "Where a download goes when Premiumize doesn't already have it. Premiumize: it fetches it in the cloud first, then Matinee downloads it from there (as rdtclient did; qBittorrent only if Premiumize refuses it). qBittorrent: straight to qBittorrent over the VPN. Releases Premiumize already has always go to Premiumize.",
+        kind: || SettingKind::Choice { options: vec![("premiumize".into(), "Premiumize".into()), ("qbittorrent".into(), "qBittorrent".into())] },
+        default: || json!("premiumize"),
+    },
+    Def {
         key: "acquire.movie_mode",
         section: "Acquisition",
         label: "Movies",

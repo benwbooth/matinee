@@ -32,6 +32,8 @@ pub fn routes() -> Router<AppState> {
 }
 
 const STALLED_GRACE: TimeDelta = TimeDelta::minutes(10);
+/// Premiumize queues a release it doesn't have before fetching it.
+const PREMIUMIZE_STALLED_GRACE: TimeDelta = TimeDelta::minutes(30);
 const IMPORT_GRACE: TimeDelta = TimeDelta::minutes(15);
 const TBA_WAIT: TimeDelta = TimeDelta::hours(6);
 
@@ -181,7 +183,12 @@ async fn status(state: &AppState, row: &Row_) -> Status {
                 let (d, t): (i64, i64) = (r.get("done_bytes"), r.get("total_bytes"));
                 Status::Downloading { progress: 0.5 + 0.5 * if t > 0 { d as f64 / t as f64 } else { 0.0 }, stalled: false }
             }
-            _ => Status::Downloading { progress: 0.5 * r.get::<f64, _>("cloud_progress"), stalled: false },
+            // In Premiumize's cloud: nothing fetched yet counts as stalled
+            // (no peers), so a dead release is given up like a stalled torrent.
+            _ => {
+                let p: f64 = r.get("cloud_progress");
+                Status::Downloading { progress: 0.5 * p, stalled: p <= 0.0 }
+            }
         };
     }
     let Ok(v) = state.qbit.get_json(state, "torrents/info", Some(&format!("hashes={hash}"))).await else {
@@ -233,8 +240,8 @@ pub async fn tick(state: &AppState) -> anyhow::Result<String> {
                     let since = row.stalled_since.unwrap_or(now);
                     if row.stalled_since.is_none() {
                         set(state, row.id, "UPDATE acquire_downloads SET progress = ?, stalled_since = ?, message = 'Stalled: no one is sending it', updated_at = ? WHERE id = ?", vec![progress.into(), stamp.clone().into(), stamp.clone().into()]).await;
-                    } else if now - since >= STALLED_GRACE {
-                        give_up(state, row.id, "Stalled for 10 minutes").await?;
+                    } else if now - since >= if row.route == "premiumize" { PREMIUMIZE_STALLED_GRACE } else { STALLED_GRACE } {
+                        give_up(state, row.id, if row.route == "premiumize" { "Premiumize fetched nothing for 30 minutes" } else { "Stalled for 10 minutes" }).await?;
                         gave_up += 1;
                     }
                 } else {

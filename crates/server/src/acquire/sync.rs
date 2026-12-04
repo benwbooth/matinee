@@ -260,7 +260,8 @@ pub struct Grab {
     pub hash: Option<String>,
 }
 
-/// Sends a release to Premiumize (it has it) or qBittorrent.
+/// Sends a release to Premiumize (it has it, or acquire.uncached_route says
+/// so) or qBittorrent (also when Premiumize refuses it).
 pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -> anyhow::Result<Grab> {
     let (magnet, file, hash) = indexers::fetch_release(state, src, "matinee").await?;
     let category = match kind {
@@ -268,12 +269,16 @@ pub async fn grab(state: &AppState, src: &SourceRef, cached: bool, kind: &str) -
         "sports" => "matinee-sports",
         _ => "matinee-tv",
     };
-    if cached && !crate::debrid::key(state).is_empty() {
-        let link = magnet.clone().or_else(|| hash.as_ref().map(|h| format!("magnet:?xt=urn:btih:{h}"))).ok_or_else(|| anyhow::anyhow!("no magnet or hash for Premiumize"))?;
-        let owner: i64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional(&state.db).await?.unwrap_or(0);
-        let message = crate::downloads::add_debrid(state, owner, &link, hash.clone(), category, false, false).await?;
-        return Ok(Grab { message, route: "premiumize", hash });
-    }
+    let premiumize = cached || state.settings.text("acquire.uncached_route") != "qbittorrent";
+    if premiumize && !crate::debrid::key(state).is_empty()
+        && let Some(link) = magnet.clone().or_else(|| hash.as_ref().map(|h| format!("magnet:?xt=urn:btih:{h}"))) {
+            let owner: i64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional(&state.db).await?.unwrap_or(0);
+            match crate::downloads::add_debrid(state, owner, &link, hash.clone(), category, false, false).await {
+                Ok(message) => return Ok(Grab { message, route: "premiumize", hash }),
+                Err(e) if cached => return Err(e),
+                Err(e) => tracing::warn!("Premiumize refused {link}: {e:#}; sending it to qBittorrent"),
+            }
+        }
     let message = match (file, magnet) {
         (Some(bytes), _) => {
             crate::torrent_stream::add_torrent_file(state, &bytes, &[("category", category)]).await?;
