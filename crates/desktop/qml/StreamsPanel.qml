@@ -152,9 +152,19 @@ Item {
                 opacity: rowHover.hovered ? 1 : 0
                 iconName: "download|folder-download"
                 enabled: sp.busy < 0
-                tip: "Download it to the drive instead (Premiumize if it has it, else qBittorrent)"
+                // The owner: this release becomes the episode's (or movie's)
+                // file, imported in place of what's there (Sonarr's
+                // interactive search). Others: a plain download.
+                readonly property bool forTitle: App.role === "owner" && sp.target !== null && sp.target.title_id > 0
+                tip: forTitle ? "Download this release as " + (sp.target.label || "this title") + "'s file (it replaces what's on the drive)"
+                              : "Download it to the drive instead (Premiumize if it has it, else qBittorrent)"
                 onClicked: {
                     sp.busy = index
+                    if (forTitle) {
+                        const body = { title_id: sp.target.title_id, episode_ids: sp.target.episode_id ? [sp.target.episode_id] : [], source: sp.ref(modelData), size: modelData.size || 0, cached: modelData.cached === true }
+                        Async.send(App.m, "POST", "/api/acquire/grab", body, r => { sp.busy = -1; App.toast(r.message) }, e => { sp.busy = -1; App.toast(e, true) })
+                        return
+                    }
                     Async.send(App.m, "POST", "/api/downloads/add", { links: [modelData.magnet || modelData.download], route: "auto", category: "" }, r => {
                         sp.busy = -1
                         const one = (r || [])[0] || {}
