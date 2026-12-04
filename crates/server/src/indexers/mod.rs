@@ -845,6 +845,9 @@ struct Plan {
     absolute: Option<i64>,
     anime: bool,
     imdb: Option<String>,
+    /// Every episode of the asked-for season has aired, so a pack of it is
+    /// whole (otherwise it only holds what's out so far).
+    season_done: bool,
 }
 
 async fn plan(state: &AppState, q: &SourcesQuery) -> AppResult<Plan> {
@@ -887,7 +890,20 @@ async fn plan(state: &AppState, q: &SourcesQuery) -> AppResult<Plan> {
         }
     }
     let names = title_names(&title, original.as_deref(), year);
-    Ok(Plan { queries, names, year, season, episode, absolute, anime, imdb: id_of("imdb") })
+    let season_done = match (season, episode) {
+        (Some(s), Some(_)) => {
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episodes WHERE title_id = ? AND season = ? AND (COALESCE(air_date_utc, air_date) IS NULL OR COALESCE(air_date_utc, air_date) > ?)")
+                .bind(title_id)
+                .bind(s)
+                .bind(&now)
+                .fetch_one(&state.db)
+                .await?;
+            pending == 0
+        }
+        _ => true,
+    };
+    Ok(Plan { queries, names, year, season, episode, absolute, anime, imdb: id_of("imdb"), season_done })
 }
 
 /// Matches, de-duplicates, completes (magnets from detail pages), checks
@@ -966,6 +982,39 @@ async fn finish(state: &AppState, p: &Plan, found: Vec<Release>) -> AppResult<Ve
     } else {
         HashMap::new()
     };
+    // Asked for one episode: a season pack only counts if that episode is in
+    // it. Premiumize lists the files of packs it has; a pack it doesn't have
+    // can only be trusted once the whole season has aired (a pack of a season
+    // still airing holds just the episodes out so far).
+    if let (Some(season), Some(episode)) = (season, episode) {
+        let mut checks = Vec::new();
+        for (i, (r, p)) in list.iter().enumerate() {
+            let has = r.infohash.as_ref().and_then(|h| cached.get(h)).copied().unwrap_or(false);
+            if !p.pack || !has || checks.len() >= 24 {
+                continue;
+            }
+            let Some(link) = r.magnet.clone().or_else(|| r.infohash.as_ref().map(|h| format!("magnet:?xt=urn:btih:{h}"))) else { continue };
+            let (state, key) = (state.clone(), key.clone());
+            checks.push((i, tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(12), state.debrid.api.directdl(&key, &link)).await })));
+        }
+        let mut contains: HashMap<usize, bool> = HashMap::new();
+        for (i, j) in checks {
+            if let Ok(Ok(Ok(files))) = j.await {
+                let numbers: Vec<(i64, i64)> = files.iter().filter_map(|f| crate::library::scan::episode_number(f.path.rsplit('/').next().unwrap_or(&f.path))).collect();
+                // Files named some other way: fall back to the season rule.
+                if !numbers.is_empty() {
+                    contains.insert(i, numbers.contains(&(season, episode)));
+                }
+            }
+        }
+        let mut i = 0;
+        list.retain(|(_, rp)| {
+            let keep = !rp.pack || contains.get(&i).copied().unwrap_or(p.season_done);
+            i += 1;
+            keep
+        });
+    }
+
     let mut out: Vec<Source> = list
         .into_iter()
         .map(|(r, p)| {
