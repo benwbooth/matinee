@@ -179,15 +179,22 @@ async fn home(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<H
     // episodes Ben watched through at a few minutes in), and starting a later
     // episode means the earlier ones aren't what's next.
     let next = sqlx::query(
-        "SELECT e2.id AS episode_id, e2.title_id, e2.season, e2.number, e2.name
-         FROM (SELECT e.title_id, MAX(e.season * 10000 + e.number) AS last, MAX(w.last_played) AS lp
-               FROM watch_state w JOIN episodes e ON e.id = w.episode_id
-               WHERE w.user_id = ? AND (w.played = 1 OR w.position > 0 OR w.last_played IS NOT NULL) AND e.season > 0 GROUP BY e.title_id) l
-         JOIN episodes e2 ON e2.title_id = l.title_id AND e2.season * 10000 + e2.number > l.last AND e2.season > 0
-         WHERE EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e2.id AND f.present = 1)
-           AND NOT EXISTS (SELECT 1 FROM watch_state w2 WHERE w2.user_id = ? AND w2.episode_id = e2.id AND w2.played = 1)
-         GROUP BY e2.title_id HAVING e2.season * 10000 + e2.number = MIN(e2.season * 10000 + e2.number)
-         ORDER BY MAX(l.lp) DESC LIMIT 20",
+        // One row per show: its first such episode (SQLite takes the bare
+        // columns from the MIN() row). Newest first by whichever is later:
+        // the last time the show was played, or when that episode reached
+        // the drive, so a new episode brings its show to the front.
+        "SELECT episode_id, title_id, season, number, name FROM (
+           SELECT e2.id AS episode_id, e2.title_id, e2.season, e2.number, e2.name,
+                  MIN(e2.season * 10000 + e2.number) AS k, l.lp,
+                  (SELECT MAX(f.added_at) FROM media_files f WHERE f.episode_id = e2.id AND f.present = 1) AS added
+           FROM (SELECT e.title_id, MAX(e.season * 10000 + e.number) AS last, MAX(w.last_played) AS lp
+                 FROM watch_state w JOIN episodes e ON e.id = w.episode_id
+                 WHERE w.user_id = ? AND (w.played = 1 OR w.position > 0 OR w.last_played IS NOT NULL) AND e.season > 0 GROUP BY e.title_id) l
+           JOIN episodes e2 ON e2.title_id = l.title_id AND e2.season * 10000 + e2.number > l.last AND e2.season > 0
+           WHERE EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e2.id AND f.present = 1)
+             AND NOT EXISTS (SELECT 1 FROM watch_state w2 WHERE w2.user_id = ? AND w2.episode_id = e2.id AND w2.played = 1)
+           GROUP BY e2.title_id)
+         ORDER BY MAX(COALESCE(replace(lp, ' ', 'T'), ''), COALESCE(added, '')) DESC LIMIT 20",
     )
     .bind(uid)
     .bind(uid)
