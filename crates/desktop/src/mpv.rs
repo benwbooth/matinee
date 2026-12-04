@@ -72,6 +72,13 @@ pub mod qobject {
         fn fetch(self: Pin<&mut MpvPlayer>, key: &QString, name: &QString);
         #[qsignal]
         fn property_reply(self: Pin<&mut MpvPlayer>, key: QString, json: QString);
+        /// Auto Crop: finds the black bars in the frame on screen (a raw
+        /// screenshot, so it works with hardware decoding, where a
+        /// cropdetect filter can't take the GPU's frames). The answer comes
+        /// as property_reply(key, json) with cropdetect's keys
+        /// ("lavfi.cropdetect.x/y/w/h"), or {} when it can't tell.
+        #[qinvokable]
+        fn detect_bars(self: Pin<&mut MpvPlayer>, key: &QString);
         /// mpv's warnings and errors.
         #[qsignal]
         fn log_message(self: Pin<&mut MpvPlayer>, level: QString, text: QString);
@@ -118,6 +125,17 @@ struct MpvEvent {
 }
 
 #[repr(C)]
+struct MpvByteArray {
+    data: *mut c_void,
+    size: usize,
+}
+
+#[repr(C)]
+struct MpvEventCommand {
+    result: MpvNode,
+}
+
+#[repr(C)]
 struct MpvEventProperty {
     name: *const c_char,
     format: c_int,
@@ -145,6 +163,7 @@ const FORMAT_DOUBLE: c_int = 5;
 const FORMAT_NODE: c_int = 6;
 const FORMAT_NODE_ARRAY: c_int = 7;
 const FORMAT_NODE_MAP: c_int = 8;
+const FORMAT_BYTE_ARRAY: c_int = 9;
 
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
@@ -211,12 +230,86 @@ unsafe fn node_value(n: &MpvNode) -> Value {
     }
 }
 
+/// Reply ids of detect_bars screenshots (above fetch's 1 << 40 range).
+const BARS_ID: u64 = 1 << 50;
+
+/// The black bars of a `screenshot-raw` (bgr0) frame, cropdetect-style:
+/// rows and columns whose average brightness stays at or under 16/255 are
+/// bars; the picture is what's between, rounded to even sizes. Sampled
+/// (every few pixels), so a 4K frame takes about a millisecond.
+unsafe fn bars_from_screenshot(n: &MpvNode) -> Value {
+    if n.format != FORMAT_NODE_MAP || n.u.list.is_null() {
+        return Value::Null;
+    }
+    let l = &*n.u.list;
+    let vals = std::slice::from_raw_parts(l.values, l.num.max(0) as usize);
+    let keys = std::slice::from_raw_parts(l.keys, l.num.max(0) as usize);
+    let (mut w, mut h, mut stride, mut fmt, mut data): (i64, i64, i64, String, Option<&[u8]>) = (0, 0, 0, String::new(), None);
+    for (k, v) in keys.iter().zip(vals) {
+        match cstr(*k).as_str() {
+            "w" if v.format == FORMAT_INT64 => w = v.u.int64,
+            "h" if v.format == FORMAT_INT64 => h = v.u.int64,
+            "stride" if v.format == FORMAT_INT64 => stride = v.u.int64,
+            "format" if v.format == FORMAT_STRING => fmt = cstr(v.u.string),
+            "data" if v.format == FORMAT_BYTE_ARRAY && !v.u.ba.is_null() => {
+                let ba = &*(v.u.ba as *const MpvByteArray);
+                if !ba.data.is_null() {
+                    data = Some(std::slice::from_raw_parts(ba.data as *const u8, ba.size));
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(px) = data else { return Value::Null };
+    if fmt != "bgr0" || w < 16 || h < 16 || stride < w * 4 || (px.len() as i64) < stride * h {
+        return Value::Null;
+    }
+    match find_bars(px, w as usize, h as usize, stride as usize) {
+        Some((x, y, cw, ch)) => json!({ "lavfi.cropdetect.x": x, "lavfi.cropdetect.y": y, "lavfi.cropdetect.w": cw, "lavfi.cropdetect.h": ch, "frame_w": w, "frame_h": h }),
+        None => Value::Null,
+    }
+}
+
+/// (x, y, w, h) of the picture inside black bars, from bgr0 pixels.
+fn find_bars(px: &[u8], w: usize, h: usize, stride: usize) -> Option<(usize, usize, usize, usize)> {
+    const LIMIT: u32 = 16;
+    let luma = |x: usize, y: usize| -> u32 {
+        let i = y * stride + x * 4;
+        (px[i] as u32 * 29 + px[i + 1] as u32 * 150 + px[i + 2] as u32 * 77) >> 8
+    };
+    let (sx, sy) = ((w / 480).max(1), (h / 270).max(1));
+    let row_lit = |y: usize| {
+        let (mut sum, mut n) = (0u32, 0u32);
+        for x in (0..w).step_by(sx) {
+            sum += luma(x, y);
+            n += 1;
+        }
+        sum > LIMIT * n
+    };
+    let top = (0..h).find(|&y| row_lit(y))?;
+    let bottom = (0..h).rev().find(|&y| row_lit(y))?;
+    let col_lit = |x: usize| {
+        let (mut sum, mut n) = (0u32, 0u32);
+        for y in (top..=bottom).step_by(sy) {
+            sum += luma(x, y);
+            n += 1;
+        }
+        sum > LIMIT * n
+    };
+    let left = (0..w).find(|&x| col_lit(x))?;
+    let right = (0..w).rev().find(|&x| col_lit(x))?;
+    let (cw, ch) = ((right + 1 - left) & !1, (bottom + 1 - top) & !1);
+    (cw > 0 && ch > 0).then_some((left, top, cw, ch))
+}
+
 enum Event {
     Property(u64, Value),
     Fetched(u64, Value),
     Log(String, String),
     EndFile(&'static str, Option<String>),
     CommandError(String),
+    /// A detect_bars screenshot's answer (its reply id, the bars or Null).
+    Bars(u64, Value),
     Shutdown,
     Other(String),
 }
@@ -271,6 +364,14 @@ impl Mpv {
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         unsafe { mpv_command_async(self.h, 0, ptrs.as_mut_ptr()) };
+    }
+
+    /// A command whose result comes back as a COMMAND_REPLY event with `id`.
+    fn command_reply(&self, id: u64, args: &[&str]) {
+        let cs: Vec<CString> = args.iter().map(|a| c(a)).collect();
+        let mut ptrs: Vec<*const c_char> = cs.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { mpv_command_async(self.h, id, ptrs.as_mut_ptr()) };
     }
 
     fn set(&self, name: &str, value: &str) {
@@ -330,6 +431,10 @@ impl Mpv {
                     _ => "unknown",
                 };
                 Event::EndFile(reason, (f.reason == 4).then(|| error_string(f.error)))
+            }
+            EVENT_COMMAND_REPLY if e.reply_userdata >= BARS_ID => {
+                let v = if e.error >= 0 && !e.data.is_null() { unsafe { bars_from_screenshot(&(*(e.data as *const MpvEventCommand)).result) } } else { Value::Null };
+                Event::Bars(e.reply_userdata, v)
             }
             EVENT_COMMAND_REPLY if e.error < 0 => Event::CommandError(error_string(e.error)),
             EVENT_SHUTDOWN => Event::Shutdown,
@@ -521,6 +626,22 @@ impl qobject::MpvPlayer {
         }
     }
 
+    pub fn detect_bars(mut self: Pin<&mut Self>, key: &QString) {
+        if self.rust().mpv.is_none() {
+            return;
+        }
+        let id = {
+            let mut r = self.as_mut().rust_mut();
+            r.next_fetch += 1;
+            let id = BARS_ID + r.next_fetch;
+            r.fetches.insert(id, key.to_string());
+            id
+        };
+        if let Some(m) = &self.rust().mpv {
+            m.command_reply(id, &["screenshot-raw", "video", "bgr0"]);
+        }
+    }
+
     fn drain(mut self: Pin<&mut Self>) {
         let mut events = Vec::new();
         if let Some(m) = &self.rust().mpv {
@@ -544,6 +665,12 @@ impl qobject::MpvPlayer {
                 Event::EndFile(reason, err) => {
                     let d = json!({"reason": reason, "error": err});
                     self.as_mut().mpv_event(qs("end-file"), qs(&d.to_string()));
+                }
+                Event::Bars(id, v) => {
+                    if let Some(key) = self.as_mut().rust_mut().fetches.remove(&id) {
+                        let v = if v.is_null() { json!({}) } else { v };
+                        self.as_mut().property_reply(qs(&key), qs(&v.to_string()));
+                    }
                 }
                 Event::CommandError(err) => self.as_mut().mpv_event(qs("command-error"), qs(&json!({"error": err}).to_string())),
                 Event::Shutdown => self.as_mut().mpv_event(qs("shutdown"), qs("{}")),
@@ -607,5 +734,36 @@ impl qobject::MpvPlayer {
         let art = t.as_ref().map(|t| t["albumart"].as_bool().unwrap_or(false) || t["image"].as_bool().unwrap_or(false)).unwrap_or(false);
         self.as_mut().set_has_video(t.is_some() && !art);
         self.as_mut().set_album_art(art);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_bars;
+
+    /// A bgr0 frame: black, with a grey picture at (x, y, w, h).
+    fn frame(fw: usize, fh: usize, pic: (usize, usize, usize, usize)) -> Vec<u8> {
+        let mut px = vec![0u8; fw * fh * 4];
+        for y in pic.1..pic.1 + pic.3 {
+            for x in pic.0..pic.0 + pic.2 {
+                let i = (y * fw + x) * 4;
+                px[i..i + 3].copy_from_slice(&[90, 120, 140]);
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn letterbox_and_pillarbox() {
+        let px = frame(1920, 1080, (0, 140, 1920, 800));
+        assert_eq!(find_bars(&px, 1920, 1080, 1920 * 4), Some((0, 140, 1920, 800)));
+        let px = frame(1920, 1080, (240, 0, 1440, 1080));
+        assert_eq!(find_bars(&px, 1920, 1080, 1920 * 4), Some((240, 0, 1440, 1080)));
+    }
+
+    #[test]
+    fn all_black_is_unknown() {
+        let px = vec![0u8; 640 * 360 * 4];
+        assert_eq!(find_bars(&px, 640, 360, 640 * 4), None);
     }
 }

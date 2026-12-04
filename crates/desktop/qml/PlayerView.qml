@@ -206,13 +206,21 @@ Item {
         play(req)
     }
 
-    // ---- Auto Crop (Ben's Jellyfin patch): cropdetect for ~350 ms, up to
-    // three tries, keep only crops that leave over half the picture, take
-    // the filter off again; the picture is then framed without its bars
-    // (mpv's video-crop blanks the render API's picture). ----
+    // ---- Auto Crop (Ben's Jellyfin patch): three looks at the picture
+    // ~350 ms apart, the widest picture of them (a dark scene can't fake
+    // bars), only crops that leave over half the picture and are even on
+    // both sides; the picture is then framed without its bars (mpv's
+    // video-crop blanks the render API's picture). The looks are raw
+    // screenshots (mp.detectBars): a cropdetect filter can't take hardware-
+    // decoded frames, and mpv dropped it ("Impossible to convert between
+    // the formats", 2026-12-03). ----
+    property var cropAcc: null
+    property int cropSamples: 0
     function detectCrop() {
         if (!info || cropped) return
-        mp.command(JSON.stringify(["vf", "add", "@mcd:lavfi=[cropdetect=limit=16/255:round=2:reset=0]"]))
+        cropTries = 1
+        cropSamples = 0
+        cropAcc = null
         cropTimer.restart()
     }
     function setAutoCrop(on, remember) {
@@ -226,32 +234,36 @@ Item {
     Timer {
         id: cropTimer
         interval: 350
-        onTriggered: mp.fetch("crop", "vf-metadata/mcd")
+        onTriggered: mp.detectBars("crop")
     }
     Connections {
         target: mp
         function onPropertyReply(key, json) {
-            if (key !== "crop") return
+            if (key !== "crop" || !pv.info || pv.cropped) return
             let md = {}
             try { md = JSON.parse(json) || {} } catch (e) {}
             const w = Number(md["lavfi.cropdetect.w"]), h = Number(md["lavfi.cropdetect.h"])
             const x = Number(md["lavfi.cropdetect.x"]), y = Number(md["lavfi.cropdetect.y"])
-            if (!(w > 0 && h > 0)) {
-                if (++pv.cropTries < 3) { cropTimer.restart(); return }
-                mp.command(JSON.stringify(["vf", "remove", "@mcd"]))
-                return
+            if (w > 0 && h > 0) {
+                const a = pv.cropAcc
+                pv.cropAcc = a ? { x0: Math.min(a.x0, x), y0: Math.min(a.y0, y), x1: Math.max(a.x1, x + w), y1: Math.max(a.y1, y + h), vw: a.vw, vh: a.vh }
+                               : { x0: x, y0: y, x1: x + w, y1: y + h, vw: Number(md.frame_w) || 0, vh: Number(md.frame_h) || 0 }
             }
-            mp.command(JSON.stringify(["vf", "remove", "@mcd"]))
-            const vw = pv.info && pv.info.width ? pv.info.width : mp.videoWidth, vh = pv.info && pv.info.height ? pv.info.height : mp.videoHeight
+            if (++pv.cropSamples < 3) { cropTimer.restart(); return }
+            const c = pv.cropAcc
+            if (!c) return
+            const vw = c.vw || (pv.info.width || mp.videoWidth), vh = c.vh || (pv.info.height || mp.videoHeight)
+            const cx = c.x0, cy = c.y0, cw = c.x1 - c.x0, ch = c.y1 - c.y0
             // Nothing to trim, or so much it can't be bars.
-            if (vw <= 0 || vh <= 0 || w < vw / 2 || h < vh / 2 || (w >= vw - 2 && h >= vh - 2)) return
+            if (vw <= 0 || vh <= 0 || cw < vw / 2 || ch < vh / 2 || (cw >= vw - 2 && ch >= vh - 2)) return
             // One-sided "bars" are dark picture, not letterboxing.
-            if (Math.abs(y - (vh - h - y)) > vh * 0.01 && h < vh - 2) return
-            if (Math.abs(x - (vw - w - x)) > vw * 0.01 && w < vw - 2) return
-            pv.cropBox = { x: x / vw, y: y / vh, w: w / vw, h: h / vh }
+            if (Math.abs(cy - (vh - ch - cy)) > vh * 0.01 && ch < vh - 2) return
+            if (Math.abs(cx - (vw - cw - cx)) > vw * 0.01 && cw < vw - 2) return
+            pv.cropBox = { x: cx / vw, y: cy / vh, w: cw / vw, h: ch / vh }
         }
         function onMpvEvent(name, data) {
             if (name === "file-loaded") {
+                pv.liftSubtitles()
                 pv.addSubtitles()
             } else if (name === "playback-restart") {
                 if (pv.autoCrop && !pv.cropped && pv.cropTries === 0) pv.detectCrop()
@@ -348,15 +360,22 @@ Item {
 
     // ---- controls: shown on mouse movement, hidden after 3 s ----
     property bool controlsShown: true
-    // Subtitles move up out of the controls' way while they show (mpv's
-    // sub-margin-y counts in a 720-line frame).
+    // Subtitles stay above the controls while they show (Ben: never on top
+    // of them). mpv draws them in the picture item (`view`), whose bottom
+    // is below the window's when Auto Crop enlarges it; sub-margin-y counts
+    // in a 720-line frame of that item. Set again on everything that moves
+    // either: the controls starting out shown never fired a change, so the
+    // subtitles sat on the seek bar until the controls had hidden once.
+    readonly property real subLiftPx: (controlsShown ? bottom.height + 8 : 24) + Math.max(0, view.y + view.height - frame.height)
     function liftSubtitles() {
-        if (pv.height <= 0) return
-        const lift = controlsShown ? Math.round(bottom.height / pv.height * 720) : 22
-        mp.setProp("sub-margin-y", String(Math.max(22, lift)))
+        if (view.height <= 0) return
+        mp.setProp("sub-margin-y", String(Math.min(600, Math.max(22, Math.round(subLiftPx / view.height * 720)))))
     }
-    onControlsShownChanged: liftSubtitles()
-    onHeightChanged: liftSubtitles()
+    onSubLiftPxChanged: liftSubtitles()
+    Connections {
+        target: view
+        function onHeightChanged() { pv.liftSubtitles() }
+    }
     function poke() { controlsShown = true; hideTimer.restart() }
     Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu) pv.controlsShown = false }
     readonly property bool anyMenu: subMenu.visible || audioMenu.visible || subPanel.visible
