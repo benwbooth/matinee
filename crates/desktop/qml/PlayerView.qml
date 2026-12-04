@@ -396,8 +396,14 @@ Item {
         acceptedButtons: Qt.LeftButton
         onPositionChanged: pv.poke()
         onPressed: pv.forceActiveFocus()
-        onClicked: pv.togglePause()
-        onDoubleClicked: { pv.togglePause(); pv.toggleFullScreen() }
+        // A click pauses once it's clearly not the start of a double-click;
+        // a double-click only toggles full screen. Pausing on the first click
+        // and toggling again on the second read mpv's pause state before it
+        // had changed, so going full screen left the video paused (Dexter
+        // S2E6 stuck at 0:04, 2026-12-04).
+        onClicked: clickPause.restart()
+        onDoubleClicked: { clickPause.stop(); pv.toggleFullScreen() }
+        Timer { id: clickPause; interval: Qt.styleHints.mouseDoubleClickInterval; onTriggered: pv.togglePause() }
     }
     function toggleFullScreen() {
         const w = pv.Window.window
