@@ -41,6 +41,11 @@ pub struct Probe {
     pub width: u32,
     pub height: u32,
     pub hdr: bool,
+    /// Dolby Vision with no HDR10/SDR picture underneath (profile 5,
+    /// compatibility id 0): shown as it is, it comes out purple and green.
+    /// Only libplacebo's Dolby Vision reshaping gets the colours right, so
+    /// it's always converted (the GPU chain).
+    pub dovi_only: bool,
     pub audio: Vec<(usize, Value)>,
     pub subs: Vec<(usize, Value)>,
 }
@@ -71,6 +76,9 @@ pub fn parse_probe(v: &Value) -> Probe {
         width: video.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: video.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
         hdr: transfer == "smpte2084" || transfer == "arib-std-b67",
+        dovi_only: video.get("side_data_list").and_then(Value::as_array).is_some_and(|l| {
+            l.iter().any(|d| sv(d, "side_data_type") == "DOVI configuration record" && d.get("dv_bl_signal_compatibility_id").and_then(Value::as_i64) == Some(0))
+        }),
         audio,
         subs,
     }
@@ -106,6 +114,9 @@ pub fn video_ok(c: &ClientCaps, p: &Probe) -> Option<String> {
     };
     if !codec_ok {
         return Some(format!("this device can't decode {}{}", p.video_codec.to_uppercase(), if ten_bit { " 10-bit" } else { "" }));
+    }
+    if p.dovi_only {
+        return Some("it's Dolby Vision with no HDR10 picture underneath (profile 5); converting its colours".into());
     }
     if p.hdr && !c.hdr {
         return Some("it's HDR and this screen isn't; tone mapping".into());
@@ -734,7 +745,8 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into()];
     let height = if req.caps.max_height > 0 { req.caps.max_height.min(p.height).max(360) } else { p.height.min(2160) };
     let vk = mode == "transcode" && attempt == 0 && req.burn_subtitle.is_none();
-    let va = mode == "transcode" && attempt == 1 && req.burn_subtitle.is_none() && !p.hdr && !req.crop;
+    // VAAPI can't reshape Dolby Vision; libplacebo (vk) and nothing else does.
+    let va = mode == "transcode" && attempt == 1 && req.burn_subtitle.is_none() && !p.hdr && !p.dovi_only && !req.crop;
     if vk {
         a.extend(["-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"].map(String::from));
     } else if va {
@@ -763,7 +775,9 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
             _ => 2_000_000,
         };
         let bitrate = if req.caps.max_bitrate > 0 { bitrate.min(req.caps.max_bitrate * 9 / 10) } else { bitrate };
-        let tonemap = if p.hdr && !req.caps.hdr { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
+        // Dolby Vision profile 5 goes to SDR as well: libplacebo applies its
+        // reshaping (apply_dolbyvision, on by default) and maps it to BT.709.
+        let tonemap = if (p.hdr && !req.caps.hdr) || p.dovi_only { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
         if vk {
             a.extend(["-vf".into(), format!("libplacebo=w=-2:h={height}{tonemap}:format=nv12"), "-c:v".into(), "h264_vulkan".into()]);
         } else if va {
@@ -1886,6 +1900,25 @@ mod tests {
         let phone = ClientCaps { max_height: 1080, ..safari.clone() };
         assert!(video_ok(&phone, &hevc).unwrap().contains("2160p"));
         assert!(is_image_sub(&sv(&hevc.subs[0].1, "codec_name")));
+    }
+
+    #[test]
+    fn dolby_vision_profile_5_is_converted() {
+        let mut v = serde_json::json!({
+            "format": {"duration": "100.0", "format_name": "matroska,webm", "bit_rate": "20000000"},
+            "streams": [{"codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160,
+                "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]}]
+        });
+        let p = parse_probe(&v);
+        assert!(p.dovi_only);
+        let mpv = ClientCaps { h264: true, hevc: true, hdr: true, mkv: true, ..Default::default() };
+        assert!(video_ok(&mpv, &p).unwrap().contains("Dolby Vision"));
+        let req = PlayRequest { caps: mpv, ..Default::default() };
+        let vk = ffmpeg_args(&p, "/f.mkv", 0.0, 0, "transcode", std::path::Path::new("/tmp/x"), &req, 0).join(" ");
+        assert!(vk.contains("libplacebo") && vk.contains("colorspace=bt709"), "{vk}");
+        // Profile 8.1 (HDR10 underneath) plays as HDR10.
+        v["streams"][0]["side_data_list"][0]["dv_bl_signal_compatibility_id"] = 1.into();
+        assert!(!parse_probe(&v).dovi_only);
     }
 
     #[test]
