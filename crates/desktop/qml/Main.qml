@@ -552,6 +552,16 @@ ApplicationWindow {
                 onBack: win.back()
                 onSources: t => sourcesSheet.openFor(t)
             }
+            // What's downloading, on every page (the owner's).
+            DownloadsStrip {
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.rightMargin: 16
+                anchors.bottomMargin: 16
+                z: 50
+                live: m.signedIn && App.role === "owner" && !player.active && win.page !== "downloads"
+                onShowAll: { open = false; win.go("downloads") }
+            }
         }
         Toast {
             id: toast

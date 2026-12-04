@@ -15,7 +15,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use matinee_core::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -714,6 +714,40 @@ pub fn routes() -> Router<AppState> {
         .route("/api/stream/remote/{session}/sub/{n}", get(remote_subtitle))
         .route("/api/hls/{session}/{name}", get(hls_file))
         .route("/api/progress", post(progress))
+        .route("/api/files/{id}/info", get(file_info))
+}
+
+/// What a file on the drive really is (ffprobe, remembered): picture,
+/// codecs, HDR kind, size, bitrate, sound, and the release it came as.
+async fn file_info(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> AppResult<Json<Value>> {
+    grown_up(&user)?;
+    let row = sqlx::query("SELECT path, size, quality FROM media_files WHERE id = ? AND present = 1").bind(id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
+    let (path, size, quality): (String, i64, String) = (row.get("path"), row.get("size"), row.get("quality"));
+    let p = probe(&state, id, &path).await?;
+    let release: Option<String> = sqlx::query_scalar("SELECT release FROM file_downloads WHERE path = ? AND release IS NOT NULL AND release != '' ORDER BY at DESC LIMIT 1").bind(&path).fetch_optional(&state.db).await?;
+    let release = release.map(|n| n.rsplit("    -    ").next().unwrap_or(&n).trim().to_owned());
+    // Dolby Vision's profile, from the stored probe.
+    let raw: Option<String> = sqlx::query_scalar("SELECT probe FROM media_files WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+    let dv_profile = raw
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|v| v.get("streams").and_then(Value::as_array).cloned())
+        .and_then(|st| st.iter().find(|s| sv(s, "codec_type") == "video").cloned())
+        .and_then(|v| v.get("side_data_list").and_then(Value::as_array).cloned())
+        .and_then(|l| l.iter().find(|d| sv(d, "side_data_type") == "DOVI configuration record").and_then(|d| d.get("dv_profile").and_then(Value::as_i64)));
+    let hdr = match (dv_profile, p.hdr, p.dovi_only) {
+        (Some(n), _, true) => format!("Dolby Vision (profile {n}, no HDR10)"),
+        (Some(n), true, _) => format!("Dolby Vision (profile {n}) + HDR10"),
+        (Some(n), false, _) => format!("Dolby Vision (profile {n})"),
+        (None, true, _) => "HDR".to_owned(),
+        _ => "SDR".to_owned(),
+    };
+    let bitrate = if p.bitrate > 0 { p.bitrate } else if p.duration > 0.0 { (size as f64 * 8.0 / p.duration) as u64 } else { 0 };
+    let audio: Vec<Value> = p.audio.iter().map(|(_, a)| json!({ "codec": sv(a, "codec_name"), "channels": a.get("channels").and_then(Value::as_u64), "language": tag(a, "language"), "title": tag(a, "title") })).collect();
+    Ok(Json(json!({
+        "width": p.width, "height": p.height, "video_codec": p.video_codec, "pix_fmt": p.pix_fmt, "hdr": hdr,
+        "size": size, "bitrate": bitrate, "duration": p.duration, "container": p.format, "audio": audio,
+        "quality": quality, "release": release,
+    })))
 }
 
 /// A file on the drive this person may play (kids: by their family rules).

@@ -45,6 +45,27 @@ Item {
         const res = s.resolution >= 2160 ? "4K" : s.resolution >= 1080 ? "1080p" : s.resolution >= 720 ? "720p" : s.resolution > 0 ? s.resolution + "p" : ""
         return [res, (s.hdr || []).join(" "), s.source, s.codec, s.audio].filter(x => x).join(" · ")
     }
+    // The file on the drive, as the server probes it (GET /api/files/{id}/info):
+    // "4K (3840×1600) · HEVC 10-bit · Dolby Vision + HDR10 · EAC3 5.1 · 12.0 GB · 28.4 Mbit/s"
+    property var fileInfo: null
+    readonly property int fileId: target && target.file && target.file.id ? target.file.id : 0
+    onFileIdChanged: {
+        fileInfo = null
+        const id = fileId
+        if (id > 0) Async.get(App.m, "/api/files/" + id + "/info", r => { if (id === sp.fileId) sp.fileInfo = r }, () => {})
+    }
+    function fileLine(f) {
+        const i = sp.fileInfo
+        if (!i) return f && f.size > 0 ? App.size(f.size) : ""
+        const pic = i.width >= 3000 || i.height >= 2000 ? "4K" : i.width >= 1800 || i.height >= 1000 ? "1080p" : i.width >= 1200 || i.height >= 700 ? "720p" : i.height + "p"
+        const a = (i.audio || [])[0]
+        const ch = a && a.channels ? (a.channels === 6 ? "5.1" : a.channels === 8 ? "7.1" : a.channels === 2 ? "stereo" : a.channels + " ch") : ""
+        const bits = /10/.test(i.pix_fmt || "") ? " 10-bit" : ""
+        const line = [pic + " (" + i.width + "×" + i.height + ")", String(i.video_codec || "").toUpperCase() + bits, i.hdr,
+                      a ? [String(a.codec || "").toUpperCase(), ch].filter(x => x).join(" ") : "",
+                      i.size > 0 ? App.size(i.size) : "", i.bitrate > 0 ? (i.bitrate / 1e6).toFixed(1) + " Mbit/s" : ""].filter(x => x).join("  ·  ")
+        return line + (i.release ? "\n" + i.release : "")
+    }
     function ref(s) { return { title: s.title, magnet: s.magnet, download: s.download, infohash: s.infohash, indexer_id: s.indexer_id } }
 
     Column {
@@ -97,15 +118,32 @@ Item {
             Rectangle {
                 id: driveRow
                 width: parent.width
-                height: Math.round(52 * Theme.pt)
+                height: Math.max(Math.round(52 * Theme.pt), driveCol.implicitHeight + 18)
                 radius: 10
                 color: driveHover.hovered ? Qt.rgba(0.75, 0.09, 0.18, 0.35) : Qt.rgba(0.75, 0.09, 0.18, 0.22)
                 border.width: 1
                 border.color: Qt.rgba(0.88, 0.14, 0.25, 0.5)
                 HoverHandler { id: driveHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: sp.playFile({ title_id: sp.target.title_id, episode_id: sp.target.episode_id }) }
-                GLabel { x: 14; anchors.verticalCenter: parent.verticalCenter; text: "▶  On your drive"; font.bold: true }
-                GLabel { anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; text: "plays at once"; color: Theme.fgSecondary; font.pixelSize: Theme.small }
+                Column {
+                    id: driveCol
+                    x: 14
+                    width: parent.width - 28 - atOnce.width - 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+                    GLabel { text: "▶  On your drive"; font.bold: true }
+                    // The file itself: picture, codecs, size and bitrate.
+                    GLabel {
+                        width: parent.width
+                        visible: text !== ""
+                        text: sp.fileLine(sp.target ? sp.target.file : null)
+                        color: Theme.fgSecondary
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
+                    }
+                }
+                GLabel { id: atOnce; anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter; text: "plays at once"; color: Theme.fgSecondary; font.pixelSize: Theme.small }
             }
         }
         model: sp.sources

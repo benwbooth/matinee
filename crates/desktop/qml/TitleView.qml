@@ -23,10 +23,10 @@ Item {
     property var streamEpisode: null
     readonly property var streamTarget: {
         if (!detail || !grownUp) return null
-        if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile }
+        if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile, file: (detail && (detail.files || []).find(f => f.present)) || null }
         const e = streamEpisode || nextEpisode
         if (!e) return null
-        return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file }
+        return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file, file: e.file || null }
     }
 
     function load() {
@@ -61,13 +61,57 @@ Item {
     function manageEpisode(e, action) {
         const code = App.episodeCode(e.season, e.number)
         if (action === "search") {
-            App.toast("Searching for " + code + "…")
-            Async.send(App.m, "POST", "/api/acquire/search-now", { title_id: titleId, episode_ids: [e.id] }, r => App.toast(code + ": " + r.message), err => App.toast(err, true))
+            // A panel that stays until closed: what was found, each against
+            // the file's score, and what happened (a toast vanished in 4 s).
+            searchSheet.code = code
+            searchSheet.result = null
+            searchSheet.failure = ""
+            searchSheet.open()
+            Async.send(App.m, "POST", "/api/acquire/search-now", { title_id: titleId, episode_ids: [e.id] }, r => { searchSheet.result = r; tv.refresh() }, err => { searchSheet.failure = String(err) })
             return
         }
         deleteSheet.ep = e
         deleteSheet.replace = action === "replace"
         deleteSheet.open()
+    }
+    Sheet {
+        id: searchSheet
+        property string code: ""
+        property var result: null
+        property string failure: ""
+        readonly property bool busy: result === null && failure === ""
+        function num(n) { return Number(n).toLocaleString(Qt.locale(), "f", 0) }
+        width: Math.min(parent ? parent.width - 40 : 700, Math.round(680 * Theme.pt))
+        title: busy ? "Searching for " + code + "…" : code + ": " + (failure !== "" ? "the search failed" : result.message)
+        message: busy ? "Asking every indexer; this can take up to a minute."
+            : failure !== "" ? failure
+            : (result.took ? "Downloading: " + result.took + "\nIt replaces the file on the drive when it's done (see the downloads strip at the bottom)." : "")
+              + (result.mine !== null && result.mine !== undefined ? (result.took ? "\n" : "") + "Your file scores " + num(result.mine) + "." : "")
+        BusyDots { visible: searchSheet.busy; running: visible; anchors.horizontalCenter: parent.horizontalCenter }
+        Column {
+            width: parent.width
+            spacing: 6
+            visible: !searchSheet.busy && searchSheet.failure === "" && searchSheet.result !== null && (searchSheet.result.found || []).length > 0
+            GLabel { text: "What it found (best first)"; font.weight: Font.Medium }
+            Repeater {
+                model: searchSheet.result ? (searchSheet.result.found || []) : []
+                delegate: Column {
+                    required property var modelData
+                    width: parent.width
+                    spacing: 1
+                    GLabel { width: parent.width; text: modelData.title; font.pixelSize: Theme.small; elide: Text.ElideMiddle; color: modelData.accepted ? Theme.fg : Theme.fgSecondary }
+                    GLabel {
+                        width: parent.width
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
+                        color: modelData.accepted ? Qt.rgba(0.45, 0.85, 0.5, 1) : Qt.rgba(1, 0.5, 0.5, 1)
+                        text: "score " + searchSheet.num(modelData.score) + (modelData.accepted ? "  ·  would be taken" : "  ·  " + (modelData.rejections || []).join("; "))
+                    }
+                }
+            }
+        }
+        buttons: [ PushButton { primary: true; text: "Close"; onClicked: searchSheet.close() } ]
     }
     Sheet {
         id: deleteSheet
@@ -129,7 +173,7 @@ Item {
     }
     function streamMovie() {
         if (!detail || sidePanel) return
-        sources({ title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile })
+        sources({ title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile, file: (detail && (detail.files || []).find(f => f.present)) || null })
     }
     function add() {
         Async.send(App.m, "POST", "/api/requests", { title_id: titleId }, () => {
@@ -456,7 +500,7 @@ Item {
                         onMark: (e, played, upTo) => tv.mark({ episode_id: e.id, played: played, up_to: upTo })
                         selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
                         onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file) tv.play({ episode_id: e.id, title_id: tv.titleId }) }
-                        onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
+                        onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, file: e.file || null, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
                     }
                 }
             }

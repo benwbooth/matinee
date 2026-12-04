@@ -36,24 +36,28 @@ struct Target {
 /// drive by the profile.
 async fn search_now(State(state): State<AppState>, _: Owner, Json(t): Json<Target>) -> AppResult<Json<Value>> {
     let cat = catalog::load(&state).await.map_err(|e| bad(format!("{e:#}")))?;
+    // What's there before the search (for the panel: yours against theirs).
+    let mine = t.episode_ids.first().and_then(|e| cat.episodes.get(e)).and_then(|e| cat.episode_file_decision(e)).map(|d| d.score);
     let (picked, grabbed) = sync::search_one(&state, &cat, t.title_id, &t.episode_ids).await.map_err(|e| bad(format!("{e:#}")))?;
+    // Everything found, judged against the file (the search's results are
+    // cached, so this asks the indexers nothing new).
+    let (_, found) = sync::explain(&state, &cat, t.title_id, &t.episode_ids).await.unwrap_or((None, Vec::new()));
     let message = match (picked, grabbed) {
         (_, g) if g > 0 => "Found a better release: downloading it.".to_owned(),
         (p, _) if p > 0 => "Found a release (not downloading: downloads are off for this kind).".to_owned(),
-        _ => {
-            // Say why: the best few found, against the file's score.
-            let (mine, found) = sync::explain(&state, &cat, t.title_id, &t.episode_ids).await.unwrap_or((None, Vec::new()));
-            let mut m = match mine { Some(s) => format!("Nothing better than what's on the drive (scores {s})."), None => "Nothing better found.".to_owned() };
-            if found.is_empty() {
-                m.push_str(" No releases found for it.");
-            }
-            for (title, score, ok, why) in found.iter().take(3) {
-                m.push_str(&format!("\n• {title}: {score}{}", if *ok { String::new() } else { format!(" — {}", why.join("; ")) }));
-            }
-            m
-        }
+        _ if found.is_empty() => "No releases found for it.".to_owned(),
+        _ if mine.is_some() => "Nothing better than what's on the drive.".to_owned(),
+        _ => "Nothing acceptable found yet; Matinee keeps looking.".to_owned(),
     };
-    Ok(Json(json!({ "grabbed": grabbed, "message": message })))
+    // The one it took: the newest grab for these episodes.
+    let eps = serde_json::to_string(&t.episode_ids).unwrap_or_else(|_| "[]".into());
+    let took: Option<String> = if grabbed > 0 {
+        sqlx::query_scalar("SELECT release_title FROM acquire_decisions WHERE title_id = ? AND episode_ids = ? AND action = 'grabbed' ORDER BY id DESC LIMIT 1").bind(t.title_id).bind(&eps).fetch_optional(&state.db).await?
+    } else {
+        None
+    };
+    let found: Vec<Value> = found.into_iter().take(12).map(|(title, score, accepted, rejections)| json!({ "title": title, "score": score, "accepted": accepted, "rejections": rejections })).collect();
+    Ok(Json(json!({ "grabbed": grabbed, "message": message, "mine": mine, "took": took, "found": found })))
 }
 
 #[derive(Deserialize)]
