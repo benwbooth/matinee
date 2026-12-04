@@ -89,8 +89,14 @@ Rectangle {
     }
     // A text track inside the file on the drive: Auto Sync saves it beside
     // the file first (as the iPhone app does), then syncs that copy.
+    // Played straight from the file, the track is mpv's own; converted or
+    // repackaged, the server sends each track as a WebVTT url (info.subtitles).
     readonly property int embeddedIndex: {
-        if (!current || current.external || !onDrive) return -1
+        if (!current || !info || !(info.file_id > 0)) return -1
+        if (current.external) {
+            const m = (info.subtitles || []).find(t => t.url && App.m.url(t.url) === current["external-filename"])
+            return m && !m.image && m.codec !== "saved" ? m.index : -1
+        }
         if (["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].indexOf(current.codec) >= 0) return -1
         return subs.filter(t => !t.external).indexOf(current)
     }
