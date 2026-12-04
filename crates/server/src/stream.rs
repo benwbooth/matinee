@@ -542,8 +542,12 @@ fn vod_args(a: &mut Vec<String>, seg: usize, t: f64, mode: &str) {
     // Every keyframe starts a segment (they're the playlist's boundaries).
     set(a, "-hls_time", "0.1".into());
     if mode == "transcode" {
-        set(a, "-g", "100000".into());
-        set(a, "-keyint_min", "100000".into());
+        // hevc_vulkan refuses a GOP that long ("Could not open encoder": the
+        // Dolby Vision to HDR10 conversion never started, 2026-12-04); 1000
+        // frames is still far past the forced keyframe every VOD_SEGMENT.
+        let gop = if a.iter().any(|x| x == "hevc_vulkan") { "1000" } else { "100000" };
+        set(a, "-g", gop.into());
+        set(a, "-keyint_min", gop.into());
         // The encoder's clock starts at the seek (copyts or not), which is
         // a segment start: a keyframe every VOD_SEGMENT from there.
         let _ = t;
