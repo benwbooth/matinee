@@ -119,7 +119,7 @@ Item {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: saveBar.visible ? saveBar.top : parent.bottom
-        contentHeight: body.height + 40
+        contentHeight: body.y + body.height + 40
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }

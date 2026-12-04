@@ -134,7 +134,7 @@ Item {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: parent.width - tv.panelWidth
-        contentHeight: body.height + 40
+        contentHeight: body.y + body.height + 40
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
