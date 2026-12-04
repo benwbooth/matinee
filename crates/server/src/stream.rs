@@ -922,11 +922,11 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
     let private = req.private && crate::auth::User::may_go_private(user.role);
     let session_id = crate::auth::new_token()[..20].to_owned();
     let feed = crate::auth::new_token();
-    let (file_id, path, title_id, episode_id, torrent) = match &req.source {
+    let (file_id, path, title_id, episode_id, torrent, in_pack) = match &req.source {
         Some(src) => resolve_remote(&state, &req, src, &feed, user.id, private).await?,
         None => {
             let (f, p, t, e) = resolve(&state, &req).await?;
-            (f, p, t, e, None)
+            (f, p, t, e, None, Vec::new())
         }
     };
     if torrent.is_some() {
@@ -1179,7 +1179,7 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         Some(t) => sqlx::query("SELECT title, poster, fanart FROM titles WHERE id = ?").bind(t).fetch_optional(&state.db).await?,
         None => None,
     };
-    let (subtitle, next, prev) = match episode_id {
+    let (subtitle, next, prev, next_source, previous_source) = match episode_id {
         Some(e) => {
             let ep = sqlx::query("SELECT title_id, season, number, name FROM episodes WHERE id = ?").bind(e).fetch_one(&state.db).await?;
             let (tid, season, number): (i64, i64, i64) = (ep.get("title_id"), ep.get("season"), ep.get("number"));
@@ -1192,11 +1192,29 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
                      ORDER BY e.season * 10000 + e.number {order} LIMIT 1"
                 )
             };
-            let next: Option<i64> = sqlx::query_scalar(&neighbour(true)).bind(tid).bind(key).fetch_optional(&state.db).await?;
-            let prev: Option<i64> = sqlx::query_scalar(&neighbour(false)).bind(tid).bind(key).fetch_optional(&state.db).await?;
-            (Some(format!("S{season:02}E{number:02} · {}", ep.get::<String, _>("name"))), next, prev)
+            let on_drive_next: Option<i64> = sqlx::query_scalar(&neighbour(true)).bind(tid).bind(key).fetch_optional(&state.db).await?;
+            let on_drive_prev: Option<i64> = sqlx::query_scalar(&neighbour(false)).bind(tid).bind(key).fetch_optional(&state.db).await?;
+            // Streaming a pack: its neighbouring episodes play from the same
+            // release, unless the drive has a nearer one (or that same one).
+            let (mut next, mut prev, mut next_source, mut previous_source) = (on_drive_next, on_drive_prev, None, None);
+            if !in_pack.is_empty() {
+                let all: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT id, season, number FROM episodes WHERE title_id = ? AND season > 0").bind(tid).fetch_all(&state.db).await?;
+                let order = |id: i64| all.iter().find(|e| e.0 == id).map(|e| e.1 * 10000 + e.2);
+                let packed: Vec<(i64, i64)> = all.iter().filter(|e| in_pack.contains(&(e.1, e.2))).map(|e| (e.1 * 10000 + e.2, e.0)).collect();
+                if let Some(&(k, id)) = packed.iter().filter(|(k, _)| *k > key).min() {
+                    if on_drive_next.and_then(order).is_none_or(|d| d > k) {
+                        (next, next_source) = (Some(id), req.source.clone());
+                    }
+                }
+                if let Some(&(k, id)) = packed.iter().filter(|(k, _)| *k < key).max() {
+                    if on_drive_prev.and_then(order).is_none_or(|d| d < k) {
+                        (prev, previous_source) = (Some(id), req.source.clone());
+                    }
+                }
+            }
+            (Some(format!("S{season:02}E{number:02} · {}", ep.get::<String, _>("name"))), next, prev, next_source, previous_source)
         }
-        None => (None, None, None),
+        None => (None, None, None, None, None),
     };
     let auto_crop: bool = match title_id {
         Some(t) => sqlx::query_scalar("SELECT auto_crop FROM watch_state WHERE user_id = ? AND title_id = ?").bind(user.id).bind(t).fetch_optional(&state.db).await?.unwrap_or(false),
@@ -1231,6 +1249,8 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         file_id,
         next_episode: next,
         previous_episode: prev,
+        next_source,
+        previous_source,
         poster: t.as_ref().and_then(|r| r.get("poster")),
         fanart: t.as_ref().and_then(|r| r.get("fanart")),
         auto_crop,
@@ -1284,7 +1304,8 @@ pub fn pick_subtitle(subs: &[MediaTrack], want: &str, audio_lang: &str) -> Optio
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"];
 
 /// A release on Premiumize: the file in it to play, as a direct link.
-type Resolved = (i64, String, Option<i64>, Option<i64>, Option<Arc<crate::torrent_stream::TorrentFile>>);
+/// The last part: the episodes (season, number) in the release, for Up Next.
+type Resolved = (i64, String, Option<i64>, Option<i64>, Option<Arc<crate::torrent_stream::TorrentFile>>, Vec<(i64, i64)>);
 
 /// A release to stream: from Premiumize when it has it, else as a torrent through qBittorrent.
 async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, feed: &str, user: i64, private: bool) -> AppResult<Resolved> {
@@ -1327,7 +1348,8 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
                 } else {
                     tracing::info!("streaming {} from Premiumize ({})", pick.path, src.title);
                 }
-                return Ok((0, pick.link.clone(), title_id, episode_id, None));
+                let in_pack: Vec<(i64, i64)> = videos.iter().filter_map(|f| crate::library::scan::episode_number(f.path.rsplit('/').next().unwrap_or(&f.path))).collect();
+                return Ok((0, pick.link.clone(), title_id, episode_id, None, in_pack));
             }
             Err(e) => why_not_debrid = e.to_string(),
         }
@@ -1349,7 +1371,7 @@ async fn resolve_remote(state: &AppState, req: &PlayRequest, src: &SourceRef, fe
         .await
         .map_err(|e| bad(format!("Couldn't stream that torrent: {e:#}{}", if why_not_debrid.is_empty() { String::new() } else { format!(" (Premiumize: {why_not_debrid})") })))?;
     let port = state.config.listen.rsplit(':').next().unwrap_or("8797").to_owned();
-    Ok((0, format!("http://127.0.0.1:{port}/api/stream/feed/{feed}"), title_id, episode_id, Some(file)))
+    Ok((0, format!("http://127.0.0.1:{port}/api/stream/feed/{feed}"), title_id, episode_id, Some(file), Vec::new()))
 }
 
 /// A release Premiumize doesn't have yet: its cloud-only transfer (started

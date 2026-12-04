@@ -105,6 +105,13 @@ pub struct PlayInfo {
     pub file_id: i64,
     pub next_episode: Option<i64>,
     pub previous_episode: Option<i64>,
+    /// Streaming a pack: the release to play `next_episode` /
+    /// `previous_episode` from (the same one, so a season plays straight
+    /// through). None: that episode is a file on the drive.
+    #[serde(default)]
+    pub next_source: Option<crate::SourceRef>,
+    #[serde(default)]
+    pub previous_source: Option<crate::SourceRef>,
     pub poster: Option<String>,
     pub fanart: Option<String>,
     pub auto_crop: bool,

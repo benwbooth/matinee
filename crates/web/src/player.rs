@@ -560,7 +560,10 @@ pub fn Player(target: Target) -> impl IntoView {
         report(false);
         reported.set_value(-1.0);
         up_next.set(None);
-        let t = Target { episode_id: Some(ep), ..Default::default() };
+        // Streaming a pack: its neighbouring episodes play from the same release.
+        let source = info.get_untracked().and_then(|i| if i.next_episode == Some(ep) { i.next_source } else if i.previous_episode == Some(ep) { i.previous_source } else { None });
+        let private = current.get_value().private;
+        let t = Target { episode_id: Some(ep), source, private, ..Default::default() };
         current.set_value(t.clone());
         subtitle.set(None);
         load(t, None, None, Some(0.0));

@@ -200,7 +200,10 @@ Item {
         const next = info.next_episode
         report(true)
         ending = true
-        play({ episode_id: next, title_id: info.title_id })
+        // Streaming a pack: the next episode plays from the same release.
+        const req = { episode_id: next, title_id: info.title_id }
+        if (info.next_source) req.source = info.next_source
+        play(req)
     }
 
     // ---- Auto Crop (Ben's Jellyfin patch): cropdetect for ~350 ms, up to
