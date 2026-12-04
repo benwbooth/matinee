@@ -316,9 +316,9 @@ pub fn Player(target: Target) -> impl IntoView {
                     let resume = req.start.unwrap_or(0.0);
                     let direct_start = if p.hls { 0.0 } else { resume.max(p.start) };
                     offset.set(p.start);
-                    if p.auto_crop {
-                        crop.set("auto".into());
-                    }
+                    // A new video starts uncropped: Auto Crop is a press, not a setting.
+                    crop.set(String::new());
+                    apply_crop(&v, "");
                     let (url, hls) = (p.url.clone(), p.hls);
                     info.set(Some(p));
                     if let Err(e) = attach(&v, &url, hls, direct_start).await {
@@ -526,19 +526,26 @@ pub fn Player(target: Target) -> impl IntoView {
         load(current.get_value(), Some(a), None, Some(now.get_untracked()));
     };
 
-    let run_crop = move |remember: Option<bool>| {
+    // Auto Crop is a press, not a setting (Ben 2026-12-03): pressed, it looks
+    // at the picture for about a second and crops; pressed again it shows the
+    // whole picture. Nothing is remembered. ("auto" = still looking.)
+    let run_crop = move || {
         let Some(v) = video.get_untracked() else { return };
+        crop.set("auto".into());
+        ctx.say("Auto Crop: looking for black bars…", true);
         spawn_local(async move {
             let found = detect_crop(&v).await.as_string().unwrap_or_default();
+            if crop.get_untracked() != "auto" {
+                return; // pressed again (or a new video) meanwhile
+            }
             if found.is_empty() {
-                ctx.say("No black bars to crop here.", true);
+                ctx.say("No black bars to trim.", true);
+            } else {
+                ctx.say("Cropped: black bars trimmed.", true);
             }
             apply_crop(&v, &found);
             crop.set(found);
         });
-        if let (Some(on), Some(t)) = (remember, info.get_untracked().and_then(|i| i.title_id)) {
-            spawn_local(async move { post_empty(&format!("/api/titles/{t}/autocrop"), &serde_json::json!({ "on": on })).await });
-        }
     };
     let clear_crop = move || {
         if let Some(v) = video.get_untracked() {
@@ -648,7 +655,7 @@ pub fn Player(target: Target) -> impl IntoView {
                         error.set(Some(format!("Playback stopped ({e}).")));
                     }
                 }
-                on:loadeddata=move |_| if crop.get_untracked() == "auto" { run_crop(None) }
+
                 on:pointerdown=move |ev: web_sys::PointerEvent| touch.set_value(ev.pointer_type() == "touch")
                 on:click=move |ev| {
                     ev.stop_propagation();
@@ -807,16 +814,10 @@ pub fn Player(target: Target) -> impl IntoView {
                             })}
                         </div>
                     })}
-                    <div class="menu-wrap">
-                        <button class="ghost" title="Crop black bars" class:on=move || !crop.get().is_empty() aria-label="Crop black bars" on:click=move |_| menu.update(|m| *m = if *m == Some("crop") { None } else { Some("crop") })>{icon("crop")}</button>
-                        {move || (menu.get() == Some("crop")).then(|| view! {
-                            <div class="player-menu">
-                                <button class="menu-item" on:click=move |_| { menu.set(None); run_crop(None); }>"Auto crop now"</button>
-                                <button class="menu-item" on:click=move |_| { menu.set(None); run_crop(Some(true)); }>"Always auto crop this title"</button>
-                                <button class="menu-item" on:click=move |_| { menu.set(None); clear_crop(); if let Some(t) = info.get_untracked().and_then(|i| i.title_id) { spawn_local(async move { post_empty(&format!("/api/titles/{t}/autocrop"), &serde_json::json!({ "on": false })).await }); } }>"Normal (no crop)"</button>
-                            </div>
-                        })}
-                    </div>
+                    <button class="ghost"
+                        title=move || if crop.get().is_empty() { "Auto Crop: trim the black bars now" } else { "Cropped: show the whole picture" }
+                        class:on=move || !crop.get().is_empty() aria-label="Auto Crop"
+                        on:click=move |_| if crop.get_untracked().is_empty() { run_crop() } else { clear_crop(); ctx.say("Showing the whole picture.", true) }>{icon("crop")}</button>
                     <button class="ghost" title="Picture in picture" aria-label="Picture in picture" on:click=move |_| if let Some(v) = video.get_untracked() { toggle_pip(&v) }>{icon("pip")}</button>
                     <button class="ghost" title="Full screen (F)" aria-label="Full screen" on:click=move |_| if let Some(s) = stage.get_untracked() { toggle_fullscreen(&s) }>{icon("full")}</button>
                 </div>
