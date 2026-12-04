@@ -85,6 +85,10 @@ pub struct File {
     pub quality: String,
     /// Sports: which card part.
     pub part: Option<String>,
+    /// The release it was downloaded as, when known: the renamed file
+    /// ("…S02E06 - Panic Attack WEBDL-2160p") drops what custom formats look
+    /// at ("DV", "HDR", the group), so a DV-only file never scored as one.
+    pub release: Option<String>,
 }
 
 /// Why something is wanted.
@@ -215,8 +219,17 @@ pub async fn load(state: &AppState) -> anyhow::Result<Catalog> {
     let mut files_by_title = HashMap::new();
     let mut files_by_path = HashMap::new();
     let mut files_by_part = HashMap::new();
-    for r in sqlx::query("SELECT title_id, episode_id, path, size, quality, part FROM media_files WHERE present = 1").fetch_all(&state.db).await? {
-        let f = File { title_id: r.get("title_id"), episode_id: r.get("episode_id"), path: r.get("path"), size: r.get::<i64, _>("size") as u64, quality: r.get("quality"), part: r.get("part") };
+    for r in sqlx::query(
+        "SELECT title_id, episode_id, path, size, quality, part,
+                (SELECT d.release FROM file_downloads d WHERE d.path = m.path AND d.release IS NOT NULL AND d.release != '' ORDER BY d.at DESC LIMIT 1) AS release
+         FROM media_files m WHERE present = 1",
+    )
+    .fetch_all(&state.db)
+    .await?
+    {
+        // Indexer-site prefixes ("www.UIndex.org    -    ") aren't part of the name.
+        let release = r.get::<Option<String>, _>("release").map(|n| n.rsplit("    -    ").next().unwrap_or(&n).trim().to_owned()).filter(|n| !n.is_empty());
+        let f = File { title_id: r.get("title_id"), episode_id: r.get("episode_id"), path: r.get("path"), size: r.get::<i64, _>("size") as u64, quality: r.get("quality"), part: r.get("part"), release };
         files_by_path.insert(f.path.clone(), f.clone());
         if let (Some(e), Some(p)) = (f.episode_id, f.part.clone()) {
             files_by_part.insert((e, p), f.clone());
@@ -283,8 +296,9 @@ impl Catalog {
     /// A file on disk, as the engine sees it (scored with "Already downloaded").
     pub fn file_decision(&self, t: &Title, f: &File, runtime: Option<i64>) -> Option<ReleaseDecision> {
         let profile = self.profile(t)?;
-        let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-        let name = name.rsplit_once('.').map(|(n, _)| n).unwrap_or(name);
+        let file_name = f.path.rsplit('/').next().unwrap_or(&f.path);
+        let file_name = file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(file_name);
+        let name = f.release.as_deref().unwrap_or(file_name);
         let c = Candidate { title: name.to_owned(), size: f.size, kind: if t.kind == "movie" { "movie".into() } else { "series".into() }, runtime, in_library: true, ..Default::default() };
         let mut d = engine::decide(&self.rules, profile, &c, None);
         // The app's own record of the quality beats reading the file name.
