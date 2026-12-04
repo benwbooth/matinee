@@ -143,6 +143,18 @@ Item {
                     color: Theme.fgTertiary
                     font.pixelSize: Theme.caption
                 }
+                // Matinee's verdict, as an automatic grab would judge it.
+                GLabel {
+                    readonly property var v: modelData.verdict
+                    visible: !!v
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    elide: Text.ElideNone
+                    font.pixelSize: Theme.caption
+                    color: v && v.rejections && v.rejections.length ? Qt.rgba(1, 0.45, 0.45, 1) : Theme.fgSecondary
+                    text: !v ? "" : [v.quality, "score " + Number(v.score).toLocaleString(Qt.locale(), "f", 0), (v.formats || []).join(", ")].filter(x => x).join("   ")
+                        + (v.rejections && v.rejections.length ? "\nWouldn't be picked: " + v.rejections.join("; ") : "")
+                }
             }
             GButton {
                 id: dlButton

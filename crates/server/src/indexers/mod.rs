@@ -1042,6 +1042,7 @@ async fn finish(state: &AppState, p: &Plan, found: Vec<Release>) -> AppResult<Ve
                 details: r.details,
                 infohash: r.infohash,
                 categories: r.categories,
+                verdict: None,
             }
         })
         .collect();
@@ -1139,7 +1140,36 @@ async fn sources(State(state): State<AppState>, user: User, q: Q<SourcesQuery>) 
         }
     }
     let reply = job.reply.lock().unwrap().clone();
-    Ok(Json(fit_device(&state, reply, q.device.as_deref(), q.all)))
+    let mut reply = fit_device(&state, reply, q.device.as_deref(), q.all);
+    judge(&state, q.title_id, q.episode_id, &mut reply.sources).await;
+    Ok(Json(reply))
+}
+
+/// Matinee's verdict on each release for this title's profile, as Sonarr's
+/// interactive search shows it.
+async fn judge(state: &AppState, title_id: Option<i64>, episode_id: Option<i64>, sources: &mut [Source]) {
+    let Ok(cat) = crate::acquire::catalog::load(state).await else { return };
+    let tid = match (title_id, episode_id) {
+        (Some(t), _) => t,
+        (None, Some(e)) => match cat.episodes.get(&e) { Some(ep) => ep.title_id, None => return },
+        _ => return,
+    };
+    let Some(t) = cat.titles.get(&tid) else { return };
+    let Some(profile) = cat.profile(t) else { return };
+    let runtime = episode_id.and_then(|e| cat.episodes.get(&e)).and_then(|e| e.runtime).or(t.runtime);
+    for s in sources.iter_mut() {
+        let c = crate::acquire::engine::Candidate {
+            title: s.title.clone(),
+            size: s.size,
+            kind: if t.kind == "movie" { "movie".into() } else { "series".into() },
+            runtime,
+            episodes: episode_id.map(|_| 1),
+            cached: s.cached,
+            seeders: s.seeders,
+            ..Default::default()
+        };
+        s.verdict = Some(crate::acquire::engine::decide(&cat.rules, profile, &c, None));
+    }
 }
 
 /// Streams for one device: the ones over its size limit left out (counted in
@@ -1744,6 +1774,7 @@ pub fn to_source(r: Release) -> Source {
         infohash: r.infohash,
         cached: false,
         categories: r.categories,
+        verdict: None,
     }
 }
 

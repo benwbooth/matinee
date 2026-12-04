@@ -204,6 +204,10 @@ pub struct Source {
     pub score: i64,
     /// Newznab categories the site gave it.
     pub categories: Vec<u32>,
+    /// What Matinee's rules make of it for this title (quality, score,
+    /// formats, why it would be rejected), as an automatic grab judges it.
+    #[serde(default)]
+    pub verdict: Option<crate::ReleaseDecision>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
