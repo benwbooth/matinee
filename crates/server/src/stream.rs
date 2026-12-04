@@ -768,17 +768,35 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
             a.extend(["-tag:v", "hvc1"].map(String::from));
         }
     } else {
-        let bitrate: u64 = match height {
-            h if h >= 2000 => 20_000_000,
-            h if h >= 1000 => 8_000_000,
-            h if h >= 700 => 4_000_000,
+        // Dolby Vision profile 5 for a screen that shows HDR (mpv): HDR10 in
+        // 10-bit HEVC, so nothing is lost but the encode (SDR H.264 was the
+        // only way before: no HDR, and soft). Needs the GPU chain.
+        let dv_hdr10 = vk && p.dovi_only && req.caps.hdr && req.caps.hevc;
+        // The tier goes by the picture's size, not its height alone: a 2.4:1
+        // 4K film is 3840x1600 and was sent at the 1080p rate (8 Mbit/s).
+        let out_w = if p.height > 0 { p.width as u64 * height as u64 / p.height as u64 } else { 0 };
+        let tier = (height as u64).max(out_w * 9 / 16);
+        let bitrate: u64 = match tier {
+            t if t >= 2000 => if dv_hdr10 { 40_000_000 } else { 20_000_000 },
+            t if t >= 1000 => if dv_hdr10 { 15_000_000 } else { 8_000_000 },
+            t if t >= 700 => 4_000_000,
             _ => 2_000_000,
         };
         let bitrate = if req.caps.max_bitrate > 0 { bitrate.min(req.caps.max_bitrate * 9 / 10) } else { bitrate };
         // Dolby Vision profile 5 goes to SDR as well: libplacebo applies its
         // reshaping (apply_dolbyvision, on by default) and maps it to BT.709.
         let tonemap = if (p.hdr && !req.caps.hdr) || p.dovi_only { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
-        if vk {
+        if dv_hdr10 {
+            a.extend([
+                "-vf".into(),
+                format!("libplacebo=w=-2:h={height}:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:format=p010"),
+                "-c:v".into(),
+                "hevc_vulkan".into(),
+                "-tag:v".into(),
+                "hvc1".into(),
+            ]);
+            a.extend(["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"].map(String::from));
+        } else if vk {
             a.extend(["-vf".into(), format!("libplacebo=w=-2:h={height}{tonemap}:format=nv12"), "-c:v".into(), "h264_vulkan".into()]);
         } else if va {
             a.extend(["-vf".into(), format!("scale_vaapi=w=-2:h={height}:format=nv12"), "-c:v".into(), "h264_vaapi".into()]);
@@ -1915,7 +1933,10 @@ mod tests {
         assert!(video_ok(&mpv, &p).unwrap().contains("Dolby Vision"));
         let req = PlayRequest { caps: mpv, ..Default::default() };
         let vk = ffmpeg_args(&p, "/f.mkv", 0.0, 0, "transcode", std::path::Path::new("/tmp/x"), &req, 0).join(" ");
-        assert!(vk.contains("libplacebo") && vk.contains("colorspace=bt709"), "{vk}");
+        assert!(vk.contains("hevc_vulkan") && vk.contains("color_trc=smpte2084") && vk.contains("40000000"), "HDR10 for an HDR screen: {vk}");
+        let sdr = PlayRequest { caps: ClientCaps { h264: true, max_height: 1080, ..Default::default() }, ..Default::default() };
+        let vk = ffmpeg_args(&p, "/f.mkv", 0.0, 0, "transcode", std::path::Path::new("/tmp/x"), &sdr, 0).join(" ");
+        assert!(vk.contains("h264_vulkan") && vk.contains("colorspace=bt709"), "SDR elsewhere: {vk}");
         // Profile 8.1 (HDR10 underneath) plays as HDR10.
         v["streams"][0]["side_data_list"][0]["dv_bl_signal_compatibility_id"] = 1.into();
         assert!(!parse_probe(&v).dovi_only);
