@@ -385,6 +385,7 @@ Item {
         cursorShape: pv.controlsShown ? Qt.ArrowCursor : Qt.BlankCursor
         acceptedButtons: Qt.LeftButton
         onPositionChanged: pv.poke()
+        onPressed: pv.forceActiveFocus()
         onClicked: pv.togglePause()
         onDoubleClicked: { pv.togglePause(); pv.toggleFullScreen() }
     }
@@ -443,6 +444,9 @@ Item {
             spacing: 12
             GLabel { id: elapsed; anchors.verticalCenter: parent.verticalCenter; text: App.clock(pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
             GSlider {
+                // The arrow keys seek ±10 s (Keys below): a focused slider
+                // took them for itself (a nudge of its own).
+                focusPolicy: Qt.NoFocus
                 id: seek
                 // Whatever the two times leave (they grow with hours).
                 width: parent.width - elapsed.implicitWidth - remaining.implicitWidth - 2 * parent.spacing
@@ -469,6 +473,9 @@ Item {
             Item { width: 10; height: 1 }
             PlayerButton { kind: mp.muted || mp.volume === 0 ? "muted" : "volume"; anchors.verticalCenter: parent.verticalCenter; tip: mp.muted ? "Sound on  (M)" : "Mute  (M)"; onClicked: mp.setProp("mute", mp.muted ? "no" : "yes") }
             GSlider {
+                // The arrow keys seek ±10 s (Keys below): a focused slider
+                // took them for itself (a nudge of its own).
+                focusPolicy: Qt.NoFocus
                 width: 100
                 anchors.verticalCenter: parent.verticalCenter
                 from: 0; to: 100
@@ -614,6 +621,9 @@ Item {
 
     // ---- keyboard ----
     focus: active
+    // Opening the player takes the keyboard from whatever had it (a list
+    // or field of the page underneath), so the keys below work at once.
+    onActiveChanged: if (active) forceActiveFocus()
     Keys.onPressed: e => {
         if (!pv.active) return
         const k = e.key
