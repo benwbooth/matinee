@@ -181,7 +181,13 @@ async fn act(state: &AppState, cat: &Catalog, picks: Vec<Pick>, via: &str) -> (u
     let since = (Utc::now() - TimeDelta::days(3)).to_rfc3339();
     for p in picks {
         let eps = serde_json::to_string(&p.episode_ids).unwrap_or_else(|_| "[]".into());
-        let best_before: Option<i64> = sqlx::query_scalar("SELECT MAX(score) FROM acquire_decisions WHERE title_id = ? AND episode_ids = ? AND at > ?")
+        // Grabs still on their way only: once one is imported, the file on
+        // the drive is what an upgrade is judged against (a grab scored before
+        // a rule changed blocked its own upgrade: Dexter S2E6, 2026-12-04).
+        let best_before: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ?
+             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))",
+        )
             .bind(p.title_id)
             .bind(&eps)
             .bind(&since)
