@@ -24,13 +24,6 @@ Sheet {
             onPicked: i => ss.put("appearance", ["auto", "light", "dark"][i])
         }
     }
-    GSwitch {
-        width: parent.width
-        text: "Auto Crop everything"
-        tip: "Trim the black bars of every video, not only the titles you turned it on for"
-        checked: ss.s.auto_crop === true
-        onToggled: ss.put("auto_crop", checked)
-    }
     Rectangle { width: parent.width; height: 1; color: Theme.separator }
     Row {
         width: parent.width

@@ -618,7 +618,7 @@ ApplicationWindow {
             case "search": search.text = arg; break
             case "play": win.play(JSON.parse(arg)); break
             case "act": win.act(arg); break
-            case "crop": player.setAutoCrop(true, false); break
+            case "crop": if (!player.autoCrop) player.toggleAutoCrop(); break
             case "controls": player.poke(); break
             case "calmode": calendarView.mode = arg; break
             case "subpanel": player.showSubtitles(); break

@@ -38,8 +38,11 @@ Item {
     // The picture without its bars, as fractions of the frame {x, y, w, h}.
     property var cropBox: null
     readonly property real videoAspect: mp.videoWidth > 0 && mp.videoHeight > 0 ? mp.videoWidth / mp.videoHeight : 16 / 9
+    // Auto Crop is a press, not a setting (Ben 2026-12-03): pressed, it
+    // looks at the picture for about a second and crops; pressed again (or
+    // a new video) shows the whole picture. Nothing is remembered.
+    // autoCrop: looking, or cropped.
     property bool autoCrop: false
-    property int cropTries: 0
     property real lastReport: -1
     property bool ending: false
     // Where playback really is (kept while mpv is stopping or loading,
@@ -106,8 +109,8 @@ Item {
         subPanel.delay = 0
         subPanel.offers = null
         subPanel.note = ""
-        cropTries = 0
-        autoCrop = i.auto_crop === true || (App.m && JSON.parse(App.m.settingsJson || "{}").auto_crop === true)
+        cropTimer.stop()
+        autoCrop = false
         lastReport = -1
         ending = false
         position = 0
@@ -218,18 +221,23 @@ Item {
     property int cropSamples: 0
     function detectCrop() {
         if (!info || cropped) return
-        cropTries = 1
         cropSamples = 0
         cropAcc = null
         cropTimer.restart()
     }
-    function setAutoCrop(on, remember) {
-        autoCrop = on
-        if (on) detectCrop()
-        else cropBox = null
-        if (remember && info && info.title_id)
-            Async.send(App.m, "POST", "/api/titles/" + info.title_id + "/autocrop", { on: on }, null, () => {})
-        toast.show(on ? "Auto Crop is on: black bars are trimmed." : "Auto Crop is off.")
+    // The crop button / C: crop now, or show the whole picture again.
+    function toggleAutoCrop() {
+        if (autoCrop) {
+            cropTimer.stop()
+            autoCrop = false
+            cropBox = null
+            toast.show("Showing the whole picture.")
+            return
+        }
+        if (!info) return
+        autoCrop = true
+        toast.show("Auto Crop: looking for black bars…")
+        detectCrop()
     }
     Timer {
         id: cropTimer
@@ -239,7 +247,7 @@ Item {
     Connections {
         target: mp
         function onPropertyReply(key, json) {
-            if (key !== "crop" || !pv.info || pv.cropped) return
+            if (key !== "crop" || !pv.info || pv.cropped || !pv.autoCrop) return
             let md = {}
             try { md = JSON.parse(json) || {} } catch (e) {}
             const w = Number(md["lavfi.cropdetect.w"]), h = Number(md["lavfi.cropdetect.h"])
@@ -251,22 +259,22 @@ Item {
             }
             if (++pv.cropSamples < 3) { cropTimer.restart(); return }
             const c = pv.cropAcc
-            if (!c) return
+            const none = () => { pv.autoCrop = false; toast.show("No black bars to trim.") }
+            if (!c) { none(); return }
             const vw = c.vw || (pv.info.width || mp.videoWidth), vh = c.vh || (pv.info.height || mp.videoHeight)
             const cx = c.x0, cy = c.y0, cw = c.x1 - c.x0, ch = c.y1 - c.y0
             // Nothing to trim, or so much it can't be bars.
-            if (vw <= 0 || vh <= 0 || cw < vw / 2 || ch < vh / 2 || (cw >= vw - 2 && ch >= vh - 2)) return
+            if (vw <= 0 || vh <= 0 || cw < vw / 2 || ch < vh / 2 || (cw >= vw - 2 && ch >= vh - 2)) { none(); return }
             // One-sided "bars" are dark picture, not letterboxing.
-            if (Math.abs(cy - (vh - ch - cy)) > vh * 0.01 && ch < vh - 2) return
-            if (Math.abs(cx - (vw - cw - cx)) > vw * 0.01 && cw < vw - 2) return
+            if (Math.abs(cy - (vh - ch - cy)) > vh * 0.01 && ch < vh - 2) { none(); return }
+            if (Math.abs(cx - (vw - cw - cx)) > vw * 0.01 && cw < vw - 2) { none(); return }
             pv.cropBox = { x: cx / vw, y: cy / vh, w: cw / vw, h: ch / vh }
+            toast.show("Cropped: black bars trimmed.")
         }
         function onMpvEvent(name, data) {
             if (name === "file-loaded") {
                 pv.liftSubtitles()
                 pv.addSubtitles()
-            } else if (name === "playback-restart") {
-                if (pv.autoCrop && !pv.cropped && pv.cropTries === 0) pv.detectCrop()
             } else if (name === "end-file") {
                 const d = JSON.parse(data)
                 if (d.reason === "error" && pv.info) { Async.onError("Playback stopped: " + (d.error || "the file couldn't be read")); pv.stop() }
@@ -366,7 +374,9 @@ Item {
     // in a 720-line frame of that item. Set again on everything that moves
     // either: the controls starting out shown never fired a change, so the
     // subtitles sat on the seek bar until the controls had hidden once.
-    readonly property real subLiftPx: (controlsShown ? bottom.height + 8 : 24) + Math.max(0, view.y + view.height - frame.height)
+    // Controls hidden: a clear gap above the window's edge (24 px left the
+    // descenders of large subtitles touching it on Ben's screen).
+    readonly property real subLiftPx: (controlsShown ? bottom.height + 8 : Math.max(24, Math.round(frame.height * 0.045))) + Math.max(0, view.y + view.height - frame.height)
     function liftSubtitles() {
         if (view.height <= 0) return
         mp.setProp("sub-margin-y", String(Math.min(600, Math.max(22, Math.round(subLiftPx / view.height * 720)))))
@@ -507,8 +517,8 @@ Item {
             PlayerButton {
                 kind: "crop"
                 on: pv.autoCrop
-                tip: pv.autoCrop ? "Auto Crop is on: click to show the whole picture  (C)" : "Auto Crop: trim black bars  (C)"
-                onClicked: pv.setAutoCrop(!pv.autoCrop, true)
+                tip: pv.cropped ? "Cropped: click to show the whole picture  (C)" : "Auto Crop: trim the black bars now  (C)"
+                onClicked: pv.toggleAutoCrop()
             }
             PlayerButton {
                 kind: pv.Window.window && pv.Window.window.visibility === Window.FullScreen ? "restore" : "fullscreen"
@@ -635,7 +645,7 @@ Item {
         else if (k === Qt.Key_Down) { mp.setProp("volume", String(Math.max(0, mp.volume - 5))); toast.show("Volume " + Math.round(Math.max(0, mp.volume - 5)) + "%") }
         else if (k === Qt.Key_M) mp.setProp("mute", mp.muted ? "no" : "yes")
         else if (k === Qt.Key_F) toggleFullScreen()
-        else if (k === Qt.Key_C) setAutoCrop(!autoCrop, true)
+        else if (k === Qt.Key_C) toggleAutoCrop()
         else if (k === Qt.Key_S) cycle("sub")
         else if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
             const s = subPanel.setScale(subPanel.subScale + (k === Qt.Key_BracketRight ? 1 : -1) * (subPanel.subScale > 0.5 || (k === Qt.Key_BracketRight && subPanel.subScale >= 0.5) ? 0.1 : 0.05))
