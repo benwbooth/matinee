@@ -336,10 +336,9 @@ impl Catalog {
         if !t.monitored || !e.monitored || !(e.aired || (e.early && e.season > 0)) {
             return None;
         }
-        // Not aired yet: only wanted while there's no file.
-        if !e.aired {
-            return self.episode_file(e).is_none().then_some(Want::Missing);
-        }
+        // (Out early with a file already: upgrades are judged like any
+        // other episode's. "Only while there's no file" kept a DV-only copy
+        // of an episode listed for three days later from being replaced.)
         match self.episode_file(e) {
             None => Some(Want::Missing),
             Some(f) => self.upgrade(t, f, e.runtime.or(t.runtime), any_better),
