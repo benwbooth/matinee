@@ -195,6 +195,7 @@ Item {
     function setMpv(name, value) { mp.setProp(name, value) }       // tests
     function setSubScale(v) { subPanel.setScale(v) }                // tests
     function showSubtitles() { subPanel.visible = true; poke() }   // tests
+    function showInfo() { infoPanel.visible = true; poke() }        // tests
     function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
     function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
     function togglePause() { mp.setProp("pause", mp.paused ? "no" : "yes"); poke() }
@@ -528,6 +529,12 @@ Item {
                 onClicked: subPanel.visible = !subPanel.visible
             }
             PlayerButton {
+                kind: "info"
+                on: infoPanel.visible
+                tip: "File and codec info  (I)"
+                onClicked: infoPanel.visible = !infoPanel.visible
+            }
+            PlayerButton {
                 kind: "crop"
                 on: pv.autoCrop
                 tip: pv.cropped ? "Cropped: click to show the whole picture  (C)" : "Auto Crop: trim the black bars now  (C)"
@@ -586,6 +593,57 @@ Item {
     }
 
     // ---- audio & subtitles ----
+    // ---- (i): what's playing, how it gets here and how mpv shows it ----
+    Rectangle {
+        id: infoPanel
+        visible: false
+        z: 20
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.rightMargin: 16
+        anchors.topMargin: Math.round(60 * Theme.pt)
+        width: Math.round(440 * Theme.pt)
+        height: infoCol.implicitHeight + 28
+        radius: 12
+        color: Qt.rgba(0.06, 0.06, 0.08, 0.92)
+        border.width: 1
+        border.color: Qt.rgba(1, 1, 1, 0.1)
+        readonly property var m: { try { return JSON.parse(mp.info || "{}") || {} } catch (e) { return {} } }
+        function fps(v) { return v > 0 ? (Math.round(v * 1000) / 1000) + " fps" : "" }
+        function rate(b) { return b > 0 ? (b >= 1e6 ? (b / 1e6).toFixed(1) + " Mbit/s" : Math.round(b / 1000) + " kbit/s") : "" }
+        function join(a) { return a.filter(x => x !== undefined && x !== null && x !== "").join("  ·  ") }
+        readonly property var rows: {
+            const m = infoPanel.m, i = pv.info || {}, vp = m.video_params || {}, ap = m.audio_params || {}
+            const how = ({ direct: "Direct (the file as it is)", remux: "Repackaged", transcode: "Converted" })[i.method] || i.method || ""
+            return [
+                ["Playing", i.method === "direct" ? how : infoPanel.join([how, i.reason || ""])],
+                ["Picture", infoPanel.join([m.hwdec_current && m.hwdec_current !== "no" ? "GPU decoding (" + m.hwdec_current + ")" : "CPU decoding", m.current_vo || ""])],
+                ["File", infoPanel.join([m.file_format || "", m.file_size > 0 ? App.size(m.file_size) : "", pv.total > 0 ? App.clock(pv.total) : ""])],
+                ["Video", infoPanel.join([m.video_format || m.video_codec || "", vp.w ? vp.w + "×" + vp.h : "", vp.pixelformat || "", vp["hw-pixelformat"] ? "(" + vp["hw-pixelformat"] + ")" : ""])],
+                ["Colour", infoPanel.join([vp.colormatrix || "", vp.primaries || "", vp.gamma || "", vp["sig-peak"] > 1 ? "peak " + Math.round(vp["sig-peak"] * 203) + " nits" : ""])],
+                ["Frames", infoPanel.join([infoPanel.fps(m.container_fps), m.estimated_vf_fps > 0 ? "shown at " + infoPanel.fps(m.estimated_vf_fps) : "", infoPanel.rate(m.video_bitrate)])],
+                ["Audio", infoPanel.join([m.audio_codec_name || m.audio_codec || "", ap["hr-channels"] || ap.channels || "", ap.samplerate ? (ap.samplerate / 1000) + " kHz" : "", ap.format || "", infoPanel.rate(m.audio_bitrate)])],
+                ["Buffer", m.demuxer_cache_duration > 0 ? Math.round(m.demuxer_cache_duration) + " s ahead" : ""]
+            ].filter(r => r[1] !== "")
+        }
+        Column {
+            id: infoCol
+            x: 14; y: 14
+            width: parent.width - 28
+            spacing: 6
+            GLabel { text: "Playing now"; color: "white"; font.bold: true }
+            Repeater {
+                model: infoPanel.rows
+                delegate: Row {
+                    required property var modelData
+                    width: infoCol.width
+                    spacing: 10
+                    GLabel { width: Math.round(64 * Theme.pt); text: modelData[0]; color: Qt.rgba(1, 1, 1, 0.55); font.pixelSize: Theme.small }
+                    GLabel { width: parent.width - Math.round(64 * Theme.pt) - 10; text: modelData[1]; color: "white"; font.pixelSize: Theme.small; wrapMode: Text.Wrap; elide: Text.ElideNone }
+                }
+            }
+        }
+    }
     SubtitlePanel {
         id: subPanel
         visible: false
@@ -659,6 +717,7 @@ Item {
         else if (k === Qt.Key_M) mp.setProp("mute", mp.muted ? "no" : "yes")
         else if (k === Qt.Key_F) toggleFullScreen()
         else if (k === Qt.Key_C) toggleAutoCrop()
+        else if (k === Qt.Key_I) infoPanel.visible = !infoPanel.visible
         else if (k === Qt.Key_S) cycle("sub")
         else if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
             const s = subPanel.setScale(subPanel.subScale + (k === Qt.Key_BracketRight ? 1 : -1) * (subPanel.subScale > 0.5 || (k === Qt.Key_BracketRight && subPanel.subScale >= 0.5) ? 0.1 : 0.05))

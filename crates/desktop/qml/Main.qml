@@ -622,6 +622,7 @@ ApplicationWindow {
             case "controls": player.poke(); break
             case "calmode": calendarView.mode = arg; break
             case "subpanel": player.showSubtitles(); break
+            case "info": player.showInfo(); break
             case "subscale": player.setSubScale(Number(arg)); break
             case "size": { const [w, h] = arg.split("x").map(Number); win.width = w; win.height = h; break }
             case "genre": discoverView.browseGenreOf(arg.split(":")[0], arg.split(":")[1] === "shows"); break
