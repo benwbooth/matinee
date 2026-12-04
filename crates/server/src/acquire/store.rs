@@ -97,6 +97,31 @@ pub fn any_formats() -> Vec<(CustomFormat, i64, i64)> {
     ]
 }
 
+/// Matinee's own formats beyond what the apps had, with their (TV, movie)
+/// scores. Kept apart so the Sonarr/Radarr parity test compares the apps'
+/// formats only; added to existing servers once (seed).
+pub fn matinee_formats() -> Vec<(CustomFormat, i64, i64)> {
+    let f = |name: &str, conditions: Vec<FormatCondition>| CustomFormat { name: name.into(), conditions, ..Default::default() };
+    vec![
+        // A WEB Dolby Vision release with no HDR10 picture underneath
+        // (profile 5): it plays only after converting it to SDR. Below an
+        // HDR10 copy at the same resolution, cached or not (> 100 000), still
+        // above the next resolution down (< 1 000 000). Blu-ray Dolby Vision
+        // (profile 7) always has HDR10 underneath, named or not: not matched.
+        (
+            f(DV_ONLY, vec![
+                cond("title", r"(?i)(?:^|[\s._\-\[(])(?:DV|DoVi|Dolby[\s._]?Vision)(?:$|[\s._\-\])])", true, false),
+                cond("title", r"(?i)(?:^|[\s._\-\[(])HDR", true, true),
+                cond("source", "web", false, false),
+                cond("source", "webrip", false, false),
+            ]),
+            -500_000,
+            -500_000,
+        ),
+    ]
+}
+pub const DV_ONLY: &str = "Dolby Vision without HDR10";
+
 const TV_ALLOWED: &[&str] = &["SDTV", "WEBRip-480p", "WEBDL-480p", "DVD", "Bluray-480p", "Bluray-576p", "HDTV-720p", "HDTV-1080p", "WEBRip-720p", "WEBDL-720p", "Bluray-720p", "WEBRip-1080p", "WEBDL-1080p", "Bluray-1080p", "HDTV-2160p", "WEBRip-2160p", "WEBDL-2160p", "Bluray-2160p"];
 const MOVIE_ALLOWED: &[&str] = &["WORKPRINT", "CAM", "TELESYNC", "TELECINE", "REGIONAL", "DVDSCR", "SDTV", "DVD", "DVD-R", "WEBDL-480p", "WEBRip-480p", "Bluray-480p", "Bluray-576p", "HDTV-720p", "WEBDL-720p", "WEBRip-720p", "Bluray-720p", "HDTV-1080p", "WEBDL-1080p", "WEBRip-1080p", "Bluray-1080p", "Remux-1080p", "BR-DISK", "HDTV-2160p", "Bluray-2160p", "Remux-2160p", "WEBDL-2160p", "WEBRip-2160p"];
 pub const GROUP: &str = "All allowed (ranked by custom formats)";
@@ -113,6 +138,7 @@ pub fn any_profile(kind: &str, format_ids: &[(String, i64)]) -> QualityProfile {
     items.push(ProfileItem { name: GROUP.into(), qualities: allowed.iter().map(|s| (*s).to_owned()).collect(), allowed: true });
     let scores: Vec<(i64, i64)> = any_formats()
         .into_iter()
+        .chain(matinee_formats())
         .filter_map(|(f, tv, movie)| {
             let score = if kind == "movie" { movie } else { tv };
             format_ids.iter().find(|(n, _)| *n == f.name).map(|(_, id)| (*id, score))
@@ -174,6 +200,7 @@ pub async fn seed(state: &AppState) -> anyhow::Result<()> {
             let ids: Vec<(String, i64)> = sqlx::query_as("SELECT name, id FROM custom_formats").fetch_all(&state.db).await?;
             save_profile(state, &sports_profile(&ids)).await?;
         }
+        add_matinee_formats(state).await?;
         return Ok(());
     }
     for q in quality::builtin() {
@@ -190,7 +217,7 @@ pub async fn seed(state: &AppState) -> anyhow::Result<()> {
             .await?;
     }
     let mut ids = Vec::new();
-    for (f, _, _) in any_formats() {
+    for (f, _, _) in any_formats().into_iter().chain(matinee_formats()) {
         let id: i64 = sqlx::query_scalar("INSERT INTO custom_formats (name, conditions) VALUES (?, ?) RETURNING id").bind(&f.name).bind(serde_json::to_string(&f.conditions)?).fetch_one(&state.db).await?;
         ids.push((f.name, id));
     }
@@ -203,6 +230,33 @@ pub async fn seed(state: &AppState) -> anyhow::Result<()> {
         .bind(serde_json::to_string(&vec![format!("/{DANGEROUS_TITLE}/")])?)
         .execute(&state.db)
         .await?;
+    Ok(())
+}
+
+/// Matinee's own formats on a server seeded before they existed: each one
+/// missing by name is created once, with its score in every TV and movie
+/// profile. (Deleted or rescored by hand later, it stays that way: only a
+/// missing name is added, and its score only where none is set.)
+async fn add_matinee_formats(state: &AppState) -> anyhow::Result<()> {
+    for (f, tv, movie) in matinee_formats() {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM custom_formats WHERE name = ?)").bind(&f.name).fetch_one(&state.db).await?;
+        if exists {
+            continue;
+        }
+        let id: i64 = sqlx::query_scalar("INSERT INTO custom_formats (name, conditions) VALUES (?, ?) RETURNING id").bind(&f.name).bind(serde_json::to_string(&f.conditions)?).fetch_one(&state.db).await?;
+        for mut p in load(state).await?.profiles {
+            let score = match p.kind.as_str() {
+                "series" => tv,
+                "movie" => movie,
+                _ => continue,
+            };
+            if score != 0 && !p.scores.iter().any(|(fid, _)| *fid == id) {
+                p.scores.push((id, score));
+                save_profile(state, &p).await?;
+            }
+        }
+        tracing::info!("added custom format {:?} to the TV and movie profiles", f.name);
+    }
     Ok(())
 }
 

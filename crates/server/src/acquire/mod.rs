@@ -390,6 +390,38 @@ async fn try_release(State(state): State<AppState>, _: Owner, Json(t): Json<TryR
 mod tests {
     use super::*;
 
+    /// Matinee's own "Dolby Vision without HDR10": WEB DV-only releases rank
+    /// below their HDR10 copies (even uncached against cached) and above the
+    /// next resolution down; DV with HDR10, and Blu-ray DV, are untouched.
+    #[test]
+    fn dolby_vision_without_hdr10_ranks_lower() {
+        let formats: Vec<CustomFormat> = store::any_formats().into_iter().chain(store::matinee_formats()).enumerate().map(|(i, (mut f, _, _))| {
+            f.id = i as i64 + 1;
+            f
+        }).collect();
+        let ids: Vec<(String, i64)> = formats.iter().map(|f| (f.name.clone(), f.id)).collect();
+        let rules = engine::Rules::new(quality::builtin(), formats, Vec::new());
+        let tv = store::any_profile("series", &ids);
+        let decide = |title: &str, cached: bool| {
+            let c = engine::Candidate { title: title.into(), size: 6_000_000_000, kind: "series".into(), cached, ..Default::default() };
+            engine::decide(&rules, &tv, &c, None)
+        };
+        let dv = |t: &str| decide(t, false).formats.iter().any(|f| f == store::DV_ONLY);
+        assert!(dv("Dexter Resurrection S02E06 Panic Attack 2160p ATV WEB-DL DDP5 1 DV H 265-NTb"));
+        assert!(dv("Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX"));
+        assert!(!dv("Severance.S02E03.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"));
+        assert!(!dv("Dexter Resurrection S02E05 Out of the Past 2160p ATV WEB-DL DD 5 1 Atmos DoVi HDR H 265-playWEB"));
+        assert!(!dv("Show.S01E01.2160p.WEB-DL.DV.HDR10Plus.H.265-GRP"));
+        assert!(!dv("Companion 2025 UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10x265-SM737"));
+        assert!(!dv("Companion.2025.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.HYBRID.REMUX-FraMeSToR"));
+        assert!(!dv("Some.Show.S01E01.DVDRip.x264-GRP"), "DVDRip is not Dolby Vision");
+        let dv_cached = decide("Dexter Resurrection S02E06 Panic Attack 2160p ATV WEB-DL DDP5 1 DV H 265-NTb", true).score;
+        let hdr_uncached = decide("Dexter Resurrection S02E06 Panic Attack 2160p AMZN WEB-DL DDP5 1 Atmos DV HDR H 265-FLUX", false).score;
+        let hd = decide("Dexter Resurrection S02E06 Panic Attack 1080p AMZN WEB-DL DDP5 1 H 264-FLUX", true).score;
+        assert!(hdr_uncached > dv_cached, "{hdr_uncached} > {dv_cached}");
+        assert!(dv_cached > hd, "{dv_cached} > {hd}");
+    }
+
     /// Matinee's engine against what live Sonarr and Radarr decided for the
     /// same 309 releases (tests/fixtures/arr_decisions.json).
     #[test]
