@@ -47,7 +47,7 @@ ApplicationWindow {
     function saveSession() {
         if ((testing && !sessionInTests) || quitting || !sessionRestored || !m.signedIn) return
         lastSession.state = JSON.stringify({
-            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode,
+            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode, season: titleView.season,
             search: search.text, playing: player.snapshot()
         })
         lastSession.sync()
@@ -62,6 +62,7 @@ ApplicationWindow {
         // The search text first: typing it jumps to Search on its own.
         if (s.search) search.text = s.search
         if (s.page) page = s.page
+        if (typeof s.season === "number") titleView.restoreSeason = s.season
         if (Array.isArray(s.titles)) titleStack = s.titles.filter(t => typeof t === "number")
         if (s.sidebar !== undefined) sidebarShown = s.sidebar
         if (s.calendar) calendarView.mode = s.calendar
@@ -75,6 +76,7 @@ ApplicationWindow {
     onTitleStackChanged: saveSession()
     onSidebarShownChanged: saveSession()
     Connections { target: calendarView; function onModeChanged() { win.saveSession() } }
+    Connections { target: titleView; function onSeasonChanged() { win.saveSession() } }
     Connections { target: player; function onActiveChanged() { win.saveSession() } }
     Timer { interval: 10000; repeat: true; running: player.active && (!win.testing || win.sessionInTests); onTriggered: win.saveSession() }
     Connections {

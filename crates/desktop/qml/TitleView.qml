@@ -26,9 +26,10 @@ Item {
         if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile, file: (detail && (detail.files || []).find(f => f.present)) || null }
         const e = streamEpisode || nextEpisode
         if (!e) return null
-        return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file, file: e.file || null }
+        return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file && e.file.present !== false, file: e.file && e.file.present !== false ? e.file : null }
     }
 
+    property int restoreSeason: -1
     function load() {
         detail = null
         about = null
@@ -41,8 +42,12 @@ Item {
             detail = d
             // The season to show: where this person is, else the first.
             const eps = d.episodes || []
-            const next = eps.find(e => e.file && !e.played && e.season > 0)
-            season = next ? next.season : (seasons.length ? seasons[0] : -1)
+            const there = eps.filter(e => e.file && e.file.present !== false && e.season > 0)
+            const next = there.find(e => !e.played) || there[there.length - 1]
+            // The season picked before a restart (Main's session), once.
+            if (restoreSeason !== -1 && seasons.indexOf(restoreSeason) >= 0) season = restoreSeason
+            else season = next ? next.season : (seasons.length ? seasons[0] : -1)
+            restoreSeason = -1
             if (autoStream && d.card.kind === "movie" && grownUp) { autoStream = false; streamMovie() }
         })
     }
@@ -159,8 +164,11 @@ Item {
     // Shows: the episode Play starts (in progress, else the first unwatched with a file).
     readonly property var nextEpisode: {
         if (!detail) return null
-        const eps = (detail.episodes || []).filter(e => e.file && e.season > 0)
-        return eps.find(e => e.position > 0) || eps.find(e => !e.played) || eps[0] || null
+        // Only files still on the drive (clean-up keeps a deleted file's record:
+        // S02E04, deleted, stayed "next" and highlighted). Everything there
+        // watched: the newest one.
+        const eps = (detail.episodes || []).filter(e => e.file && e.file.present !== false && e.season > 0)
+        return eps.find(e => e.position > 0) || eps.find(e => !e.played) || eps[eps.length - 1] || null
     }
     readonly property bool hasFile: (detail && (detail.files || []).some(f => f.present)) || nextEpisode !== null
     readonly property string playText: {
@@ -499,8 +507,8 @@ Item {
                         onManage: (e, action) => tv.manageEpisode(e, action)
                         onMark: (e, played, upTo) => tv.mark({ episode_id: e.id, played: played, up_to: upTo })
                         selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
-                        onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file) tv.play({ episode_id: e.id, title_id: tv.titleId }) }
-                        onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, file: e.file || null, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
+                        onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file && e.file.present !== false) tv.play({ episode_id: e.id, title_id: tv.titleId }) }
+                        onStream: e => tv.sidePanel ? (tv.streamEpisode = e) : tv.sources({ episode_id: e.id, title_id: tv.titleId, file: e.file && e.file.present !== false ? e.file : null, label: tv.card.title + " " + App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : "") })
                     }
                 }
             }
