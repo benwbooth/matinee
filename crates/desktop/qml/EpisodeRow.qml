@@ -15,6 +15,11 @@ Rectangle {
     signal mark(var ep, bool played, bool upTo)
     property bool canMark: true
     property bool canStream: false
+    // The owner's own actions (Sonarr's per-episode ones): "search" a better
+    // copy now, "replace" (delete it, never that release again, find another),
+    // "delete" the file.
+    property bool canManage: false
+    signal manage(var ep, string action)
     property bool selected: false
     readonly property bool playable: !!ep.file && ep.file.present !== false
     readonly property real frac: ep.runtime > 0 && ep.position > 0 ? Math.min(1, ep.position / (ep.runtime * 60)) : 0
@@ -69,6 +74,20 @@ Rectangle {
             Rectangle { width: parent.width * r.frac; height: parent.height; radius: 1.5; color: Theme.blue }
         }
     }
+    AppMenu {
+        id: manageMenu
+        flat: true
+        accent: Theme.accent
+        dark: Theme.dark
+        popupType: Popup.Item
+        model: [{ title: "Episode", items: [
+            { id: "search", text: r.playable ? "Search for a Better Copy" : "Search Now", icon: "edit-find|system-search", enabled: true },
+            { separator: true, inWindow: r.playable },
+            { id: "replace", text: "Delete and Download Another…", icon: "view-refresh|edit-redo", enabled: r.playable, inWindow: r.playable },
+            { id: "delete", text: "Delete File…", icon: "edit-delete|user-trash", enabled: r.playable, inWindow: r.playable }
+        ] }]
+        onTriggered: id => r.manage(r.ep, id)
+    }
     Row {
         id: side
         anchors.right: parent.right
@@ -104,6 +123,13 @@ Rectangle {
             iconName: "media-playback-start"
             tip: r.frac > 0 ? "Resume" : "Play"
             onClicked: r.play(r.ep)
+        }
+        GButton {
+            id: moreButton
+            visible: r.canManage && (hover.hovered || manageMenu.visible)
+            iconName: "view-more-horizontal|application-menu"
+            tip: "Search, replace or delete this episode's file"
+            onClicked: manageMenu.openBelow(moreButton)
         }
         GButton {
             visible: r.canStream

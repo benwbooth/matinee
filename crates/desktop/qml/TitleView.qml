@@ -55,6 +55,41 @@ Item {
         Async.get(App.m, "/api/titles/" + id, d => { if (id === titleId) detail = d }, () => {})
     }
     Connections { target: App; function onWatchRevChanged() { tv.refresh() } }
+    // The owner's episode actions (EpisodeRow's ⋯ menu): search now, or
+    // delete the file (asked first: with no recycle bin it's gone for good),
+    // optionally blocklisting that release and searching for another.
+    function manageEpisode(e, action) {
+        const code = App.episodeCode(e.season, e.number)
+        if (action === "search") {
+            App.toast("Searching for " + code + "…")
+            Async.send(App.m, "POST", "/api/acquire/search-now", { title_id: titleId, episode_ids: [e.id] }, r => App.toast(code + ": " + r.message), err => App.toast(err, true))
+            return
+        }
+        deleteSheet.ep = e
+        deleteSheet.replace = action === "replace"
+        deleteSheet.open()
+    }
+    Sheet {
+        id: deleteSheet
+        property var ep: null
+        property bool replace: false
+        title: (replace ? "Replace " : "Delete ") + (ep ? App.episodeCode(ep.season, ep.number) : "") + "?"
+        message: replace
+            ? "Its file is deleted from the drive, that release is never downloaded again, and Matinee looks for another one now."
+            : "Its file is deleted from the drive. Matinee will download it again on its own unless you stop following this episode."
+        buttons: [
+            PushButton { text: "Cancel"; onClicked: deleteSheet.close() },
+            PushButton {
+                primary: true
+                text: deleteSheet.replace ? "Delete and Find Another" : "Delete"
+                onClicked: {
+                    const e = deleteSheet.ep, replace = deleteSheet.replace, code = App.episodeCode(e.season, e.number)
+                    deleteSheet.close()
+                    Async.send(App.m, "POST", "/api/acquire/delete-file", { episode_id: e.id, blocklist: replace, search: replace }, r => { App.toast(code + ": " + r.message); tv.refresh() }, err => App.toast(err, true))
+                }
+            }
+        ]
+    }
     // POST /api/watched: {title_id | episode_id, season?, played, up_to?}.
     function mark(body) {
         Async.send(App.m, "POST", "/api/watched", body, () => tv.refresh())
@@ -416,6 +451,8 @@ Item {
                         onPlayFromStart: e => tv.play({ episode_id: e.id, title_id: tv.titleId, start: 0 })
                         canStream: tv.grownUp
                         canMark: !tv.card.locked
+                        canManage: App.role === "owner"
+                        onManage: (e, action) => tv.manageEpisode(e, action)
                         onMark: (e, played, upTo) => tv.mark({ episode_id: e.id, played: played, up_to: upTo })
                         selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
                         onPicked: e => { if (tv.sidePanel) tv.streamEpisode = e; else if (e.file) tv.play({ episode_id: e.id, title_id: tv.titleId }) }

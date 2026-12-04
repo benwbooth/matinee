@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod engine;
 pub mod importer;
+pub mod manual;
 pub mod metadata;
 pub mod leagues;
 pub mod movies;
@@ -44,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/acquire/run/{job}", post(run_now))
         .route("/api/acquire/naming-check", get(naming_check))
         .merge(metadata::routes())
+        .merge(manual::routes())
         .merge(queue::routes())
         .merge(movies::routes())
         .merge(series::routes())
