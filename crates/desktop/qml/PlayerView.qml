@@ -377,11 +377,18 @@ Item {
     // Controls hidden: a clear gap above the window's edge (24 px left the
     // descenders of large subtitles touching it on Ben's screen).
     readonly property real subLiftPx: (controlsShown ? bottom.height + 8 : Math.max(24, Math.round(frame.height * 0.045))) + Math.max(0, view.y + view.height - frame.height)
+    // mpv scales the margin by sub-scale too (Settings' subtitle size: Ben's
+    // 45% put them back on the controls), so it's divided by it here.
     function liftSubtitles() {
         if (view.height <= 0) return
-        mp.setProp("sub-margin-y", String(Math.min(600, Math.max(22, Math.round(subLiftPx / view.height * 720)))))
+        const scale = Math.max(0.1, subPanel.subScale)
+        mp.setProp("sub-margin-y", String(Math.min(600, Math.max(22, Math.round(subLiftPx / view.height * 720 / scale)))))
     }
     onSubLiftPxChanged: liftSubtitles()
+    Connections {
+        target: subPanel
+        function onSubScaleChanged() { pv.liftSubtitles() }
+    }
     Connections {
         target: view
         function onHeightChanged() { pv.liftSubtitles() }
