@@ -198,7 +198,9 @@ Item {
     function showInfo() { infoPanel.visible = true; poke() }        // tests
     function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
     function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
-    function togglePause() { mp.setProp("pause", mp.paused ? "no" : "yes"); poke() }
+    // mpv flips it itself: reading mp.paused first (it lags a moment) made
+    // quick presses pause twice or do nothing.
+    function togglePause() { mp.command(JSON.stringify(["cycle", "pause"])); poke() }
     function playNext() {
         if (!info || !info.next_episode) return
         const next = info.next_episode
@@ -404,14 +406,10 @@ Item {
         acceptedButtons: Qt.LeftButton
         onPositionChanged: pv.poke()
         onPressed: pv.forceActiveFocus()
-        // A click pauses once it's clearly not the start of a double-click;
-        // a double-click only toggles full screen. Pausing on the first click
-        // and toggling again on the second read mpv's pause state before it
-        // had changed, so going full screen left the video paused (Dexter
-        // S2E6 stuck at 0:04, 2026-12-04).
-        onClicked: clickPause.restart()
-        onDoubleClicked: { clickPause.stop(); pv.toggleFullScreen() }
-        Timer { id: clickPause; interval: Qt.styleHints.mouseDoubleClickInterval; onTriggered: pv.togglePause() }
+        // A click pauses at once; a double-click's second press flips it
+        // back (two atomic flips) and toggles full screen.
+        onClicked: pv.togglePause()
+        onDoubleClicked: { pv.togglePause(); pv.toggleFullScreen() }
     }
     function toggleFullScreen() {
         const w = pv.Window.window
@@ -708,6 +706,9 @@ Item {
     Keys.onPressed: e => {
         if (!pv.active) return
         const k = e.key
+        // A held key repeats: only seeking and volume should (Space held a
+        // moment too long played, then paused again).
+        if (e.isAutoRepeat && [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_J, Qt.Key_L, Qt.Key_BracketLeft, Qt.Key_BracketRight].indexOf(k) < 0) { e.accepted = true; return }
         let done = true
         if (k === Qt.Key_Space || k === Qt.Key_K) togglePause()
         else if (k === Qt.Key_Left || k === Qt.Key_J) seekBy(-10)
