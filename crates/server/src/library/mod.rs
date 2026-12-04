@@ -102,6 +102,12 @@ async fn browse(State(state): State<AppState>, user: User, Query(q): Query<Brows
     let count_sql = format!("SELECT COUNT(*) FROM ({sql})");
     sql.push_str(match q.sort.as_deref() {
         Some("added") => " ORDER BY (SELECT added_at FROM titles WHERE id = c.id) DESC",
+        // Shows: the newest episode on the drive first (by air date), then
+        // shows with nothing on the drive by their newest aired episode.
+        Some("episode") => " ORDER BY (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0
+                AND EXISTS (SELECT 1 FROM media_files m WHERE m.episode_id = e.id AND m.present = 1)) DESC NULLS LAST,
+            (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0
+                AND COALESCE(e.air_date_utc, e.air_date) <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) DESC NULLS LAST, c.title",
         Some("year") => " ORDER BY c.year DESC NULLS LAST, c.title",
         Some("rating") => " ORDER BY c.rating DESC NULLS LAST, c.title",
         _ => " ORDER BY (SELECT sort_title FROM titles WHERE id = c.id)",

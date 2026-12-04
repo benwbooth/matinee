@@ -7,7 +7,7 @@ Item {
     id: lib
     property string kind: "movie"           // movie, series, sports, "" all
     property string query: ""                // the toolbar's search text
-    property string sort: "title"           // title, added, year, rating
+    property string sort: "title"           // title, added, episode (shows), year, rating
     property bool onDisk: false
     signal open(var item)
     signal play(var item)
@@ -55,10 +55,15 @@ Item {
             width: Math.round(90 * Theme.pt)
         }
         Segmented {
-            model: [{ text: "A–Z", tip: "By name" }, { text: "Added", tip: "Newest in the library first" },
-                    { text: "Year", tip: "Newest releases first" }, { text: "Rating", tip: "Best rated first" }]
-            current: ["title", "added", "year", "rating"].indexOf(lib.sort)
-            onPicked: i => lib.sort = ["title", "added", "year", "rating"][i]
+            readonly property var sorts: lib.kind === "movie" ? ["title", "added", "year", "rating"] : ["title", "added", "episode", "year", "rating"]
+            model: lib.kind === "movie"
+                ? [{ text: "A–Z", tip: "By name" }, { text: "Added", tip: "Newest in the library first" },
+                   { text: "Year", tip: "Newest releases first" }, { text: "Rating", tip: "Best rated first" }]
+                : [{ text: "A–Z", tip: "By name" }, { text: "Added", tip: "Newest in the library first" },
+                   { text: "New Episode", tip: "The show with the newest episode on the drive first" },
+                   { text: "Year", tip: "Newest releases first" }, { text: "Rating", tip: "Best rated first" }]
+            current: Math.max(0, sorts.indexOf(lib.sort))
+            onPicked: i => lib.sort = sorts[i]
         }
         GSwitch {
             anchors.verticalCenter: parent.verticalCenter

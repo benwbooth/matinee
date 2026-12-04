@@ -236,6 +236,7 @@ pub fn Library() -> impl IntoView {
             <select aria-label="Sort" on:change=move |ev| sort.set(event_target_value(&ev))>
                 <option value="title">"A–Z"</option>
                 <option value="added">"Recently added"</option>
+                {move || (kind.get() != "movie").then(|| view! { <option value="episode">"Newest episode"</option> })}
                 <option value="year">"Newest"</option>
                 <option value="rating">"Best rated"</option>
             </select>
