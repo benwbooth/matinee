@@ -19,12 +19,22 @@ Item {
     // Wide enough for the streams beside the details (Stremio's layout).
     readonly property bool sidePanel: grownUp && width >= 940
     readonly property int panelWidth: sidePanel ? Math.round(Math.min(420, width * 0.36)) : 0
-    // The episode whose streams the panel shows (shows).
+    // The episode whose streams the panel shows (shows): the one picked, else
+    // the next one on the drive, else the next aired one to watch (a show
+    // streamed with nothing on the drive: after watching E1 and coming back
+    // the panel was empty, as only episodes with files counted).
     property var streamEpisode: null
+    readonly property var streamNext: {
+        if (!detail) return null
+        const today = new Date().toISOString().slice(0, 10)
+        const aired = (detail.episodes || []).filter(e => e.season > 0 && (!e.air_date || e.air_date <= today))
+        return aired.find(e => e.position > 0) || aired.find(e => !e.played) || aired[aired.length - 1] || null
+    }
     readonly property var streamTarget: {
         if (!detail || !grownUp) return null
         if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile, file: (detail && (detail.files || []).find(f => f.present)) || null }
-        const e = streamEpisode || nextEpisode
+        const onDrive = nextEpisode && (nextEpisode.position > 0 || !nextEpisode.played) ? nextEpisode : null
+        const e = streamEpisode || onDrive || streamNext
         if (!e) return null
         return { title_id: titleId, episode_id: e.id, label: App.episodeCode(e.season, e.number) + (e.name ? " · " + e.name : ""), onDrive: !!e.file && e.file.present !== false, file: e.file && e.file.present !== false ? e.file : null }
     }
