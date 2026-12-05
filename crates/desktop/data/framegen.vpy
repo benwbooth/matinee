@@ -13,6 +13,9 @@ import os
 import vapoursynth as vs
 
 core = vs.core
+# VapourSynth's default cache scales with system RAM (up to ~16 GiB on a 64 GiB
+# machine), which balloons matinee-desktop RSS with 32-bit float RGBS frames.
+core.max_cache_size = 512
 rife_dir = os.environ.get("MATINEE_RIFE_DIR", "")
 # Vulkan finds the GPU's driver through XDG_DATA_DIRS (vulkan/icd.d); NixOS
 # keeps it in /run/opengl-driver/share, missing from some environments.
