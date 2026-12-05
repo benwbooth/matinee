@@ -360,7 +360,7 @@ fn queries_for(cat: &Catalog, t: &catalog::Title, eps: &[&catalog::Episode], sea
 
 /// The steady search for wanted things, a few each hour: missing first, then
 /// upgrades; each one at most once a day (upgrades once a week, the next
-/// episode before its air time every 6 hours).
+/// episode before its air time every hour).
 pub async fn search(state: &AppState) -> anyhow::Result<String> {
     if !any_on(state) {
         return Ok("Off".into());
@@ -372,10 +372,10 @@ pub async fn search(state: &AppState) -> anyhow::Result<String> {
     let cat = catalog::load(state).await?;
     let searched: HashMap<String, String> = sqlx::query_as("SELECT target, last_search FROM acquire_searched").fetch_all(&state.db).await?.into_iter().collect();
     let now = Utc::now();
-    // Missing: once a day; an episode not aired yet (early): every 6 hours,
+    // Missing: once a day; an episode not aired yet (early): every hour,
     // since it may turn up any time now; upgrades: once a week.
     let due = |key: &str, missing: bool, early: bool| match searched.get(key).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) {
-        Some(t) => now - t.with_timezone(&Utc) > if early { TimeDelta::hours(6) } else if missing { TimeDelta::hours(24) } else { TimeDelta::days(7) },
+        Some(t) => now - t.with_timezone(&Utc) > if early { TimeDelta::hours(1) } else if missing { TimeDelta::hours(24) } else { TimeDelta::days(7) },
         None => true,
     };
     // Group TV by season so a whole missing season is one search.
