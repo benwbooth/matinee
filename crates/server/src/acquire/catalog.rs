@@ -388,7 +388,10 @@ impl Catalog {
     }
 
     /// Everything wanted (the Wanted page and the steady search): missing,
-    /// and qualities below the cutoff rung.
+    /// and qualities below the cutoff rung; movies also below the cutoff
+    /// format score (the movie profile's cutoff rung is "All allowed", so 4K
+    /// is only wanted by score: a 1080p file never got searched for an
+    /// upgrade, only RSS could catch a 4K posted after it).
     pub fn wanted(&self) -> Vec<(&Title, Option<&Episode>, Want)> {
         self.wanted_list(false)
     }
@@ -398,7 +401,7 @@ impl Catalog {
         let mut out = Vec::new();
         for t in self.titles.values() {
             if t.kind == "movie" {
-                if let Some(w) = if unreleased { self.movie_want_any(t, false) } else { self.movie_want_with(t, false) } {
+                if let Some(w) = if unreleased { self.movie_want_any(t, true) } else { self.movie_want_with(t, true) } {
                     out.push((t, None, w));
                 }
             } else {

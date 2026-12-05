@@ -70,19 +70,20 @@ Item {
         Async.get(App.m, "/api/titles/" + id, d => { if (id === titleId) detail = d }, () => {})
     }
     Connections { target: App; function onWatchRevChanged() { tv.refresh() } }
-    // The owner's episode actions (EpisodeRow's ⋯ menu): search now, or
-    // delete the file (asked first: with no recycle bin it's gone for good),
+    // The owner's episode actions (EpisodeRow's ⋯ menu): search now (a line
+    // saying what it got; the full results panel was too much), or delete the file (asked first: with no recycle bin it's gone for good),
     // optionally blocklisting that release and searching for another.
+    // `e` null: the movie (the ⋯ beside its buttons).
     function manageEpisode(e, action) {
-        const code = App.episodeCode(e.season, e.number)
+        const code = e ? App.episodeCode(e.season, e.number) : (card.title || "")
         if (action === "search") {
-            // A panel that stays until closed: what was found, each against
-            // the file's score, and what happened (a toast vanished in 4 s).
-            searchSheet.code = code
-            searchSheet.result = null
-            searchSheet.failure = ""
-            searchSheet.open()
-            Async.send(App.m, "POST", "/api/acquire/search-now", { title_id: titleId, episode_ids: [e.id] }, r => { searchSheet.result = r; tv.refresh() }, err => { searchSheet.failure = String(err) })
+            // A line saying what it got; a download opens the downloads strip.
+            App.toast("Searching for " + code + "…")
+            Async.send(App.m, "POST", "/api/acquire/search-now", { title_id: titleId, episode_ids: e ? [e.id] : [] }, r => {
+                if (r.took) { App.toast(code + ": downloading " + r.took); App.downloadsOpen() }
+                else App.toast(code + ": " + r.message)
+                tv.refresh()
+            }, err => App.toast(code + ": the search failed: " + err, true))
             return
         }
         deleteSheet.ep = e
@@ -90,61 +91,24 @@ Item {
         deleteSheet.open()
     }
     Sheet {
-        id: searchSheet
-        property string code: ""
-        property var result: null
-        property string failure: ""
-        readonly property bool busy: result === null && failure === ""
-        function num(n) { return Number(n).toLocaleString(Qt.locale(), "f", 0) }
-        width: Math.min(parent ? parent.width - 40 : 700, Math.round(680 * Theme.pt))
-        title: busy ? "Searching for " + code + "…" : code + ": " + (failure !== "" ? "the search failed" : result.message)
-        message: busy ? "Asking every indexer; this can take up to a minute."
-            : failure !== "" ? failure
-            : (result.took ? "Downloading: " + result.took + "\nIt replaces the file on the drive when it's done (see the downloads strip at the bottom)." : "")
-              + (result.mine !== null && result.mine !== undefined ? (result.took ? "\n" : "") + "Your file scores " + num(result.mine) + "." : "")
-        BusyDots { visible: searchSheet.busy; running: visible; anchors.horizontalCenter: parent.horizontalCenter }
-        Column {
-            width: parent.width
-            spacing: 6
-            visible: !searchSheet.busy && searchSheet.failure === "" && searchSheet.result !== null && (searchSheet.result.found || []).length > 0
-            GLabel { text: "What it found (best first)"; font.weight: Font.Medium }
-            Repeater {
-                model: searchSheet.result ? (searchSheet.result.found || []) : []
-                delegate: Column {
-                    required property var modelData
-                    width: parent.width
-                    spacing: 1
-                    GLabel { width: parent.width; text: modelData.title; font.pixelSize: Theme.small; elide: Text.ElideMiddle; color: modelData.accepted ? Theme.fg : Theme.fgSecondary }
-                    GLabel {
-                        width: parent.width
-                        font.pixelSize: Theme.caption
-                        wrapMode: Text.Wrap
-                        elide: Text.ElideNone
-                        color: modelData.accepted ? Qt.rgba(0.45, 0.85, 0.5, 1) : Qt.rgba(1, 0.5, 0.5, 1)
-                        text: "score " + searchSheet.num(modelData.score) + (modelData.accepted ? "  ·  would be taken" : "  ·  " + (modelData.rejections || []).join("; "))
-                    }
-                }
-            }
-        }
-        buttons: [ PushButton { primary: true; text: "Close"; onClicked: searchSheet.close() } ]
-    }
-    Sheet {
         id: deleteSheet
         property var ep: null
         property bool replace: false
-        title: (replace ? "Replace " : "Delete ") + (ep ? App.episodeCode(ep.season, ep.number) : "") + "?"
+        readonly property string name: ep ? App.episodeCode(ep.season, ep.number) : (tv.card.title || "")
+        title: (replace ? "Replace " : "Delete ") + name + "?"
         message: replace
             ? "Its file is deleted from the drive, that release is never downloaded again, and Matinee looks for another one now."
-            : "Its file is deleted from the drive. Matinee will download it again on its own unless you stop following this episode."
+            : "Its file is deleted from the drive. Matinee will download it again on its own unless you stop following " + (ep ? "this episode." : "this movie.")
         buttons: [
             PushButton { text: "Cancel"; onClicked: deleteSheet.close() },
             PushButton {
                 primary: true
                 text: deleteSheet.replace ? "Delete and Find Another" : "Delete"
                 onClicked: {
-                    const e = deleteSheet.ep, replace = deleteSheet.replace, code = App.episodeCode(e.season, e.number)
+                    const e = deleteSheet.ep, replace = deleteSheet.replace, code = deleteSheet.name
                     deleteSheet.close()
-                    Async.send(App.m, "POST", "/api/acquire/delete-file", { episode_id: e.id, blocklist: replace, search: replace }, r => { App.toast(code + ": " + r.message); tv.refresh() }, err => App.toast(err, true))
+                    const body = e ? { episode_id: e.id, blocklist: replace, search: replace } : { title_id: tv.titleId, blocklist: replace, search: replace }
+                    Async.send(App.m, "POST", "/api/acquire/delete-file", body, r => { App.toast(code + ": " + r.message); if (replace) App.downloadsOpen(); tv.refresh() }, err => App.toast(err, true))
                 }
             }
         ]
@@ -314,6 +278,16 @@ Item {
                             text: App.role === "owner" ? "＋ Add" : "Request"
                             tip: App.role === "owner" ? "Add it to the library: Matinee watches for it and downloads it (new episodes too)" : "Ask for it to be added"
                             onClicked: tv.add()
+                        }
+                        // The owner's movie actions, as an episode's ⋯ menu.
+                        GButton {
+                            id: movieMore
+                            visible: tv.detail !== null && !tv.isShow && tv.card.kind === "movie" && App.role === "owner"
+                            anchors.verticalCenter: parent.verticalCenter
+                            flat: false
+                            iconName: "view-more-horizontal|application-menu"
+                            tip: "Search for a better copy, replace or delete the movie's file"
+                            onClicked: movieMenu.openBelow(movieMore)
                         }
                         GLabel {
                             visible: tv.detail !== null && !tv.hasFile && !tv.grownUp

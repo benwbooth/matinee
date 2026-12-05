@@ -556,6 +556,7 @@ ApplicationWindow {
             }
             // What's downloading, on every page (the owner's).
             DownloadsStrip {
+                id: downloadsStrip
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.rightMargin: 16
@@ -564,6 +565,7 @@ ApplicationWindow {
                 live: m.signedIn && App.role === "owner" && !player.active && win.page !== "downloads"
                 onShowAll: { open = false; win.go("downloads") }
                 onOpenTitle: id => { open = false; win.openTitleId(id, false) }
+                Connections { target: App; function onDownloadsOpen() { downloadsStrip.open = true; downloadsStrip.reload() } }
             }
         }
         Toast {

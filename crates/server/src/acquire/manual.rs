@@ -37,7 +37,11 @@ struct Target {
 async fn search_now(State(state): State<AppState>, _: Owner, Json(t): Json<Target>) -> AppResult<Json<Value>> {
     let cat = catalog::load(&state).await.map_err(|e| bad(format!("{e:#}")))?;
     // What's there before the search (for the panel: yours against theirs).
-    let mine = t.episode_ids.first().and_then(|e| cat.episodes.get(e)).and_then(|e| cat.episode_file_decision(e)).map(|d| d.score);
+    let mine = match t.episode_ids.first() {
+        Some(e) => cat.episodes.get(e).and_then(|e| cat.episode_file_decision(e)).map(|d| d.score),
+        // A movie: its file's score.
+        None => cat.titles.get(&t.title_id).and_then(|ti| cat.movie_file(t.title_id).and_then(|f| cat.file_decision(ti, f, ti.runtime))).map(|d| d.score),
+    };
     let (picked, grabbed) = sync::search_one(&state, &cat, t.title_id, &t.episode_ids).await.map_err(|e| bad(format!("{e:#}")))?;
     // Everything found, judged against the file (the search's results are
     // cached, so this asks the indexers nothing new).

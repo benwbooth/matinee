@@ -30,6 +30,8 @@ QtObject {
     // Main.qml sets this to its toast.
     property var toaster: null
     function toast(msg, isError) { if (toaster) toaster(msg, isError === true) }
+    // Opens the downloads strip (a download just started).
+    signal downloadsOpen()
     // Main.qml sets this: opens the TMDB/OMDb key guide (service, done(settings)).
     property var keyGuider: null
     function keyGuide(service, done) { if (keyGuider) keyGuider(service, done) }
