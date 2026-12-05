@@ -7,6 +7,7 @@ import QtQuick.Controls.Basic
 // grabs), like the web app; the download speed mode is at the top.
 Item {
     id: dl
+    signal openTitle(int id)
     property var listing: null
     property var mine: null              // {categories, hashes}
     property string filter: "all"       // all, active, done, problems
@@ -215,6 +216,18 @@ Item {
                 width: parent.width - 54 - side.width - 24
                 spacing: 5
                 GLabel { width: parent.width; text: modelData.name; font.weight: Font.DemiBold }
+                // The title it was grabbed for: a link to its page.
+                AbstractButton {
+                    id: titleLink
+                    visible: !!dlRow.modelData.title_id
+                    hoverEnabled: true
+                    text: "For " + (dlRow.modelData.title || "") + "  ›"
+                    contentItem: GLabel { text: titleLink.text; color: Theme.blue; font.pixelSize: Theme.small; font.weight: Font.Medium; font.underline: titleLink.hovered }
+                    background: null
+                    onClicked: dl.openTitle(dlRow.modelData.title_id)
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    GTip { visible: titleLink.hovered; text: "Open its page" }
+                }
                 Rectangle {
                     width: parent.width
                     height: 4

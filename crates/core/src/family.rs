@@ -172,6 +172,8 @@ pub struct DiscoverItem {
     pub on_video: bool,
     /// When it first came out on digital or disc, if known (YYYY-MM-DD).
     pub video_date: Option<String>,
+    /// First release (movies) or first air date (shows), if known (YYYY-MM-DD).
+    pub release_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

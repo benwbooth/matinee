@@ -2,6 +2,7 @@
 //! way to add (cached on Premiumize → Premiumize, otherwise qBittorrent), one
 //! speed control with download windows, and the free-space guard.
 
+use std::collections::HashMap;
 use crate::AppState;
 use crate::auth::Owner;
 use crate::debrid::{self, PAUSED, PROVIDER};
@@ -70,6 +71,12 @@ pub struct Item {
     pub added: String,
     pub error: Option<String>,
     pub path: String,
+    /// The library title Matinee grabbed it for (matched by info hash), and its name.
+    pub title_id: Option<i64>,
+    pub title: Option<String>,
+    /// The torrent's info hash (lower case), when known.
+    #[serde(skip)]
+    pub hash: Option<String>,
 }
 
 /// "Mon-Fri 01:00-07:00", "Sat,Sun 00:00-24:00", "Daily 02:00-06:30".
@@ -259,6 +266,9 @@ async fn list(State(state): State<AppState>, _owner: Owner) -> AppResult<Json<Li
                     error: None,
                     // qBittorrent's own path, as it is on this machine (/downloads/… → /mnt/stuff/Downloads/…).
                     path: crate::library::import::map_path(&state, &text(t, "content_path")),
+                    title_id: None,
+                    title: None,
+                    hash: Some(h.to_lowercase()),
                 }
             })
             .collect()
@@ -292,7 +302,25 @@ async fn list(State(state): State<AppState>, _owner: Owner) -> AppResult<Json<Li
             added: r.created_at,
             error: r.error,
             path: r.dest,
+            title_id: None,
+            title: None,
+            hash: r.hash.map(|h| h.to_lowercase()),
         });
+    }
+    // Which title each one was grabbed for (the newest grab of that hash).
+    let grabs: HashMap<String, (i64, String)> = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT lower(d.hash), d.title_id, t.title FROM acquire_downloads d JOIN titles t ON t.id = d.title_id WHERE d.hash IS NOT NULL ORDER BY d.id",
+    )
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .map(|(h, id, t)| (h, (id, t)))
+    .collect();
+    for it in &mut items {
+        if let Some((id, t)) = it.hash.as_ref().and_then(|h| grabs.get(h)) {
+            it.title_id = Some(*id);
+            it.title = Some(t.clone());
+        }
     }
     items.sort_by(|a, b| b.added.cmp(&a.added));
     let c = state.downloads.control.lock().unwrap();

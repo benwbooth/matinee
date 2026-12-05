@@ -11,6 +11,7 @@ Item {
     property bool live: false
     property bool open: false
     signal showAll()
+    signal openTitle(int id)
 
     property var queue: []
     // Still going, or finished in the last two minutes (so "Imported" is seen).
@@ -73,10 +74,15 @@ Item {
             Repeater {
                 model: ds.open ? ds.items : []
                 delegate: Column {
+                    id: qRow
                     required property var modelData
                     width: col.width
                     spacing: 3
-                    GLabel { width: parent.width; text: modelData.title + (modelData.what ? "  " + modelData.what : ""); color: "white"; font.pixelSize: Theme.small; font.weight: Font.Medium }
+                    // Click: the title it's for.
+                    TapHandler { onTapped: if (qRow.modelData.title_id) ds.openTitle(qRow.modelData.title_id) }
+                    HoverHandler { id: qHover; cursorShape: Qt.PointingHandCursor }
+                    GTip { visible: qHover.hovered; text: "Open " + qRow.modelData.title }
+                    GLabel { width: parent.width; text: modelData.title + (modelData.what ? "  " + modelData.what : "") + "  ›"; color: qHover.hovered ? Theme.accentBright : "white"; font.pixelSize: Theme.small; font.weight: Font.Medium }
                     GLabel { width: parent.width; text: modelData.release_title; color: Theme.fgTertiary; font.pixelSize: Theme.caption; elide: Text.ElideMiddle }
                     Rectangle {
                         visible: modelData.state === "downloading"

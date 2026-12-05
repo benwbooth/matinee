@@ -7,7 +7,8 @@ import QtCore as QC
 // show, and "See all" for a whole row with a genre filter. Every card opens
 // its title's page; titles not in the library are put in the catalog
 // unmonitored (nothing downloads) so their page can Stream or Add them.
-// "On video only" keeps just the movies out on digital or disc (shows stay).
+// "On video only" keeps just the movies out on digital or disc (shows stay);
+// "Released only" (on unless turned off) leaves out what isn't out yet.
 Item {
     id: dv
     property string query: ""            // the toolbar's search text
@@ -26,16 +27,18 @@ Item {
         id: prefs
         category: "discover"
         property bool videoOnly: false
+        property bool releasedOnly: true
     }
-    function setVideoOnly(on) {
-        prefs.videoOnly = on
+    readonly property string filterQuery: "video=" + prefs.videoOnly + "&released=" + prefs.releasedOnly
+    function setFilter(name, on) {
+        prefs[name] = on
         if (browsing) { browseItems = []; browsePage = 1; browseDone = false; more() }
         else reload()
     }
 
     function reload() {
         rows = null
-        Async.get(App.m, "/api/discover?video=" + prefs.videoOnly, r => rows = r || [], e => { rows = []; Async.onError(e) })
+        Async.get(App.m, "/api/discover?" + filterQuery, r => rows = r || [], e => { rows = []; Async.onError(e) })
         Async.get(App.m, "/api/discover/genres", g => genres = g || [], () => {})
     }
     Component.onCompleted: if (App.m && App.m.signedIn) reload()
@@ -93,10 +96,10 @@ Item {
     function more() {
         if (!browsing || browseLoading || browseDone) return
         browseLoading = true
-        const key = browsing.key, page = browsePage, genre = browseGenre, video = prefs.videoOnly
-        Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre) + "&video=" + video, r => {
+        const key = browsing.key, page = browsePage, genre = browseGenre, filters = filterQuery
+        Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre) + "&" + filters, r => {
             browseLoading = false
-            if (!browsing || browsing.key !== key || browseGenre !== genre || prefs.videoOnly !== video) return
+            if (!browsing || browsing.key !== key || browseGenre !== genre || filterQuery !== filters) return
             const fresh = (r || []).filter(m => !browseItems.some(x => x.name === m.name && x.year === m.year))
             if (!fresh.length) browseDone = true
             browseItems = browseItems.concat(fresh)
@@ -130,10 +133,16 @@ Item {
             width: list.width
             height: dv.results === null && dv.genres.length ? genreBar.height + 18 : 0
             visible: height > 0
-            VideoToggle { id: headToggle; x: 24 }
+            Row {
+                id: headToggles
+                x: 24
+                spacing: 8
+                FilterToggle { name: "releasedOnly"; label: "Released only"; tip: "Leave out movies and shows that aren't out yet" }
+                FilterToggle { name: "videoOnly"; label: "On video only"; tip: "Only movies already out on digital or disc (shows stay)" }
+            }
             ListView {
                 id: genreBar
-                x: headToggle.x + headToggle.width + 10
+                x: headToggles.x + headToggles.width + 10
                 width: parent.width - x - 24
                 height: Theme.controlHeight + 4
                 orientation: ListView.Horizontal
@@ -244,7 +253,8 @@ Item {
                 current: dv.browsing && dv.browsing.key === "popular_series" ? 1 : 0
                 onPicked: i => dv.browseGenreOf(dv.browseGenre, i === 1)
             }
-            VideoToggle { anchors.verticalCenter: parent.verticalCenter }
+            FilterToggle { anchors.verticalCenter: parent.verticalCenter; name: "releasedOnly"; label: "Released only"; tip: "Leave out movies and shows that aren't out yet" }
+            FilterToggle { anchors.verticalCenter: parent.verticalCenter; name: "videoOnly"; label: "On video only"; tip: "Only movies already out on digital or disc (shows stay)" }
         }
         ListView {
             id: chips
@@ -310,22 +320,24 @@ Item {
         BusyDots { anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12; running: dv.browseLoading }
     }
 
-    // "On video only": a chip that stays lit while on.
-    component VideoToggle: AbstractButton {
+    // A filter: a chip that stays lit while on.
+    component FilterToggle: AbstractButton {
         id: vt
+        property string name
+        property string label
+        property string tip
         height: Theme.controlHeight
         width: vtText.implicitWidth + 28
         hoverEnabled: true
-        checkable: true
-        checked: prefs.videoOnly
-        onClicked: dv.setVideoOnly(!prefs.videoOnly)
+        checked: prefs[name]
+        onClicked: dv.setFilter(name, !prefs[name])
         background: Rectangle {
             radius: height / 2
             color: vt.checked ? Qt.rgba(0.05, 0.58, 0.53, 0.95) : vt.hovered ? Theme.pressed : Theme.field
             border.width: 1
             border.color: vt.checked ? Qt.rgba(0.2, 0.75, 0.68, 0.9) : "transparent"
         }
-        contentItem: GLabel { id: vtText; text: (vt.checked ? "✓ " : "") + "On video only"; horizontalAlignment: Text.AlignHCenter; color: "white"; font.weight: Font.DemiBold }
-        GTip { visible: vt.hovered; text: "Only movies already out on digital or disc (shows stay)" }
+        contentItem: GLabel { id: vtText; text: (vt.checked ? "✓ " : "") + vt.label; horizontalAlignment: Text.AlignHCenter; color: "white"; font.weight: Font.DemiBold }
+        GTip { visible: vt.hovered; text: vt.tip }
     }
 }

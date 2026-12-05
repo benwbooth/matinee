@@ -2,7 +2,9 @@
 //! soon, top rated, by genre), in the library or not. Every card opens the
 //! title's page; on hover it offers Add (owner) / Request (adults) / Ask
 //! (kids), Stream, the watchlist and (owner) Block. Movies out on digital or
-//! disc say "On video", and a toggle shows only those (kept in this browser).
+//! disc say "On video", and a toggle shows only those; another ("Released
+//! only", on unless turned off) leaves out what isn't out yet. Both are kept
+//! in this browser.
 
 use crate::api;
 use crate::ctx;
@@ -24,27 +26,44 @@ fn badge(status: &str) -> Option<(&'static str, &'static str)> {
 }
 
 const VIDEO_KEY: &str = "matinee.discover.video";
+const RELEASED_KEY: &str = "matinee.discover.released";
 
-/// "On video only", as last set in this browser.
-fn video_pref() -> bool {
-    web_sys::window().and_then(|w| w.local_storage().ok().flatten()).and_then(|s| s.get_item(VIDEO_KEY).ok().flatten()).is_some_and(|v| v == "1")
+/// A Discover filter as last set in this browser.
+fn pref(key: &str, default: bool) -> bool {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten()).and_then(|s| s.get_item(key).ok().flatten()).map_or(default, |v| v == "1")
 }
 
-fn save_video_pref(on: bool) {
+fn save_pref(key: &str, on: bool) {
     if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = s.set_item(VIDEO_KEY, if on { "1" } else { "0" });
+        let _ = s.set_item(key, if on { "1" } else { "0" });
     }
 }
 
-/// The "On video only" toggle.
+/// Discover's filters: On video only, Released only.
+#[derive(Clone, Copy)]
+struct DiscoverFilters {
+    video: RwSignal<bool>,
+    released: RwSignal<bool>,
+}
+
+impl DiscoverFilters {
+    fn new() -> Self {
+        DiscoverFilters { video: RwSignal::new(pref(VIDEO_KEY, false)), released: RwSignal::new(pref(RELEASED_KEY, true)) }
+    }
+}
+
+/// The two filter toggles.
 #[component]
-fn VideoToggle(video: RwSignal<bool>, on_change: Callback<()>) -> impl IntoView {
-    view! {
-        <button type="button" class="chip video-toggle" class:active=move || video.get() aria-pressed=move || video.get().to_string()
-            title="Only movies already out on digital or disc (shows stay)"
-            on:click=move |_| { let on = !video.get_untracked(); video.set(on); save_video_pref(on); on_change.run(()); }>
-            {move || if video.get() { "✓ On video only" } else { "On video only" }}
+fn FilterToggles(filters: DiscoverFilters, on_change: Callback<()>) -> impl IntoView {
+    let toggle = move |sig: RwSignal<bool>, key: &'static str, label: &'static str, tip: &'static str| view! {
+        <button type="button" class="chip video-toggle" class:active=move || sig.get() aria-pressed=move || sig.get().to_string() title=tip
+            on:click=move |_| { let on = !sig.get_untracked(); sig.set(on); save_pref(key, on); on_change.run(()); }>
+            {move || if sig.get() { format!("✓ {label}") } else { label.to_owned() }}
         </button>
+    };
+    view! {
+        {toggle(filters.released, RELEASED_KEY, "Released only", "Leave out movies and shows that aren't out yet")}
+        {toggle(filters.video, VIDEO_KEY, "On video only", "Only movies already out on digital or disc (shows stay)")}
     }
 }
 
@@ -251,11 +270,11 @@ pub fn Discover() -> impl IntoView {
     let asking = RwSignal::new(None::<DiscoverItem>);
     let q = RwSignal::new(String::new());
     let results = RwSignal::new(None::<Vec<DiscoverItem>>);
-    let video = RwSignal::new(video_pref());
+    let filters = DiscoverFilters::new();
     let load = move || {
-        let v = video.get_untracked();
+        let (v, r) = (filters.video.get_untracked(), filters.released.get_untracked());
         spawn_local(async move {
-            match api::discover_rows(v).await {
+            match api::discover_rows(v, r).await {
                 Ok(r) => rows.set(Some(r)),
                 Err(e) => {
                     ctx.fail(e);
@@ -293,14 +312,14 @@ pub fn Discover() -> impl IntoView {
     };
     view! {
         {move || match browsing.get() {
-            Some((key, title, genre)) => view! { <Browse key=key title=title genre=genre asking=asking video=video on_back=Callback::new(move |_| { browsing.set(None); load(); })/> }.into_any(),
+            Some((key, title, genre)) => view! { <Browse key=key title=title genre=genre asking=asking filters=filters on_back=Callback::new(move |_| { browsing.set(None); load(); })/> }.into_any(),
             None => view! {
                 <h1>"Discover"</h1>
                 <form class="row discover-search" on:submit=move |ev| { ev.prevent_default(); search(); }>
                     <input class="grow" type="search" placeholder="Search every movie and show" prop:value=move || q.get()
                         on:input=move |ev| { q.set(event_target_value(&ev)); if q.get_untracked().is_empty() { results.set(None) } }/>
                     <button class="primary">"Search"</button>
-                    <VideoToggle video=video on_change=Callback::new(move |_| { rows.set(None); load(); })/>
+                    <FilterToggles filters=filters on_change=Callback::new(move |_| { rows.set(None); load(); })/>
                 </form>
                 {move || (results.get().is_none() && !genres.get().is_empty()).then(|| view! {
                     <div class="chips scroll genre-bar" aria-label="Genres">
@@ -348,7 +367,7 @@ pub fn Discover() -> impl IntoView {
 /// A whole row as a grid with a genre filter, loading more as you scroll
 /// (like Seerr), with Load more as a fallback.
 #[component]
-fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: RwSignal<Option<DiscoverItem>>, video: RwSignal<bool>, on_back: Callback<()>) -> impl IntoView {
+fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: RwSignal<Option<DiscoverItem>>, filters: DiscoverFilters, on_back: Callback<()>) -> impl IntoView {
     let ctx = ctx();
     let items = RwSignal::new(Vec::<DiscoverItem>::new());
     let page = RwSignal::new(1i64);
@@ -379,9 +398,9 @@ fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: R
             done.set(false);
         }
         loading.set(true);
-        let (k, p, g, v) = (key.get_value(), page.get_untracked(), genre.get_untracked(), video.get_untracked());
+        let (k, p, g, v, r) = (key.get_value(), page.get_untracked(), genre.get_untracked(), filters.video.get_untracked(), filters.released.get_untracked());
         spawn_local(async move {
-            match api::discover_row(&k, p, &g, v).await {
+            match api::discover_row(&k, p, &g, v, r).await {
                 Ok(more) => {
                     if more.is_empty() {
                         done.set(true);
@@ -445,7 +464,7 @@ fn Browse(key: String, title: String, #[prop(optional)] genre: String, asking: R
                     <button class:selected=move || shows.get() on:click=move |_| { set_kind(true); fetch(true); }>"Shows"</button>
                 </div>
             })}
-            <VideoToggle video=video on_change=Callback::new(move |_| fetch(true))/>
+            <FilterToggles filters=filters on_change=Callback::new(move |_| fetch(true))/>
         </div>
         {(key.get_value() != "watchlist").then(|| view! {
             <div class="chips scroll genre-chips">

@@ -534,7 +534,7 @@ ApplicationWindow {
             CalendarView { id: calendarView; anchors.fill: parent; visible: win.page === "calendar" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
             HistoryView { id: historyView; anchors.fill: parent; visible: win.page === "history" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
             RequestsView { id: requestsView; anchors.fill: parent; visible: win.page === "requests" && win.openTitle === 0 }
-            DownloadsView { id: downloadsView; anchors.fill: parent; visible: win.page === "downloads" && win.openTitle === 0 }
+            DownloadsView { id: downloadsView; anchors.fill: parent; visible: win.page === "downloads" && win.openTitle === 0; onOpenTitle: id => win.openTitleId(id, false) }
             ServerSettingsView { id: serverView; anchors.fill: parent; visible: win.page === "server" && win.openTitle === 0 }
             LibraryView {
                 id: libraryView
@@ -563,6 +563,7 @@ ApplicationWindow {
                 z: 50
                 live: m.signedIn && App.role === "owner" && !player.active && win.page !== "downloads"
                 onShowAll: { open = false; win.go("downloads") }
+                onOpenTitle: id => { open = false; win.openTitleId(id, false) }
             }
         }
         Toast {
