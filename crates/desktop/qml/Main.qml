@@ -565,7 +565,7 @@ ApplicationWindow {
                 live: m.signedIn && App.role === "owner" && !player.active && win.page !== "downloads"
                 onShowAll: { open = false; win.go("downloads") }
                 onOpenTitle: id => { open = false; win.openTitleId(id, false) }
-                Connections { target: App; function onDownloadsOpen() { downloadsStrip.open = true; downloadsStrip.reload() } }
+                Connections { target: App; function onDownloadsOpen() { downloadsStrip.hidden = false; downloadsStrip.open = true; downloadsStrip.reload() } }
             }
         }
         Toast {

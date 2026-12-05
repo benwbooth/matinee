@@ -52,6 +52,51 @@ Item {
     readonly property var tracks: { try { return JSON.parse(mp.tracks || "[]") } catch (e) { return [] } }
     readonly property var subTracks: tracks.filter(t => t.type === "sub")
     readonly property var audioTracks: tracks.filter(t => t.type === "audio")
+    // Motion: "off" (original fps), "smooth" (mpv GPU interpolation), or
+    // "framegen" (RIFE neural frame generation via VapourSynth on Vulkan).
+    readonly property string motionMode: {
+        try {
+            const m = (JSON.parse(App.m ? App.m.settingsJson || "{}" : "{}") || {}).motion || "off"
+            return (m === "smooth" || m === "framegen") ? m : "off"
+        } catch (e) { return "off" }
+    }
+    readonly property bool framegenAvailable: App.m ? (App.m.env("MATINEE_FRAMEGEN_SCRIPT") !== "" && App.m.env("MATINEE_RIFE_DIR") !== "") : false
+    readonly property string effectiveMotion: motionMode === "framegen" && !framegenAvailable ? "smooth" : motionMode
+    onEffectiveMotionChanged: if (info) applyMotion()
+    function applyMotion() {
+        const hz = Screen.refreshRate
+        if (hz > 0) mp.setProp("display-fps-override", String(Math.round(hz * 1000) / 1000))
+        const envHwdec = App.m ? App.m.env("MATINEE_PLAYER_HWDEC") : ""
+        if (effectiveMotion === "framegen") {
+            // VapourSynth needs frames in system memory; auto-copy keeps VA-API decode.
+            mp.setProp("hwdec", envHwdec || "auto-copy")
+            mp.setProp("video-sync", "display-resample")
+            mp.setProp("interpolation", "yes")
+            mp.setProp("tscale", "oversample")
+            mp.setProp("vf", "vapoursynth=" + App.m.env("MATINEE_FRAMEGEN_SCRIPT") + ":buffered-frames=4:concurrent-frames=4")
+        } else if (effectiveMotion === "smooth") {
+            mp.setProp("vf", "")
+            mp.setProp("hwdec", envHwdec || "auto-safe")
+            mp.setProp("video-sync", "display-resample")
+            mp.setProp("interpolation", "yes")
+            mp.setProp("tscale", "oversample")
+        } else {
+            mp.setProp("vf", "")
+            mp.setProp("hwdec", envHwdec || "auto-safe")
+            mp.setProp("interpolation", "no")
+            mp.setProp("video-sync", "audio")
+        }
+    }
+    function setMotion(mode) {
+        if (!App.m) return
+        let s = {}
+        try { s = JSON.parse(App.m.settingsJson || "{}") || {} } catch (e) {}
+        s.motion = mode
+        App.m.saveSettings(JSON.stringify(s))
+        if (info) applyMotion()
+        const label = mode === "framegen" ? "Frame generation (RIFE)" : mode === "smooth" ? "Smooth motion" : "Off"
+        toast.show("Motion: " + label)
+    }
     signal closed()
     signal titleOpened(int id)
 
@@ -125,6 +170,7 @@ Item {
         pauseOnPicture = startPaused
         startPaused = false
         mp.setProp("pause", "no")
+        applyMotion()
         subPanel.applyStyle()
         liftSubtitles()
         App.m.inhibitIdle(true)
@@ -539,6 +585,15 @@ Item {
                 onClicked: pv.toggleAutoCrop()
             }
             PlayerButton {
+                id: motionButton
+                kind: "motion"
+                on: pv.effectiveMotion !== "off"
+                tip: pv.effectiveMotion === "framegen" ? "Motion: Frame generation (RIFE)"
+                   : pv.effectiveMotion === "smooth" ? "Motion: Smooth motion"
+                   : "Motion: Off"
+                onClicked: motionMenu.openAt(motionButton, motionButton.width - motionMenu.implicitWidth, -motionMenu.implicitHeight - 6)
+            }
+            PlayerButton {
                 kind: pv.Window.window && pv.Window.window.visibility === Window.FullScreen ? "restore" : "fullscreen"
                 tip: "Full screen  (F)"
                 onClicked: pv.toggleFullScreen()
@@ -589,6 +644,23 @@ Item {
         popupType: Popup.Item
         onTriggered: id => mp.setProp("aid", id.split(":")[1])
     }
+    AppMenu {
+        id: motionMenu
+        flat: true
+        dark: true
+        accent: Theme.accent
+        popupType: Popup.Item
+        model: {
+            const items = [
+                { id: "off", text: "Off (original frame rate)", checkable: true, checked: pv.effectiveMotion === "off" },
+                { id: "smooth", text: "Smooth motion", checkable: true, checked: pv.effectiveMotion === "smooth" }
+            ]
+            if (pv.framegenAvailable)
+                items.push({ id: "framegen", text: "Frame generation (RIFE)", checkable: true, checked: pv.effectiveMotion === "framegen" })
+            return [{ title: "Motion", items: items }]
+        }
+        onTriggered: id => pv.setMotion(id)
+    }
 
     // ---- audio & subtitles ----
     // ---- (i): what's playing, how it gets here and how mpv shows it ----
@@ -619,7 +691,12 @@ Item {
                 ["File", infoPanel.join([m.file_format || "", m.file_size > 0 ? App.size(m.file_size) : "", pv.total > 0 ? App.clock(pv.total) : ""])],
                 ["Video", infoPanel.join([m.video_format || m.video_codec || "", vp.w ? vp.w + "×" + vp.h : "", vp.pixelformat || "", vp["hw-pixelformat"] ? "(" + vp["hw-pixelformat"] + ")" : ""])],
                 ["Colour", infoPanel.join([vp.colormatrix || "", vp.primaries || "", vp.gamma || "", vp["sig-peak"] > 1 ? "peak " + Math.round(vp["sig-peak"] * 203) + " nits" : ""])],
-                ["Frames", infoPanel.join([infoPanel.fps(m.container_fps), m.estimated_vf_fps > 0 ? "shown at " + infoPanel.fps(m.estimated_vf_fps) : "", infoPanel.rate(m.video_bitrate)])],
+                ["Frames", infoPanel.join([
+                    infoPanel.fps(m.container_fps),
+                    m.estimated_vf_fps > 0 ? "shown at " + infoPanel.fps(m.estimated_vf_fps) : "",
+                    pv.effectiveMotion === "framegen" ? "Frame gen (RIFE)" : pv.effectiveMotion === "smooth" ? "Smooth motion" : "",
+                    infoPanel.rate(m.video_bitrate)
+                ])],
                 ["Audio", infoPanel.join([m.audio_codec_name || m.audio_codec || "", ap["hr-channels"] || ap.channels || "", ap.samplerate ? (ap.samplerate / 1000) + " kHz" : "", ap.format || "", infoPanel.rate(m.audio_bitrate)])],
                 ["Buffer", m.demuxer_cache_duration > 0 ? Math.round(m.demuxer_cache_duration) + " s ahead" : ""]
             ].filter(r => r[1] !== "")

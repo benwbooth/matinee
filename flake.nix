@@ -169,6 +169,8 @@
             let
               q = qtPkgsFor pkgs;
               qtEnv = qtEnvFor q;
+              mpv = q.mpv-unwrapped.override { vapoursynthSupport = true; };
+              vsRife = q.callPackage ./nix/vs-rife.nix { };
             in
             q.rustPlatform.buildRustPackage {
               pname = "matinee-desktop";
@@ -176,7 +178,7 @@
               src = pkgs.lib.cleanSource ./.;
               cargoDeps = q.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
               nativeBuildInputs = [ q.pkg-config q.qt6.wrapQtAppsHook q.qt6.qtbase q.rsync q.flock q.makeWrapper q.mold ];
-              buildInputs = qtFor q ++ [ qtEnv q.libGL q.mpv-unwrapped ];
+              buildInputs = qtFor q ++ [ qtEnv q.libGL mpv ];
               env.QMAKE = "${qtEnv}/bin/qmake";
               preBuild = ''
                 # (Qt's setup hook sets QMAKE to qtbase's alone.)
@@ -188,6 +190,7 @@
                 install -Dm755 target/debug/matinee-desktop $out/bin/matinee-desktop
                 install -Dm644 crates/desktop/icons/matinee.svg $out/share/icons/hicolor/scalable/apps/matinee.svg
                 install -Dm644 crates/desktop/data/matinee.desktop $out/share/applications/matinee.desktop
+                install -Dm644 crates/desktop/data/framegen.vpy $out/share/matinee/framegen.vpy
                 runHook postInstall
               '';
               doCheck = false;
@@ -195,7 +198,12 @@
               postFixup = ''
                 wrapQtApp $out/bin/matinee-desktop \
                   --set-default MATINEE_FONT_DIR ${q.inter}/share/fonts/truetype \
-                  --suffix XDG_DATA_DIRS : ${q.whitesur-icon-theme}/share
+                  --set-default MATINEE_RIFE_DIR ${vsRife}/lib/vapoursynth \
+                  --set-default MATINEE_FRAMEGEN_SCRIPT $out/share/matinee/framegen.vpy \
+                  --prefix LD_LIBRARY_PATH : ${mpv.vapoursynth}/lib \
+                  --prefix PYTHONPATH : ${mpv.vapoursynth}/${mpv.vapoursynth.python3.sitePackages} \
+                  --prefix PATH : ${mpv.vapoursynth.python3}/bin \
+                  --suffix XDG_DATA_DIRS : ${q.whitesur-icon-theme}/share:/run/opengl-driver/share
               '';
               meta.mainProgram = "matinee-desktop";
             };
@@ -242,10 +250,12 @@
           let
             q = qtPkgsFor pkgs;
             qtEnv = qtEnvFor q;
+            mpv = q.mpv-unwrapped.override { vapoursynthSupport = true; };
+            vsRife = q.callPackage ./nix/vs-rife.nix { };
           in
           q.mkShell {
-            packages = [ q.cargo q.rustc q.clippy q.rustfmt q.pkg-config qtEnv q.libGL q.xvfb-run q.imagemagick ];
-            buildInputs = [ q.mpv-unwrapped ];
+            packages = [ q.cargo q.rustc q.clippy q.rustfmt q.pkg-config qtEnv q.libGL q.xvfb-run q.imagemagick mpv.vapoursynth.python3 ];
+            buildInputs = [ mpv ];
             QMAKE = "${qtEnv}/bin/qmake";
             # Link with this shell's compiler (a system clang links against the
             # system glibc and the binary can't load this nixpkgs' Qt).
@@ -253,7 +263,11 @@
             shellHook = ''
               export NIX_LDFLAGS="''${NIX_LDFLAGS//"-rpath $out/lib"/}"
               export MATINEE_FONT_DIR=''${MATINEE_FONT_DIR:-${q.inter}/share/fonts/truetype}
-              export XDG_DATA_DIRS="${q.whitesur-icon-theme}/share:''${XDG_DATA_DIRS:-}"
+              export MATINEE_RIFE_DIR=''${MATINEE_RIFE_DIR:-${vsRife}/lib/vapoursynth}
+              export MATINEE_FRAMEGEN_SCRIPT=''${MATINEE_FRAMEGEN_SCRIPT:-$PWD/crates/desktop/data/framegen.vpy}
+              export LD_LIBRARY_PATH="${mpv.vapoursynth}/lib:''${LD_LIBRARY_PATH:-}"
+              export PYTHONPATH="${mpv.vapoursynth}/${mpv.vapoursynth.python3.sitePackages}:''${PYTHONPATH:-}"
+              export XDG_DATA_DIRS="${q.whitesur-icon-theme}/share:/run/opengl-driver/share:''${XDG_DATA_DIRS:-}"
             '';
           };
       });

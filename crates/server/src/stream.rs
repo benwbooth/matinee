@@ -37,6 +37,7 @@ pub struct Probe {
     pub format: String,
     pub bitrate: u64,
     pub video_codec: String,
+    pub video_tag: String,
     pub pix_fmt: String,
     pub width: u32,
     pub height: u32,
@@ -72,6 +73,7 @@ pub fn parse_probe(v: &Value) -> Probe {
         format: sv(&format, "format_name"),
         bitrate: sv(&format, "bit_rate").parse().unwrap_or(0),
         video_codec: sv(&video, "codec_name"),
+        video_tag: sv(&video, "codec_tag_string"),
         pix_fmt: sv(&video, "pix_fmt"),
         width: video.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: video.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -105,7 +107,11 @@ pub async fn probe(state: &AppState, file_id: i64, path: &str) -> AppResult<Prob
 
 pub fn video_ok(c: &ClientCaps, p: &Probe) -> Option<String> {
     let ten_bit = p.pix_fmt.contains("10") || p.pix_fmt.contains("12");
-    let codec_ok = match p.video_codec.as_str() {
+    // Hardware decoders on phones/browsers (VideoToolbox, MSE) only decode
+    // 4:2:0 (and 8/10-bit); 4:2:2, 4:4:4 or 12-bit play as a black screen with
+    // audio. Desktop mpv (c.mkv) handles them in software.
+    let bad_chroma = !c.mkv && (p.pix_fmt.contains("422") || p.pix_fmt.contains("444") || p.pix_fmt.contains("12"));
+    let codec_ok = !bad_chroma && match p.video_codec.as_str() {
         "h264" => c.h264 && !ten_bit,
         "hevc" => c.hevc,
         "av1" => c.av1,
@@ -113,7 +119,8 @@ pub fn video_ok(c: &ClientCaps, p: &Probe) -> Option<String> {
         _ => false,
     };
     if !codec_ok {
-        return Some(format!("this device can't decode {}{}", p.video_codec.to_uppercase(), if ten_bit { " 10-bit" } else { "" }));
+        let extra = if bad_chroma { format!(" ({})", p.pix_fmt) } else if ten_bit { " 10-bit".into() } else { String::new() };
+        return Some(format!("this device can't decode {}{extra}", p.video_codec.to_uppercase()));
     }
     if p.dovi_only {
         return Some("it's Dolby Vision with no HDR10 picture underneath (profile 5); converting its colours".into());
@@ -821,9 +828,9 @@ pub fn ffmpeg_args(p: &Probe, path: &str, start: f64, audio: usize, mode: &str, 
             _ => 2_000_000,
         };
         let bitrate = if req.caps.max_bitrate > 0 { bitrate.min(req.caps.max_bitrate * 9 / 10) } else { bitrate };
-        // Dolby Vision profile 5 goes to SDR as well: libplacebo applies its
-        // reshaping (apply_dolbyvision, on by default) and maps it to BT.709.
-        let tonemap = if (p.hdr && !req.caps.hdr) || p.dovi_only { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
+        // Tone-map whenever outputting 8-bit SDR (h264_vulkan), even on HDR
+        // screens, so 10-bit PQ HDR isn't dumped un-tonemapped into 8-bit nv12.
+        let tonemap = if p.hdr || p.dovi_only { ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" } else { "" };
         if dv_hdr10 {
             a.extend([
                 "-vf".into(),
@@ -1038,6 +1045,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         ("transcode", r)
     } else if !container_ok(&req.caps, &p.format) {
         ("remux", format!("this device can't open {} files; repackaging", p.format.split(',').next().unwrap_or("these")))
+    } else if !req.caps.mkv && p.video_codec == "hevc" && !matches!(p.video_tag.as_str(), "hvc1" | "dvh1") {
+        // Apple AVPlayer won't decode HEVC in MP4 tagged `hev1` (black screen
+        // with audio); remux retags it to `hvc1` without re-encoding.
+        ("remux", "retagging HEVC as hvc1 for this device".to_owned())
     } else if !audio_ok(&req.caps, &acodec, achannels) {
         ("remux", format!("this device can't play {} audio; converting the sound only", acodec.to_uppercase()))
     } else if audio != default_audio {
@@ -1132,6 +1143,10 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
         let playlist = "index.m3u8";
         (format!("/api/hls/{session_id}/{playlist}"), true, how, if vod_on { 0.0 } else { start })
     };
+    tracing::info!(
+        "play: session={session_id} mode={mode} how={how} vod={vod_on} remote={remote} codec={} tag={} pix_fmt={} {}x{} hdr={} dovi_only={} format={}",
+        p.video_codec, p.video_tag, p.pix_fmt, p.width, p.height, p.hdr, p.dovi_only, p.format
+    );
     let audio_tracks = p
         .audio
         .iter()
@@ -1192,10 +1207,8 @@ pub async fn start(state: AppState, user: User, req: PlayRequest) -> AppResult<P
             });
         }
     }
-    if remote {
-        let text: Vec<usize> = p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect();
-        extract_remote_subs(path.clone(), remote_subs_dir(&state, &path), text);
-    }
+    // Remote text subtitles are extracted on demand in remote_subtitle() so
+    // starting playback doesn't compete with a full-file download over Premiumize.
     // A whole-film stream offers its text subtitles in the master playlist
     // (AVKit's own menu); the file's own are read out now, in one pass, so
     // picking one shows it straight away.
@@ -1542,6 +1555,18 @@ async fn remote_subtitle(State(state): State<AppState>, user: User, Path((id, n)
     let n: usize = n.trim_end_matches(".vtt").parse().map_err(|_| AppError::NotFound)?;
     let dir = remote_subs_dir(&state, &url);
     let cache = dir.join(format!("{n}.vtt"));
+    // Start extraction on demand if it hasn't started yet (so playing without
+    // embedded subtitles doesn't download the whole remote file in parallel).
+    if tokio::fs::metadata(&cache).await.is_err() && tokio::fs::metadata(dir.join("failed")).await.is_err() {
+        let text: Vec<usize> = REMOTE_PROBES
+            .lock()
+            .unwrap()
+            .get(&url)
+            .map(parse_probe)
+            .map(|p| p.subs.iter().filter(|(_, s)| !is_image_sub(&sv(s, "codec_name"))).map(|(i, _)| *i).collect())
+            .unwrap_or_else(|| vec![n]);
+        extract_remote_subs(url.clone(), dir.clone(), text);
+    }
     // The file's background job reads them all in one pass; wait for it.
     let deadline = Instant::now() + Duration::from_secs(240);
     while tokio::fs::metadata(&cache).await.is_err() && Instant::now() < deadline {

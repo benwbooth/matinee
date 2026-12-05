@@ -10,6 +10,7 @@ Item {
     // Only asked for while this is true (signed in as the owner, not playing).
     property bool live: false
     property bool open: false
+    property bool hidden: false
     signal showAll()
     signal openTitle(int id)
 
@@ -21,8 +22,9 @@ Item {
         return (q.state === "imported" || q.state === "failed") && !isNaN(t) && Date.now() - t < 120000
     })
     readonly property var active: items.filter(q => q.state === "downloading" || q.state === "importing")
+    onItemsChanged: if (items.length === 0) hidden = false
     visible: live && items.length > 0
-    width: Math.min(parent.width - 32, Math.round(460 * Theme.pt))
+    width: hidden ? (miniRow.implicitWidth + 20) : Math.min(parent.width - 32, Math.round(460 * Theme.pt))
     height: box.height
     function reload() {
         if (!live) return
@@ -42,13 +44,34 @@ Item {
     Rectangle {
         id: box
         width: parent.width
-        height: col.implicitHeight + 20
-        radius: 12
+        height: ds.hidden ? (miniRow.implicitHeight + 14) : (col.implicitHeight + 20)
+        radius: ds.hidden ? height / 2 : 12
         color: Qt.rgba(0.09, 0.09, 0.11, 0.96)
         border.width: 1
         border.color: Qt.rgba(1, 1, 1, 0.12)
+        // Minimized corner badge: click to bring the strip back.
+        Row {
+            id: miniRow
+            visible: ds.hidden
+            anchors.centerIn: parent
+            spacing: 5
+            GLabel {
+                text: ds.active.length ? "⬇ " + ds.active.length : "✓"
+                font.weight: Font.Medium
+                font.pixelSize: Theme.small
+                color: "white"
+            }
+        }
+        Item {
+            visible: ds.hidden
+            anchors.fill: parent
+            TapHandler { onTapped: ds.hidden = false }
+            HoverHandler { id: miniHover; cursorShape: Qt.PointingHandCursor }
+            GTip { visible: miniHover.hovered; text: "Show downloads" }
+        }
         Column {
             id: col
+            visible: !ds.hidden
             x: 12; y: 10
             width: parent.width - 24
             spacing: 8
@@ -56,20 +79,48 @@ Item {
             Item {
                 width: parent.width
                 height: Math.round(24 * Theme.pt)
-                GLabel {
+                Item {
                     anchors.left: parent.left
-                    anchors.right: chevron.left
-                    anchors.rightMargin: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    readonly property var first: ds.active[0] || ds.items[0] || null
-                    text: (ds.active.length ? "⬇  " + ds.active.length + " downloading" : "✓  Downloads finished")
-                        + (first && !ds.open ? "   ·   " + first.title + (first.what ? " " + first.what : "") + (first.state === "downloading" ? "  " + Math.round(first.progress * 100) + "%" : "") : "")
-                    font.weight: Font.Medium
-                    color: "white"
+                    anchors.right: dismissBtn.left
+                    anchors.rightMargin: 6
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    GLabel {
+                        anchors.left: parent.left
+                        anchors.right: chevron.left
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        readonly property var first: ds.active[0] || ds.items[0] || null
+                        text: (ds.active.length ? "⬇  " + ds.active.length + " downloading" : "✓  Downloads finished")
+                            + (first && !ds.open ? "   ·   " + first.title + (first.what ? " " + first.what : "") + (first.state === "downloading" ? "  " + Math.round(first.progress * 100) + "%" : "") : "")
+                        font.weight: Font.Medium
+                        color: "white"
+                    }
+                    GLabel { id: chevron; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: ds.open ? "▾" : "▴"; color: Theme.fgSecondary }
+                    TapHandler { onTapped: ds.open = !ds.open }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                 }
-                GLabel { id: chevron; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: ds.open ? "▾" : "▴"; color: Theme.fgSecondary }
-                TapHandler { onTapped: ds.open = !ds.open }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                Item {
+                    id: dismissBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.round(22 * Theme.pt)
+                    height: Math.round(22 * Theme.pt)
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: dismissHover.hovered ? Qt.rgba(1, 1, 1, 0.14) : "transparent"
+                    }
+                    GLabel {
+                        anchors.centerIn: parent
+                        text: "×"
+                        font.pixelSize: Theme.body
+                        color: dismissHover.hovered ? "white" : Theme.fgSecondary
+                    }
+                    TapHandler { onTapped: { ds.open = false; ds.hidden = true } }
+                    HoverHandler { id: dismissHover; cursorShape: Qt.PointingHandCursor }
+                    GTip { visible: dismissHover.hovered; text: "Hide downloads bar" }
+                }
             }
             Repeater {
                 model: ds.open ? ds.items : []
