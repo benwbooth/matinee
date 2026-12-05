@@ -69,11 +69,12 @@ Item {
         const envHwdec = App.m ? App.m.env("MATINEE_PLAYER_HWDEC") : ""
         if (effectiveMotion === "framegen") {
             // VapourSynth needs frames in system memory; auto-copy keeps VA-API decode.
+            // Keep video-sync=audio and interpolation=no: display-resample +
+            // interpolation on top of vf=vapoursynth causes severe A/V drift.
             mp.setProp("hwdec", envHwdec || "auto-copy")
-            mp.setProp("video-sync", "display-resample")
-            mp.setProp("interpolation", "yes")
-            mp.setProp("tscale", "oversample")
-            mp.setProp("vf", "vapoursynth=" + App.m.env("MATINEE_FRAMEGEN_SCRIPT") + ":buffered-frames=4:concurrent-frames=4")
+            mp.setProp("interpolation", "no")
+            mp.setProp("video-sync", "audio")
+            mp.setProp("vf", "vapoursynth=" + App.m.env("MATINEE_FRAMEGEN_SCRIPT") + ":buffered-frames=20:concurrent-frames=16")
         } else if (effectiveMotion === "smooth") {
             mp.setProp("vf", "")
             mp.setProp("hwdec", envHwdec || "auto-safe")
