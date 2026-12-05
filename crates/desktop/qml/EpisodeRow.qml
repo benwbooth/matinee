@@ -21,16 +21,31 @@ Rectangle {
     property bool canManage: false
     signal manage(var ep, string action)
     property bool selected: false
+    property bool isUpNext: false
     readonly property bool playable: !!ep.file && ep.file.present !== false
+    readonly property bool watched: !!ep.played
     readonly property real frac: ep.runtime > 0 && ep.position > 0 ? Math.min(1, ep.position / (ep.runtime * 60)) : 0
     height: Math.max(Math.round(56 * Theme.pt), col.implicitHeight + 16)
     radius: Theme.radius
-    color: selected ? Theme.selectedInactive : hover.hovered ? Theme.hover : "transparent"
-    border.width: selected ? 1 : 0
-    border.color: Qt.rgba(0.88, 0.14, 0.25, 0.5)
+    color: selected ? Theme.selectedInactive
+         : hover.hovered ? Theme.hover
+         : isUpNext ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+         : "transparent"
+    border.width: selected ? 1 : isUpNext ? 1 : 0
+    border.color: selected ? Qt.rgba(0.88, 0.14, 0.25, 0.5) : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     // A click picks the episode (its streams show beside); double-click plays what's on the drive.
     TapHandler { onTapped: r.picked(r.ep); onDoubleTapped: if (r.playable) r.play(r.ep) }
+
+    // Left accent stripe for the Up Next episode.
+    Rectangle {
+        visible: r.isUpNext
+        x: 0; y: 6
+        width: 3
+        height: parent.height - 12
+        radius: 1.5
+        color: Theme.accent
+    }
 
     GLabel {
         id: num
@@ -39,8 +54,9 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         text: r.ep.number
         horizontalAlignment: Text.AlignRight
-        color: Theme.fgSecondary
+        color: r.isUpNext ? Theme.accentBright : r.watched ? Theme.fgTertiary : Theme.fgSecondary
         font.pixelSize: Theme.title
+        font.bold: r.isUpNext
     }
     Column {
         id: col
@@ -50,17 +66,59 @@ Rectangle {
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
         spacing: 3
-        GLabel {
+        Row {
             width: parent.width
-            text: r.ep.name || ("Episode " + r.ep.number)
-            font.weight: Font.Medium
-            color: r.playable ? Theme.fg : Theme.fgSecondary
+            spacing: 8
+            GLabel {
+                id: titleLabel
+                width: Math.min(implicitWidth, parent.width - (upNextPill.visible ? upNextPill.width + 8 : 0) - (watchedPill.visible ? watchedPill.width + 8 : 0))
+                text: r.ep.name || ("Episode " + r.ep.number)
+                font.weight: r.isUpNext ? Font.DemiBold : Font.Medium
+                color: r.watched ? Theme.fgTertiary : (r.isUpNext || r.playable ? Theme.fg : Theme.fgSecondary)
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Rectangle {
+                id: upNextPill
+                visible: r.isUpNext
+                anchors.verticalCenter: parent.verticalCenter
+                height: Math.round(18 * Theme.pt)
+                width: upNextText.implicitWidth + 12
+                radius: height / 2
+                color: Theme.accent
+                GLabel {
+                    id: upNextText
+                    anchors.centerIn: parent
+                    text: "UP NEXT"
+                    color: "white"
+                    font.pixelSize: Math.round(9.5 * Theme.pt)
+                    font.weight: Font.Black
+                    font.letterSpacing: 0.7
+                }
+            }
+            Rectangle {
+                id: watchedPill
+                visible: r.watched && !r.isUpNext
+                anchors.verticalCenter: parent.verticalCenter
+                height: Math.round(18 * Theme.pt)
+                width: watchedText.implicitWidth + 12
+                radius: height / 2
+                color: Qt.rgba(0.22, 0.72, 0.36, 0.18)
+                GLabel {
+                    id: watchedText
+                    anchors.centerIn: parent
+                    text: "✓ WATCHED"
+                    color: Qt.rgba(0.42, 0.88, 0.52, 1)
+                    font.pixelSize: Math.round(9 * Theme.pt)
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.5
+                }
+            }
         }
         GLabel {
             width: parent.width
             visible: text !== ""
             text: r.ep.overview || ""
-            color: Theme.fgSecondary
+            color: r.watched ? Theme.fgTertiary : Theme.fgSecondary
             font.pixelSize: Theme.small
             maximumLineCount: 2
             wrapMode: Text.Wrap
@@ -109,6 +167,7 @@ Rectangle {
         GButton {
             visible: r.canMark
             text: r.ep.played ? "✓" : "○"
+            tint: r.ep.played ? Qt.rgba(0.42, 0.88, 0.52, 1) : Theme.fgSecondary
             tip: r.ep.played ? "Watched: click to mark it not watched" : "Mark watched"
             onClicked: r.mark(r.ep, !r.ep.played, false)
         }
@@ -124,11 +183,20 @@ Rectangle {
             tip: r.frac > 0 ? "Resume" : "Play"
             onClicked: r.play(r.ep)
         }
+        // When there's no file yet, Search Now is the only owner action: put
+        // it directly on the row instead of behind a 1-item ⋯ menu.
+        GButton {
+            visible: r.canManage && !r.playable && (r.isUpNext || hover.hovered || r.selected)
+            iconName: "edit-find|system-search"
+            text: "Search"
+            tip: "Search indexers and download this episode now"
+            onClicked: r.manage(r.ep, "search")
+        }
         GButton {
             id: moreButton
-            visible: r.canManage && (hover.hovered || manageMenu.visible)
+            visible: r.canManage && r.playable && (hover.hovered || manageMenu.visible)
             iconName: "view-more-horizontal|application-menu"
-            tip: "Search, replace or delete this episode's file"
+            tip: "Search for a better copy, replace or delete this episode's file"
             onClicked: manageMenu.openBelow(moreButton)
         }
         GButton {

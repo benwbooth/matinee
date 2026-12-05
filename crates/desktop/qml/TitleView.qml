@@ -30,6 +30,19 @@ Item {
         const aired = (detail.episodes || []).filter(e => e.season > 0 && (!e.air_date || e.air_date <= today))
         return aired.find(e => e.position > 0) || aired.find(e => !e.played) || aired[aired.length - 1] || null
     }
+    // The next episode to watch (watched marks alone, whether on the drive or
+    // not): in-progress first, else the episode right after the furthest
+    // watched one, else the first unwatched.
+    readonly property var upNextEpisode: {
+        if (!detail || !isShow) return null
+        const eps = (detail.episodes || []).filter(e => e.season > 0)
+        const inProg = eps.find(e => e.position > 0 && !e.played)
+        if (inProg) return inProg
+        let lastWatched = -1
+        for (let i = 0; i < eps.length; i++) if (eps[i].played) lastWatched = i
+        for (let i = lastWatched + 1; i < eps.length; i++) if (!eps[i].played) return eps[i]
+        return eps.find(e => !e.played) || null
+    }
     readonly property var streamTarget: {
         if (!detail || !grownUp) return null
         if (!isShow) return { title_id: titleId, label: card.title + (card.year ? " (" + card.year + ")" : ""), onDrive: hasFile, file: (detail && (detail.files || []).find(f => f.present)) || null }
@@ -279,10 +292,23 @@ Item {
                             tip: App.role === "owner" ? "Add it to the library: Matinee watches for it and downloads it (new episodes too)" : "Ask for it to be added"
                             onClicked: tv.add()
                         }
-                        // The owner's movie actions, as an episode's ⋯ menu.
+                        PushButton {
+                            visible: tv.isShow && App.role === "owner" && tv.upNextEpisode !== null && (!tv.upNextEpisode.file || tv.upNextEpisode.file.present === false)
+                            text: "Search " + (tv.upNextEpisode ? App.episodeCode(tv.upNextEpisode.season, tv.upNextEpisode.number) : "")
+                            tip: "Search indexers and download the next episode now"
+                            onClicked: tv.manageEpisode(tv.upNextEpisode, "search")
+                        }
+                        PushButton {
+                            visible: tv.detail !== null && !tv.isShow && !tv.hasFile && tv.card.kind === "movie" && App.role === "owner"
+                            text: "Search Now"
+                            tip: "Search indexers and download this movie now"
+                            onClicked: tv.manageEpisode(null, "search")
+                        }
+                        // The owner's movie actions (only when a file is on the drive;
+                        // missing movies have the direct Search Now button above).
                         GButton {
                             id: movieMore
-                            visible: tv.detail !== null && !tv.isShow && tv.card.kind === "movie" && App.role === "owner"
+                            visible: tv.detail !== null && !tv.isShow && tv.hasFile && tv.card.kind === "movie" && App.role === "owner"
                             anchors.verticalCenter: parent.verticalCenter
                             flat: false
                             iconName: "view-more-horizontal|application-menu"
@@ -488,6 +514,7 @@ Item {
                         canStream: tv.grownUp
                         canMark: !tv.card.locked
                         canManage: App.role === "owner"
+                        isUpNext: tv.upNextEpisode !== null && tv.upNextEpisode.id === modelData.id
                         onManage: (e, action) => tv.manageEpisode(e, action)
                         onMark: (e, played, upTo) => tv.mark({ episode_id: e.id, played: played, up_to: upTo })
                         selected: tv.sidePanel && tv.streamTarget !== null && tv.streamTarget.episode_id === modelData.id
