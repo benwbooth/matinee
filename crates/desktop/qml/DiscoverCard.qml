@@ -2,8 +2,9 @@ import QtQuick
 import QtQuick.Controls.Basic
 
 // A Discover title, as Seerr draws them: the poster with its kind (blue
-// MOVIE / purple SERIES) and status, and on hover the year, name, what it's
-// about and what you can do: Add (owner) or Request, Stream, watchlist.
+// MOVIE / purple SERIES), status and ON VIDEO (out on digital or disc), and
+// on hover the year (and since when it's on video), name, what it's about
+// and what you can do: Add (owner) or Request, Stream, watchlist.
 // Clicking anywhere else opens its page.
 Item {
     id: dc
@@ -91,6 +92,18 @@ Item {
             color: Qt.rgba(0, 0, 0, 0.7)
             GLabel { id: ratingText; anchors.centerIn: parent; text: dc.item.rating ? "★ " + Number(dc.item.rating).toFixed(1) : ""; color: "#ffd27a"; font.pixelSize: Theme.caption; font.bold: true }
         }
+        // Out on digital or disc.
+        Rectangle {
+            visible: !!dc.item.on_video && !dc.hovered
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.margins: 8
+            height: 18
+            width: videoText.implicitWidth + 14
+            radius: 9
+            color: Qt.rgba(0.05, 0.58, 0.53, 0.95)
+            GLabel { id: videoText; anchors.centerIn: parent; text: "ON VIDEO"; color: "white"; font.pixelSize: 9.5 * Theme.pt; font.weight: Font.Black; font.letterSpacing: 0.8 }
+        }
         // Details and actions on hover.
         Rectangle {
             anchors.fill: parent
@@ -108,7 +121,11 @@ Item {
                 anchors.bottom: parent.bottom
                 anchors.margins: 10
                 spacing: 4
-                GLabel { text: dc.item.year ? String(dc.item.year) : ""; color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; visible: text !== "" }
+                GLabel {
+                    width: parent.width
+                    text: [dc.item.year ? String(dc.item.year) : "", dc.item.on_video ? (dc.item.video_date ? "on video since " + dc.item.video_date : "on video") : ""].filter(t => t).join(" · ")
+                    color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; wrapMode: Text.Wrap; visible: text !== ""
+                }
                 GLabel { width: parent.width; text: dc.item.name || ""; font.bold: true; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 2 }
                 GLabel {
                     width: parent.width

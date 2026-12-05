@@ -1,11 +1,13 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import QtCore as QC
 
 // Discover, laid out like Seerr: rows of what's trending, popular, coming
 // soon and top rated (in the library or not), a search over every movie and
 // show, and "See all" for a whole row with a genre filter. Every card opens
 // its title's page; titles not in the library are put in the catalog
 // unmonitored (nothing downloads) so their page can Stream or Add them.
+// "On video only" keeps just the movies out on digital or disc (shows stay).
 Item {
     id: dv
     property string query: ""            // the toolbar's search text
@@ -20,10 +22,20 @@ Item {
     property var genres: []
     property bool browseDone: false
     property bool browseLoading: false
+    QC.Settings {
+        id: prefs
+        category: "discover"
+        property bool videoOnly: false
+    }
+    function setVideoOnly(on) {
+        prefs.videoOnly = on
+        if (browsing) { browseItems = []; browsePage = 1; browseDone = false; more() }
+        else reload()
+    }
 
     function reload() {
         rows = null
-        Async.get(App.m, "/api/discover", r => rows = r || [], e => { rows = []; Async.onError(e) })
+        Async.get(App.m, "/api/discover?video=" + prefs.videoOnly, r => rows = r || [], e => { rows = []; Async.onError(e) })
         Async.get(App.m, "/api/discover/genres", g => genres = g || [], () => {})
     }
     Component.onCompleted: if (App.m && App.m.signedIn) reload()
@@ -81,10 +93,10 @@ Item {
     function more() {
         if (!browsing || browseLoading || browseDone) return
         browseLoading = true
-        const key = browsing.key, page = browsePage, genre = browseGenre
-        Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre), r => {
+        const key = browsing.key, page = browsePage, genre = browseGenre, video = prefs.videoOnly
+        Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre) + "&video=" + video, r => {
             browseLoading = false
-            if (!browsing || browsing.key !== key || browseGenre !== genre) return
+            if (!browsing || browsing.key !== key || browseGenre !== genre || prefs.videoOnly !== video) return
             const fresh = (r || []).filter(m => !browseItems.some(x => x.name === m.name && x.year === m.year))
             if (!fresh.length) browseDone = true
             browseItems = browseItems.concat(fresh)
@@ -118,10 +130,11 @@ Item {
             width: list.width
             height: dv.results === null && dv.genres.length ? genreBar.height + 18 : 0
             visible: height > 0
+            VideoToggle { id: headToggle; x: 24 }
             ListView {
                 id: genreBar
-                x: 24
-                width: parent.width - 48
+                x: headToggle.x + headToggle.width + 10
+                width: parent.width - x - 24
                 height: Theme.controlHeight + 4
                 orientation: ListView.Horizontal
                 spacing: 8
@@ -231,6 +244,7 @@ Item {
                 current: dv.browsing && dv.browsing.key === "popular_series" ? 1 : 0
                 onPicked: i => dv.browseGenreOf(dv.browseGenre, i === 1)
             }
+            VideoToggle { anchors.verticalCenter: parent.verticalCenter }
         }
         ListView {
             id: chips
@@ -294,5 +308,24 @@ Item {
         }
         KineticWheel { anchors.fill: grid; flickable: grid; notch: 120 }
         BusyDots { anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12; running: dv.browseLoading }
+    }
+
+    // "On video only": a chip that stays lit while on.
+    component VideoToggle: AbstractButton {
+        id: vt
+        height: Theme.controlHeight
+        width: vtText.implicitWidth + 28
+        hoverEnabled: true
+        checkable: true
+        checked: prefs.videoOnly
+        onClicked: dv.setVideoOnly(!prefs.videoOnly)
+        background: Rectangle {
+            radius: height / 2
+            color: vt.checked ? Qt.rgba(0.05, 0.58, 0.53, 0.95) : vt.hovered ? Theme.pressed : Theme.field
+            border.width: 1
+            border.color: vt.checked ? Qt.rgba(0.2, 0.75, 0.68, 0.9) : "transparent"
+        }
+        contentItem: GLabel { id: vtText; text: (vt.checked ? "✓ " : "") + "On video only"; horizontalAlignment: Text.AlignHCenter; color: "white"; font.weight: Font.DemiBold }
+        GTip { visible: vt.hovered; text: "Only movies already out on digital or disc (shows stay)" }
     }
 }

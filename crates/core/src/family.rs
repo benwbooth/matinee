@@ -168,6 +168,10 @@ pub struct DiscoverItem {
     /// Kids: may already watch it.
     pub allowed: bool,
     pub on_watchlist: bool,
+    /// Movies: out on digital or disc somewhere (TMDB release types 4/5).
+    pub on_video: bool,
+    /// When it first came out on digital or disc, if known (YYYY-MM-DD).
+    pub video_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

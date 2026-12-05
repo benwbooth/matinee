@@ -428,12 +428,12 @@ pub async fn push_test() -> ApiResult<usize> {
 
 // ---------- Discover, lists, issues ----------
 
-pub async fn discover_rows() -> ApiResult<Vec<DiscoverRow>> {
-    get("/api/discover").await
+pub async fn discover_rows(video: bool) -> ApiResult<Vec<DiscoverRow>> {
+    get(&format!("/api/discover?video={video}")).await
 }
 
-pub async fn discover_row(key: &str, page: i64, genre: &str) -> ApiResult<Vec<DiscoverItem>> {
-    get(&format!("/api/discover/row/{key}?page={page}&genre={}", js_sys::encode_uri_component(genre))).await
+pub async fn discover_row(key: &str, page: i64, genre: &str, video: bool) -> ApiResult<Vec<DiscoverItem>> {
+    get(&format!("/api/discover/row/{key}?page={page}&genre={}&video={video}", js_sys::encode_uri_component(genre))).await
 }
 
 pub async fn discover_genres() -> ApiResult<Vec<String>> {

@@ -2,7 +2,8 @@
 //! soon, by genre), beyond what's in the library. From TMDB when a key is
 //! set, else from Cinemeta (Stremio's public catalog, no key). Every item is
 //! matched against the library, requests and the blocklist so cards can say
-//! Available / Requested / Blocked.
+//! Available / Requested / Blocked, and movies say whether they're out on
+//! digital or disc yet ("On video", with a filter for only those).
 
 use crate::auth::User;
 use crate::error::{AppError, AppResult};
@@ -261,8 +262,14 @@ pub async fn warm(state: &AppState) -> anyhow::Result<String> {
     let mut n = 0;
     for (k, _) in shown_rows(state, false) {
         // Fetched now when missing; an old copy refreshes in the background.
-        match row_items(state, k, 1, None).await {
-            Ok(_) => n += 1,
+        match row_items(state, k, 1, None, false).await {
+            Ok(items) => {
+                n += 1;
+                let ids: Vec<i64> = items.iter().filter(|i| i.kind == "movie").filter_map(|i| i.tmdb_id).collect();
+                video_dates(state, &ids, Duration::from_secs(30)).await;
+                // And the same row with the "On video" filter on.
+                let _ = row_items(state, k, 1, None, true).await;
+            }
             Err(e) => failed.push(format!("{k}: {e:#}")),
         }
     }
@@ -332,8 +339,19 @@ fn from_tmdb(v: &Value, default_kind: &str) -> Option<DiscoverItem> {
 }
 
 /// One page of a row (TMDB: 20 a page; Cinemeta: up to 100, skip-based).
-async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) -> anyhow::Result<Vec<DiscoverItem>> {
+/// `video`: only movies out on digital or disc (TMDB filters its discover
+/// lists itself; the rest are filtered after annotate).
+async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>, video: bool) -> anyhow::Result<Vec<DiscoverItem>> {
     let tk = tmdb_key(state);
+    let video = video && !tk.is_empty();
+    // Out on digital or disc by today, in any country.
+    let on_video = if video { format!("&with_release_type=4%7C5&release_date.lte={}", chrono::Utc::now().format("%Y-%m-%d")) } else { String::new() };
+    let mark = |mut it: DiscoverItem| {
+        if video && it.kind == "movie" {
+            it.on_video = true;
+        }
+        it
+    };
     // Erotica (its row, or picked as a genre): popular movies with TMDB's
     // erotic keywords, narrowed by another genre picked in its See all.
     if key == EROTICA.0 || is_erotica(genre) {
@@ -346,19 +364,19 @@ async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) 
             Some(Some(g)) => format!("&with_genres={}", g.replace('|', "%7C")),
             None => String::new(),
         };
-        let v = fetch(state, &format!("{TMDB}/discover/movie?sort_by=popularity.desc&vote_count.gte=40&with_keywords={EROTICA_KEYWORDS}{with_genres}&page={page}&api_key={tk}")).await?;
-        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, "movie")).collect());
+        let v = fetch(state, &format!("{TMDB}/discover/movie?sort_by=popularity.desc&vote_count.gte=40&with_keywords={EROTICA_KEYWORDS}{with_genres}{on_video}&page={page}&api_key={tk}")).await?;
+        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, "movie")).map(mark).collect());
     }
     // A genre row: that genre's popular movies or shows.
     if let Some(&(_, _, kind, cinemeta, tmdb)) = GENRE_ROWS.iter().find(|g| g.0 == key) {
         // Another genre picked in its See all: that genre's popular ones of the same kind.
         if genre.is_some() {
-            return Box::pin(row_items(state, if kind == "movie" { "popular_movies" } else { "popular_series" }, page, genre)).await;
+            return Box::pin(row_items(state, if kind == "movie" { "popular_movies" } else { "popular_series" }, page, genre, video)).await;
         }
         if !tk.is_empty() {
-            let (path, k) = if kind == "movie" { ("discover/movie", "movie") } else { ("discover/tv", "tv") };
-            let v = fetch(state, &format!("{TMDB}/{path}?sort_by=popularity.desc&vote_count.gte=40&with_genres={tmdb}&page={page}&api_key={tk}")).await?;
-            return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, k)).collect());
+            let (path, k, extra) = if kind == "movie" { ("discover/movie", "movie", on_video.as_str()) } else { ("discover/tv", "tv", "") };
+            let v = fetch(state, &format!("{TMDB}/{path}?sort_by=popularity.desc&vote_count.gte=40&with_genres={tmdb}{extra}&page={page}&api_key={tk}")).await?;
+            return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, k)).map(mark).collect());
         }
         let skip = (page - 1).max(0) * 50;
         let enc: String = url::form_urlencoded::byte_serialize(cinemeta.as_bytes()).collect();
@@ -376,9 +394,13 @@ async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) 
             return Ok(Vec::new());
         }
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        // Coming soon is by definition not out yet.
+        if video && key == "upcoming_movies" {
+            return Ok(Vec::new());
+        }
         let (path, kind) = match key {
             "trending" => ("trending/all/week".to_owned(), "movie"),
-            "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}", genre_id.map(|g| format!("&with_genres={}", g.replace('|', "%7C"))).unwrap_or_default()), "movie"),
+            "popular_movies" => (format!("discover/movie?sort_by=popularity.desc{}{on_video}", genre_id.map(|g| format!("&with_genres={}", g.replace('|', "%7C"))).unwrap_or_default()), "movie"),
             "popular_series" => (format!("discover/tv?sort_by=popularity.desc{}", tv_genre.map(|g| format!("&with_genres={g}")).unwrap_or_default()), "tv"),
             "upcoming_movies" => (format!("discover/movie?sort_by=popularity.desc&primary_release_date.gte={today}"), "movie"),
             "upcoming_series" => (format!("discover/tv?sort_by=popularity.desc&first_air_date.gte={today}"), "tv"),
@@ -388,7 +410,8 @@ async fn row_items(state: &AppState, key: &str, page: i64, genre: Option<&str>) 
         };
         let sep = if path.contains('?') { '&' } else { '?' };
         let v = fetch(state, &format!("{TMDB}/{path}{sep}page={page}&api_key={tk}")).await?;
-        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, kind)).collect());
+        let filtered = path.starts_with("discover/movie");
+        return Ok(v.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|r| from_tmdb(r, kind)).map(|i| if filtered { mark(i) } else { i }).collect());
     }
     // Cinemeta: top = popular now, year = this year's, imdbRating = best rated.
     let (kind, catalog) = match key {
@@ -440,8 +463,17 @@ async fn annotate(state: &AppState, user: &User, items: Vec<DiscoverItem>) -> Ap
     } else {
         Vec::new()
     };
+    let movies: Vec<i64> = items.iter().filter(|i| i.kind == "movie").filter_map(|i| i.tmdb_id).collect();
+    let video = video_dates(state, &movies, Duration::from_secs(3)).await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let mut out = Vec::with_capacity(items.len());
     for mut it in items {
+        if it.kind == "movie" && let Some(d) = it.tmdb_id.and_then(|t| video.get(&t)) {
+            if d.as_str() <= today.as_str() {
+                it.on_video = true;
+                it.video_date = Some(d.clone());
+            }
+        }
         if it.name.is_empty() {
             continue;
         }
@@ -528,33 +560,43 @@ async fn annotate(state: &AppState, user: &User, items: Vec<DiscoverItem>) -> Ap
 }
 
 /// The rows the owner turned on, first page each (plus the person's watchlist).
-async fn rows(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<DiscoverRow>>> {
+async fn rows(State(state): State<AppState>, user: User, q: Query<VideoQuery>) -> AppResult<Json<Vec<DiscoverRow>>> {
     crate::family::viewer(&state, &user).await?;
+    let video = q.video.unwrap_or(false);
     let mut out = Vec::new();
     let wl = crate::lists::watchlist_items(&state, user.id).await?;
     if !wl.is_empty() {
-        out.push(DiscoverRow { key: "watchlist".into(), title: "Your watchlist".into(), items: annotate(&state, &user, wl).await? });
+        let items = only_video(&state, annotate(&state, &user, wl).await?, video);
+        if !items.is_empty() {
+            out.push(DiscoverRow { key: "watchlist".into(), title: "Your watchlist".into(), items });
+        }
     }
     let jobs: Vec<_> = shown_rows(&state, incognito(&user))
         .into_iter()
         .map(|(k, t)| {
             let state = state.clone();
             let (k, t) = (k.to_string(), t.to_string());
-            tokio::spawn(async move { (k.clone(), t, row_items(&state, &k, 1, None).await) })
+            tokio::spawn(async move { (k.clone(), t, row_items(&state, &k, 1, None, video).await) })
         })
         .collect();
     // A row that isn't ready in a few seconds (its catalog's first fetch
     // of a slow site) is left out this time; its fetch carries on and the
     // row is there on the next visit.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut ready = Vec::new();
     for j in jobs {
-        let res = match tokio::time::timeout_at(deadline, j).await {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        if let Ok(r) = tokio::time::timeout_at(deadline, j).await {
+            ready.push(r);
+        }
+    }
+    // Every row's movies' video release dates in one go (annotate then
+    // finds them cached instead of waiting row by row).
+    let ids: Vec<i64> = ready.iter().filter_map(|r| r.as_ref().ok()).filter_map(|(_, _, r)| r.as_ref().ok()).flat_map(|items| items.iter().take(20)).filter(|i| i.kind == "movie").filter_map(|i| i.tmdb_id).collect();
+    video_dates(&state, &ids, Duration::from_secs(3)).await;
+    for res in ready {
         match res {
             Ok((key, title, Ok(items))) => {
-                let items = annotate(&state, &user, items.into_iter().take(20).collect()).await?;
+                let items = only_video(&state, annotate(&state, &user, items.into_iter().take(20).collect()).await?, video);
                 if !items.is_empty() {
                     out.push(DiscoverRow { key, title, items });
                 }
@@ -571,18 +613,118 @@ struct PageQuery {
     #[serde(default)]
     page: Option<i64>,
     genre: Option<String>,
+    /// Only movies out on digital or disc (shows stay).
+    #[serde(default)]
+    video: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct VideoQuery {
+    #[serde(default)]
+    video: Option<bool>,
+}
+
+/// The "On video" filter: movies not out on digital or disc go; shows stay.
+/// Without a TMDB key nothing is known, so nothing is filtered.
+fn only_video(state: &AppState, mut items: Vec<DiscoverItem>, video: bool) -> Vec<DiscoverItem> {
+    if video && !tmdb_key(state).is_empty() {
+        items.retain(|i| i.kind != "movie" || i.on_video);
+    }
+    items
+}
+
+/// Lookups of TMDB release dates running now, and how many at once.
+static VIDEO_LOOKUPS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Default::default);
+static VIDEO_PERMITS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
+/// When these movies first came out on digital or disc (tmdb id → date,
+/// possibly a future one), from the cache and else TMDB. A movie with none
+/// known (or only a future date) is asked again after a day; one that's out
+/// never again. Lookups still running after `wait` carry on in the
+/// background and are there next time.
+async fn video_dates(state: &AppState, ids: &[i64], wait: Duration) -> HashMap<i64, String> {
+    let mut out = HashMap::new();
+    let tk = tmdb_key(state);
+    if ids.is_empty() || tk.is_empty() {
+        return out;
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let json = serde_json::to_string(ids).unwrap_or_default();
+    let known: Vec<(i64, Option<String>, bool)> = sqlx::query_as("SELECT tmdb_id, released, checked_at > datetime('now', '-1 day') FROM video_releases WHERE tmdb_id IN (SELECT value FROM json_each(?))")
+        .bind(&json)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let mut missing: Vec<i64> = ids.to_vec();
+    missing.sort_unstable();
+    missing.dedup();
+    for (id, released, fresh) in known {
+        if let Some(d) = &released {
+            out.insert(id, d.clone());
+        }
+        if fresh || released.as_deref().is_some_and(|d| d <= today.as_str()) {
+            missing.retain(|m| *m != id);
+        }
+    }
+    let mut jobs = Vec::new();
+    for id in missing {
+        if !VIDEO_LOOKUPS.lock().unwrap().insert(id) {
+            continue;
+        }
+        let (state, tk) = (state.clone(), tk.clone());
+        jobs.push(tokio::spawn(async move {
+            let res = video_lookup(&state, &tk, id).await;
+            VIDEO_LOOKUPS.lock().unwrap().remove(&id);
+            match res {
+                Ok(d) => d.map(|d| (id, d)),
+                Err(e) => {
+                    tracing::debug!("discover: release dates of tmdb {id}: {e:#}");
+                    None
+                }
+            }
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    for j in jobs {
+        if let Ok(Ok(Some((id, d)))) = tokio::time::timeout_at(deadline, j).await {
+            out.insert(id, d);
+        }
+    }
+    out
+}
+
+/// One movie's earliest digital (4) or physical (5) release in any country.
+async fn video_lookup(state: &AppState, tk: &str, id: i64) -> anyhow::Result<Option<String>> {
+    let _permit = VIDEO_PERMITS.acquire().await?;
+    let v: Value = DIRECT.get(format!("{TMDB}/movie/{id}/release_dates?api_key={tk}")).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.json().await?;
+    let date = v
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c.get("release_dates").and_then(Value::as_array).cloned().unwrap_or_default())
+        .filter(|r| matches!(r.get("type").and_then(Value::as_i64), Some(4 | 5)))
+        .filter_map(|r| r.get("release_date").and_then(Value::as_str).and_then(|d| d.get(..10)).map(str::to_owned))
+        .min();
+    sqlx::query("INSERT INTO video_releases (tmdb_id, released, checked_at) VALUES (?, ?, datetime('now')) ON CONFLICT (tmdb_id) DO UPDATE SET released = excluded.released, checked_at = excluded.checked_at")
+        .bind(id)
+        .bind(&date)
+        .execute(&state.db)
+        .await?;
+    Ok(date)
 }
 
 async fn row_page(State(state): State<AppState>, user: User, Path(key): Path<String>, q: Query<PageQuery>) -> AppResult<Json<Vec<DiscoverItem>>> {
     if key == "watchlist" {
         let wl = crate::lists::watchlist_items(&state, user.id).await?;
-        return Ok(Json(annotate(&state, &user, wl).await?));
+        return Ok(Json(only_video(&state, annotate(&state, &user, wl).await?, q.video.unwrap_or(false))));
     }
     if !known_row(&key, incognito(&user)) || (is_erotica(q.genre.as_deref()) && !incognito(&user)) {
         return Err(AppError::NotFound);
     }
-    let items = row_items(&state, &key, q.page.unwrap_or(1).max(1), q.genre.as_deref().filter(|g| !g.is_empty())).await.map_err(|e| crate::error::bad(format!("Couldn't load that list: {e:#}")))?;
-    Ok(Json(annotate(&state, &user, items).await?))
+    let video = q.video.unwrap_or(false);
+    let items = row_items(&state, &key, q.page.unwrap_or(1).max(1), q.genre.as_deref().filter(|g| !g.is_empty()), video).await.map_err(|e| crate::error::bad(format!("Couldn't load that list: {e:#}")))?;
+    Ok(Json(only_video(&state, annotate(&state, &user, items).await?, video)))
 }
 
 async fn genres(State(state): State<AppState>, user: User) -> AppResult<Json<Vec<String>>> {
