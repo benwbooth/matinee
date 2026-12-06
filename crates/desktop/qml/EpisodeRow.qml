@@ -34,8 +34,13 @@ Rectangle {
     border.width: selected ? 1 : isUpNext ? 1 : 0
     border.color: selected ? Qt.rgba(0.88, 0.14, 0.25, 0.5) : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
-    // A click picks the episode (its streams show beside); double-click plays what's on the drive.
+    // A click picks the episode (its streams show beside); double-click plays what's on the drive;
+    // right-click opens the episode menu (including "Mark Watched Up to Here").
     TapHandler { onTapped: r.picked(r.ep); onDoubleTapped: if (r.playable) r.play(r.ep) }
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        onTapped: (point) => manageMenu.openAt(r, point.position.x, point.position.y)
+    }
 
     // Left accent stripe for the Up Next episode.
     Rectangle {
@@ -139,13 +144,20 @@ Rectangle {
         dark: Theme.dark
         popupType: Popup.Item
         model: [{ title: "Episode", items: [
-            { id: "search", text: r.playable ? "Search for a Better Copy" : "Search Now", icon: "edit-find|system-search", enabled: true },
-            { separator: true, inWindow: r.playable },
-            { id: "replace", text: "Delete and Download Another…", icon: "view-refresh|edit-redo", enabled: r.playable, inWindow: r.playable },
-            { id: "delete", text: "Delete File…", icon: "edit-delete|user-trash", enabled: r.playable, inWindow: r.playable }
+            { id: "markUpTo", text: "Mark Watched Up to Here", icon: "checkmark|emblem-ok-symbolic", enabled: r.canMark && !r.watched && r.ep.season !== 0, inWindow: r.canMark && !r.watched && r.ep.season !== 0 },
+            { separator: true, inWindow: r.canMark && !r.watched && r.ep.season !== 0 && r.canManage },
+            { id: "search", text: r.playable ? "Search for a Better Copy" : "Search Now", icon: "edit-find|system-search", enabled: r.canManage, inWindow: r.canManage },
+            { separator: true, inWindow: r.canManage && r.playable },
+            { id: "replace", text: "Delete and Download Another…", icon: "view-refresh|edit-redo", enabled: r.canManage && r.playable, inWindow: r.canManage && r.playable },
+            { id: "delete", text: "Delete File…", icon: "edit-delete|user-trash", enabled: r.canManage && r.playable, inWindow: r.canManage && r.playable }
         ] }]
-        onTriggered: id => r.manage(r.ep, id)
+        onTriggered: id => {
+            if (id === "markUpTo") r.mark(r.ep, true, true)
+            else r.manage(r.ep, id)
+        }
     }
+    // Fixed-width columns on the right so rows align vertically and nothing
+    // ever shifts or reflows on hover.
     Row {
         id: side
         anchors.right: parent.right
@@ -153,61 +165,70 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 10
         GLabel {
+            width: Math.round(136 * Theme.pt)
+            horizontalAlignment: Text.AlignRight
             anchors.verticalCenter: parent.verticalCenter
-            color: Theme.fgSecondary
+            color: r.watched ? Theme.fgTertiary : Theme.fgSecondary
             font.pixelSize: Theme.small
             text: [r.ep.air_date ? Qt.formatDate(new Date(r.ep.air_date + "T12:00:00"), "d MMM yyyy") : "", App.duration(r.ep.runtime)].filter(x => x).join("  ·  ")
-        }
-        GButton {
-            visible: r.canMark && !r.ep.played && hover.hovered && !(r.ep.season === 0)
-            text: "Up to here"
-            tip: "Mark this episode and every one before it watched (catching up)"
-            onClicked: r.mark(r.ep, true, true)
         }
         GButton {
             visible: r.canMark
             text: r.ep.played ? "✓" : "○"
             tint: r.ep.played ? Qt.rgba(0.42, 0.88, 0.52, 1) : Theme.fgSecondary
-            tip: r.ep.played ? "Watched: click to mark it not watched" : "Mark watched"
+            tip: r.ep.played ? "Watched: click to mark it not watched" : "Mark watched (right-click row for 'Up to here')"
             onClicked: r.mark(r.ep, !r.ep.played, false)
         }
-        GButton {
-            visible: r.playable && hover.hovered && r.frac > 0
-            iconName: "media-skip-backward"
-            tip: "Play from the start"
-            onClicked: r.playFromStart(r.ep)
-        }
-        GButton {
-            visible: r.playable
-            iconName: "media-playback-start"
-            tip: r.frac > 0 ? "Resume" : "Play"
-            onClicked: r.play(r.ep)
-        }
-        // When there's no file yet, Search Now is the only owner action: put
-        // it directly on the row instead of behind a 1-item ⋯ menu.
-        GButton {
-            visible: r.canManage && !r.playable && (r.isUpNext || hover.hovered || r.selected)
-            iconName: "edit-find|system-search"
-            text: "Search"
-            tip: "Search indexers and download this episode now"
-            onClicked: r.manage(r.ep, "search")
-        }
-        GButton {
-            id: moreButton
-            visible: r.canManage && r.playable && (hover.hovered || manageMenu.visible)
-            iconName: "view-more-horizontal|application-menu"
-            tip: "Search for a better copy, replace or delete this episode's file"
-            onClicked: manageMenu.openBelow(moreButton)
-        }
-        GButton {
-            visible: r.canStream
-            iconName: "network-wireless|media-playback-start"
-            text: r.playable ? "" : "Stream"
-            tip: r.playable ? "Other releases: stream or download" : "Stream it from your indexers (nothing is saved on the drive)"
-            onClicked: r.stream(r.ep)
+        Item {
+            visible: r.playable || r.canStream || r.canManage
+            width: Math.round(176 * Theme.pt)
+            height: Math.round(30 * Theme.pt)
+            anchors.verticalCenter: parent.verticalCenter
+            Row {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+                GButton {
+                    visible: r.playable && r.frac > 0
+                    iconName: "media-skip-backward"
+                    tip: "Play from the start"
+                    onClicked: r.playFromStart(r.ep)
+                }
+                GButton {
+                    visible: r.playable
+                    iconName: "media-playback-start"
+                    tip: r.frac > 0 ? "Resume" : "Play"
+                    onClicked: r.play(r.ep)
+                }
+                // Missing episodes get a direct Search button (always laid out,
+                // never shifting on hover).
+                GButton {
+                    visible: r.canManage && !r.playable
+                    iconName: "edit-find|system-search"
+                    text: "Search"
+                    opacity: (r.isUpNext || hover.hovered || r.selected) ? 1.0 : 0.65
+                    tip: "Search indexers and download this episode now"
+                    onClicked: r.manage(r.ep, "search")
+                }
+                GButton {
+                    id: moreButton
+                    visible: r.canManage && r.playable
+                    iconName: "view-more-horizontal|application-menu"
+                    opacity: (hover.hovered || manageMenu.visible) ? 1.0 : 0.55
+                    tip: "Search for a better copy, replace or delete this episode's file"
+                    onClicked: manageMenu.openBelow(moreButton)
+                }
+                GButton {
+                    visible: r.canStream
+                    iconName: "network-wireless|media-playback-start"
+                    text: r.playable ? "" : "Stream"
+                    tip: r.playable ? "Other releases: stream or download" : "Stream it from your indexers (nothing is saved on the drive)"
+                    onClicked: r.stream(r.ep)
+                }
+            }
         }
         GLabel {
-            visible: !r.playable && !r.canStream
+            visible: !r.playable && !r.canStream && !r.canManage
             anchors.verticalCenter: parent.verticalCenter
             text: "Not on the drive"
             color: Theme.fgTertiary
