@@ -123,11 +123,20 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP $asset.name
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
           7z x $archive "-o$mpvDir" -y | Out-Null
-          $def = Get-ChildItem -Path $mpvDir -Filter 'mpv.def' -Recurse | Select-Object -First 1
-          if (-not $def) { throw "mpv.def not found in $mpvDir" }
+          $mpvDll = Get-ChildItem -Path $mpvDir -Filter 'libmpv-*.dll' -Recurse | Select-Object -First 1
+          if (-not $mpvDll) { throw "libmpv-*.dll not found in $mpvDir" }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $libExe = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Sort-Object FullName | Select-Object -Last 1
-          & $libExe.FullName "/def:$($def.FullName)" /machine:x64 "/out:$mpvDir\mpv.lib"
+          $msvcBin = Split-Path (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          $def = Get-ChildItem -Path $mpvDir -Filter '*.def' -Recurse | Select-Object -First 1
+          $defPath = if ($def) { $def.FullName } else {
+            $p = Join-Path $mpvDir 'mpv.def'
+            $exports = & "$msvcBin\dumpbin.exe" /exports $mpvDll.FullName | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
+            }
+            @("LIBRARY $($mpvDll.Name)", 'EXPORTS') + $exports | Set-Content -Encoding ASCII $p
+            $p
+          }
+          & "$msvcBin\lib.exe" "/def:$defPath" "/name:$($mpvDll.Name)" /machine:x64 "/out:$mpvDir\mpv.lib"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "MPV_DIR=$mpvDir" >> $env:GITHUB_ENV
         env:
@@ -205,6 +214,7 @@ jobs:
       - name: Build Matinee Desktop
         run: |
           export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          export MPV_DIR="$(brew --prefix mpv)"
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
           "$QMAKE" -query QT_VERSION
           cargo build --release --locked -p matinee-desktop
