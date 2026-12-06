@@ -10,6 +10,8 @@ set -euo pipefail
 app=$1
 frameworks="$app/Contents/Frameworks"
 mkdir -p "$frameworks"
+# Unused Qt SQL driver plugins reference optional ODBC/Mimer/Postgres libs not installed on the runner.
+rm -rf "$app/Contents/PlugIns/sqldrivers"
 
 bundled() {
     case $1 in
