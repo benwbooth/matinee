@@ -1,0 +1,90 @@
+# Flatpak manifest for Matinee.
+# .github/workflows/release.yml substitutes @KDE@ with the newest org.kde.Sdk 6.x branch.
+id: io.github.benwbooth.Matinee
+runtime: org.kde.Platform
+runtime-version: '@KDE@'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: matinee-desktop
+appstream-compose: false
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  # Idle inhibit, global menu, Secret Service keyring
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=com.canonical.AppMenu.Registrar
+  - --talk-name=org.freedesktop.secrets
+modules:
+  - name: libass
+    buildsystem: meson
+    config-opts:
+      - -Dtest=disabled
+      - -Dfuzz=disabled
+      - -Dcompare=disabled
+      - -Dprofile=disabled
+    sources:
+      - type: git
+        url: https://github.com/libass/libass.git
+        tag: '0.17.3'
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Dvulkan=disabled
+      - -Dopengl=enabled
+      - -Ddemos=false
+      - -Dtests=false
+      - -Dshaderc=disabled
+      - -Dglslang=disabled
+    sources:
+      - type: git
+        url: https://code.videolan.org/videolan/libplacebo.git
+        tag: v7.349.0
+
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dlua=disabled
+      - -Dmanpage-build=disabled
+      - -Dhtml-build=disabled
+      - -Dpdf-build=disabled
+      - -Dgl=enabled
+      - -Degl=enabled
+      - -Dwayland=enabled
+      - -Dx11=enabled
+      - -Dvaapi=enabled
+      - -Dpulse=enabled
+      - -Dpipewire=enabled
+      - -Dalsa=enabled
+    sources:
+      - type: git
+        url: https://github.com/mpv-player/mpv.git
+        tag: v0.39.0
+
+  - name: matinee
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      build-args:
+        - --share=network
+      env:
+        CARGO_HOME: /run/build/matinee/cargo-home
+    build-commands:
+      - sh packaging/flatpak/build.sh
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .qt-env
+          - .flatpak-builder
+          - flatpak-build
+          - flatpak-repo
+          - dist

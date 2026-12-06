@@ -1,0 +1,452 @@
+# Release builds for Matinee Desktop:
+# - Windows x64 installer (.exe) and portable (.zip)
+# - macOS Apple Silicon (arm64) and Intel (x86_64) disk images (.dmg) + Homebrew Cask
+# - Linux x86_64 AppImage and Flatpak bundle (.flatpak) + OSTree repo (GitHub Pages)
+# - Nix flake validation
+#
+# Runs automatically when a tag `v*` is pushed or a GitHub release is published.
+# Can also be triggered manually via Actions > Release > Run workflow.
+#
+# Optional repository secrets:
+#   HOMEBREW_TAP_DEPLOY_KEY   write deploy key for benwbooth/homebrew-tap
+#                             (or HOMEBREW_TAP_TOKEN with repo push scope).
+#                             Even without this secret, Casks/matinee.rb in this
+#                             repository is updated automatically so this repo
+#                             works directly as a Homebrew tap.
+#   FLATPAK_GPG_PRIVATE_KEY   ASCII-armored GPG private key for signing the
+#                             Flatpak bundle/repo (optional).
+name: Release
+
+on:
+  release:
+    types: [published]
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Cut a release with this new tag (e.g. v0.1.0); leave empty to only test builds'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  QT_VERSION: '6.*'
+  QT_MODULES: 'qtimageformats'
+  AQT_VERSION: '==3.3.*'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      skip: ${{ steps.v.outputs.skip }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          skip=false
+          if [ "${{ github.event_name }}" = release ]; then
+            tag='${{ github.event.release.tag_name }}'
+            version="${tag#v}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            tag='${{ inputs.release_tag }}'
+            version="${tag#v}"
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Matinee $version" --generate-notes
+          elif [ "${{ github.event_name }}" = push ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              # Created via GitHub Releases with this tag: its own release run builds it.
+              skip=true
+            else
+              gh release create "$tag" --verify-tag --title "Matinee $version" --generate-notes
+            fi
+          else
+            tag=""
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-dev.${{ github.run_number }}"
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Matinee $version (tag=${tag:-none}, skip=$skip)"
+
+  windows:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find Qt 6 for MSVC
+        id: qt
+        shell: bash
+        run: |
+          pip install -q "aqtinstall$AQT_VERSION"
+          for v in $(python -m aqt list-qt windows desktop | tr ' ' '\n' | grep '^6\.' | sort -Vr); do
+            archs=$(python -m aqt list-qt windows desktop --arch "$v" 2>/dev/null) || continue
+            arch=$(tr ' ' '\n' <<<"$archs" | grep -E '^win64_msvc[0-9]+_64$' | sort -V | tail -1)
+            [ -n "$arch" ] && break
+          done
+          echo "Qt $v for Windows ($arch)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ steps.qt.outputs.version }}
+          arch: ${{ steps.qt.outputs.arch }}
+          modules: ${{ env.QT_MODULES }}
+          aqtversion: ${{ env.AQT_VERSION }}
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Download libmpv (x86_64) & generate MSVC import library
+        shell: pwsh
+        run: |
+          $mpvDir = Join-Path $env:RUNNER_TEMP 'mpv-dev'
+          New-Item -ItemType Directory -Force $mpvDir | Out-Null
+          $headers = @{ 'User-Agent' = 'matinee-ci' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find mpv-dev-x86_64 asset in shinchiro/mpv-winbuild-cmake" }
+          Write-Host "Downloading $($asset.name)"
+          $archive = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z x $archive "-o$mpvDir" -y | Out-Null
+          $def = Get-ChildItem -Path $mpvDir -Filter 'mpv.def' -Recurse | Select-Object -First 1
+          if (-not $def) { throw "mpv.def not found in $mpvDir" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $libExe = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $libExe.FullName "/def:$($def.FullName)" /machine:x64 "/out:$mpvDir\mpv.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "MPV_DIR=$mpvDir" >> $env:GITHUB_ENV
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Build Matinee Desktop
+        shell: pwsh
+        run: |
+          $env:QMAKE = Join-Path $env:QT_ROOT_DIR 'bin\qmake.exe'
+          & $env:QMAKE -query QT_VERSION
+          cargo build --release --locked -p matinee-desktop
+      - name: Bundle Qt, libmpv, and VC++ runtime
+        shell: pwsh
+        run: |
+          $dist = 'dist\Matinee'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item target\release\matinee-desktop.exe $dist
+          Copy-Item packaging\icons\matinee.ico $dist
+          $mpvDll = Get-ChildItem -Path $env:MPV_DIR -Filter 'libmpv-*.dll' -Recurse | Select-Object -First 1
+          if (-not $mpvDll) { throw "libmpv-*.dll not found in $env:MPV_DIR" }
+          Copy-Item $mpvDll.FullName $dist
+          & (Join-Path $env:QT_ROOT_DIR 'bin\windeployqt.exe') --release --qmldir crates\desktop\qml --no-compiler-runtime "$dist\matinee-desktop.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          Write-Host "C++ runtime from $($crt.FullName)"
+          Copy-Item "$($crt.FullName)\*.dll" $dist
+          Get-ChildItem $dist | Format-Table Name, Length
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\Matinee -DestinationPath "dist\Matinee-$env:VERSION-windows-x64-portable.zip"
+      - name: Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\dist\Matinee" "/DOutputDir=$PWD\dist" packaging\windows\matinee.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  macos:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          modules: ${{ env.QT_MODULES }}
+          aqtversion: ${{ env.AQT_VERSION }}
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libmpv via Homebrew
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install mpv pkg-config
+      - name: Build Matinee Desktop
+        run: |
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
+          "$QMAKE" -query QT_VERSION
+          cargo build --release --locked -p matinee-desktop
+      - name: Create Matinee.app bundle
+        run: |
+          app=dist/Matinee.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/matinee-desktop "$app/Contents/MacOS/matinee-desktop"
+          cp packaging/icons/matinee.icns "$app/Contents/Resources/matinee.icns"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          "$QT_ROOT_DIR/bin/macdeployqt" "$app" -qmldir=crates/desktop/qml -always-overwrite -verbose=1
+          bash packaging/macos/fix-bundle.sh "$app"
+      - name: Create DMG
+        run: |
+          mkdir -p dist/dmg
+          mv dist/Matinee.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname Matinee -srcfolder dist/dmg -ov -format UDZO \
+            "dist/Matinee-$VERSION-macos-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  appimage:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfuse2 file patchelf pkg-config libmpv-dev libgl1-mesa-dev libegl1 libopengl0 libdbus-1-3 \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-xkb1 libwayland-client0 libwayland-cursor0 libwayland-egl1
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          modules: ${{ env.QT_MODULES }}
+          aqtversion: ${{ env.AQT_VERSION }}
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Matinee Desktop
+        run: |
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          "$QMAKE" -query QT_VERSION
+          cargo build --release --locked -p matinee-desktop
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          base=https://github.com/linuxdeploy
+          curl -fsSLo linuxdeploy $base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSLo linuxdeploy-plugin-qt $base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          mkdir -p appimage AppDir/usr/bin AppDir/usr/share/matinee dist
+          cp crates/desktop/data/framegen.vpy AppDir/usr/share/matinee/framegen.vpy
+          sed -e 's/^Icon=.*/Icon=matinee/' packaging/linux/io.github.benwbooth.Matinee.desktop > appimage/matinee.desktop
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          export LD_LIBRARY_PATH="$QT_ROOT_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export QML_SOURCES_PATHS="$PWD/crates/desktop/qml"
+          plugins=""
+          for p in libqwayland.so libqwayland-egl.so libqwayland-generic.so; do
+            [ -f "$QT_ROOT_DIR/plugins/platforms/$p" ] && plugins="$plugins;$p"
+          done
+          export EXTRA_PLATFORM_PLUGINS="${plugins#;}"
+          export EXTRA_QT_MODULES="svg"
+          export OUTPUT="Matinee-$VERSION-x86_64.AppImage"
+          ./linuxdeploy --appdir AppDir \
+            --executable target/release/matinee-desktop \
+            --desktop-file appimage/matinee.desktop \
+            --icon-file crates/desktop/icons/matinee.svg \
+            --plugin qt --output appimage
+          mv "$OUTPUT" dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+
+  flatpak:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_ID: io.github.benwbooth.Matinee
+      GPG_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Pick newest KDE 6 runtime
+        run: |
+          kde=$(flatpak remote-ls --user flathub --runtime --columns=ref \
+            | sed -n 's#^runtime/org\.kde\.Sdk/x86_64/\(6\.[0-9]*\)$#\1#p' \
+            | sort -Vu | tail -1)
+          [ -n "$kde" ] || { echo "No org.kde.Sdk 6.x runtime found"; exit 1; }
+          echo "Using KDE runtime $kde"
+          sed "s/@KDE@/$kde/g" packaging/flatpak/$APP_ID.yml > packaging/flatpak/build.yml
+      - name: Import GPG key (optional)
+        if: env.GPG_KEY != ''
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          echo "$GPG_KEY" | gpg --batch --import
+          id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "GPG_ID=$id" >> "$GITHUB_ENV"
+      - name: Build Flatpak bundle
+        run: |
+          sign=()
+          if [ -n "${GPG_ID:-}" ]; then sign=(--gpg-sign="$GPG_ID" --gpg-homedir="$GNUPGHOME"); fi
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse \
+            --default-branch=stable --repo=flatpak-repo "${sign[@]}" \
+            flatpak-build packaging/flatpak/build.yml
+          flatpak build-update-repo --prune --generate-static-deltas "${sign[@]}" flatpak-repo
+          mkdir -p dist
+          flatpak build-bundle "${sign[@]}" --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            flatpak-repo "dist/Matinee-$VERSION-x86_64.flatpak" $APP_ID stable
+      - name: Repo files for GitHub Pages
+        run: |
+          url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/flatpak"
+          site=flatpak-repo
+          {
+            echo "[Flatpak Repo]"
+            echo "Title=Matinee"
+            echo "Url=$url/"
+            echo "Homepage=https://github.com/$GITHUB_REPOSITORY"
+            echo "Comment=Stremio-style home media app with direct libmpv playback"
+            echo "DefaultBranch=stable"
+            if [ -n "${GPG_ID:-}" ]; then echo "GPGKey=$(gpg --export "$GPG_ID" | base64 -w0)"; fi
+          } > "$site/matinee.flatpakrepo"
+          {
+            echo "[Flatpak Ref]"
+            echo "Name=$APP_ID"
+            echo "Branch=stable"
+            echo "Title=Matinee"
+            echo "Url=$url/"
+            echo "RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo"
+            echo "IsRuntime=false"
+            if [ -n "${GPG_ID:-}" ]; then echo "GPGKey=$(gpg --export "$GPG_ID" | base64 -w0)"; fi
+          } > "$site/matinee.flatpakref"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: dist/*.flatpak
+      - name: Pack Flatpak repo for GitHub Pages
+        run: tar -C flatpak-repo -czf "dist/flatpak-repo.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-repo
+          path: dist/flatpak-repo.tar.gz
+
+  nix-flake:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Verify Nix flake metadata & derivation evaluation
+        run: |
+          nix flake metadata
+          nix eval .#packages.x86_64-linux.default.name
+          nix eval .#packages.x86_64-linux.desktop.name
+          nix eval .#packages.x86_64-linux.web.name
+          nix eval .#packages.aarch64-linux.default.name
+          nix eval .#packages.aarch64-linux.desktop.name
+          nix eval .#devShells.x86_64-linux.default.name
+          nix eval .#devShells.x86_64-linux.desktop.name
+
+  publish:
+    if: needs.version.outputs.tag != ''
+    needs: [version, windows, macos, appimage, flatpak, nix-flake]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach release assets & SHA256SUMS
+        run: |
+          ls -la dist
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          gh release upload "$TAG" dist/* --clobber
+          # Serve the Flatpak OSTree repo on GitHub Pages under /flatpak/.
+          gh workflow run pages.yml --ref "${{ github.event.repository.default_branch }}" || true
+      - name: Update in-repo Homebrew Cask (Casks/matinee.rb)
+        run: |
+          arm=$(sha256sum "dist/Matinee-$VERSION-macos-arm64.dmg" | cut -d' ' -f1)
+          intel=$(sha256sum "dist/Matinee-$VERSION-macos-x86_64.dmg" | cut -d' ' -f1)
+          mkdir -p Casks
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@TAG@/$TAG/g" \
+              -e "s/@SHA_ARM@/$arm/g" -e "s/@SHA_INTEL@/$intel/g" \
+              -e "s#@REPO@#$GITHUB_REPOSITORY#g" \
+              packaging/macos/matinee.rb > Casks/matinee.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/matinee.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update Homebrew cask for $TAG"
+            git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          fi
+      - name: Update benwbooth/homebrew-tap (when tap secret is set)
+        if: env.TAP_KEY != '' || env.TAP_TOKEN != ''
+        run: |
+          arm=$(sha256sum "dist/Matinee-$VERSION-macos-arm64.dmg" | cut -d' ' -f1)
+          intel=$(sha256sum "dist/Matinee-$VERSION-macos-x86_64.dmg" | cut -d' ' -f1)
+          if [ -n "$TAP_KEY" ]; then
+            install -m600 /dev/null "$RUNNER_TEMP/tap_key"
+            printf '%s\n' "$TAP_KEY" > "$RUNNER_TEMP/tap_key"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            git clone "git@github.com:${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
+          else
+            git clone "https://x-access-token:${TAP_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
+          fi
+          mkdir -p tap/Casks
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@TAG@/$TAG/g" \
+              -e "s/@SHA_ARM@/$arm/g" -e "s/@SHA_INTEL@/$intel/g" \
+              -e "s#@REPO@#$GITHUB_REPOSITORY#g" \
+              packaging/macos/matinee.rb > tap/Casks/matinee.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/matinee.rb
+          git commit -m "matinee $VERSION" || { echo "cask unchanged"; exit 0; }
+          git push

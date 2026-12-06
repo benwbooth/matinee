@@ -71,16 +71,33 @@ fn main() {
     // mpv draws through OpenGL (its render API): Qt Quick on OpenGL too.
     set_qt_env("QSG_RHI_BACKEND", "opengl");
     // Its own Qt's plugins first (a desktop QT_PLUGIN_PATH from another Qt
-    // build would stop the window from opening).
-    if let Some(p) = option_env!("MATINEE_QT_PLUGINS").filter(|p| std::path::Path::new(p).is_dir()) {
+    // build would stop the window from opening). Skip when running from a
+    // deployed bundle (macdeployqt/windeployqt), which carries its own Qt.
+    let deployed = deployed_bundle();
+    if let Some(p) = option_env!("MATINEE_QT_PLUGINS")
+        .filter(|_| !deployed)
+        .filter(|p| std::path::Path::new(p).is_dir())
+    {
         let old = std::env::var("QT_PLUGIN_PATH").unwrap_or_default();
         set_qt_env("QT_PLUGIN_PATH", if old.is_empty() { p.to_string() } else { format!("{p}:{old}") });
     }
     ffi::matinee_create_app();
-    let import = option_env!("MATINEE_QT_QML").filter(|p| std::path::Path::new(p).exists()).unwrap_or("");
+    let import = option_env!("MATINEE_QT_QML")
+        .filter(|_| !deployed)
+        .filter(|p| std::path::Path::new(p).exists())
+        .unwrap_or("");
     let code = ffi::matinee_run(&QString::from("qrc:/qt/qml/Matinee/qml/Main.qml"), &QString::from(import));
     api::settle(std::time::Duration::from_secs(3));
     std::process::exit(code);
+}
+
+/// True when running from a macdeployqt/windeployqt bundle (qt.conf beside
+/// the binary, or in Contents/Resources on macOS).
+fn deployed_bundle() -> bool {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) else {
+        return false;
+    };
+    dir.join("qt.conf").is_file() || dir.join("../Resources/qt.conf").is_file()
 }
 
 /// Sets an environment variable Qt reads while starting, noting what it was

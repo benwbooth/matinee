@@ -1,0 +1,61 @@
+# GitHub Pages site for Matinee: serves docs/ at the root and the live Flatpak
+# OSTree repository from the latest release under /flatpak/.
+#
+# Triggered automatically by Release after uploading flatpak-repo.tar.gz, or
+# manually via Actions > Pages > Run workflow.
+name: Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble site & Flatpak repo
+        run: |
+          mkdir -p public
+          for tag in $(gh release list --exclude-drafts --json tagName --jq '.[].tagName'); do
+            if gh release download "$tag" --pattern flatpak-repo.tar.gz --dir "$RUNNER_TEMP" 2>/dev/null; then
+              mkdir -p public/flatpak
+              tar -C public/flatpak -xzf "$RUNNER_TEMP/flatpak-repo.tar.gz"
+              echo "Flatpak repo from $tag"
+              break
+            fi
+          done
+          if [ ! -f public/index.html ]; then
+            cat > public/index.html <<HTML
+          <!doctype html><meta charset="utf-8"><title>Matinee</title>
+          <h1>Matinee</h1>
+          <p>Stremio-style home media app with direct libmpv playback. Downloads: <a href="https://github.com/$GITHUB_REPOSITORY/releases/latest">latest release</a>.</p>
+          <h2>Flatpak</h2>
+          <pre>flatpak install --user https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/flatpak/matinee.flatpakref</pre>
+          HTML
+          fi
+          touch public/.nojekyll
+          find public -maxdepth 2 | head -40
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

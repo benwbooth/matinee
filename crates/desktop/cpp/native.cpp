@@ -11,10 +11,12 @@
 #include <QtCore/QUrlQuery>
 #include <QtCore/QMutex>
 #include <QtCore/QStandardPaths>
+#ifdef Q_OS_LINUX
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusPendingCallWatcher>
 #include <QtDBus/QDBusPendingReply>
+#endif
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
 #include <QtNetwork/QNetworkAccessManager>
@@ -25,6 +27,7 @@
 #include <QtGui/QGuiApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QPainter>
+#include <QtGui/QSurfaceFormat>
 #include <QtGui/QWindow>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/qqml.h>
@@ -146,6 +149,14 @@ bool themeExists(const QString& name)
 
 void matinee_create_app()
 {
+#ifdef Q_OS_MACOS
+    // macOS defaults to OpenGL 2.1 Compatibility unless Core 4.1 is requested;
+    // mpv's VideoToolbox hwdec and modern GLSL scalers require >= OpenGL 3.0.
+    QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
+    fmt.setVersion(4, 1);
+    fmt.setProfile(QSurfaceFormat::CoreProfile);
+    QSurfaceFormat::setDefaultFormat(fmt);
+#endif
     // Native (FreeType) text everywhere: Qt Quick's distance-field text is
     // soft at fractional scales. Must be set before any window exists.
     QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
@@ -169,10 +180,15 @@ void matinee_create_app()
     // Icon theme folders from the XDG directories (some platform plugins,
     // e.g. offscreen, leave only Qt's resources).
     QStringList paths = QIcon::themeSearchPaths();
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
+    const QString home = QDir::homePath();
     QString dataHome = QString::fromLocal8Bit(qgetenv("XDG_DATA_HOME"));
     if (dataHome.isEmpty()) dataHome = home + QStringLiteral("/.local/share");
-    QStringList want { dataHome + QStringLiteral("/icons"), home + QStringLiteral("/.icons") };
+    QStringList want {
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/icons"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/icons"),
+        dataHome + QStringLiteral("/icons"),
+        home + QStringLiteral("/.icons")
+    };
     QString dirs = QString::fromLocal8Bit(qgetenv("XDG_DATA_DIRS"));
     if (dirs.isEmpty()) dirs = QStringLiteral("/usr/local/share:/usr/share");
     for (const QString& d : dirs.split(QLatin1Char(':'), Qt::SkipEmptyParts)) want << d + QStringLiteral("/icons");
@@ -323,6 +339,7 @@ void matinee_set_auth(const QString& server, const QString& cookie)
     g_cookie = cookie.toUtf8();
 }
 
+#ifdef Q_OS_LINUX
 static QDBusPendingCall screensaverCall(const QString& method, const QVariantList& args)
 {
     QDBusMessage m = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
@@ -355,3 +372,6 @@ void matinee_inhibit_idle(bool on)
         cookie = 0;
     }
 }
+#else
+void matinee_inhibit_idle(bool) {}
+#endif

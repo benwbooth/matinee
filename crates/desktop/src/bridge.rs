@@ -117,7 +117,31 @@ fn qs(s: &str) -> QString {
 }
 
 fn host_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "Linux".into())
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if cfg!(target_os = "macos") {
+        "macOS".into()
+    } else if cfg!(target_os = "windows") {
+        "Windows".into()
+    } else {
+        "Linux".into()
+    }
 }
 
 impl ffi::Matinee {
@@ -205,7 +229,14 @@ impl ffi::Matinee {
                     a.token.clear();
                 }
                 let r = if display.trim().is_empty() {
-                    let device = format!("Matinee for Linux on {}", host_name());
+                    let os = if cfg!(target_os = "macos") {
+                        "macOS"
+                    } else if cfg!(target_os = "windows") {
+                        "Windows"
+                    } else {
+                        "Linux"
+                    };
+                    let device = format!("Matinee for {os} on {}", host_name());
                     let body = json!({ "username": user, "password": password, "device": device });
                     api::call("POST", "/api/login", Some(&body), Some(&server))
                 } else {

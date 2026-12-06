@@ -8,7 +8,9 @@
 #include <QOpenGLFramebufferObject>
 #include <QQuickOpenGLUtils>
 #include <QQuickWindow>
+#ifdef Q_OS_LINUX
 #include <QtGui/qguiapplication_platform.h>
+#endif
 #include <thread>
 
 #include <mpv/client.h>
@@ -57,12 +59,14 @@ private:
             {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_OPENGL)},
             {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl},
         };
+#ifdef Q_OS_LINUX
         // The display connection, for zero-copy hardware decoding (VA-API).
         if (auto *wl = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>()) {
             if (wl->display()) params << mpv_render_param{MPV_RENDER_PARAM_WL_DISPLAY, wl->display()};
         } else if (auto *x = qGuiApp->nativeInterface<QNativeInterface::QX11Application>()) {
             if (x->display()) params << mpv_render_param{MPV_RENDER_PARAM_X11_DISPLAY, x->display()};
         }
+#endif
         params << mpv_render_param{MPV_RENDER_PARAM_INVALID, nullptr};
         const int err = mpv_render_context_create(&m_ctx, m_mpv.get(), params.data());
         if (err < 0) {
