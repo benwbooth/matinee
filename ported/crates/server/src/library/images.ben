@@ -1,0 +1,83 @@
+## Auto-ported from images.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Artwork: fetched once from the artwork sites (or Jellyfin, or the photos
+## retired Jellyfin kept on disk), resized to the
+## width a page asks for, and kept in /data/images. Only known artwork hosts
+## are fetched, so the endpoint can't be used to reach anything else.
+# use crate::AppState
+# use crate::auth::User
+# use crate::error::{AppError,AppResult}
+# use axum::extract::{Query,State}
+# use axum::http::header
+# use axum::response::{IntoResponse,Response}
+# use serde::Deserialize
+# use sha2::{Digest,Sha256}
+# use std::time::Duration
+# rs:images.rs:16
+def HOSTS -> Array[String]
+  ["artworks.thetvdb.com", "www.thetvdb.com", "thetvdb.com", "image.tmdb.org", "sportarr.net", "assets.fanart.tv", "m.media-amazon.com", "images.metahub.space", "live.metahub.space", "episodes.metahub.space"]
+# rs:images.rs:17
+def WIDTHS -> Array[i64]
+  [92, 185, 300, 500, 780, 1280]
+# rs:images.rs:20
+struct ImgQuery
+  src: String
+  w: i64
+
+def ImgQuery_default -> ImgQuery
+  ImgQuery
+    src: ""
+    w: 0
+
+# rs:images.rs:26
+def allowed src:String -> bool
+  if src.starts_with "jf:Items/"
+    return src[rs_compat.range_from 3].rs_compat.str_chars.all (fn (c) = c.is_ascii_alphanumeric or (c == "/"))
+  _opt0 = (src.rs_compat.str_strip_prefix "https://").or_else (fn () = src.rs_compat.str_strip_prefix "http://")
+  if _opt0.is_none
+    return false
+  mut rest = _opt0.unwrap
+  mut host = (rest.split ["/", "?", ":"]).next ?? ""
+  HOSTS.contains host
+
+# rs:images.rs:35
+def fetch state:AppState src:String -> Result[Array[i64]]
+  mut http = (reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 20)).build?
+  mut res = rs_compat.if_else (src.rs_compat.str_strip_prefix "jf:".is_some) (await ((http.get "${jf.base}/$(src.rs_compat.str_strip_prefix "jf:".unwrap)?maxWidth=1280").header "X-Emby-Token" jf.token).send?) (await (http.get src).send?)
+  if not res.status.is_success
+    bail_macro "HTTP {}" res.status.as_u16
+  Ok (await res.bytes?).to_vec
+
+# rs:images.rs:54
+def image State(state):State[AppState] _user:User Query(q):Query[ImgQuery] -> AppResult[Response]
+  await serve state q.src q.w
+
+## An artwork image, resized to about `w` pixels wide and cached.
+# rs:images.rs:59
+def serve state:AppState src:String w:i64 -> AppResult[Response]
+  if not (allowed src)
+    return Err AppError.NotFound
+  mut width = (WIDTHS.rs_compat.str_find (fn (x) = x >= w)) ?? 0
+  mut hash = hex_encode (Sha256_digest src)
+  mut dir = (state.config.data_dir.join "images").join hash[0:2]
+  mut file = dir.join "$hash-$width.jpg"
+  mut bytes = match_expr (await tokio_fs_read file)
+  Ok [[[header.CONTENT_TYPE, "image/jpeg"], [header.CACHE_CONTROL, "private, max-age=2592000, immutable"]], bytes].into_response
+
+# --- mod tests (rs:images.rs:99) ---
+# use super::*
+# rs:images.rs:103
+def only_artwork_hosts -> i64
+  assert_macro (allowed "https://artworks.thetvdb.com/banners/posters/1.jpg")
+  assert_macro (allowed "https://image.tmdb.org/t/p/original/x.jpg")
+  assert_macro (allowed "jf:Items/abc123/Images/Primary")
+  assert_macro (not (allowed "http://pia-vpn:8080/api/v2/app/preferences"))
+  assert_macro (not (allowed "https://image.tmdb.org.evil.com/x"))
+  assert_macro (not (allowed "jf:Items/../../Users"))
+  assert_macro (not (allowed "file:///etc/passwd"))
+

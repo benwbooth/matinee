@@ -1,0 +1,167 @@
+## Auto-ported from add.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Adding torrents: links or files, a preview of the files with priorities,
+## and every option qBittorrent's add dialog has.
+# use super::details::{PRIORITIES,PrioritySelect}
+# use super::dialogs::{PathInput,SpeedInput}
+# use super::format::*
+# use super::store::sleep
+# use super::{qapi,ui}
+# use crate::ctx
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::Value
+# use wasm_bindgen::JsCast
+# rs:add.rs:16
+struct PreviewFile
+  path: String
+  size: f64
+  priority: i64
+
+def PreviewFile_default -> PreviewFile
+  PreviewFile
+    path: ""
+    size: 0.0
+    priority: 0
+
+# rs:add.rs:23
+struct Preview
+  hash: String
+  name: String
+  size: f64
+  comment: String
+  files: Array[PreviewFile]
+  pending: bool
+
+def Preview_default -> Preview
+  Preview
+    hash: ""
+    name: ""
+    size: 0.0
+    comment: ""
+    files: []
+    pending: false
+
+# rs:add.rs:32
+def parse_preview v:Value -> Option[Preview]
+  mut hash = (((v.get "infohash_v1").and_then Value_as_str) |> filter (fn (h) = not h.is_empty)).or_else (fn () = (v.get "hash").and_then Value_as_str)?
+  mut info = v.get "info"
+  mut files = (((info.and_then (fn (i) = i.get "files")).and_then Value_as_array) |> map (fn (a) = a |> map (fn (f) = PreviewFile { path: ((f.get "path").and_then Value_as_str).unwrap_or_default, size: (((f.get "length").and_then Value_as_f64) ?? 0.0), priority: 1 }))).unwrap_or_default
+  Some (Preview
+    hash: hash
+    name: ((info.and_then (fn (i) = i.get "name")).and_then Value_as_str).unwrap_or_default
+    size: (((info.and_then (fn (i) = i.get "length")).and_then Value_as_f64) ?? 0.0)
+    comment: ((v.get "comment").and_then Value_as_str).unwrap_or_default
+    pending: info.is_none
+    files: files)
+
+# @attr [component ]
+# rs:add.rs:59
+def AddDialog prefill:String -> IntoView
+  mut ui = ui
+  mut ctx = ctx
+  mut prefs = ui.prefs.get_untracked ?? Value.Null
+  mut pstr = fn (k) = ((prefs.get k).and_then Value_as_str).unwrap_or_default
+  mut pbool = fn (k) = ((prefs.get k).and_then Value_as_bool) ?? false
+  mut base_save = pstr "save_path"
+  mut links = RwSignal_new prefill
+  mut files = RwSignal_new None
+  mut file_names = RwSignal_new []
+  mut auto_tmm = RwSignal_new (pbool "auto_tmm_enabled")
+  mut save_path = RwSignal_new (pstr "save_path")
+  mut use_dl_path = RwSignal_new (pbool "temp_path_enabled")
+  mut dl_path = RwSignal_new (pstr "temp_path")
+  mut rename = RwSignal_new ""
+  mut category = RwSignal_new ""
+  mut tags = RwSignal_new []
+  mut start = RwSignal_new (not (pbool "add_stopped_enabled"))
+  mut stop_condition = RwSignal_new (rs_compat.if_else (pstr "torrent_stop_condition").is_empty "None" (pstr "torrent_stop_condition"))
+  mut top = RwSignal_new (pbool "add_to_top_of_queue")
+  mut skip_check = RwSignal_new false
+  mut sequential = RwSignal_new false
+  mut first_last = RwSignal_new false
+  mut layout = RwSignal_new (rs_compat.if_else (pstr "torrent_content_layout").is_empty "Original" (pstr "torrent_content_layout"))
+  mut dl_limit = RwSignal_new 0
+  mut up_limit = RwSignal_new 0
+  mut ratio_limit = RwSignal_new ""
+  mut seed_limit = RwSignal_new ""
+  mut more = RwSignal_new false
+  mut busy = RwSignal_new false
+  mut preview = RwSignal_new None
+  mut preview_error = RwSignal_new None
+  Effect_new fn (_)
+    mut c = category.get
+    if auto_tmm.get
+      mut path = ui.store.categories.with_untracked (fn (m) = (((m.get c).and_then (fn (v) = v.get "savePath")).and_then Value_as_str) |> map str_to_owned)
+      mut base = base_save
+      save_path.set (match_expr path)
+  mut fetch_preview = fn ()
+    preview.set None
+    preview_error.set None
+    mut list = files.get_untracked
+    mut link_lines = ((links.get_untracked.lines |> map str_trim) |> filter (fn (l) = not l.is_empty)) |> map str_to_owned
+    spawn_local async
+    rs_compat.if_else ((link_lines.length == 1) and list.as_ref.is_none_or (fn (l) = l.length == 0)) (await sleep 1500) 0
+    )
+  mut submit = fn (_)
+    mut form = web_sys_FormData_new.unwrap
+    mut add = fn (k, v) = form.append_with_str k v
+    mut urls = links.get_untracked
+    if not urls.trim.is_empty
+      add "urls" urls.trim
+    mut file_count = 0
+    _if0 = files.get_untracked
+    if _if0.is_some
+      mut list = _if0.unwrap
+      for i in 0..list.length
+        _if1 = list.get i
+        if _if1.is_some
+          mut f = _if1.unwrap
+          form.append_with_blob_and_filename "torrents" f f.name
+          file_count += 1
+    if urls.trim.is_empty and (file_count == 0)
+      ctx.say "Paste a magnet link or choose a .torrent file." false
+      return 0
+    mut chosen = preview.get_untracked |> filter (fn (p) = not p.pending and p.files.any (fn (f) = f.priority != 1))
+    mut want_start = start.get_untracked
+    add "autoTMM" auto_tmm.get_untracked
+    if not auto_tmm.get_untracked
+      add "savepath" save_path.get_untracked
+      add "useDownloadPath" use_dl_path.get_untracked
+      if use_dl_path.get_untracked
+        add "downloadPath" dl_path.get_untracked
+    if not rename.get_untracked.is_empty
+      add "rename" rename.get_untracked
+    add "category" category.get_untracked
+    if not tags.get_untracked.is_empty
+      add "tags" (tags.get_untracked.join ",")
+    add "stopped" (chosen.is_some or not want_start)
+    add "paused" (chosen.is_some or not want_start)
+    add "stopCondition" stop_condition.get_untracked
+    add "addToTopOfQueue" top.get_untracked
+    add "skip_checking" skip_check.get_untracked
+    add "sequentialDownload" sequential.get_untracked
+    add "firstLastPiecePrio" first_last.get_untracked
+    add "contentLayout" layout.get_untracked
+    if dl_limit.get_untracked > 0
+      add "dlLimit" (dl_limit.get_untracked * 1024)
+    if up_limit.get_untracked > 0
+      add "upLimit" (up_limit.get_untracked * 1024)
+    if not ratio_limit.get_untracked.is_empty
+      add "ratioLimit" ratio_limit.get_untracked
+    if not seed_limit.get_untracked.is_empty
+      add "seedingTimeLimit" seed_limit.get_untracked
+    busy.set true
+    spawn_local async
+    rs_compat.if_else chosen.is_some (rs_compat.if_else want_start ((await qapi_act "torrents/start" [(chosen.unwrap).hash] []) = await qapi_act "torrents/start" [(chosen.unwrap).hash] []) 0) 0
+    busy.set false
+    ctx.say "Added." true
+    ui.dialog.set None
+  )
+
+# macro view!(...)

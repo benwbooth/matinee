@@ -1,0 +1,342 @@
+## Auto-ported from mkv.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The keyframes of a Matroska file's video, from its index (Cues): where an
+## HLS stream of the file can be cut without re-encoding, known up front, so
+## the playlist can list the whole film (a VOD playlist, seekable anywhere)
+## instead of growing as ffmpeg goes. Reads a few kilobytes, never the clusters.
+# use std::fs::File
+# use std::io::{BufReader,Read,Seek,SeekFrom}
+# use std::path::Path
+# rs:mkv.rs:10
+def SEGMENT -> i64
+  0x18538067
+# rs:mkv.rs:11
+def SEEK_HEAD -> i64
+  0x114D9B74
+# rs:mkv.rs:12
+def SEEK -> i64
+  0x4DBB
+# rs:mkv.rs:13
+def SEEK_ID -> i64
+  0x53AB
+# rs:mkv.rs:14
+def SEEK_POSITION -> i64
+  0x53AC
+# rs:mkv.rs:15
+def INFO -> i64
+  0x1549A966
+# rs:mkv.rs:16
+def TIMECODE_SCALE -> i64
+  0x2AD7B1
+# rs:mkv.rs:17
+def TRACKS -> i64
+  0x1654AE6B
+# rs:mkv.rs:18
+def TRACK_ENTRY -> i64
+  0xAE
+# rs:mkv.rs:19
+def TRACK_NUMBER -> i64
+  0xD7
+# rs:mkv.rs:20
+def TRACK_TYPE -> i64
+  0x83
+# rs:mkv.rs:21
+def CUES -> i64
+  0x1C53BB6B
+# rs:mkv.rs:22
+def CUE_POINT -> i64
+  0xBB
+# rs:mkv.rs:23
+def CUE_TIME -> i64
+  0xB3
+# rs:mkv.rs:24
+def CUE_TRACK_POSITIONS -> i64
+  0xB7
+# rs:mkv.rs:25
+def CUE_TRACK -> i64
+  0xF7
+# rs:mkv.rs:26
+def CLUSTER -> i64
+  0x1F43B675
+## An element size meaning "unknown" (live-written files).
+# rs:mkv.rs:29
+def UNKNOWN -> i64
+  9223372036854775807
+# rs:mkv.rs:31
+def read_id inout r:R -> Option[i64]
+  mut b = array_repeat 0 1
+  (r.read_exact b).ok?
+  mut len = b[0].leading_zeros + 1
+  if len > 4
+    return None
+  mut id = b[0]
+  for _ in 1..len
+    (r.read_exact b).ok?
+    id = (id << 8) | b[0]
+  Some id
+
+# rs:mkv.rs:46
+def read_size inout r:R -> Option[i64]
+  mut b = array_repeat 0 1
+  (r.read_exact b).ok?
+  mut len = b[0].leading_zeros + 1
+  if len > 8
+    return None
+  mut v = (b[0]) & (0xFF >> len)
+  mut all_ones = v == (0xFF >> len)
+  for _ in 1..len
+    (r.read_exact b).ok?
+    v = (v << 8) | b[0]
+    all_ones = all_ones & (b[0] == 0xFF)
+  Some (rs_compat.if_else all_ones UNKNOWN v)
+
+# rs:mkv.rs:63
+def uint data:Array[i64] -> i64
+  data.fold 0 (fn (acc, b) = (acc << 8) | b)
+
+## The children of an element's body: (id, body).
+# rs:mkv.rs:68
+def children data:Array[i64] -> Array[Tuple[i64, Array[i64]]]
+  mut out = []
+  mut c = rs_compat.default_new data
+  while (c.position) < data.length
+    _opt0 = [read_id c, read_size c]
+    if (_opt0[0].is_none) or (_opt0[1].is_none)
+      break
+    mut id = _opt0[0].unwrap
+    mut size = _opt0[1].unwrap
+    mut start = c.position
+    mut r_end = rs_compat.if_else (size == UNKNOWN) data.length ((start + size).rs_compat.min_i64 data.length)
+    out.push [id, data[start:r_end]]
+    c.set_position r_end
+  out
+
+## An element's whole body at `pos` (absolute), if it's `want` and not huge.
+# rs:mkv.rs:82
+def body_at inout r:R pos:i64 want:i64 limit:i64 -> Option[Array[i64]]
+  (r.seek (SeekFrom.Start pos)).ok?
+  if read_id r? != want
+    return None
+  mut size = read_size r?
+  if (size == UNKNOWN) or (size > limit)
+    return None
+  mut buf = array_repeat 0 size
+  (r.read_exact buf).ok?
+  Some buf
+
+## The video's keyframe times in seconds, sorted, from the file's Cues.
+## `None` when it isn't Matroska or has no usable index.
+# rs:mkv.rs:98
+def keyframes path:Path -> Option[Array[f64]]
+  keyframes_in (BufReader_new (File_open path).ok?)
+
+## The same from anything seekable: a file, or an HTTP file read in byte
+## ranges (`RangeReader`, for debrid streams).
+# rs:mkv.rs:104
+def keyframes_in inout r:R -> Option[Array[f64]]
+  mut r = r
+  read_id r?
+  mut head = read_size r?
+  (r.seek (SeekFrom.Current head)).ok?
+  if read_id r? != SEGMENT
+    return None
+  read_size r?
+  mut seg = r.stream_position.ok?
+  _tup1 = [None, None, None]
+  mut info = _tup1[0]
+  mut tracks = _tup1[1]
+  mut cues_pos = _tup1[2]
+  mut pos = seg
+  for _ in 0..64
+    (r.seek (SeekFrom.Start pos)).ok?
+    _opt2 = read_id r
+    if _opt2.is_none
+      break
+    mut id = _opt2.unwrap
+    _opt3 = read_size r
+    if _opt3.is_none
+      break
+    mut size = _opt3.unwrap
+    mut body = r.stream_position.ok?
+    _m4 = id
+    match _m4
+      CLUSTER -> break
+      SEEK_HEAD ->
+        if (size != UNKNOWN) and (size < (4 << 20))
+          mut buf = array_repeat 0 size
+          (r.read_exact buf).ok?
+          _m5 = id
+          match _m5
+            SEEK_HEAD ->
+              for _for6 in children buf
+                mut sid = _for6[0]
+                mut s = _for6[1]
+                if sid != SEEK
+                  continue
+                mut kids = children s
+                mut target = (kids.rs_compat.str_find (fn (k, _) = k == SEEK_ID)) |> map (fn (_, v) = uint v)
+                mut at = (kids.rs_compat.str_find (fn (k, _) = k == SEEK_POSITION)) |> map (fn (_, v) = uint v)
+                _m7 = [target, at]
+                match _m7
+                  _ ->
+                    mut CUES = _m7[0].unwrap
+                    mut at = _m7[1].unwrap
+                    if (_m7[0].is_some) and (_m7[1].is_some)
+                      cues_pos = Some (seg + at)
+                  _ ->
+                    mut INFO = _m7[0].unwrap
+                    mut at = _m7[1].unwrap
+                    if ((_m7[0].is_some) and (_m7[1].is_some)) and (info.is_none)
+                      info = body_at r (seg + at) INFO (1 << 20)
+                  _ ->
+                    mut TRACKS = _m7[0].unwrap
+                    mut at = _m7[1].unwrap
+                    if ((_m7[0].is_some) and (_m7[1].is_some)) and (tracks.is_none)
+                      tracks = body_at r (seg + at) TRACKS (4 << 20)
+                  _ ->
+                    0
+            INFO -> info = Some buf
+            _ -> tracks = Some buf
+      CUES -> cues_pos = Some pos
+      _ ->
+        0
+    if size == UNKNOWN
+      break
+    pos = body + size
+  mut scale = ((info.as_deref.and_then (fn (i) = ((children i).rs_compat.str_find (fn (k, _) = k == TIMECODE_SCALE)) |> map (fn (_, v) = uint v))) ?? 1000000 as f64) / 1e9
+  mut video = ((children tracks.as_deref?) |> filter (fn (k, _) = k == TRACK_ENTRY)).find_map fn (_, t)
+    mut kids = children t
+    mut kind = (kids.rs_compat.str_find (fn (k, _) = k == TRACK_TYPE)) |> map (fn (_, v) = uint v)
+    mut num = (kids.rs_compat.str_find (fn (k, _) = k == TRACK_NUMBER)) |> map (fn (_, v) = uint v)
+    ((kind == Some 1).then_some num).flatten?
+  mut cues = body_at r cues_pos? CUES (64 << 20)?
+  mut times: Array[f64] = ((children cues) |> filter (fn (k, _) = k == CUE_POINT)) |> filter_map fn (_, p)
+    mut kids = children p
+    mut t = (kids.rs_compat.str_find (fn (k, _) = k == CUE_TIME)) |> map (fn (_, v) = uint v)?
+    mut for_video = (kids |> filter (fn (k, _) = k == CUE_TRACK_POSITIONS)).any (fn (_, tp) = (children tp).any (fn (k, v) = (k == CUE_TRACK) and (uint v == video)))
+    for_video.then_some ((t as f64) * scale)
+  times.sort_by (fn (a, b) = a.total_cmp b)
+  times.dedup_by (fn (a, b) = (a - b).abs < 0.001)
+  (times.length >= 2).then_some times
+
+## An HTTP file read with Range requests, a block at a time (kept), for
+## reading a remote Matroska file's header and Cues without downloading it.
+## Blocking: call from `spawn_blocking` inside the Tokio runtime.
+# rs:mkv.rs:192
+struct RangeReader
+  url: String
+  http: Client
+  rt: Handle
+  pos: i64
+  blocks: Map[i64, Array[i64]]
+  requests: i64
+
+def RangeReader_default -> RangeReader
+  RangeReader
+    url: ""
+    pos: 0
+    requests: 0
+
+# rs:mkv.rs:202
+def BLOCK -> i64
+  1 << 20
+# --- impl RangeReader (rs:mkv.rs:204) ---
+# rs:mkv.rs:205
+def RangeReader_new url:String http:Client rt:Handle -> RangeReader
+  RangeReader
+    url: url
+    http: http
+    rt: rt
+    pos: 0
+    blocks: rs_compat.default_val
+    requests: 0
+
+# rs:mkv.rs:209
+def RangeReader_block inout self:RangeReader n:i64 -> Result[Array[i64]]
+  if not (self.blocks.contains_key n)
+    if self.requests >= 24
+      return Err (other "too many range requests")
+    self.requests += 1
+    _tup8 = [n * BLOCK, ((n * BLOCK) + BLOCK) - 1]
+    mut r_from = _tup8[0]
+    mut to = _tup8[1]
+    mut req = (self.http.get self.url).header reqwest_header_RANGE "bytes=$r_from-$to"
+    mut bytes = self.rt.block_on async
+    Ok (await ((await req.send?).error_for_status?).bytes?).to_vec
+    ).map_err other?
+    mut v = bytes
+    v.truncate BLOCK
+    self.blocks.insert n v
+  Ok self.blocks[n]
+
+# --- impl RangeReader (rs:mkv.rs:236) ---
+# rs:mkv.rs:237
+def RangeReader_read inout self:RangeReader inout buf:Array[i64] -> Result[i64]
+  _tup9 = [self.pos / BLOCK, self.pos % BLOCK]
+  mut n = _tup9[0]
+  mut off = _tup9[1]
+  mut block = self.block n?
+  if off >= block.length
+    return Ok 0
+  mut len = buf.length.rs_compat.min_i64 (block.length - off)
+  buf[0:len].copy_from_slice block[off:off + len]
+  self.pos += len
+  Ok len
+
+# --- impl RangeReader (rs:mkv.rs:250) ---
+# rs:mkv.rs:251
+def RangeReader_seek inout self:RangeReader to:SeekFrom -> Result[i64]
+  self.pos = match_expr to
+  Ok self.pos
+
+# --- mod tests (rs:mkv.rs:262) ---
+# use super::*
+# rs:mkv.rs:266
+def vints -> i64
+  assert_eq_macro (read_id [0x1A, 0x45, 0xDF, 0xA3][rs_compat.range_full]) (Some 0x1A45DFA3)
+  assert_eq_macro (read_size [0x81][rs_compat.range_full]) (Some 1)
+  assert_eq_macro (read_size [0x40, 0x02][rs_compat.range_full]) (Some 2)
+  assert_eq_macro (read_size [0xFF][rs_compat.range_full]) (Some UNKNOWN)
+
+# rs:mkv.rs:274
+def not_matroska -> i64
+  mut dir = temp_dir.join "mkv-test-$id"
+  (create_dir_all dir).unwrap
+  mut f = dir.join "x.mp4"
+  (write f "\0\0\0\x18ftypmp42").unwrap
+  assert_macro (keyframes f).is_none
+  remove_dir_all dir
+
+# --- mod real_file (rs:mkv.rs:285) ---
+## MKV_TEST_FILE=/path/to.mkv cargo test -p matinee-server mkv::real_file -- --nocapture
+# rs:mkv.rs:288
+def prints_keyframes -> i64
+  _opt10 = var "MKV_TEST_FILE"
+  if _opt10.is_none
+    return 0
+  mut p = _opt10.unwrap
+  mut t0 = now
+  mut k = (keyframes (rs_compat.default_new p)).expect "keyframes"
+  print "${k.length} keyframes in ${t0.elapsed}; first ${k[0:k.length.rs_compat.min_i64 12]}; last ${k.last}"
+
+# --- mod range_tests (rs:mkv.rs:297) ---
+## MATINEE_TEST_MKV_URL=<an .mkv over HTTP> cargo test -p matinee-server range_keyframes -- --ignored
+# rs:mkv.rs:301
+def range_keyframes -> i64
+  mut url = (var "MATINEE_TEST_MKV_URL").expect "MATINEE_TEST_MKV_URL"
+  mut rt = tokio_runtime_Handle_current
+  mut t0 = now
+  _tup11 = (await tokio_task_spawn_blocking fn ()
+    mut r = RangeReader.new url reqwest_Client_new rt
+    [keyframes_in r, r.requests]).unwrap
+  mut times = _tup11[0]
+  mut requests = _tup11[1]
+  mut times = times.expect "keyframes"
+  print "${times.length} keyframes, last ${times.last.unwrap}s, $requests requests, ${t0.elapsed}"
+  assert_macro (times.length > 100)
+

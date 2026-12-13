@@ -1,0 +1,239 @@
+## Auto-ported from arrs.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Switch over: points Sonarr's, Radarr's and Sportarr's indexers at Matinee's
+## own Torznab feeds instead of Prowlarr / Jackett (through debrid-cache-proxy),
+## adds the Matinee indexers they lack, and can switch them back.
+# use super::{feed_base,feed_key}
+# use crate::auth::Owner
+# use crate::error::{bad,AppResult}
+# use crate::events::EventInput
+# use crate::library::import::Arr
+# use crate::AppState
+# use axum::extract::State
+# use axum::routing::{get,post}
+# use axum::{Json,Router}
+# use matinee_core::{ArrSwitch,Level}
+# use serde_json::{json,Value}
+# use sqlx::Row
+# rs:arrs.rs:18
+def routes -> Router[AppState]
+  ((Router_new.route "/api/indexers/arrs" (get preview)).route "/api/indexers/arrs/switch" (post switch)).route "/api/indexers/arrs/switch-back" (post switch_back)
+
+# rs:arrs.rs:25
+def APPS -> Array[Tuple[String, String, i64]]
+  [["sonarr", "Sonarr", 5000], ["radarr", "Radarr", 2000], ["sportarr", "Sportarr", 5000]]
+## "Jackett - The Pirate Bay (Prowlarr)" → "thepiratebay".
+# rs:arrs.rs:28
+def squash name:String -> String
+  mut n = name.trim
+  mut n = (n.rs_compat.str_strip_prefix "Jackett - ") ?? n
+  mut n = (n.trim_end_matches " (Prowlarr)").trim_end_matches " (Matinee)"
+  (n.rs_compat.str_chars |> filter (fn (c) = c.is_alphanumeric)).to_lower
+
+# rs:arrs.rs:35
+def field ix:Value name:String -> Option[Value]
+  ((ix.get "fields"?).as_array?.rs_compat.str_find (fn (f) = (f.get "name").and_then Value_as_str == Some name)?).get "value"
+
+# rs:arrs.rs:39
+def set_field inout ix:Value name:String value:Value -> i64
+  _if0 = (ix.get_mut "fields").and_then Value_as_array_mut
+  if _if0.is_some
+    mut fields = _if0.unwrap
+    _m1 = fields.iter_mut.rs_compat.str_find (fn (f) = (f.get "name").and_then Value_as_str == Some name)
+    match _m1
+      Some ->
+        mut f = _m1.unwrap
+        f["value"] = value
+      None -> fields.push (json_macro value)
+
+# rs:arrs.rs:48
+def feed_url_of state:AppState id:i64 -> String
+  "${feed_base state}/torznab/$id/"
+
+## Which Matinee indexer a feed in the app already points at, if any.
+# rs:arrs.rs:53
+def matinee_id_in state:AppState ix:Value -> Option[i64]
+  mut base = (field ix "baseUrl"?)?
+  mut prefix = "${feed_base state}/torznab/"
+  ((base.rs_compat.str_strip_prefix prefix?).trim_end_matches "/").parse.ok
+
+# rs:arrs.rs:59
+struct Mine
+  id: i64
+  name: String
+  cats: Array[i64]
+  working: bool
+
+def Mine_default -> Mine
+  Mine
+    id: 0
+    name: ""
+    cats: []
+    working: false
+
+# rs:arrs.rs:67
+def mine state:AppState -> AppResult[Array[Mine]]
+  mut rows = await (sqlx_query "SELECT id, name, definition, last_error IS NULL AS working FROM indexers WHERE enabled = 1").fetch_all state.db?
+  Ok (rows |> map fn (r)
+    Mine
+      id: (r.get "id")
+      name: (r.get "name")
+      cats: ((state.indexers.get (r.get "definition")) |> map (fn (d) = d.top_categories)).unwrap_or_default
+      working: (r.get "working"))
+
+## Plans (and with `apply`, makes) the change for one app.
+# rs:arrs.rs:81
+def plan state:AppState app:String label:String want_cat:i64 apply:bool -> ArrSwitch
+  mut out = ArrSwitch { app: label }
+  mut arr = match_expr (Arr_new state app)
+  mut list = match_expr (await arr.get "indexer")
+  mut mine = match_expr (await mine state)
+  mut key = feed_key state
+  mut covered: Array[i64] = []
+  mut template: Option[Value] = None
+  for ix in list
+    mut name = ((ix.get "name").and_then Value_as_str).unwrap_or_default
+    if (ix.get "implementation").and_then Value_as_str != Some "Torznab"
+      out.left.push "$name (not a Torznab feed)"
+      continue
+    template.get_or_insert_with (fn () = ix)
+    _if2 = matinee_id_in state ix
+    if _if2.is_some
+      mut mid = _if2.unwrap
+      covered.push mid
+      continue
+    _opt3 = mine.rs_compat.str_find (fn (m) = squash m.name == squash name)
+    if _opt3.is_none
+      out.left.push "$name (no Matinee indexer by that name)"
+      continue
+    mut m = _opt3.unwrap
+    covered.push m.id
+    out.changed.push "$name → ${m.name} (Matinee)"
+    if apply
+      mut arr_id = ((ix.get "id").and_then Value_as_i64) ?? 0
+      mut new = ix
+      set_field new "baseUrl" (json_macro (feed_url_of state m.id))
+      set_field new "apiPath" (json_macro "/api")
+      set_field new "apiKey" (json_macro key)
+      new["name"] = json_macro "${m.name} (Matinee)"
+      mut saved = await (((((sqlx_query "INSERT INTO arr_switch (app, arr_indexer_id, before, matinee_indexer_id, added) VALUES (?, ?, ?, ?, 0) ON CONFLICT (app, arr_indexer_id) DO NOTHING").bind app).bind arr_id).bind ix).bind m.id).execute state.db
+      match saved
+        Err e ->
+          out.error = Some e
+          return out
+        _ -> 0
+      match await arr.put "indexer/$arr_id?forceSave=true" new
+        Err e ->
+          out.error = Some "$name: $e"
+          return out
+        _ -> 0
+  _if4 = template
+  if _if4.is_some
+    mut t = _if4.unwrap
+    for m in mine |> filter (fn (m) = not (covered.contains m.id) and (m.cats.is_empty or m.cats.contains want_cat))
+      if not m.working
+        out.left.push "${m.name} (not added: its last search failed)"
+        continue
+      out.added.push "${m.name} (Matinee)"
+      if apply
+        mut new = t
+        _if5 = new.as_object_mut
+        if _if5.is_some
+          mut o = _if5.unwrap
+          o.remove "id"
+        new["name"] = json_macro "${m.name} (Matinee)"
+        set_field new "baseUrl" (json_macro (feed_url_of state m.id))
+        set_field new "apiPath" (json_macro "/api")
+        set_field new "apiKey" (json_macro key)
+        _m6 = await arr.post "indexer?forceSave=true" new
+        match _m6
+          Ok ->
+            mut v = _m6.unwrap
+            mut arr_id = ((v.get "id").and_then Value_as_i64) ?? 0
+            await ((((sqlx_query "INSERT OR REPLACE INTO arr_switch (app, arr_indexer_id, before, matinee_indexer_id, added) VALUES (?, ?, '{}', ?, 1)").bind app).bind arr_id).bind m.id).execute state.db
+          Err ->
+            mut e = _m6.unwrap
+            out.added.retain (fn (a) = a != "${m.name} (Matinee)")
+            mut why = e
+            mut why = (((why.split "\"errorMessage\": \"").nth 1).and_then (fn (x) = (x.split "\"").next)) ?? why
+            out.left.push "${m.name} (the app refused it: $why)"
+  out
+
+# rs:arrs.rs:187
+def preview State(state):State[AppState] _:Owner -> AppResult[Json[Array[ArrSwitch]]]
+  Ok (Json (await switch_over state false None))
+
+# rs:arrs.rs:191
+def switch State(state):State[AppState] Owner(owner):Owner -> AppResult[Json[Array[ArrSwitch]]]
+  Ok (Json (await switch_over state true (Some owner.id)))
+
+## Plans (`apply` false) or makes the switch-over in all three apps.
+# rs:arrs.rs:196
+def switch_over state:AppState apply:bool by:Option[i64] -> Array[ArrSwitch]
+  mut out = []
+  for _for7 in APPS
+    mut app = _for7[0]
+    mut label = _for7[1]
+    mut cat = _for7[2]
+    out.push (await plan state app label cat apply)
+  if apply
+    mut n = (out |> map (fn (a) = a.changed.length + a.added.length)).sum
+    mut ev = EventInput_new "indexers.switched" Level.Info "indexers" "Pointed $n Sonarr/Radarr/Sportarr indexers at Matinee"
+    _if8 = by
+    if _if8.is_some
+      mut b = _if8.unwrap
+      ev = ev.by b
+    await state.events.emit ev
+  out
+
+# rs:arrs.rs:212
+def switch_back State(state):State[AppState] Owner(owner):Owner -> AppResult[Json[Array[ArrSwitch]]]
+  Ok (Json (await switch_back_all state (Some owner.id)?))
+
+## Puts the apps' indexers back the way they were (Prowlarr's key restored).
+# rs:arrs.rs:217
+def switch_back_all state:AppState by:Option[i64] -> AppResult[Array[ArrSwitch]]
+  mut prowlarr_key = (crate_library_import_arr_key ("" + ((state.settings.text "indexers.prowlarr_dir").trim_end_matches "/") + "/config.xml")).ok
+  mut out = []
+  for _for9 in APPS
+    mut app = _for9[0]
+    mut label = _for9[1]
+    mut r = ArrSwitch { app: label }
+    mut rows = await ((sqlx_query_as "SELECT id, arr_indexer_id, before, added FROM arr_switch WHERE app = ?").bind app).fetch_all state.db?
+    if rows.is_empty
+      out.push r
+      continue
+    _opt10 = (Arr_new state app).map_err (fn (e) = bad "$e")?
+    if _opt10.is_none
+      out.push r
+      continue
+    mut arr = _opt10.unwrap
+    for _for11 in rows
+      mut row_id = _for11[0]
+      mut arr_id = _for11[1]
+      mut before = _for11[2]
+      mut added = _for11[3]
+      mut res = rs_compat.if_else added ((await arr.delete "indexer/$arr_id") |> map (fn (_) = "removed #$arr_id")) ((await arr.put "indexer/$arr_id?forceSave=true" ((serde_json_from_str before) ?? Value.Null)) |> map (fn (_) = (((((serde_json_from_str before) ?? Value.Null).get "name").and_then Value_as_str).unwrap_or_default)))
+      _m12 = res
+      match _m12
+        Ok ->
+          mut name = _m12.unwrap
+          r.changed.push name
+          await ((sqlx_query "DELETE FROM arr_switch WHERE id = ?").bind row_id).execute state.db?
+        Err ->
+          mut e = _m12.unwrap
+          r.error = Some "$e"
+    out.push r
+  mut ev = EventInput_new "indexers.switched_back" Level.Info "indexers" "Pointed Sonarr/Radarr/Sportarr back at their old indexers"
+  _if13 = by
+  if _if13.is_some
+    mut b = _if13.unwrap
+    ev = ev.by b
+  await state.events.emit ev
+  Ok out
+

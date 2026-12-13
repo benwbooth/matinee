@@ -1,0 +1,148 @@
+## Auto-ported from logs.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The server log: printed to stdout (Docker keeps it) and the most recent
+## lines kept in memory for the Logs page. The detail level is a setting and
+## changes without a restart.
+# use crate::AppState
+# use crate::auth::Owner
+# use axum::extract::{Query,State}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use matinee_core::LogLine
+# use serde::Deserialize
+# use std::collections::VecDeque
+# use std::sync::{Arc,Mutex,OnceLock}
+# use tracing::field::{Field,Visit}
+# use tracing::{Event,Level,Subscriber}
+# use tracing_subscriber::layer::{Context,SubscriberExt}
+# use tracing_subscriber::util::SubscriberInitExt
+# use tracing_subscriber::{EnvFilter,Layer,Registry,reload}
+# rs:logs.rs:20
+def KEEP -> i64
+  5000
+# rs:logs.rs:23
+struct Logs
+  lines: Array[LogLine]
+
+def Logs_default -> Logs
+  Logs
+    lines: []
+
+# rs:logs.rs:27
+def FILTER -> OnceLock[Handle[EnvFilter, Registry]]
+  OnceLock_new
+## Library crates stay quiet unless something is wrong.
+# rs:logs.rs:30
+def filter level:String -> EnvFilter
+  EnvFilter_new "warn,html5ever=error,matinee_server=$level,matinee_core=$level"
+
+# --- impl Logs (rs:logs.rs:35) ---
+# rs:logs.rs:37
+def Logs_init -> Logs
+  mut logs = Logs_default
+  mut initial = ((var "RUST_LOG").ok |> map EnvFilter_new).unwrap_or_else (fn () = filter "info")
+  _tup0 = reload_Layer_new initial
+  mut filter_layer = _tup0[0]
+  mut handle = _tup0[1]
+  FILTER.set handle
+  (((tracing_subscriber_registry.with filter_layer).with tracing_subscriber_fmt_layer).with (Capture { logs: logs })).try_init
+  logs
+
+# rs:logs.rs:50
+def Logs_set_level level:String -> i64
+  if (var_os "RUST_LOG").is_some
+    return 0
+  _if1 = FILTER.get
+  if _if1.is_some
+    mut h = _if1.unwrap
+    h.reload (filter level)
+
+# rs:logs.rs:59
+def Logs_recent self:Logs min_level:Level query:Option[String] limit:i64 -> Array[LogLine]
+  mut lines = self.lines.lock.unwrap
+  mut query = query |> map str_to_lowercase
+  ((lines.rev |> filter (fn (l) = level_rank l.level >= level_rank min_level)) |> filter (fn (l) = query.as_ref.is_none_or (fn (q) = l.message.to_lower.contains q or l.target.to_lower.contains q))).take limit
+
+# rs:logs.rs:75
+def level_rank level:String -> i64
+  _m2 = level.to_upper
+  match _m2
+    "TRACE" -> 0
+    "DEBUG" -> 1
+    "INFO" -> 2
+    "WARN" -> 3
+    _ -> 4
+
+# rs:logs.rs:85
+struct Capture
+  logs: Logs
+
+# rs:logs.rs:90
+struct Fields
+  message: String
+  extra: Array[String]
+
+def Fields_default -> Fields
+  Fields
+    message: ""
+    extra: []
+
+# --- impl Fields (rs:logs.rs:95) ---
+# rs:logs.rs:96
+def Fields_record_debug inout self:Fields field:Field value:Debug -> i64
+  if field.name == "message"
+    self.message = "$value"
+  else
+    self.extra.push "${field.name}=$value"
+
+# rs:logs.rs:104
+def Fields_record_str inout self:Fields field:Field value:String -> i64
+  if field.name == "message"
+    self.message = value
+  else
+    self.extra.push "${field.name}=$value"
+
+# --- impl Capture (Layer[S]) (rs:logs.rs:113) ---
+# rs:logs.rs:114
+def Capture_on_event self:Capture event:Event _ctx:Context[S] -> i64
+  mut fields = Fields_default
+  event.record fields
+  mut message = fields.message
+  if not fields.extra.is_empty
+    message = "$message (" + (fields.extra.join ", ") + ")"
+  mut line = LogLine
+    at: chrono_Utc_now.to_rfc3339
+    level: event.metadata.level
+    target: event.metadata.target
+    message: message
+  mut lines = self.logs.lines.lock.unwrap
+  if lines.length == KEEP
+    lines.pop_front
+  lines.push_back line
+
+# rs:logs.rs:135
+def routes -> Router[AppState]
+  Router_new.route "/api/logs" (get recent)
+
+# rs:logs.rs:140
+struct LogQuery
+  level: Option[String]
+  q: Option[String]
+  limit: Option[i64]
+
+def LogQuery_default -> LogQuery
+  LogQuery
+    level: None
+    q: None
+    limit: None
+
+# rs:logs.rs:146
+def recent State(state):State[AppState] _owner:Owner Query(q):Query[LogQuery] -> Json[Array[LogLine]]
+  mut level = match_expr q.level.as_deref
+  Json (state.logs.recent level (q.q.as_deref |> filter (fn (s) = not s.is_empty)) ((q.limit ?? 500).rs_compat.min_i64 KEEP))
+

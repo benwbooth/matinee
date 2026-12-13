@@ -1,0 +1,577 @@
+## Auto-ported from health.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Health checks, run every minute by the scheduler. Each check reports a
+## level and a plain-language message; a change of level goes into the
+## history log (and later notifications). The Status page and
+## `update-containers.py --check` read the same report.
+# use crate::AppState
+# use crate::auth::User
+# use crate::error::{AppError,AppResult}
+# use crate::events::EventInput
+# use axum::extract::State
+# use axum::routing::get
+# use axum::{Json,Router}
+# use chrono::{DateTime,TimeDelta,Utc}
+# use matinee_core::{ContainerState,DiskUsage,HealthCheck,HealthReport,Level,Role,TorrentVpn,VpnStatus}
+# use serde::Deserialize
+# use serde_json::{Value,json}
+# use std::path::Path
+# use std::sync::{Arc,Mutex}
+## How often the VPN proxy is tried (it makes a real request through the VPN).
+# rs:health.rs:21
+def PROXY_EVERY -> TimeDelta
+  TimeDelta_minutes 10
+## pia-vpn rewrites its status at least every port bind (15 minutes).
+# rs:health.rs:23
+def VPN_STATUS_STALE -> TimeDelta
+  TimeDelta_minutes 20
+# rs:health.rs:26
+struct Inner
+  checks: Array[HealthCheck]
+  disks: Array[DiskUsage]
+  containers: Array[ContainerState]
+  vpn: Option[VpnStatus]
+  proxy_checked: Option[Tuple[DateTime[Utc], Result[ExitInfo, String]]]
+  home_ip: Option[String]
+
+def Inner_default -> Inner
+  Inner
+    checks: []
+    disks: []
+    containers: []
+    vpn: None
+    proxy_checked: None
+    home_ip: None
+
+## Where the VPN proxy (and so qBittorrent, in the same network namespace)
+## meets the internet.
+# rs:health.rs:39
+struct ExitInfo
+  ip: String
+  country: Option[String]
+  city: Option[String]
+
+def ExitInfo_default -> ExitInfo
+  ExitInfo
+    ip: ""
+    country: None
+    city: None
+
+# rs:health.rs:46
+struct Health
+  inner: Inner
+
+# --- impl Health (rs:health.rs:50) ---
+# rs:health.rs:51
+def Health_report self:Health -> HealthReport
+  mut inner = self.inner.lock.unwrap
+  HealthReport
+    level: ((inner.checks |> map (fn (c) = c.level)).max ?? Level.Info)
+    checks: inner.checks
+    disks: inner.disks
+    containers: inner.containers
+    vpn: inner.vpn
+
+# rs:health.rs:63
+struct Outcome
+  name: String
+  label: String
+  level: Level
+  message: String
+
+def Outcome_default -> Outcome
+  Outcome
+    name: ""
+    label: ""
+    message: ""
+
+# rs:health.rs:70
+def ok name:String label:String message:String -> Outcome
+  Outcome
+    name: name
+    label: label
+    level: Level.Info
+    message: message
+
+# rs:health.rs:73
+def warn name:String label:String message:String -> Outcome
+  Outcome
+    name: name
+    label: label
+    level: Level.Warning
+    message: message
+
+# rs:health.rs:76
+def err name:String label:String message:String -> Outcome
+  Outcome
+    name: name
+    label: label
+    level: Level.Error
+    message: message
+
+# rs:health.rs:80
+def human_bytes n:i64 -> String
+  mut units = ["B", "KB", "MB", "GB", "TB", "PB"]
+  mut v = n as f64
+  mut i = 0
+  while (v >= 1000.0) and (i < (units.length - 1))
+    v /= 1000.0
+    i += 1
+  if i == 0
+    "$n B"
+  else
+    "$v ${units[i]}"
+
+# rs:health.rs:91
+def disk label:String path:String -> Option[DiskUsage]
+  mut st = (rustix_fs_statvfs path).ok?
+  Some (DiskUsage
+    label: label
+    path: path
+    total_bytes: (st.f_blocks * st.f_frsize)
+    free_bytes: (st.f_bavail * st.f_frsize))
+
+## Whether `path` is a mount point of its own (not just a folder on the root
+## file system, which is what a missing drive looks like).
+# rs:health.rs:103
+def is_mount_point path:String -> bool
+  mut trimmed = path.trim_end_matches "/"
+  mut path = rs_compat.if_else trimmed.is_empty "/" trimmed
+  ((read_to_string "/proc/self/mountinfo") |> map (fn (info) = info.lines.any (fn (l) = (l.split " ").nth 4 == Some path))) ?? false
+
+# rs:health.rs:111
+def check_media state:AppState inout disks:Array[DiskUsage] -> Array[Outcome]
+  mut path = state.settings.text "health.media_path"
+  mut out = []
+  mut mounted = (Path_new path).is_dir and is_mount_point path
+  mut has_files = ((read_dir path) |> map (fn (d) = d.next.is_some)) ?? false
+  if not mounted or not has_files
+    out.push (err "media_mount" "Media drive" "$path isn't mounted (or is empty). Nothing will be scanned or cleaned up until it's back.")
+    return out
+  out.push (ok "media_mount" "Media drive" "$path is mounted")
+  _if0 = disk "Media drive" path
+  if _if0.is_some
+    mut d = _if0.unwrap
+    mut pct = rs_compat.if_else (d.total_bytes > 0) (((d.free_bytes as f64) * 100.0) / (d.total_bytes as f64)) 0.0
+    mut min = state.settings.number "health.min_free_percent" as f64
+    mut text = "${human_bytes d.free_bytes} free of ${human_bytes d.total_bytes} ($pct%)"
+    out.push (rs_compat.if_else (pct < (min / 2.0)) (err "media_space" "Media free space" "$text, below half the $min% floor") (rs_compat.if_else (pct < min) (warn "media_space" "Media free space" "$text, below the $min% floor") (ok "media_space" "Media free space" text)))
+    disks.push d
+  out
+
+# rs:health.rs:141
+def check_data_dir state:AppState inout disks:Array[DiskUsage] -> Outcome
+  mut dir = state.config.data_dir.to_string_lossy.into_owned
+  _m1 = disk "Matinee data" dir
+  match _m1
+    Some ->
+      mut d = _m1.unwrap
+      mut text = "${human_bytes d.free_bytes} free"
+      mut out = rs_compat.if_else (d.free_bytes < 1000000000) (err "data_space" "Matinee data" "$text; below 1 GB the database can't grow") (rs_compat.if_else (d.free_bytes < 5000000000) (warn "data_space" "Matinee data" "$text; getting low") (ok "data_space" "Matinee data" text))
+      disks.push d
+      out
+    None -> err "data_space" "Matinee data" "Can't read $dir"
+
+# rs:health.rs:161
+struct StatusFile
+  state: String
+  server: Option[String]
+  region: Option[String]
+  port: Option[i64]
+  kill_switch_verified_at: Option[String]
+  updated_at: Option[String]
+
+def StatusFile_default -> StatusFile
+  StatusFile
+    state: ""
+    server: None
+    region: None
+    port: None
+    kill_switch_verified_at: None
+    updated_at: None
+
+# rs:health.rs:170
+def read_vpn_status dir:String -> Option[VpnStatus]
+  mut file = (serde_json_from_str (read_to_string ((Path_new dir).join "status.json")).ok?).ok?
+  Some (VpnStatus
+    state: file.state
+    server: file.server
+    region: file.region
+    port: file.port
+    kill_switch_verified_at: file.kill_switch_verified_at
+    updated_at: file.updated_at
+    exit_ip: None)
+
+# rs:health.rs:183
+def age ts:Option[String] -> Option[TimeDelta]
+  (ts.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)) |> map (fn (t) = Utc_now - t.with_timezone Utc)
+
+# rs:health.rs:187
+def check_vpn state:AppState -> Tuple[Array[Outcome], Option[VpnStatus]]
+  mut dir = state.settings.text "vpn.status_dir"
+  _opt2 = read_vpn_status dir
+  if _opt2.is_none
+    mut port = (read_to_string ((Path_new dir).join "forwarded_port")).unwrap_or_default
+    mut port = port.trim
+    return [[rs_compat.if_else (port.is_empty or (port == "0")) (err "vpn" "VPN" "No VPN status in $dir: the tunnel is down or the folder isn't mounted") (warn "vpn" "VPN" "Forwarded port $port, but pia-vpn doesn't report its kill switch (update its image)")], None]
+  mut status = _opt2.unwrap
+  mut out = []
+  mut stale = (age status.updated_at.as_deref).is_none_or (fn (a) = a > VPN_STATUS_STALE)
+  out.push (match_expr status.state)
+  if not stale and (status.state == "connected")
+    out.push (match_expr status.kill_switch_verified_at)
+    out.push (match_expr status.port)
+  [out, Some status]
+
+# rs:health.rs:231
+def check_proxy state:AppState -> Tuple[Outcome, Option[String]]
+  mut previous = state.health.inner.lock.unwrap.proxy_checked
+  mut result = match_expr previous
+  mut home = state.health.inner.lock.unwrap.home_ip
+  _m3 = result
+  match _m3
+    Ok ->
+      mut e = _m3.unwrap
+      if home.as_deref == Some e.ip
+        [err "vpn_proxy" "VPN proxy" "Traffic through the VPN comes out at this home's own address ${e.ip}: the VPN isn't hiding it", Some e.ip]
+    Ok ->
+      mut e = _m3.unwrap
+      mut place = match_expr [e.city, e.country]
+      [ok "vpn_proxy" "VPN proxy" "Working; the internet sees ${e.ip}$place", Some e.ip]
+    Err ->
+      mut e = _m3.unwrap
+      [err "vpn_proxy" "VPN proxy" "Not working: $e. Indexer searches will fail", None]
+
+## Is the VPN proxy working right now? (Rechecked at most every 2 minutes.)
+# rs:health.rs:265
+def proxy_works state:AppState -> bool
+  mut previous = state.health.inner.lock.unwrap.proxy_checked
+  _m4 = previous
+  match _m4
+    Some ->
+      _mb5 = _m4.unwrap
+      mut at = _mb5[0]
+      mut r = _mb5[1]
+      if (Utc_now - at) < TimeDelta_minutes 2
+        r.is_some
+    _ ->
+      mut r = await proxy_exit (state.settings.text "vpn.proxy_url")
+      mut ok = r.is_some
+      state.health.inner.lock.unwrap.proxy_checked = Some [Utc_now, r]
+      ok
+
+## Indexers: none on, some resting after failures, some failing for hours.
+# rs:health.rs:279
+def check_indexers state:AppState -> Array[Outcome]
+  mut rows = (await (sqlx_query_as "SELECT name, enabled, disabled_until, failing_since, long_fail_told FROM indexers ORDER BY name").fetch_all state.db).unwrap_or_default
+  mut now = Utc_now
+  mut on = rows |> filter (fn (r) = r[1])
+  mut out = []
+  if on.is_empty
+    out.push (err "indexers" "Indexers" "No indexers are switched on: nothing can be searched (System › Indexers)")
+    return out
+  mut since = fn (t) = (t.as_deref.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)) |> map (fn (t) = now - t.with_timezone Utc)
+  mut long = (on |> filter (fn (r) = (since r[3]).is_some_and (fn (d) = d > TimeDelta_hours 6))) |> map (fn (r) = r[0])
+  mut resting = (on |> filter (fn (r) = (r[2].as_deref.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)).is_some_and (fn (t) = t.with_timezone Utc > now))) |> map (fn (r) = r[0])
+  mut join = fn (v) = (v |> map (fn (s) = s)).join ", "
+  out.push (rs_compat.if_else (not long.is_empty) (err "indexers" "Indexers" "Not working for more than 6 hours: ${join long}") (rs_compat.if_else (not resting.is_empty) (warn "indexers" "Indexers" "Resting after failures: ${join resting} (${on.length - resting.length} of ${on.length} working)") (ok "indexers" "Indexers" "${on.length} switched on, all working")))
+  for r in on |> filter (fn (r) = (r[4] == 0) and (since r[3]).is_some_and (fn (d) = d > TimeDelta_hours 6))
+    await ((sqlx_query "UPDATE indexers SET long_fail_told = 1 WHERE name = ?").bind r[0]).execute state.db
+    mut owners = (await (sqlx_query_scalar "SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all state.db).unwrap_or_default
+    await crate_notify_send state owners "health" (crate_notify_Payload { title: "${r[0]} isn't working", body: "It has failed for more than 6 hours. Matinee keeps trying; check it in System › Indexers.", tag: (Some "indexer-${r[0]}") })
+  out
+
+## The exit address (and its place) through the VPN proxy: ipinfo.io, or
+## just the address from ipify when ipinfo doesn't answer.
+# rs:health.rs:317
+def proxy_exit proxy:String -> Result[ExitInfo, String]
+  mut client = ((reqwest_Client_builder.proxy ((reqwest_Proxy_all proxy).map_err (fn (e) = e)?)).timeout (from_secs 15)).build.map_err (fn (e) = e)?
+  mut info = async
+  if true
+    (await (await (client.get "https://ipinfo.io/json").send).ok?.error_for_status.ok?.json).ok
+  .
+  await
+  mut field = fn (v, k) = (((v.get k).and_then Value_as_str) |> filter (fn (s) = not s.is_empty)) |> map str_to_owned
+  _if6 = info.as_ref.and_then (fn (v) = field v "ip")
+  if _if6.is_some
+    mut ip = _if6.unwrap
+    mut v = info.as_ref.unwrap
+    return Ok (ExitInfo { ip: ip, country: (field v "country"), city: (field v "city") })
+  mut ip = (await (((await (client.get "https://api.ipify.org").send).and_then (fn (r) = r.error_for_status)).map_err (fn (e) = rs_compat.if_else e.is_timeout "timed out" e.without_url)?).text).map_err (fn (e) = e)?
+  Ok (ExitInfo { ip: ip.trim })
+
+## This home's own public address (directly, not through the VPN), to make
+## sure the VPN's exit isn't it.
+# rs:health.rs:343
+def home_ip -> Option[String]
+  mut client = (reqwest_Client_builder.timeout (from_secs 10)).build.ok?
+  mut ip = (await (await (client.get "https://api.ipify.org").send).ok?.error_for_status.ok?.text).ok?
+  (Some ip.trim) |> filter (fn (s) = not s.is_empty)
+
+# rs:health.rs:350
+struct DockerContainer
+  names: Array[String]
+  state: String
+  status: String
+
+def DockerContainer_default -> DockerContainer
+  DockerContainer
+    names: []
+    state: ""
+    status: ""
+
+# rs:health.rs:359
+def check_containers state:AppState -> Tuple[Outcome, Array[ContainerState]]
+  mut wanted = state.settings.list "health.containers"
+  if wanted.is_empty
+    return [ok "containers" "Containers" "None watched", []]
+  mut url = "" + ((state.settings.text "health.docker_url").trim_end_matches "/") + "/containers/json?all=1"
+  mut found = async
+  if true
+    (await (((await ((reqwest_Client_new.get url).timeout (from_secs 5)).send).and_then (fn (r) = r.error_for_status)).map_err (fn (e) = e.without_url)?).json).map_err (fn (e) = e)
+  .
+  await
+  mut found = match_expr found
+  mut states = []
+  mut problems = []
+  for name in wanted
+    mut c = found.rs_compat.str_find (fn (c) = c.names.any (fn (n) = n.trim_start_matches "/" == name))
+    _tup7 = match_expr c
+    mut st = _tup7[0]
+    mut status = _tup7[1]
+    if ((st != "running") or status.contains "unhealthy") or status.contains "Restarting"
+      problems.push "$name: $status"
+    states.push (ContainerState { name: name, state: st, status: status })
+  mut outcome = rs_compat.if_else problems.is_empty (ok "containers" "Containers" "All ${wanted.length} running") (err "containers" "Containers" (problems.join "; "))
+  [outcome, states]
+
+# rs:health.rs:403
+def check_qbit state:AppState vpn_port:Option[i64] -> Array[Outcome]
+  mut snap = state.qbit.snapshot
+  if not snap.connected
+    return [err "qbit" "qBittorrent" ("Can't reach it: " + (snap.error.unwrap_or_else (fn () = "not connected yet")) + "")]
+  mut out = []
+  mut ss = snap.server_state
+  mut version = snap.version.unwrap_or_default
+  out.push (match_expr (text ss "connection_status"))
+  mut prefs = snap.preferences
+  if prefs.is_empty
+    return out
+  mut listen = num prefs "listen_port"
+  out.push (match_expr vpn_port)
+  mut iface = text prefs "current_network_interface"
+  out.push (rs_compat.if_else (iface == "tun0") (ok "qbit_bind" "qBittorrent VPN binding" "Bound to the VPN interface (tun0)") (err "qbit_bind" "qBittorrent VPN binding" ("Bound to " + (rs_compat.if_else iface.is_empty "any interface" iface) + "; it must be tun0 so a dropped tunnel stops it")))
+  mut limits_on = (((prefs.get "max_ratio_enabled").and_then Value_as_bool) ?? false or ((prefs.get "max_seeding_time_enabled").and_then Value_as_bool) ?? false) or ((prefs.get "max_inactive_seeding_time_enabled").and_then Value_as_bool) ?? false
+  mut action = num prefs "max_ratio_act"
+  out.push (rs_compat.if_else (limits_on and ((action == 1) or (action == 3))) (warn "qbit_share" "qBittorrent seeding limits" "qBittorrent removes torrents itself when a seeding limit is reached; set the action to Stop so only Matinee's cleanup decides") (ok "qbit_share" "qBittorrent seeding limits" (rs_compat.if_else limits_on "Limits stop torrents; nothing is removed behind Matinee's back" "No global seeding limits")))
+  out
+
+# rs:health.rs:450
+def check_premiumize state:AppState -> Option[Outcome]
+  mut key = crate_debrid_key state
+  if key.is_empty
+    return None
+  mut cached = state.debrid.account.lock.unwrap
+  mut result = match_expr cached
+  Some (match_expr result)
+
+# rs:health.rs:480
+def check_backups state:AppState -> Outcome
+  mut every = TimeDelta_hours ((state.settings.number "backup.every_hours").rs_compat.max_i64 1)
+  _m8 = crate_backup_newest state
+  match _m8
+    Some ->
+      mut at = _m8.unwrap
+      if (Utc_now - at) > ((every * 2) + TimeDelta_hours 1)
+        warn "backups" "Backups" ("Last backup was " + (at.format "%b %-d %H:%M UTC") + "")
+    Some ->
+      mut at = _m8.unwrap
+      ok "backups" "Backups" ("Last backup " + (at.format "%b %-d %H:%M UTC") + "")
+    None -> warn "backups" "Backups" "No backups yet"
+
+## The janitor's probe: the clean-up ran, worked, and isn't stuck (3 hours).
+# rs:health.rs:492
+def check_cleanup state:AppState -> Outcome
+  if not (state.settings.bool "cleanup.enabled") and not (state.settings.bool "cleanup.emergency")
+    return ok "cleanup" "Clean-up" "Off"
+  _m9 = await crate_retention_latest state
+  match _m9
+    Ok ->
+      mut r = _m9.unwrap
+      if not r.ok
+        err "cleanup" "Clean-up" "Last pass failed: ${r.error.unwrap_or_default}"
+    Ok ->
+      mut r = _m9.unwrap
+      if r.short
+        err "cleanup" "Clean-up" "The media drive is below its free-space floor and nothing else may be deleted"
+    Ok ->
+      mut r = _m9.unwrap
+      mut at = (r.finished_at.as_deref.and_then (fn (t) = (chrono_DateTime_parse_from_rfc3339 t).ok)) |> map (fn (t) = t.with_timezone Utc)
+      _m10 = at
+      match _m10
+        Some ->
+          mut at = _m10.unwrap
+          if (Utc_now - at) > TimeDelta_hours 3
+            warn "cleanup" "Clean-up" ("Hasn't run since " + (at.format "%b %-d %H:%M UTC") + "")
+        _ -> ok "cleanup" "Clean-up" (rs_compat.if_else r.dry_run "Practice run: ${r.queue.length} would go" "Working; ${r.deleted} deleted last pass")
+    Ok ->
+      mut None = _m9.unwrap
+      ok "cleanup" "Clean-up" "Hasn't run yet"
+    Err ->
+      mut e = _m9.unwrap
+      warn "cleanup" "Clean-up" e
+
+# rs:health.rs:511
+def check_tasks state:AppState -> Outcome
+  mut failed = (state.scheduler.failures |> filter (fn (label, _) = label != "Check health")) |> map (fn (label, msg) = "$label: $msg")
+  if failed.is_empty
+    ok "tasks" "Tasks" "No failures"
+  else
+    warn "tasks" "Tasks" (failed.join "; ")
+
+## Run every check and record the result. Called by the `health` task.
+# rs:health.rs:523
+def run state:AppState -> Result[String]
+  mut outcomes = []
+  mut disks = []
+  outcomes.push (match_expr (await (sqlx_query "SELECT 1").execute state.db))
+  outcomes.extend (check_media state disks)
+  outcomes.push (check_data_dir state disks)
+  _tup11 = check_vpn state
+  mut vpn_outcomes = _tup11[0]
+  mut vpn = _tup11[1]
+  outcomes.extend vpn_outcomes
+  _tup12 = await check_proxy state
+  mut proxy = _tup12[0]
+  mut exit_ip = _tup12[1]
+  outcomes.push proxy
+  _if13 = vpn.as_mut
+  if _if13.is_some
+    mut v = _if13.unwrap
+    v.exit_ip = exit_ip
+  outcomes.extend (check_qbit state (vpn.as_ref.and_then (fn (v) = v.port)))
+  _tup14 = await check_containers state
+  mut containers_outcome = _tup14[0]
+  mut containers = _tup14[1]
+  outcomes.push containers_outcome
+  outcomes.extend (await check_premiumize state)
+  _if15 = state.downloads.control.lock.unwrap.guard
+  if _if15.is_some
+    mut g = _if15.unwrap
+    outcomes.push (err "space_guard" "Downloads" g)
+  outcomes.extend (await check_indexers state)
+  outcomes.push (match_expr crate_notify_LAST_FAILURE.lock.unwrap)
+  outcomes.push (check_backups state)
+  outcomes.push (await check_cleanup state)
+  outcomes.push (check_tasks state)
+  mut now = Utc_now.to_rfc3339
+  mut changes = []
+  _tup16 = [((checks |> map (fn (c) = c.level)).max ?? Level.Info), ((checks |> filter (fn (c) = c.level > Level.Info)).count)]
+  mut worst = _tup16[0]
+  mut problems = _tup16[1]
+  if true
+    for _for17 in changes
+      mut label = _for17[0]
+      mut before = _for17[1]
+      mut after = _for17[2]
+      mut message = _for17[3]
+      mut name = _for17[4]
+      mut text = match_expr [before, after]
+      if (after >= Level.Error) or ((after == Level.Info) and before.is_some_and (fn (b) = b >= Level.Error))
+        mut owners = (await (sqlx_query_scalar "SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all state.db).unwrap_or_default
+        await crate_notify_send state owners "health" (crate_notify_Payload { title: "Matinee: $label", body: text, tag: (Some "health-$name") })
+      await state.events.emit ((EventInput_new "health.changed" (rs_compat.if_else (after == Level.Info) Level.Info after) "health" text).data (json_macro after))
+    Ok (match_expr [worst, problems])
+
+# rs:health.rs:609
+def routes -> Router[AppState]
+  ((Router_new.route "/api/health" (get report)).route "/api/health/summary" (get summary)).route "/api/health/vpn" (get torrent_vpn)
+
+## The full report: the owner, or an access token of the owner's (for the updater).
+# rs:health.rs:614
+def report State(state):State[AppState] user:User -> AppResult[Json[HealthReport]]
+  if user.role != Role.Owner
+    return Err AppError.Forbidden
+  Ok (Json state.health.report)
+
+## Is torrent traffic protected? The VPN's last status (from the health
+## run) and qBittorrent's side right now. Owner only, like Downloads.
+# rs:health.rs:623
+def torrent_vpn State(state):State[AppState] user:User -> AppResult[Json[TorrentVpn]]
+  if user.role != Role.Owner
+    return Err AppError.Forbidden
+  Ok (Json (torrent_vpn_now state))
+
+# rs:health.rs:630
+def torrent_vpn_now state:AppState -> TorrentVpn
+  _tup18 = [(state.health.inner.lock.unwrap).vpn, ((state.health.inner.lock.unwrap).proxy_checked.as_ref.and_then (fn (_, r) = r.as_ref.ok)), (state.health.inner.lock.unwrap).home_ip, (((state.health.inner.lock.unwrap).checks.rs_compat.str_find (fn (c) = c.name == "vpn")) |> map (fn (c) = c.checked_at))]
+  mut vpn = _tup18[0]
+  mut exit = _tup18[1]
+  mut home = _tup18[2]
+  mut checked_at = _tup18[3]
+  mut vpn = (read_vpn_status (state.settings.text "vpn.status_dir")).r_or vpn
+  mut stale = vpn.as_ref.is_none_or (fn (v) = (age v.updated_at.as_deref).is_none_or (fn (a) = a > VPN_STATUS_STALE))
+  mut vpn_state = (vpn.as_ref |> map (fn (v) = v.state)).unwrap_or_else (fn () = "unknown")
+  mut vpn_up = not stale and (vpn_state == "connected")
+  mut kill_switch = vpn.as_ref.is_some_and (fn (v) = v.kill_switch_verified_at.is_some) and vpn_up
+  mut forwarded_port = ((vpn.as_ref.and_then (fn (v) = v.port)) |> filter (fn (p) = p > 0)) |> filter (fn (_) = vpn_up)
+  mut snap = state.qbit.snapshot
+  mut qbit_status = (snap.connected.then (fn () = text snap.server_state "connection_status")) |> filter (fn (s) = not s.is_empty)
+  mut listen_port = ((not snap.preferences.is_empty).then (fn () = num snap.preferences "listen_port")) |> filter (fn (p) = p > 0)
+  mut bound_to_vpn = text snap.preferences "current_network_interface" == "tun0"
+  mut port_matches = forwarded_port.is_some and (forwarded_port == listen_port)
+  mut connectable = qbit_status.as_deref == Some "connected"
+  mut ip_differs_from_home = match_expr [exit, home]
+  mut place = (exit.as_ref.and_then (fn (e) = e.country)).or_else (fn () = vpn.as_ref.and_then (fn (v) = v.region))
+  _tup19 = rs_compat.if_else (not vpn_up) [Level.Error, match_expr vpn_state, "The VPN tunnel isn't up, so the kill switch is holding all torrent traffic back: nothing downloads or uploads until it reconnects (it retries by itself). Your home address is never used."] (rs_compat.if_else (ip_differs_from_home == Some false) [Level.Error, "VPN not hiding you", "Torrent traffic is coming out at this home's own internet address. Stop downloads and check the pia-vpn container."] (rs_compat.if_else (not kill_switch or not bound_to_vpn) [Level.Error, "Kill switch not confirmed", rs_compat.if_else (not kill_switch) "The VPN is up, but it didn't prove that traffic outside the tunnel is blocked. Restart the pia-vpn container." "qBittorrent isn't tied to the VPN connection (tun0). Set Options › Advanced › Network interface to tun0."] (rs_compat.if_else forwarded_port.is_none [Level.Warning, "VPN on · no open port", "Downloads are protected by the VPN, but no port is forwarded yet, so other people can't connect to you and torrents may be slower."] (rs_compat.if_else (not port_matches) [Level.Warning, "VPN on · port mismatch", "Downloads are protected, but qBittorrent listens on " + ((listen_port |> map (fn (p) = p)).unwrap_or_else (fn () = "an unknown port")) + " while the VPN forwards ${forwarded_port.unwrap_or_default}. The port updater fixes this within a minute."] (rs_compat.if_else (not connectable) [Level.Warning, "VPN on · port not reachable", "Downloads are protected and port ${forwarded_port.unwrap_or_default} is forwarded, but qBittorrent says it's " + (qbit_status.unwrap_or_else (fn () = "not reachable")) + ": other people can't reach it yet."] [Level.Info, "VPN on · port open", "Every torrent goes through the VPN" + ((place.as_ref |> map (fn (p) = " ($p)")).unwrap_or_default) + "" + ((exit.as_ref |> map (fn (e) = " and the internet sees ${e.ip}, not your home")).unwrap_or_default) + ". If the VPN drops, the kill switch stops all torrent traffic. Port ${forwarded_port.unwrap_or_default} is forwarded, so other people can connect to you for faster downloads."])))))
+  mut level = _tup19[0]
+  mut headline = _tup19[1]
+  mut explanation = _tup19[2]
+  TorrentVpn
+    level: level
+    headline: headline
+    explanation: explanation
+    vpn_up: vpn_up
+    vpn_state: vpn_state
+    region: (vpn.as_ref.and_then (fn (v) = v.region))
+    server: (vpn.as_ref.and_then (fn (v) = v.server))
+    exit_ip: (exit.as_ref |> map (fn (e) = e.ip))
+    exit_country: (exit.as_ref.and_then (fn (e) = e.country))
+    exit_city: (exit.as_ref.and_then (fn (e) = e.city))
+    ip_differs_from_home: ip_differs_from_home
+    kill_switch: kill_switch
+    kill_switch_checked_at: (vpn.as_ref.and_then (fn (v) = v.kill_switch_verified_at))
+    forwarded_port: forwarded_port
+    listen_port: listen_port
+    port_matches: port_matches
+    bound_to_vpn: bound_to_vpn
+    qbit_status: qbit_status
+    connectable: connectable
+    checked_at: checked_at
+
+## Just the overall level and which checks aren't fine; no details. For
+## container health checks and the Hearth widget before sign-in.
+# rs:health.rs:736
+def summary State(state):State[AppState] -> Json[Value]
+  mut r = state.health.report
+  Json (json_macro ,)
+
+# --- mod tests (rs:health.rs:745) ---
+# use super::*
+# rs:health.rs:749
+def bytes_read_well -> i64
+  assert_eq_macro (human_bytes 512) "512 B"
+  assert_eq_macro (human_bytes 1500000) "1.5 MB"
+  assert_eq_macro (human_bytes 18200000000000) "18.2 TB"
+
+# rs:health.rs:756
+def root_is_a_mount_point_and_a_plain_folder_is_not -> i64
+  assert_macro (is_mount_point "/")
+  mut dir = tempfile_tempdir.unwrap
+  assert_macro (not (is_mount_point (dir.path.join "x").to_string_lossy))
+

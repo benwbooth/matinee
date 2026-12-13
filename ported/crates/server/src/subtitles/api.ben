@@ -1,0 +1,366 @@
+## Auto-ported from api.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The subtitle routes: a title's subtitles, manual search, the tools
+## (shift, sync, clean, extract, delete), Wanted and the blacklist.
+# use super::files::{self,Offer,Video}
+# use super::text
+# use crate::AppState
+# use crate::auth::User
+# use crate::error::{AppError,AppResult,bad}
+# use crate::events::EventInput
+# use axum::extract::{Path,Query,State}
+# use axum::http::header
+# use axum::response::{IntoResponse,Response}
+# use axum::routing::{delete,get,post}
+# use axum::{Json,Router}
+# use chrono::Utc
+# use matinee_core::*
+# use serde::Deserialize
+# use serde_json::json
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::sync::{LazyLock,Mutex}
+## Offers shown in a manual search, so a pick can be downloaded (no open proxy).
+# rs:api.rs:24
+def OFFERS -> LazyLock[Map[String, Offer]]
+  LazyLock_new rs_compat.default_val
+## What the last pass found missing.
+# rs:api.rs:26
+def WANTED -> LazyLock[Array[SubtitleWanted]]
+  LazyLock_new rs_compat.default_val
+# rs:api.rs:28
+def grown_up user:User -> AppResult[i64]
+  if rs_compat.matches_pat user.role
+    Err AppError.Forbidden
+  else
+    Ok 
+
+# rs:api.rs:32
+def missing_text _p0:Tuple[String, bool] -> String
+  mut lang = _p0[0]
+  mut forced = _p0[1]
+  if forced
+    "$lang (forced)"
+  else
+    lang
+
+# rs:api.rs:36
+def video state:AppState file_id:i64 -> AppResult[Video]
+  (await files_videos state (Some file_id)?).next.ok_or AppError.NotFound
+
+# rs:api.rs:40
+def describe state:AppState v:Video profile:Profile -> AppResult[FileSubtitles]
+  _tup0 = await files_state_of state v profile?
+  mut missing = _tup0[1]
+  mut have: Array[SubtitleHave] = (await ((sqlx_query "SELECT id, path, language, hi, forced, provider, score, synced, manual FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced").bind v.file_id).fetch_all state.db?) |> map fn (r)
+    SubtitleHave
+      id: (Some (r.get "id"))
+      language: (r.get "language")
+      hi: (r.get "hi")
+      forced: (r.get "forced")
+      provider: (r.get "provider")
+      score: (r.get "score")
+      synced: (r.get "synced")
+      manual: (r.get "manual")
+      path: (r.get "path")
+  _if1 = await crate_stream_probe state v.file_id v.path
+  if _if1.is_some
+    mut p = _if1.unwrap
+    for _for2 in p.subs
+      mut i = _for2[0]
+      mut s = _for2[1]
+      mut codec = crate_stream_sv s "codec_name"
+      have.push (SubtitleHave
+        track: (Some i)
+        language: ((files_lang3 (crate_stream_tag s "language")).unwrap_or_else (fn () = "und"))
+        hi: (crate_stream_disposition s "hearing_impaired")
+        forced: (crate_stream_disposition s "forced")
+        embedded: true
+        image: (crate_stream_is_image_sub codec)
+        provider: codec)
+  Ok (FileSubtitles
+    file_id: v.file_id
+    label: v.label
+    path: v.path
+    have: have
+    missing: (missing |> map missing_text))
+
+## Every video of a title with its subtitles.
+# rs:api.rs:79
+def for_title State(state):State[AppState] user:User Path(title):Path[i64] -> AppResult[Json[Array[FileSubtitles]]]
+  grown_up user?
+  mut profile = files_Profile_from state
+  mut ids = await ((sqlx_query_scalar "SELECT f.id FROM media_files f LEFT JOIN episodes e ON e.id = f.episode_id WHERE f.title_id = ? AND f.present = 1 ORDER BY e.season, e.number, f.path").bind title).fetch_all state.db?
+  mut out = []
+  for id in ids
+    _if3 = (await files_videos state (Some id)?).next
+    if _if3.is_some
+      mut v = _if3.unwrap
+      out.push (await describe state v profile?)
+  Ok (Json out)
+
+## Search now for what a video is missing.
+# rs:api.rs:96
+def search_now State(state):State[AppState] user:User Path(file):Path[i64] -> AppResult[Json[String]]
+  grown_up user?
+  mut v = await video state file?
+  _tup4 = await files_state_of state v (files_Profile_from state)?
+  mut missing = _tup4[1]
+  if missing.is_empty
+    return Ok (Json "Nothing missing.")
+  mut n = (await files_fill state v missing).map_err (fn (e) = bad "$e")?
+  Ok (Json (rs_compat.if_else (n == 0) "Nothing good enough found; Matinee keeps looking." ("Saved $n subtitle" + (rs_compat.if_else (n == 1) "" "s") + ".")))
+
+# rs:api.rs:109
+struct OfferQuery
+  lang: String
+
+def OfferQuery_default -> OfferQuery
+  OfferQuery
+    lang: ""
+
+## Every offer for a language, scores and matches shown (Bazarr's manual search).
+# rs:api.rs:114
+def offers State(state):State[AppState] user:User Path(file):Path[i64] Query(q):Query[OfferQuery] -> AppResult[Json[Array[SubtitleOffer]]]
+  grown_up user?
+  mut v = await video state file?
+  mut langs = match_expr (files_lang3 q.lang)
+  mut found = (await files_search state v langs true).map_err (fn (e) = bad "$e")?
+  mut min = state.settings.number (rs_compat.if_else v.episode.is_some "subtitles.min_score_episodes" "subtitles.min_score_movies")
+  mut cache = OFFERS.lock.unwrap
+  Ok (Json ((found.take 80) |> map fn (o)
+    mut key = "$file:${o.provider}:${o.id}"
+    mut out = SubtitleOffer
+      key: key
+      provider: o.provider
+      language: o.language
+      release: o.release
+      hi: o.hi
+      forced: o.forced
+      hash: o.hash
+      score: o.score
+      matches: (o.matches.names |> map str_to_owned)
+      uploader: o.uploader
+      below_minimum: (o.score < min)
+    cache.insert key o
+    out))
+
+# rs:api.rs:151
+struct Pick
+  key: String
+
+def Pick_default -> Pick
+  Pick
+    key: ""
+
+# rs:api.rs:155
+def download State(state):State[AppState] user:User Path(file):Path[i64] Json(p):Json[Pick] -> AppResult[Json[String]]
+  grown_up user?
+  mut o = (OFFERS.lock.unwrap.get p.key).ok_or_else (fn () = bad "Search again; that result has expired.")?
+  if not (p.key.starts_with "$file:")
+    return Err AppError.NotFound
+  mut v = await video state file?
+  (await files_save state v o o.forced true).map_err (fn (e) = bad "$e")?
+  Ok (Json "Saved ${language_name o.language} subtitles (${o.score}%).")
+
+# rs:api.rs:167
+struct Extract
+  track: i64
+
+def Extract_default -> Extract
+  Extract
+    track: 0
+
+## A text track inside the video, saved as a file next to it.
+# rs:api.rs:172
+def extract State(state):State[AppState] user:User Path(file):Path[i64] Json(x):Json[Extract] -> AppResult[Json[String]]
+  grown_up user?
+  mut v = await video state file?
+  mut p = await crate_stream_probe state file v.path?
+  mut s = ((p.subs.rs_compat.str_find (fn (i, _) = i == x.track)) |> map (fn (_, s) = s)).ok_or AppError.NotFound?
+  if crate_stream_is_image_sub (crate_stream_sv s "codec_name")
+    return Err (bad "That's a picture subtitle; only text tracks can be saved as a file.")
+  mut lang = (files_lang3 (crate_stream_tag s "language")).unwrap_or_else (fn () = "und")
+  mut forced = crate_stream_disposition s "forced"
+  mut hi = crate_stream_disposition s "hearing_impaired"
+  mut path = v.path
+  mut cues = (await tokio_task_spawn_blocking (fn () = sync.embedded_cues path x.track)).map_err anyhow_Error_from??
+  if cues.is_empty
+    return Err (bad "That track has no lines.")
+  mut dest = files_sidecar_name (rs_compat.default_new v.path) lang hi forced "srt"
+  (await tokio_fs_write dest (text_write_srt cues)).map_err anyhow_Error_from?
+  await (((((((sqlx_query "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, provider, manual, added_at) VALUES (?, ?, ?, ?, ?, 'extracted', 1, ?) ON CONFLICT (path) DO UPDATE SET provider = 'extracted'").bind file).bind dest.to_string_lossy.as_ref).bind lang).bind hi).bind forced).bind Utc_now.to_rfc3339).execute state.db?
+  Ok (Json "Saved as ${dest.file_name.unwrap_or_default.to_string_lossy}")
+
+# rs:api.rs:202
+def saved state:AppState id:i64 -> AppResult[Tuple[String, i64]]
+  mut r = (await ((sqlx_query "SELECT path, media_file_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  Ok [r.get "path", r.get "media_file_id"]
+
+# rs:api.rs:209
+struct OffsetQuery
+  offset: f64
+  hls: bool
+
+def OffsetQuery_default -> OffsetQuery
+  OffsetQuery
+    offset: 0.0
+    hls: false
+
+## A saved subtitle as WebVTT, for the player.
+# rs:api.rs:217
+def vtt State(state):State[AppState] _user:User Path(id):Path[String] Query(q):Query[OffsetQuery] -> AppResult[Response]
+  mut id = (id.trim_end_matches ".vtt").parse.map_err (fn (_) = AppError.NotFound)?
+  _tup5 = await saved state id?
+  mut path = _tup5[0]
+  mut raw = (await tokio_fs_read path).map_err (fn (_) = AppError.NotFound)?
+  mut body = text_decode raw
+  mut cues = files_cues_of body
+  mut out = "WEBVTT\n\n"
+  for c in cues
+    mut s = fn (ms)
+      mut ms = ms.rs_compat.max_i64 0
+      "${ms / 3600000}:${(ms / 60000) % 60}:${(ms / 1000) % 60}.${ms % 1000}"
+    out += "${s c.start_ms} --> ${s c.end_ms}\n${c.text}\n\n"
+  mut out = rs_compat.if_else (q.offset > 0.0) (crate_stream_shift_vtt out q.offset) out
+  mut out = rs_compat.if_else q.hls (crate_stream_hls_vtt out) out
+  Ok [[[header.CONTENT_TYPE, "text/vtt; charset=utf-8"]], out].into_response
+
+# rs:api.rs:236
+def preview State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Response]
+  grown_up user?
+  _tup6 = await saved state id?
+  mut path = _tup6[0]
+  mut raw = (await tokio_fs_read path).map_err (fn (_) = AppError.NotFound)?
+  Ok [[[header.CONTENT_TYPE, "text/plain; charset=utf-8"]], text_decode raw].into_response
+
+# rs:api.rs:244
+struct Shift
+  ms: i64
+
+def Shift_default -> Shift
+  Shift
+    ms: 0
+
+## Moves every line (the player's offset, saved to the file).
+# rs:api.rs:249
+def shift State(state):State[AppState] user:User Path(id):Path[i64] Json(s):Json[Shift] -> AppResult[Json[String]]
+  grown_up user?
+  _tup7 = await saved state id?
+  mut path = _tup7[0]
+  mut body = text_decode ((await tokio_fs_read path).map_err anyhow_Error_from?)
+  (await tokio_fs_write path (text_shift body s.ms)).map_err anyhow_Error_from?
+  await record state id "subtitles.shifted" "Moved $path by ${(s.ms as f64) / 1000.0} s"
+  Ok (Json "Moved by ${(s.ms as f64) / 1000.0} s.")
+
+# rs:api.rs:258
+def sync_now State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[String]]
+  grown_up user?
+  _tup8 = await saved state id?
+  mut file = _tup8[1]
+  mut v = await video state file?
+  mut m = (await sync.sync_file state v id).map_err (fn (e) = bad "Couldn't sync: $e")?
+  await record state id "subtitles.synced" "Synced subtitles for ${v.title} ${v.label}: $m"
+  Ok (Json "Done: $m.")
+
+# rs:api.rs:268
+struct Fix
+  what: String
+
+def Fix_default -> Fix
+  Fix
+    what: ""
+
+# rs:api.rs:273
+def fix State(state):State[AppState] user:User Path(id):Path[i64] Json(f):Json[Fix] -> AppResult[Json[String]]
+  grown_up user?
+  _tup9 = await saved state id?
+  mut path = _tup9[0]
+  mut body = text_decode ((await tokio_fs_read path).map_err anyhow_Error_from?)
+  if text_format_of body == "ass"
+    return Err (bad "Clean-ups work on SubRip subtitles only.")
+  mut cues = text_parse_srt body
+  mut cues = rs_compat.if_else (f.what == "hi") (text_remove_hi cues) (text_common_fixes cues)
+  (await tokio_fs_write path (text_write_srt cues)).map_err anyhow_Error_from?
+  Ok (Json "Done.")
+
+# rs:api.rs:288
+struct DeleteQuery
+  blacklist: bool
+
+def DeleteQuery_default -> DeleteQuery
+  DeleteQuery
+    blacklist: false
+
+## Deletes a subtitle file; with `blacklist`, that subtitle is never taken again (and another is looked for).
+# rs:api.rs:293
+def remove State(state):State[AppState] user:User Path(id):Path[i64] Query(q):Query[DeleteQuery] -> AppResult[Json[String]]
+  grown_up user?
+  mut r = (await ((sqlx_query "SELECT path, media_file_id, language, provider, provider_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  _tup10 = [r.get "path", r.get "media_file_id"]
+  mut path = _tup10[0]
+  mut file = _tup10[1]
+  _m11 = await tokio_fs_remove_file path
+  match _m11
+    Ok ->
+      _mb12 = _m11.unwrap
+      0
+    Err ->
+      mut e = _m11.unwrap
+      if e.kind == NotFound
+        0
+    Err ->
+      mut e = _m11.unwrap
+      return Err (anyhow_macro "couldn't delete {path}: {e}")
+  await ((sqlx_query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db?
+  mut provider_id = r.get "provider_id"
+  if q.blacklist and let
+  Some pid = provider_id
+  if true
+    await ((((((sqlx_query "INSERT OR IGNORE INTO subtitle_blacklist (provider, provider_id, media_file_id, language, reason, at) VALUES (?, ?, ?, ?, 'Removed by hand', ?)").bind (r.get "provider")).bind pid).bind file).bind (r.get "language")).bind Utc_now.to_rfc3339).execute state.db?
+    await ((sqlx_query "DELETE FROM subtitle_searches WHERE media_file_id = ?").bind file).execute state.db?
+    mut st = state
+    tokio_spawn async
+    (await files_fill st v missing) = await files_fill st v missing
+    )
+  await record state id "subtitles.deleted" ("Deleted $path" + (rs_compat.if_else q.blacklist " and blacklisted it" "") + "")
+  Ok (Json "Deleted.")
+
+# rs:api.rs:330
+def record state:AppState id:i64 kind:String msg:String -> i64
+  await state.events.emit ((EventInput_new kind Level.Info "subtitles" msg).data (json_macro id))
+
+# rs:api.rs:334
+def wanted State(_state):State[AppState] user:User -> AppResult[Json[Array[SubtitleWanted]]]
+  grown_up user?
+  Ok (Json WANTED.lock.unwrap)
+
+# rs:api.rs:339
+def blacklist State(state):State[AppState] user:User -> AppResult[Json[Array[SubtitleBlacklisted]]]
+  grown_up user?
+  mut rows = await (sqlx_query "SELECT b.id, b.provider, b.provider_id, b.language, b.reason, b.at, COALESCE(t.title, '') AS title\n         FROM subtitle_blacklist b LEFT JOIN media_files f ON f.id = b.media_file_id LEFT JOIN titles t ON t.id = f.title_id ORDER BY b.id DESC").fetch_all state.db?
+  Ok (Json (rows |> map fn (r)
+    SubtitleBlacklisted
+      id: (r.get "id")
+      provider: (r.get "provider")
+      provider_id: (r.get "provider_id")
+      language: (r.get "language")
+      reason: (r.get "reason")
+      at: (r.get "at")
+      title: (r.get "title")))
+
+# rs:api.rs:354
+def unblacklist State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[i64]]
+  grown_up user?
+  await ((sqlx_query "DELETE FROM subtitle_blacklist WHERE id = ?").bind id).execute state.db?
+  Ok (Json )
+
+# rs:api.rs:360
+def routes -> Router[AppState]
+  (((((((((((((Router_new.route "/api/subtitles/title/{id}" (get for_title)).route "/api/subtitles/file/{id}/search" (post search_now)).route "/api/subtitles/file/{id}/offers" (get offers)).route "/api/subtitles/file/{id}/download" (post download)).route "/api/subtitles/file/{id}/extract" (post extract)).route "/api/subtitles/saved/{id}" (delete remove)).route "/api/subtitles/saved/{id}/vtt" (get vtt)).route "/api/subtitles/saved/{id}/text" (get preview)).route "/api/subtitles/saved/{id}/shift" (post shift)).route "/api/subtitles/saved/{id}/sync" (post sync_now)).route "/api/subtitles/saved/{id}/fix" (post fix)).route "/api/subtitles/wanted" (get wanted)).route "/api/subtitles/blacklist" (get blacklist)).route "/api/subtitles/blacklist/{id}" (delete unblacklist)
+

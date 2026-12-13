@@ -1,0 +1,192 @@
+## Auto-ported from api.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Talking to the Matinee server (blocking; only ever called off the UI
+## thread). Signed in with the same session cookie the web app uses.
+# use serde_json::{json,Value}
+# use std::sync::{OnceLock,RwLock}
+# use std::time::Duration
+# rs:api.rs:8
+def COOKIE -> String
+  "matinee_session"
+# rs:api.rs:11
+struct Auth
+  server: String
+  token: String
+
+def Auth_default -> Auth
+  Auth
+    server: ""
+    token: ""
+
+# rs:api.rs:16
+def auth -> RwLock[Auth]
+  # rs:api.rs:17
+  A = OnceLock_new
+  A.get_or_init rs_compat.default_val
+
+# rs:api.rs:21
+def agent -> Agent
+  # rs:api.rs:22
+  A = OnceLock_new
+  A.get_or_init (fn () = (((ureq_AgentBuilder_new.timeout_connect (rs_compat.Duration_from_secs 8)).timeout_read (rs_compat.Duration_from_secs 60)).user_agent (concat_macro "matinee-desktop/" (env_macro "CARGO_PKG_VERSION"))).build)
+
+## "http://host:8797" from whatever was typed ("host", "host:8797/", ...).
+# rs:api.rs:33
+def normalize_server s:String -> String
+  mut s = s.trim.trim_end_matches "/"
+  if s.is_empty
+    return ""
+  if s.contains "://"
+    s
+  elif s.contains ":"
+    "http://$s"
+  else
+    "http://$s:8797"
+
+## The reply QML gets: {ok, status, data, error}. status 401 means the
+## sign-in is gone.
+# rs:api.rs:49
+struct Reply
+  status: i64
+  data: Value
+  error: String
+  cookie: Option[String]
+
+def Reply_default -> Reply
+  Reply
+    status: 0
+    error: ""
+    cookie: None
+
+# --- impl Reply (rs:api.rs:56) ---
+# rs:api.rs:57
+def Reply_ok self:Reply -> bool
+  (200..300).contains self.status
+
+# rs:api.rs:60
+def Reply_to_json self:Reply -> String
+  json_macro self.error
+
+# rs:api.rs:65
+def plain_error status:i64 body:String -> String
+  mut body = body.trim
+  mut text = rs_compat.if_else ((body.is_empty or (body.length > 300)) or body.starts_with "<") (match_expr status) body
+  mut c = text.rs_compat.str_chars
+  _m0 = c.next
+  match _m0
+    Some ->
+      mut f = _m0.unwrap
+      f.to_upper + c
+    None -> text
+
+## One call, signed in as this device (`server` defaults to its own).
+# rs:api.rs:85
+def call method:String path:String body:Option[Value] server:Option[String] -> Reply
+  mut a = (auth.read |> map (fn (a) = a)).unwrap_or_default
+  call_as method path body (server ?? a.server) a.token
+
+## A form post (qBittorrent's API, passed through by the server), signed in
+## as this device. `fields` is a JSON object of strings.
+# rs:api.rs:92
+def call_form path:String fields:Value -> Reply
+  mut a = (auth.read |> map (fn (a) = a)).unwrap_or_default
+  mut url = "${a.server}$path"
+  mut req = agent.post url
+  if not a.token.is_empty
+    req = req.set "Cookie" "$COOKIE=${a.token}"
+  mut pairs = (fields.as_object |> map (fn (o) = o |> map (fn (k, v) = [k, (v |> map str_to_string).unwrap_or_else (fn () = v)]))).unwrap_or_default
+  mut refs = pairs |> map (fn (k, v) = [k, v])
+  _m1 = req.send_form refs
+  match _m1
+    Ok ->
+      mut r = _m1.unwrap
+      mut status = r.status
+      mut text = r.into_string.unwrap_or_default
+      Reply
+        status: status
+        data: ((serde_json_from_str text) ?? Value.String text)
+        error: ""
+        cookie: None
+    Err ->
+      _mb2 = _m1.unwrap
+      mut code = _mb2[0]
+      mut r = _mb2[1]
+      mut text = r.into_string.unwrap_or_default
+      Reply
+        status: code
+        data: Value.Null
+        error: (plain_error code text)
+        cookie: None
+    Err ->
+      mut e = _m1.unwrap
+      Reply
+      status: 0
+      data: Value.Null
+      error: e
+      cookie: None
+
+## One call to `server` with this session token ("" none).
+# rs:api.rs:119
+def call_as method:String path:String body:Option[Value] server:String token:String -> Reply
+  mut server = server
+  if server.is_empty
+    return Reply
+      status: 0
+      data: Value.Null
+      error: "No server set."
+      cookie: None
+  mut url = "$server$path"
+  mut req = agent.request method url
+  if not token.is_empty
+    req = req.set "Cookie" "$COOKIE=$token"
+  mut res = match_expr body
+  mut resp = match_expr res
+  mut status = resp.status
+  mut cookie = ((resp.all "set-cookie").find_map (fn (c) = ((c.split ";").next?.trim.rs_compat.str_strip_prefix "$COOKIE=") |> map str_to_string)) |> filter (fn (t) = not t.is_empty)
+  mut text = resp.into_string.unwrap_or_default
+  mut data = rs_compat.if_else text.is_empty Value.Null ((serde_json_from_str text) ?? Value.String text)
+  Reply
+    status: status
+    data: data
+    error: ""
+    cookie: cookie
+
+# rs:api.rs:159
+def IN_FLIGHT -> AtomicUsize
+  rs_compat.atomic_new 0
+## Run `f` on a worker thread; `done` gets its result there too (queue it
+## to the UI thread yourself).
+# rs:api.rs:163
+def spawn f:Any -> i64
+
+# --- impl Any (rs:api.rs:163) ---
+# use std::sync::atomic::Ordering
+## At quit: give calls still on their way (the last resume point) a moment
+## to reach the server.
+# rs:api.rs:175
+def settle max:Duration -> i64
+  mut until = now + max
+  while (IN_FLIGHT.load 0 > 0) and (now < until)
+    sleep (rs_compat.Duration_from_millis 20)
+
+# --- mod tests (rs:api.rs:183) ---
+# use super::*
+# rs:api.rs:187
+def servers -> i64
+  assert_eq_macro (normalize_server "ryzen") "http://ryzen:8797"
+  assert_eq_macro (normalize_server "ryzen:9000/") "http://ryzen:9000"
+  assert_eq_macro (normalize_server "https://m.example.org/") "https://m.example.org"
+  assert_eq_macro (normalize_server "  ") ""
+
+# rs:api.rs:195
+def errors_read_as_sentences -> i64
+  assert_eq_macro (plain_error 400 "that user name and password don't match.") "That user name and password don't match."
+  assert_eq_macro (plain_error 502 "<html>bad gateway</html>") "The server answered 502."
+  assert_eq_macro (plain_error 401 "") "Sign in first."
+

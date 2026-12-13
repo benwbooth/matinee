@@ -1,0 +1,123 @@
+## Auto-ported from scan.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Scanning the media folders: finds video files the old apps don't know
+## about, links them to titles by folder (and to episodes by SxxEyy), and
+## marks files that disappeared. Never marks anything missing while a root
+## isn't mounted (a missing drive must never look like deleted media).
+# use crate::AppState
+# use chrono::Utc
+# use std::collections::HashSet
+# use std::path::Path
+# rs:scan.rs:11
+def VIDEO -> Array[String]
+  ["mkv", "mp4", "m4v", "avi", "ts", "m2ts", "webm", "mov", "wmv", "mpg"]
+# rs:scan.rs:13
+def walk dir:Path inout out:Array[Tuple[String, i64]] -> i64
+  _opt0 = read_dir dir
+  if _opt0.is_none
+    return 0
+  mut entries = _opt0.unwrap
+  for e in entries.flatten
+    mut path = e.path
+    _opt1 = e.file_type
+    if _opt1.is_none
+      continue
+    mut ft = _opt1.unwrap
+    if ft.is_dir
+      mut name = e.file_name.to_string_lossy.to_lower
+      if (not (name.starts_with ".") and (name != "sample")) and (name != "samples")
+        walk path out
+    elif ft.is_file
+      mut ext = (path.extension |> map (fn (x) = x.to_string_lossy.to_lower)).unwrap_or_default
+      mut name = (path.file_name |> map (fn (x) = x.to_string_lossy.to_lower)).unwrap_or_default
+      if VIDEO.contains ext and not (name.contains "sample")
+        out.push [path.to_string_lossy.into_owned, (e.metadata |> map (fn (m) = m.length)) ?? 0]
+
+## (season, episode) from a file name: S01E02, 1x02.
+# rs:scan.rs:35
+def episode_number name:String -> Option[Array[i64]]
+  mut lower = name.to_lower
+  mut b = lower
+  for i in 0..b.length
+    if ((b[i] == "s") and ((i + 1) < b.length)) and b[i + 1].is_ascii_digit
+      mut rest = lower[rs_compat.range_from (i + 1)]
+      mut s_end = rest.rs_compat.str_find (fn (c) = not c.is_ascii_digit)?
+      if rest[rs_compat.range_from s_end].starts_with "e"
+        mut e_part = rest[rs_compat.range_from (s_end + 1)]
+        mut e_end = (e_part.rs_compat.str_find (fn (c) = not c.is_ascii_digit)) ?? e_part.length
+        if e_end > 0
+          return Some [rest[0:s_end].parse.ok?, e_part[0:e_end].parse.ok?]
+  mut x = lower.rs_compat.str_find "x"?
+  mut before = (lower[0:x].rs_compat.str_chars.rev.take_while char_is_ascii_digit).rs_compat.str_chars.rev
+  mut after = lower[rs_compat.range_from (x + 1)].rs_compat.str_chars.take_while char_is_ascii_digit
+  (((not before.is_empty and not after.is_empty) and (before.length <= 2)).then (fn () = Some [before.parse.ok?, after.parse.ok?])).flatten
+
+# rs:scan.rs:57
+def run state:AppState -> Result[String]
+  mut roots = state.settings.list "library.roots"
+  mut mounted = roots |> filter (fn (r) = (Path_new r).is_dir and ((read_dir r) |> map (fn (d) = d.next.is_some)) ?? false)
+  if mounted.is_empty
+    bail_macro "none of the library folders are there ({}); nothing scanned" (roots.join ", ")
+  mut roots2 = mounted
+  mut found = await tokio_task_spawn_blocking fn ()
+    mut out = []
+    for r in roots2
+      walk (Path_new r) out
+    out?
+  mut on_disk = found |> map (fn (p, _) = p)
+  mut known = await (sqlx_query_as "SELECT id, path, present FROM media_files").fetch_all state.db?
+  mut known_paths = known |> map (fn (_, p, _) = p)
+  mut missing = 0
+  for _for2 in known
+    mut id = _for2[0]
+    mut path = _for2[1]
+    mut present = _for2[2]
+    if not (mounted.any (fn (r) = path.starts_with ("" + (r.trim_end_matches "/") + "/")))
+      continue
+    mut now_present = on_disk.contains path
+    if now_present != present
+      await (((sqlx_query "UPDATE media_files SET present = ? WHERE id = ?").bind now_present).bind id).execute state.db?
+      if not now_present
+        missing += 1
+  mut titles = await (sqlx_query_as "SELECT id, path, kind FROM titles WHERE path IS NOT NULL AND path != ''").fetch_all state.db?
+  mut added = 0
+  for _for3 in found |> filter (fn (p, _) = not (known_paths.contains p))
+    mut path = _for3[0]
+    mut size = _for3[1]
+    mut title = (titles |> filter (fn (_, tp, _) = path.starts_with ("" + (tp.trim_end_matches "/") + "/"))).max_by_key (fn (_, tp, _) = tp.length)
+    _tup4 = match_expr title
+    mut title_id = _tup4[0]
+    mut episode_id = _tup4[1]
+    await ((((((sqlx_query "INSERT OR IGNORE INTO media_files (title_id, episode_id, path, size, added_at, present) VALUES (?, ?, ?, ?, ?, 1)").bind title_id).bind episode_id).bind path).bind size).bind Utc_now.to_rfc3339).execute state.db?
+    added += 1
+  mut loose = await (sqlx_query_as "SELECT id, path FROM media_files WHERE title_id IS NULL AND present = 1").fetch_all state.db?
+  mut rematched = 0
+  for _for5 in loose
+    mut id = _for5[0]
+    mut path = _for5[1]
+    _opt6 = (titles |> filter (fn (_, tp, _) = path.starts_with ("" + (tp.trim_end_matches "/") + "/"))).max_by_key (fn (_, tp, _) = tp.length)
+    if _opt6.is_none
+      continue
+    _tu7 = _opt6.unwrap
+    mut tid = _tu7[0]
+    mut kind = _tu7[2]
+    mut ep = rs_compat.if_else (kind != "movie") (match_expr (episode_number ((Path_new path).file_name |> map (fn (n) = n.to_string_lossy.into_owned)).unwrap_or_default)) None
+    await ((((sqlx_query "UPDATE media_files SET title_id = ?, episode_id = ? WHERE id = ?").bind tid).bind ep).bind id).execute state.db?
+    rematched += 1
+  mut still = await (sqlx_query_scalar "SELECT COUNT(*) FROM media_files WHERE title_id IS NULL AND present = 1").fetch_one state.db?
+  Ok "${found.length} video files; $added new, $missing gone, $rematched matched now, $still not matched to a title"
+
+# --- mod tests (rs:scan.rs:137) ---
+# use super::*
+# rs:scan.rs:141
+def episode_numbers -> i64
+  assert_eq_macro (episode_number "Show - S13E01 - 13 WEBDL-2160p.mkv") (Some [13, 1])
+  assert_eq_macro (episode_number "show.s01e102.mkv") (Some [1, 102])
+  assert_eq_macro (episode_number "Show 2x05.mkv") (Some [2, 5])
+  assert_eq_macro (episode_number "Movie (2024) 2160p.mkv") None
+

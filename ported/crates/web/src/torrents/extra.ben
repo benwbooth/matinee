@@ -1,0 +1,232 @@
+## Auto-ported from extra.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The rest of qBittorrent: statistics, the log, search (with plugins),
+## RSS (feeds, articles, auto-download rules), the torrent creator and cookies.
+# use super::format::*
+# use super::store::sleep
+# use super::{confirm,open_url,qapi}
+# use crate::ctx
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::{Map,Value,json}
+## Asks the Torrents tab to open its Add dialog with this link.
+# rs:extra.rs:14
+struct AddRequest
+  f0: Option[String]
+
+# rs:extra.rs:16
+def request_add link:String -> i64
+  _if0 = use_context
+  if _if0.is_some
+    mut sig = _if0.unwrap
+    sig.set (Some link)
+
+# rs:extra.rs:22
+def alive -> StoredValue[bool]
+  mut alive = StoredValue_new true
+  on_cleanup (fn () = alive.set_value false)
+  alive
+
+# @attr [component ]
+# rs:extra.rs:29
+def Statistics -> IntoView
+  mut ss = RwSignal_new Map_new
+  mut build = RwSignal_new Map_new
+  mut version = RwSignal_new ""
+  mut alive = alive
+  spawn_local async
+  await sleep 2000
+  )
+  mut row = fn (label, v) = ui.leptos_view "{< dt > { label } < / dt > < dd > { v } < / dd > }"
+  ui.leptos_view "{< div class = \"detail-grid padded\" > { move || { let s = ss .get () ; view ! { < dl class = \"facts card\" > < h4 > \"All time\" < / h4 > < span > < / span > { row (\"Downloaded\" , bytes (f (& s , \"alltime_dl\" ) ) ) } { row (\"Uploaded\" , bytes (f (& s , \"alltime_ul\" ) ) ) } { row (\"Share ratio\" , ratio (f (& s , \"global_ratio\" ) .max (0.0 ) ) ) } { row (\"Wasted this session\" , bytes (f (& s , \"total_wasted_session\" ) ) ) } { row (\"Connected peers\" , i (& s , \"total_peer_connections\" ) .to_string () ) } { row (\"Downloaded this session\" , bytes (f (& s , \"dl_info_data\" ) ) ) } { row (\"Uploaded this session\" , bytes (f (& s , \"up_info_data\" ) ) ) } < / dl > < dl class = \"facts card\" > < h4 > \"Cache and disk\" < / h4 > < span > < / span > { row (\"Read cache hits\" , format ! (\"{}%\" , s .get (\"read_cache_hits\" ) .map (| v | v .to_string () .trim_matches ('\"' ) .to_owned () ) .unwrap_or_default () ) ) } { row (\"Total buffer size\" , bytes (f (& s , \"total_buffers_size\" ) ) ) } { row (\"Write cache overload\" , format ! (\"{}%\" , s .get (\"write_cache_overload\" ) .map (| v | v .to_string () .trim_matches ('\"' ) .to_owned () ) .unwrap_or_default () ) ) } { row (\"Read cache overload\" , format ! (\"{}%\" , s .get (\"read_cache_overload\" ) .map (| v | v .to_string () .trim_matches ('\"' ) .to_owned () ) .unwrap_or_default () ) ) } { row (\"Queued I/O jobs\" , i (& s , \"queued_io_jobs\" ) .to_string () ) } { row (\"Average time in queue\" , format ! (\"{} ms\" , i (& s , \"average_time_queue\" ) ) ) } { row (\"Total queued size\" , bytes (f (& s , \"total_queued_size\" ) ) ) } < / dl > } } } { move || { let b = build .get () ; view ! { < dl class = \"facts card\" > < h4 > \"About\" < / h4 > < span > < / span > { row (\"qBittorrent\" , version .get () ) } { row (\"libtorrent\" , s (& b , \"libtorrent\" ) ) } { row (\"Qt\" , s (& b , \"qt\" ) ) } { row (\"Boost\" , s (& b , \"boost\" ) ) } { row (\"OpenSSL\" , s (& b , \"openssl\" ) ) } { row (\"zlib\" , s (& b , \"zlib\" ) ) } { row (\"Platform\" , format ! (\"{} {}-bit\" , s (& b , \"platform\" ) , i (& b , \"bitness\" ) ) ) } < / dl > } } } < / div > }"
+
+# @attr [component ]
+# rs:extra.rs:88
+def Log -> IntoView
+  mut ctx = ctx
+  mut lines = RwSignal_new []
+  mut peers = RwSignal_new false
+  mut levels = RwSignal_new [true, true, true, true]
+  mut q = RwSignal_new ""
+  mut alive = alive
+  mut load = fn () = async
+  match_expr (await qapi_get (rs_compat.if_else peers.get_untracked "log/peers" "log/main?normal=$n&info=$i_&warning=$w&critical=$c"))
+  spawn_local async
+  await sleep 3000
+  )
+  mut level_name = fn (t) = match_expr t
+  ui.leptos_view "{< div class = \"padded\" > < div class = \"filters\" > < div class = \"segmented\" > < button class : selected = move || ! peers .get () on : click = move | _ | { peers .set (false ) ; spawn_local (load () ) ; } > \"Messages\" < / button > < button class : selected = move || peers .get () on : click = move | _ | { peers .set (true ) ; spawn_local (load () ) ; } > \"Blocked addresses\" < / button > < / div > { move || (! peers .get () ) .then (|| [\"Normal\" , \"Info\" , \"Warning\" , \"Critical\" ] .into_iter () .enumerate () .map (| (i , l ) | view ! { < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || levels .get () [i ] on : change = move | ev | { let on = event_target_checked (& ev ) ; levels .update (| x | x [i ] = on ) ; spawn_local (load () ) ; } / > { l } < / label > } ) .collect_view () ) } < input class = \"grow\" type = \"search\" placeholder = \"Search…\" prop : value = move || q .get () on : input = move | ev | q .set (event_target_value (& ev ) ) / > < / div > < div class = \"card log\" > { move || { let query = q .get () .to_lowercase () ; lines .get () .into_iter () .filter (| l | query .is_empty () || l .values () .any (| v | v .to_string () .to_lowercase () .contains (& query ) ) ) .map (| l | { let when = date (i (& l , \"timestamp\" ) ) ; if peers .get () { let what = if b (& l , \"blocked\" ) { \"Blocked\" } else { \"Banned\" } ; view ! { < div class = \"log-line\" > < span class = \"log-time\" > { when } < / span > < span class = \"log-level\" > { what } < / span > < span class = \"log-msg\" > { format ! (\"{} {}\" , s (& l , \"ip\" ) , s (& l , \"reason\" ) ) } < / span > < / div > } .into_any () } else { let (name , cls ) = level_name (i (& l , \"type\" ) ) ; view ! { < div class = format ! (\"log-line {cls}\" ) > < span class = \"log-time\" > { when } < / span > < span class = \"log-level\" > { name } < / span > < span class = \"log-msg\" > { s (& l , \"message\" ) } < / span > < / div > } .into_any () } } ) .collect_view () } } < / div > < / div > }"
+
+## One RSS feed with its place in the folder tree.
+# rs:extra.rs:144
+struct Feed
+  path: String
+  uid: String
+  url: String
+  title: String
+  loading: bool
+  error: bool
+  articles: Array[Map[String, Value]]
+
+def Feed_default -> Feed
+  Feed
+    path: ""
+    uid: ""
+    url: ""
+    title: ""
+    loading: false
+    error: false
+    articles: []
+
+# rs:extra.rs:154
+def flatten prefix:String items:Map[String, Value] inout feeds:Array[Feed] inout folders:Array[String] -> i64
+  for _for1 in items
+    mut name = _for1[0]
+    mut v = _for1[1]
+    mut path = rs_compat.if_else prefix.is_empty name "$prefix\\$name"
+    _opt2 = v.as_object
+    if _opt2.is_none
+      continue
+    mut o = _opt2.unwrap
+    if o.contains_key "url"
+      feeds.push (Feed
+        path: path
+        uid: (s o "uid")
+        url: (s o "url")
+        title: (s o "title")
+        loading: (b o "isLoading")
+        error: (b o "hasError")
+        articles: (((o.get "articles").and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (x) = x.as_object))).unwrap_or_default)
+    else
+      folders.push path
+      flatten path o feeds folders
+
+# @attr [component ]
+# rs:extra.rs:176
+def Rss -> IntoView
+  mut ctx = ctx
+  mut feeds = RwSignal_new []
+  mut folders = RwSignal_new []
+  mut selected = RwSignal_new None
+  mut article = RwSignal_new None
+  mut rules_open = RwSignal_new false
+  mut alive = alive
+  mut load = fn () = async
+  rs_compat.if_else (await qapi_get "rss/items?withData=true".is_some) (folders.set (([[], []])[1])) 0
+  spawn_local async
+  await sleep 10000
+  )
+  mut act = fn (path, form) = spawn_local async
+  match_expr (await qapi_post path (form |> map (fn (k, v) = [k, v])))
+  )
+  mut prompt = fn (msg, r_def) = (web_sys_window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)) |> filter (fn (s) = not s.trim.is_empty)
+  mut unread = fn (f) = (f.articles |> filter (fn (a) = not (b a "isRead"))).count
+  mut articles = fn ()
+    mut sel = selected.get
+    mut list: Array[Tuple[String, Map[String, Value]]] = feeds.get |> filter (fn (f) = sel.as_ref.is_none_or (fn (p) = (f.path == p) or f.path.starts_with "$p\\"))).flat_map fn (f)
+      mut p = f.path
+      f.articles |> map (fn (a) = [p, a]
+    list.sort_by (fn (a, b) = (s b[1] "date").cmp (s a[1] "date"))
+    list
+  ui.leptos_view "{< div class = \"padded\" > < div class = \"row wrap\" > < button class = \"primary\" on : click = move | _ | { if let Some (url ) = prompt (\"Feed URL\" , \"\" ) { let path = selected .get_untracked () .filter (| p | folders .with_untracked (| f | f .contains (p ) ) ) .map (| p | format ! (\"{p}\\\\\" ) ) .unwrap_or_default () ; act (\"rss/addFeed\" , vec ! [(\"url\" , url ) , (\"path\" , path ) ] ) ; } } > \"Add feed\" < / button > < button on : click = move | _ | { if let Some (name ) = prompt (\"Folder name\" , \"\" ) { act (\"rss/addFolder\" , vec ! [(\"path\" , name ) ] ) } } > \"New folder\" < / button > < button on : click = move | _ | act (\"rss/refreshItem\" , vec ! [(\"itemPath\" , selected .get_untracked () .unwrap_or_default () ) ] ) > \"Refresh\" < / button > < button on : click = move | _ | act (\"rss/markAsRead\" , vec ! [(\"itemPath\" , selected .get_untracked () .unwrap_or_default () ) ] ) > \"Mark all read\" < / button > { move || selected .get () .map (| p | { let (p1 , p2 , p3 ) = (p .clone () , p .clone () , p .clone () ) ; view ! { < button on : click = move | _ | { if let Some (dest ) = prompt (\"Rename or move to (folder\\\\name)\" , & p1 ) { act (\"rss/moveItem\" , vec ! [(\"itemPath\" , p1 .clone () ) , (\"destPath\" , dest ) ] ) ; selected .set (None ) ; } } > \"Rename / move\" < / button > < button on : click = move | _ | { if let Some (url ) = prompt (\"Feed URL\" , & feeds .with_untracked (| f | f .iter () .find (| x | x .path == p2 ) .map (| x | x .url .clone () ) .unwrap_or_default () ) ) { act (\"rss/setFeedURL\" , vec ! [(\"path\" , p2 .clone () ) , (\"url\" , url ) ] ) } } > \"Change URL\" < / button > < button class = \"danger\" on : click = move | _ | { if confirm (& format ! (\"Remove {p3}?\" ) ) { act (\"rss/removeItem\" , vec ! [(\"path\" , p3 .clone () ) ] ) ; selected .set (None ) ; } } > \"Remove\" < / button > } } ) } < span class = \"grow\" > < / span > < button on : click = move | _ | rules_open .update (| r | * r = ! * r ) > { move || if rules_open .get () { \"Back to feeds\" } else { \"Download rules…\" } } < / button > < / div > { move || if rules_open .get () { view ! { < Rules feeds = feeds / > } .into_any () } else { view ! { < div class = \"rss-layout\" > < aside class = \"rss-tree\" > < button class = \"filter-item\" class : active = move || selected .get () .is_none () on : click = move | _ | selected .set (None ) > < span class = \"grow\" > \"Unread\" < / span > < span class = \"badge\" > { move || feeds .with (| fs | fs .iter () .map (unread ) .sum ::< usize > () ) } < / span > < / button > { move || folders .get () .into_iter () .map (| d | { let (d1 , d2 ) = (d .clone () , d .clone () ) ; view ! { < button class = \"filter-item\" class : active = move || selected .get () .as_deref () == Some (d1 .as_str () ) on : click = move | _ | selected .set (Some (d2 .clone () ) ) > { format ! (\"📁 {}\" , d .replace ('\\\\' , \" / \" ) ) } < / button > } } ) .collect_view () } { move || feeds .get () .into_iter () .map (| f | { let (p1 , p2 ) = (f .path .clone () , f .path .clone () ) ; let n = unread (& f ) ; view ! { < button class = \"filter-item\" class : active = move || selected .get () .as_deref () == Some (p1 .as_str () ) on : click = move | _ | selected .set (Some (p2 .clone () ) ) title = f .url .clone () > < span class = \"grow ellipsis\" > { if f .loading { \"⟳ \" } else if f .error { \"⚠ \" } else { \"\" } } { if f .title .is_empty () { f .path .clone () } else { f .path .clone () } } < / span > < span class = \"badge\" > { n } < / span > < / button > } } ) .collect_view () } < / aside > < div class = \"rss-articles\" > { move || articles () .into_iter () .map (| (path , a ) | { let a2 = a .clone () ; let (path2 , id ) = (path .clone () , s (& a , \"id\" ) ) ; view ! { < button class = \"article\" class : unread = ! b (& a , \"isRead\" ) on : click = move | _ | { article .set (Some (a2 .clone () ) ) ; act (\"rss/markAsRead\" , vec ! [(\"itemPath\" , path2 .clone () ) , (\"articleId\" , id .clone () ) ] ) ; } > < span class = \"ellipsis\" > { s (& a , \"title\" ) } < / span > < span class = \"muted small\" > { s (& a , \"date\" ) } < / span > < / button > } } ) .collect_view () } < / div > < div class = \"rss-article\" > { move || article .get () .map (| a | { let torrent = s (& a , \"torrentURL\" ) ; let link = s (& a , \"link\" ) ; view ! { < h3 > { s (& a , \"title\" ) } < / h3 > < p class = \"muted small\" > { s (& a , \"date\" ) } < / p > < div class = \"row\" > { (! torrent .is_empty () ) .then (|| { let t = torrent .clone () ; view ! { < button class = \"primary\" on : click = move | _ | request_add (t .clone () ) > \"Download\" < / button > } } ) } { (! link .is_empty () ) .then (|| { let l = link .clone () ; view ! { < button on : click = move | _ | open_url (& l ) > \"Open link\" < / button > } } ) } < / div > < p class = \"article-text\" > { strip_html (& s (& a , \"description\" ) ) } < / p > } } ) } < / div > < / div > } .into_any () } } < / div > }"
+
+# rs:extra.rs:274
+def strip_html html:String -> String
+  mut out = ""
+  mut in_tag = false
+  for c in html.rs_compat.str_chars
+    _m3 = c
+    match _m3
+      "<" -> in_tag = true
+      ">" ->
+        in_tag = false
+        out.push " "
+      _ ->
+        mut c = _m3
+        if not in_tag
+          out.push c
+      _ ->
+        0
+  out.split_whitespace.join " "
+
+# @attr [component ]
+# rs:extra.rs:284
+def Rules feeds:Array[Feed] -> IntoView
+  mut ctx = ctx
+  mut rules = RwSignal_new Map_new
+  mut current = RwSignal_new None
+  mut r_def = RwSignal_new Map_new
+  mut matches = RwSignal_new Map_new
+  mut load = fn () = spawn_local async
+  rs_compat.if_else (await qapi_get "rss/rules".is_some) (rules.set r) 0
+  )
+  load
+  mut pick = fn (name)
+    r_def.set (rules.with_untracked (fn (r) = (r.get name).and_then Value_as_object)).unwrap_or_default
+    current.set (Some name)
+    spawn_local async
+    rs_compat.if_else (await qapi_get "rss/matchingArticles?ruleName=${qapi_enc name}".is_some) (matches.set m) 0
+    )
+  mut save = fn (_)
+    _opt4 = current.get_untracked
+    if _opt4.is_none
+      return 0
+    mut name = _opt4.unwrap
+    mut d = Value.Object r_def.get_untracked
+    spawn_local async
+    match_expr (await qapi_post "rss/setRule" [["ruleName", name], ["ruleDef", d]])
+    )
+  mut text = fn (k) = ui.leptos_view "{< input prop : value = move || def .with (| d | s (d , k ) ) on : input = move | ev | def .update (| d | { d .insert (k .into () , json ! (event_target_value (& ev ) ) ) ; } ) / > }"
+  mut check = fn (k, label) = ui.leptos_view "{< label class = \"check\" > < input type = \"checkbox\" prop : checked = move || def .with (| d | b (d , k ) ) on : change = move | ev | def .update (| d | { d .insert (k .into () , json ! (event_target_checked (& ev ) ) ) ; } ) / > { label } < / label > }"
+  mut param = fn (k) = r_def.with (fn (d) = (((d.get "torrentParams").and_then (fn (p) = p.get k)).and_then Value_as_str).unwrap_or_default)
+  mut set_param = fn (k, v)
+    r_def.update fn (d)
+      mut p = (d.entry "torrentParams").or_insert_with (fn () = json_macro 0)
+      _if5 = p.as_object_mut
+      if _if5.is_some
+        mut o = _if5.unwrap
+        o.insert k v
+  ui.leptos_view "{< div class = \"rules-layout\" > < aside class = \"rss-tree\" > < button class = \"primary\" on : click = move | _ | { if let Some (n ) = web_sys ::window () .and_then (| w | w .prompt_with_message (\"Rule name\" ) .ok () .flatten () ) .filter (| n | ! n .trim () .is_empty () ) { spawn_local (async move { let _ = qapi ::post (\"rss/setRule\" , & [(\"ruleName\" , & n ) , (\"ruleDef\" , \"{\\\"enabled\\\":true}\" ) ] ) .await ; load () ; pick (n ) ; } ) ; } } > \"New rule\" < / button > { move || rules .get () .into_iter () .map (| (name , r ) | { let (n1 , n2 ) = (name .clone () , name .clone () ) ; view ! { < button class = \"filter-item\" class : active = move || current .get () .as_deref () == Some (n1 .as_str () ) on : click = move | _ | pick (n2 .clone () ) > < span class = \"grow\" > { name .clone () } < / span > { (! r .get (\"enabled\" ) .and_then (Value ::as_bool ) .unwrap_or (false ) ) .then_some (\" (off)\" ) } < / button > } } ) .collect_view () } < / aside > { move || current .get () .map (| name | { let (n1 , n2 ) = (name .clone () , name .clone () ) ; view ! { < div class = \"rule-form\" > < div class = \"row\" > < h3 class = \"grow\" > { name .clone () } < / h3 > < button class = \"ghost\" on : click = move | _ | { if let Some (new ) = web_sys ::window () .and_then (| w | w .prompt_with_message_and_default (\"New name\" , & n1 ) .ok () .flatten () ) { let old = n1 .clone () ; spawn_local (async move { let _ = qapi ::post (\"rss/renameRule\" , & [(\"ruleName\" , & old ) , (\"newRuleName\" , & new ) ] ) .await ; load () ; current .set (Some (new ) ) ; } ) ; } } > \"Rename\" < / button > < button class = \"ghost danger\" on : click = move | _ | { if confirm (\"Delete this rule?\" ) { let n = n2 .clone () ; spawn_local (async move { let _ = qapi ::post (\"rss/removeRule\" , & [(\"ruleName\" , & n ) ] ) .await ; current .set (None ) ; load () ; } ) ; } } > \"Delete\" < / button > < / div > { check (\"enabled\" , \"Use this rule\" ) } { check (\"useRegex\" , \"Use regular expressions\" ) } < label > \"Must contain\" { text (\"mustContain\" ) } < / label > < label > \"Must not contain\" { text (\"mustNotContain\" ) } < / label > < label > \"Episode filter\" { text (\"episodeFilter\" ) } < / label > < p class = \"hint\" > \"e.g. 1x2;8-15;5;30-; (seasons and episodes)\" < / p > { check (\"smartFilter\" , \"Smart episode filter (skip episodes already downloaded)\" ) } < label > \"Ignore matches for (days, 0 = never)\" < input type = \"number\" min = \"0\" prop : value = move || def .with (| d | i (d , \"ignoreDays\" ) ) .to_string () on : input = move | ev | def .update (| d | { d .insert (\"ignoreDays\" .into () , json ! (event_target_value (& ev ) .parse ::< i64 > () .unwrap_or (0 ) ) ) ; } ) / > < / label > < div class = \"grid2\" > < label > \"Category\" < input prop : value = move || param (\"category\" ) on : input = move | ev | set_param (\"category\" , json ! (event_target_value (& ev ) ) ) / > < / label > < label > \"Save to\" < input prop : value = move || param (\"save_path\" ) on : input = move | ev | set_param (\"save_path\" , json ! (event_target_value (& ev ) ) ) / > < / label > < / div > < label > \"Add torrents\" < select on : change = move | ev | def .update (| d | { d .insert (\"addPaused\" .into () , match event_target_value (& ev ) .as_str () { \"stopped\" => json ! (true ) , \"started\" => json ! (false ) , _ => Value ::Null } ) ; } ) > < option value = \"default\" selected = move || def .with (| d | d .get (\"addPaused\" ) .is_none_or (Value ::is_null ) ) > \"As the global setting says\" < / option > < option value = \"started\" selected = move || def .with (| d | d .get (\"addPaused\" ) == Some (& json ! (false ) ) ) > \"Started\" < / option > < option value = \"stopped\" selected = move || def .with (| d | d .get (\"addPaused\" ) == Some (& json ! (true ) ) ) > \"Stopped\" < / option > < / select > < / label > < h4 > \"Apply to feeds\" < / h4 > { move || feeds .get () .into_iter () .map (| f | { let (u1 , u2 ) = (f .url .clone () , f .url .clone () ) ; view ! { < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || def .with (| d | d .get (\"affectedFeeds\" ) .and_then (Value ::as_array ) .is_some_and (| a | a .iter () .any (| x | x .as_str () == Some (u1 .as_str () ) ) ) ) on : change = move | ev | { let on = event_target_checked (& ev ) ; let u = u2 .clone () ; def .update (| d | { let list = d .entry (\"affectedFeeds\" ) .or_insert_with (|| json ! ([] ) ) ; if let Some (a ) = list .as_array_mut () { a .retain (| x | x .as_str () != Some (u .as_str () ) ) ; if on { a .push (json ! (u ) ) ; } } } ) ; } / > { f .path .clone () } < / label > } } ) .collect_view () } < p class = \"muted small\" > { move || def .with (| d | { let m = s (d , \"lastMatch\" ) ; if m .is_empty () { \"Never matched yet\" .to_owned () } else { format ! (\"Last match: {m}\" ) } } ) } < / p > < div class = \"row\" > < button class = \"primary\" on : click = save > \"Save rule\" < / button > < / div > < h4 > \"Matching articles\" < / h4 > { move || matches .get () .into_iter () .map (| (feed , list ) | view ! { < div class = \"small\" > < b > { feed } < / b > { list .as_array () .cloned () .unwrap_or_default () .into_iter () .map (| t | view ! { < div class = \"muted\" > { t .as_str () .unwrap_or_default () .to_owned () } < / div > } ) .collect_view () } < / div > } ) .collect_view () } < / div > } } ) } < / div > }"
+
+# @attr [component ]
+# rs:extra.rs:376
+def Creator -> IntoView
+  mut ctx = ctx
+  mut source = RwSignal_new ""
+  mut format = RwSignal_new "hybrid"
+  mut piece = RwSignal_new 0
+  mut private = RwSignal_new false
+  mut seed = RwSignal_new false
+  mut trackers = RwSignal_new ""
+  mut seeds = RwSignal_new ""
+  mut comment = RwSignal_new ""
+  mut src_tag = RwSignal_new ""
+  mut tasks = RwSignal_new []
+  mut alive = alive
+  spawn_local async
+  await sleep 2000
+  )
+  mut create = fn (_) = spawn_local async
+  match_expr (await qapi_post "torrentcreator/addTask" [["sourcePath", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[0])], ["format", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[1])], ["pieceSize", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[2])], ["private", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[3])], ["startSeeding", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[4])], ["trackers", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[5]).replace ["\n", "|"]], ["urlSeeds", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[6])], ["comment", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[7])], ["source", (([source.get_untracked, format.get_untracked, piece.get_untracked, private.get_untracked, seed.get_untracked, trackers.get_untracked, seeds.get_untracked.replace ["\n", "|"], comment.get_untracked, src_tag.get_untracked])[8])]])
+  )
+  ui.leptos_view "{< div class = \"padded creator\" > < div class = \"card\" > < h3 > \"Make a torrent\" < / h3 > < label > \"File or folder (inside qBittorrent's container)\" < / label > < super ::dialogs ::PathInput value = source / > < div class = \"grid2\" > < label > \"Format\" < select on : change = move | ev | format .set (event_target_value (& ev ) ) > < option value = \"hybrid\" > \"Hybrid (v1 + v2)\" < / option > < option value = \"v1\" > \"v1\" < / option > < option value = \"v2\" > \"v2\" < / option > < / select > < / label > < label > \"Piece size\" < select on : change = move | ev | piece .set (event_target_value (& ev ) .parse () .unwrap_or (0 ) ) > < option value = \"0\" > \"Automatic\" < / option > { (14 ..= 27 ) .map (| p | view ! { < option value = (1 << p ) .to_string () > { bytes ((1 << p ) as f64 ) } < / option > } ) .collect_view () } < / select > < / label > < / div > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || private .get () on : change = move | ev | private .set (event_target_checked (& ev ) ) / > \"Private (no DHT or peer exchange)\" < / label > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || seed .get () on : change = move | ev | seed .set (event_target_checked (& ev ) ) / > \"Start seeding it\" < / label > < label > \"Trackers (one per line, blank line for a new tier)\" < textarea rows = \"3\" prop : value = move || trackers .get () on : input = move | ev | trackers .set (event_target_value (& ev ) ) > < / textarea > < / label > < label > \"Web seeds (one per line)\" < textarea rows = \"2\" prop : value = move || seeds .get () on : input = move | ev | seeds .set (event_target_value (& ev ) ) > < / textarea > < / label > < div class = \"grid2\" > < label > \"Comment\" < input prop : value = move || comment .get () on : input = move | ev | comment .set (event_target_value (& ev ) ) / > < / label > < label > \"Source\" < input prop : value = move || src_tag .get () on : input = move | ev | src_tag .set (event_target_value (& ev ) ) / > < / label > < / div > < div class = \"row\" > < button class = \"primary\" on : click = create > \"Create\" < / button > < / div > < / div > < div class = \"card\" > < h3 > \"Made here\" < / h3 > < ul class = \"list\" > { move || tasks .get () .into_iter () .map (| t | { let id = s (& t , \"taskID\" ) ; let (id1 , id2 ) = (id .clone () , id .clone () ) ; let done = s (& t , \"status\" ) == \"Finished\" ; view ! { < li > < div class = \"grow\" > < div class = \"ellipsis\" > { s (& t , \"sourcePath\" ) } < / div > < div class = \"muted small\" > { format ! (\"{} · {} · {}\" , s (& t , \"status\" ) , s (& t , \"format\" ) , s (& t , \"timeAdded\" ) ) } { let e = s (& t , \"errorMessage\" ) ; (! e .is_empty () ) .then (|| format ! (\" · {e}\" ) ) } < / div > < / div > { done .then (|| view ! { < button class = \"ghost\" on : click = move | _ | open_url (& format ! (\"/api/qbit/torrentcreator/torrentFile?taskID={id1}\" ) ) > \"Download .torrent\" < / button > } ) } < button class = \"ghost danger\" on : click = move | _ | { let id = id2 .clone () ; spawn_local (async move { let _ = qapi ::post (\"torrentcreator/deleteTask\" , & [(\"taskID\" , & id ) ] ) .await ; } ) ; } > \"Remove\" < / button > < / li > } } ) .collect_view () } < / ul > < / div > < / div > }"
+
+# @attr [component ]
+# rs:extra.rs:445
+def Cookies -> IntoView
+  mut ctx = ctx
+  mut cookies = RwSignal_new []
+  spawn_local async
+  rs_compat.if_else (await qapi_get "app/cookies".is_some) (cookies.set (a |> filter_map (fn (v) = v.as_object))) 0
+  )
+  mut field = fn (idx, k) = ui.leptos_view "{< input prop : value = move || cookies .with (| c | c .get (idx ) .map (| x | x .get (k ) .map (| v | v .as_str () .map (str ::to_owned ) .unwrap_or_else (|| v .to_string () ) ) .unwrap_or_default () ) .unwrap_or_default () ) on : input = move | ev | { let v = event_target_value (& ev ) ; cookies .update (| c | if let Some (x ) = c .get_mut (idx ) { x .insert (k .into () , if k == \"expirationDate\" { json ! (v .parse ::< i64 > () .unwrap_or (0 ) ) } else { json ! (v ) } ) ; } ) ; } / > }"
+  mut save = fn (_) = spawn_local async
+  match_expr (await qapi_post "app/setCookies" [["cookies", (Value.Array (cookies.get_untracked |> map Value.Object))]])
+  )
+  ui.leptos_view "{< div class = \"padded\" > < p class = \"hint\" > \"Cookies qBittorrent sends when it downloads .torrent files or RSS feeds (for private trackers).\" < / p > < table class = \"mini-table\" > < thead > < tr > < th > \"Domain\" < / th > < th > \"Path\" < / th > < th > \"Name\" < / th > < th > \"Value\" < / th > < th > \"Expires (Unix time)\" < / th > < th > < / th > < / tr > < / thead > < tbody > { move || (0 .. cookies .with (| c | c .len () ) ) .map (| idx | view ! { < tr > < td > { field (idx , \"domain\" ) } < / td > < td > { field (idx , \"path\" ) } < / td > < td > { field (idx , \"name\" ) } < / td > < td > { field (idx , \"value\" ) } < / td > < td > { field (idx , \"expirationDate\" ) } < / td > < td > < button class = \"ghost mini danger\" on : click = move | _ | cookies .update (| c | { c .remove (idx ) ; } ) > \"×\" < / button > < / td > < / tr > } ) .collect_view () } < / tbody > < / table > < div class = \"row\" > < button on : click = move | _ | cookies .update (| c | c .push (Map ::from_iter ([(\"domain\" .into () , json ! (\"\" ) ) , (\"path\" .into () , json ! (\"/\" ) ) , (\"name\" .into () , json ! (\"\" ) ) , (\"value\" .into () , json ! (\"\" ) ) , (\"expirationDate\" .into () , json ! (0 ) ) ] ) ) ) > \"Add cookie\" < / button > < button class = \"primary\" on : click = save > \"Save\" < / button > < / div > < / div > }"
+

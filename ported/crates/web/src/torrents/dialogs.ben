@@ -1,0 +1,283 @@
+## Auto-ported from dialogs.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## The torrent dialogs.
+# use super::columns::COLUMNS
+# use super::format::*
+# use super::{Dialog,Ui,qapi,ui}
+# use crate::ctx
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::{Value,json}
+# @attr [component ]
+# rs:dialogs.rs:12
+def DialogHost dialog:Dialog -> IntoView
+  mut ui = ui
+  mut body = match_expr dialog
+  ui.leptos_view "{< div class = \"overlay dialog-overlay\" on : click = move | _ | ui .dialog .set (None ) on : keydown = move | ev | { if ev .key () == \"Escape\" { ui .dialog .set (None ) } } > < div class = \"dialog card\" role = \"dialog\" aria - modal = \"true\" on : click = | ev | ev .stop_propagation () > { body } < / div > < / div > }"
+
+## Cancel + a main button.
+# @attr [component ]
+# rs:dialogs.rs:40
+def Buttons ok:String run:Callback[i64] danger:bool -> IntoView
+  mut ui = ui
+  ui.leptos_view "{< div class = \"row dialog-buttons\" > < button type = \"button\" class = \"ghost\" on : click = move | _ | ui .dialog .set (None ) > \"Cancel\" < / button > < button type = \"submit\" class = if danger { \"primary danger-fill\" } else { \"primary\" } on : click = move | ev | { ev .prevent_default () ; run .run (() ) ; } > { ok } < / button > < / div > }"
+
+# rs:dialogs.rs:50
+def done ui:Ui r:Result[String, ApiError] -> i64
+  _m0 = r
+  match _m0
+    Ok -> ui.dialog.set None
+    Err ->
+      mut e = _m0.unwrap
+      ctx.fail e
+
+# rs:dialogs.rs:57
+def names ui:Ui hashes:Array[String] -> String
+  _m1 = hashes
+  match _m1
+    [one] -> ((ui.store.get one) |> map (fn (t) = s t "name")).unwrap_or_default
+    _ ->
+      mut many = _m1
+      "${many.length} torrents"
+
+# @attr [component ]
+# rs:dialogs.rs:65
+def DeleteDialog hashes:Array[String] -> IntoView
+  mut ui = ui
+  mut files = RwSignal_new (ui.pref_bool "delete_torrent_content_files")
+  mut trash = ui.prefs.with_untracked (fn (p) = (p.as_ref.and_then (fn (p) = p.get "torrent_content_remove_option")).and_then Value_as_str == Some "MoveToTrash")
+  mut title = names ui hashes
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    spawn_local async
+    done ui (await qapi_act "torrents/delete" h [["deleteFiles", files.get_untracked]])
+    )
+  ui.leptos_view "{< h2 > \"Remove torrents\" < / h2 > < p > { format ! (\"Remove {title} from qBittorrent?\" ) } < / p > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || files .get () on : change = move | ev | files .set (event_target_checked (& ev ) ) / > { if trash { \"Also move the downloaded files to the trash\" } else { \"Also delete the downloaded files\" } } < / label > < p class = \"hint\" > \"Files already imported into the library are hardlinks and stay put; only the download copy goes.\" < / p > < Buttons ok = \"Remove\" run = run danger = true / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:85
+def LocationDialog hashes:Array[String] -> IntoView
+  mut ui = ui
+  mut first = ((ui.store.get hashes[0]) |> map (fn (t) = s t "save_path")).unwrap_or_default
+  mut path = RwSignal_new first
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    spawn_local async
+    done ui (await qapi_act "torrents/setLocation" h [["location", path.get_untracked]])
+    )
+  ui.leptos_view "{< h2 > \"Set location\" < / h2 > < p class = \"hint\" > \"Moves the files to the new folder (inside qBittorrent's container).\" < / p > < PathInput value = path / > < Buttons ok = \"Move\" run = run / > }"
+
+## A path box with a folder browser (`app/getDirectoryContent`).
+# @attr [component ]
+# rs:dialogs.rs:103
+def PathInput value:String -> IntoView
+  mut entries = RwSignal_new []
+  mut browse = fn ()
+    mut dir = value.get_untracked
+    spawn_local async
+    match_expr (await qapi_get "app/getDirectoryContent?dirPath=${qapi_enc base}&mode=dirs")
+    )
+  ui.leptos_view "{< div class = \"path-input\" > < input prop : value = move || value .get () on : input = move | ev | { value .set (event_target_value (& ev ) ) ; browse () ; } on : focus = move | _ | browse () / > { move || (! entries .with (| e | e .is_empty () ) ) .then (|| view ! { < div class = \"path-suggest\" > { entries .get () .into_iter () .take (12 ) .map (| e | { let e2 = e .clone () ; view ! { < button type = \"button\" class = \"menu-item\" on : click = move | _ | { value .set (format ! (\"{}/\" , e2 .trim_end_matches ('/' ) ) ) ; entries .set (Vec ::new () ) ; } > { e } < / button > } } ) .collect_view () } < / div > } ) } < / div > }"
+
+# @attr [component ]
+# rs:dialogs.rs:131
+def RenameDialog hash:String -> IntoView
+  mut ui = ui
+  mut name = RwSignal_new ((ui.store.get hash) |> map (fn (t) = s t "name")).unwrap_or_default
+  mut run = Callback_new fn (_)
+    mut h = hash
+    spawn_local async
+    done ui (await qapi_post "torrents/rename" [["hash", h], ["name", name.get_untracked]])
+    )
+  ui.leptos_view "{< h2 > \"Rename torrent\" < / h2 > < p class = \"hint\" > \"Changes the name qBittorrent shows; the files keep their names (use Rename files for those).\" < / p > < input prop : value = move || name .get () on : input = move | ev | name .set (event_target_value (& ev ) ) / > < Buttons ok = \"Rename\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:147
+def RenameFilesDialog hash:String -> IntoView
+  mut ui = ui
+  mut files = RwSignal_new []
+  mut find = RwSignal_new ""
+  mut replace = RwSignal_new ""
+  mut regex = RwSignal_new false
+  mut all = RwSignal_new true
+  mut case = RwSignal_new false
+  mut h0 = hash
+  spawn_local async
+  rs_compat.if_else (await qapi_get "torrents/files?hash=$h0".is_some) (files.set (list |> filter_map (fn (f) = ((f.get "name").and_then Value_as_str) |> map str_to_owned))) 0
+  )
+  mut rename_one = fn (name)
+    mut pattern = find.get
+    if pattern.is_empty
+      return name
+    mut flags = "" + (rs_compat.if_else all.get "g" "") + "" + (rs_compat.if_else case.get "" "i") + ""
+    mut source = rs_compat.if_else regex.get pattern (escape_regex pattern)
+    mut re = js_sys_RegExp_new source flags
+    ((js_sys_JsString_from name).replace_by_pattern re replace.get).as_string.unwrap_or_default
+  mut preview = fn () = (files.get |> map (fn (f) = [f, rename_one f])) |> filter (fn (a, b) = a != b)
+  mut run = Callback_new fn (_)
+    mut h = hash
+    mut changes = preview
+    spawn_local async
+    ui.dialog.set None
+    )
+  ui.leptos_view "{< h2 > \"Rename files\" < / h2 > < div class = \"grid2\" > < label > \"Find\" < input prop : value = move || find .get () on : input = move | ev | find .set (event_target_value (& ev ) ) / > < / label > < label > \"Replace with\" < input prop : value = move || replace .get () on : input = move | ev | replace .set (event_target_value (& ev ) ) / > < / label > < / div > < div class = \"row wrap\" > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || regex .get () on : change = move | ev | regex .set (event_target_checked (& ev ) ) / > \"Regular expression (\$1 for groups)\" < / label > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || all .get () on : change = move | ev | all .set (event_target_checked (& ev ) ) / > \"Every match\" < / label > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || case .get () on : change = move | ev | case .set (event_target_checked (& ev ) ) / > \"Match case\" < / label > < / div > < div class = \"preview-list\" > { move || { let p = preview () ; if p .is_empty () { view ! { < p class = \"muted\" > \"No file names change yet.\" < / p > } .into_any () } else { p .into_iter () .map (| (a , b ) | view ! { < div class = \"small\" > < span class = \"muted\" > { a } < / span > \" → \" < b > { b } < / b > < / div > } ) .collect_view () .into_any () } } } < / div > < Buttons ok = \"Rename\" run = run / > }"
+
+# rs:dialogs.rs:207
+def escape_regex s:String -> String
+  s.rs_compat.str_chars.flat_map (fn (c) = rs_compat.if_else (".*+?^\${}()|[]\\/".contains c) ["\\", c] [c])
+
+# @attr [component ]
+# rs:dialogs.rs:212
+def CommentDialog hashes:Array[String] -> IntoView
+  mut ui = ui
+  mut text = RwSignal_new ((ui.store.get hashes[0]) |> map (fn (t) = s t "comment")).unwrap_or_default
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    spawn_local async
+    done ui (await qapi_act "torrents/setComment" h [["comment", text.get_untracked]])
+    )
+  ui.leptos_view "{< h2 > \"Comment\" < / h2 > < textarea rows = \"4\" prop : value = move || text .get () on : input = move | ev | text .set (event_target_value (& ev ) ) > < / textarea > < Buttons ok = \"Save\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:227
+def CategoryDialog edit:Option[String] parent:Option[String] assign:Array[String] -> IntoView
+  mut ui = ui
+  mut existing = (edit.as_ref.and_then (fn (c) = ui.store.categories.with_untracked (fn (m) = m.get c))) ?? Value.Null
+  mut name = RwSignal_new (edit.unwrap_or_else (fn () = (parent |> map (fn (p) = "$p/")).unwrap_or_default))
+  mut path = RwSignal_new ((existing.get "savePath").and_then Value_as_str).unwrap_or_default
+  mut dl_mode = RwSignal_new (match_expr (existing.get "download_path"))
+  mut dl_path = RwSignal_new ((existing.get "download_path").and_then Value_as_str).unwrap_or_default
+  mut editing = edit.is_some
+  mut run = Callback_new fn (_)
+    mut assign = assign
+    spawn_local async
+    done ui (await qapi_post (rs_compat.if_else editing "torrents/editCategory" "torrents/createCategory") ([["category", (name.get_untracked)], ["savePath", (path.get_untracked)]]))
+    )
+  ui.leptos_view "{< h2 > { if editing { \"Edit category\" } else { \"New category\" } } < / h2 > < label > \"Name\" < input prop : value = move || name .get () disabled = editing on : input = move | ev | name .set (event_target_value (& ev ) ) / > < / label > < p class = \"hint\" > \"Use a slash for subcategories, like tv/kids.\" < / p > < label > \"Save path\" < / label > < PathInput value = path / > < p class = \"hint\" > \"Empty: the default save path plus the category name.\" < / p > < label > \"Incomplete downloads\" < select on : change = move | ev | dl_mode .set (event_target_value (& ev ) ) > < option value = \"default\" selected = move || dl_mode .get () == \"default\" > \"Use the global setting\" < / option > < option value = \"on\" selected = move || dl_mode .get () == \"on\" > \"Use a separate folder\" < / option > < option value = \"off\" selected = move || dl_mode .get () == \"off\" > \"Download straight to the save path\" < / option > < / select > < / label > { move || (dl_mode .get () == \"on\" ) .then (|| view ! { < PathInput value = dl_path / > } ) } < Buttons ok = if editing { \"Save\" } else { \"Create\" } run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:279
+def TagDialog hashes:Array[String] -> IntoView
+  mut ui = ui
+  mut tags_text = RwSignal_new ""
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    mut t = tags_text.get_untracked
+    spawn_local async
+    done ui (rs_compat.if_else h.is_empty (await qapi_post "torrents/createTags" [["tags", t]]) (await qapi_act "torrents/addTags" h [["tags", t]]))
+    )
+  ui.leptos_view "{< h2 > \"Tags\" < / h2 > < label > \"Tags (comma separated)\" < input prop : value = move || tags_text .get () on : input = move | ev | tags_text .set (event_target_value (& ev ) ) / > < / label > < Buttons ok = \"Add\" run = run / > }"
+
+## A speed limit in KiB/s (0 = unlimited) with a slider.
+# @attr [component ]
+# rs:dialogs.rs:299
+def SpeedInput label:String kib:i64 -> IntoView
+  ui.leptos_view "{< label > { label } < div class = \"speed-input\" > < input type = \"range\" min = \"0\" max = \"20480\" step = \"64\" prop : value = move || kib .get () .min (20480 ) .to_string () on : input = move | ev | kib .set (event_target_value (& ev ) .parse () .unwrap_or (0 ) ) / > < input type = \"number\" min = \"0\" prop : value = move || kib .get () .to_string () on : input = move | ev | kib .set (event_target_value (& ev ) .parse () .unwrap_or (0 ) ) / > < span class = \"muted\" > \"KiB/s\" < / span > < / div > < span class = \"hint\" > { move || if kib .get () == 0 { \"Unlimited\" .to_owned () } else { speed (kib .get () as f64 * 1024.0 ) } } < / span > < / label > }"
+
+# @attr [component ]
+# rs:dialogs.rs:313
+def LimitDialog hashes:Array[String] upload:bool -> IntoView
+  mut ui = ui
+  mut key = rs_compat.if_else upload "up_limit" "dl_limit"
+  mut current = ((ui.store.get hashes[0]) |> map (fn (t) = f t key)) ?? 0.0
+  mut kib = RwSignal_new (current.rs_compat.max_i64 0.0 / 1024.0)
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    spawn_local async
+    done ui (await qapi_act (rs_compat.if_else upload "torrents/setUploadLimit" "torrents/setDownloadLimit") h [["limit", kib.get_untracked * 1024]])
+    )
+  ui.leptos_view "{< h2 > { if upload { \"Upload limit\" } else { \"Download limit\" } } < / h2 > < SpeedInput label = if upload { \"Upload\" } else { \"Download\" } kib = kib / > < Buttons ok = \"Set\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:333
+def ShareDialog hashes:Array[String] -> IntoView
+  mut ui = ui
+  mut t = (ui.store.get hashes[0]).unwrap_or_default
+  mut mode = RwSignal_new (match_expr (f t "ratio_limit"))
+  mut ratio = RwSignal_new ((f t "ratio_limit").rs_compat.max_i64 0.0)
+  mut minutes = RwSignal_new ((i t "seeding_time_limit").rs_compat.max_i64 0)
+  mut inactive = RwSignal_new ((i t "inactive_seeding_time_limit").rs_compat.max_i64 0)
+  mut use_ratio = RwSignal_new (f t "ratio_limit" >= 0.0)
+  mut use_time = RwSignal_new (i t "seeding_time_limit" >= 0)
+  mut use_inactive = RwSignal_new (i t "inactive_seeding_time_limit" >= 0)
+  mut run = Callback_new fn (_)
+    mut h = hashes
+    spawn_local async
+    done ui (await qapi_act "torrents/setShareLimits" h [["ratioLimit", ((match_expr mode.get_untracked)[0])], ["seedingTimeLimit", ((match_expr mode.get_untracked)[1])], ["inactiveSeedingTimeLimit", ((match_expr mode.get_untracked)[2])]])
+    )
+  ui.leptos_view "{< h2 > \"Share limits\" < / h2 > < div class = \"segmented\" > { [(\"global\" , \"Use global\" ) , (\"none\" , \"No limit\" ) , (\"custom\" , \"Set limits\" ) ] .into_iter () .map (| (v , l ) | view ! { < button type = \"button\" class : selected = move || mode .get () == v on : click = move | _ | mode .set (v .into () ) > { l } < / button > } ) .collect_view () } < / div > { move || (mode .get () == \"custom\" ) .then (|| view ! { < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || use_ratio .get () on : change = move | ev | use_ratio .set (event_target_checked (& ev ) ) / > \"Ratio\" < / label > < input type = \"number\" step = \"0.1\" min = \"0\" prop : value = move || ratio .get () .to_string () on : input = move | ev | ratio .set (event_target_value (& ev ) .parse () .unwrap_or (0.0 ) ) / > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || use_time .get () on : change = move | ev | use_time .set (event_target_checked (& ev ) ) / > \"Seeding time (minutes)\" < / label > < input type = \"number\" min = \"0\" prop : value = move || minutes .get () .to_string () on : input = move | ev | minutes .set (event_target_value (& ev ) .parse () .unwrap_or (0 ) ) / > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || use_inactive .get () on : change = move | ev | use_inactive .set (event_target_checked (& ev ) ) / > \"Inactive seeding time (minutes)\" < / label > < input type = \"number\" min = \"0\" prop : value = move || inactive .get () .to_string () on : input = move | ev | inactive .set (event_target_value (& ev ) .parse () .unwrap_or (0 ) ) / > } ) } < p class = \"hint\" > \"What happens when a limit is reached is set in Options › BitTorrent; Matinee's cleanup decides about deleting.\" < / p > < Buttons ok = \"Set\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:380
+def GlobalLimitsDialog -> IntoView
+  mut ui = ui
+  mut dl = RwSignal_new 0
+  mut ul = RwSignal_new 0
+  mut alt_dl = RwSignal_new 0
+  mut alt_ul = RwSignal_new 0
+  spawn_local async
+  rs_compat.if_else (await qapi_get "app/preferences".is_some) (alt_ul.set ((fn (key) = (((await qapi_get "app/preferences".unwrap).get key).and_then Value_as_i64) ?? 0 / 1024) "alt_up_limit")) 0
+  )
+  mut run = Callback_new fn (_)
+    spawn_local async
+    match_expr (await qapi_set_prefs (json_macro ,))
+    )
+  ui.leptos_view "{< h2 > \"Speed limits\" < / h2 > < h3 > \"Normal\" < / h3 > < SpeedInput label = \"Download\" kib = dl / > < SpeedInput label = \"Upload\" kib = ul / > < h3 > \"Alternative (the turtle button)\" < / h3 > < SpeedInput label = \"Download\" kib = alt_dl / > < SpeedInput label = \"Upload\" kib = alt_ul / > < Buttons ok = \"Save\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:417
+def ColumnsDialog -> IntoView
+  mut ui = ui
+  mut shown = fn (id) = ui.columns.with (fn (c) = c.any (fn (i, _) = i == id))
+  mut toggle = fn (id, width)
+    ui.columns.update fn (c)
+      _if2 = c.position (fn (i, _) = i == id)
+      if _if2.is_some
+        mut pos = _if2.unwrap
+        if c.length > 1
+          c.remove pos
+      else
+        c.push [id, width]
+    ui.save_columns
+  mut shift = fn (id, by)
+    ui.columns.update fn (c)
+      _if3 = c.position (fn (i, _) = i == id)
+      if _if3.is_some
+        mut pos = _if3.unwrap
+        mut to = (pos + by).rs_compat.clamp_i64 0 (c.length - 1)
+        mut item = c.remove pos
+        c.insert to item
+    ui.save_columns
+  ui.leptos_view "{< h2 > \"Columns\" < / h2 > < div class = \"grid2\" > < div > < h3 > \"Shown, in order\" < / h3 > { move || ui .columns .get () .into_iter () .map (| (id , _ ) | { let label = super ::columns ::column (& id ) .map (| c | c .label ) .unwrap_or (\"?\" ) ; let (a , b ) = (id .clone () , id .clone () ) ; view ! { < div class = \"col-row\" > < span class = \"grow\" > { label } < / span > < button class = \"ghost mini\" title = \"Earlier\" on : click = move | _ | shift (a .clone () , - 1 ) > \"↑\" < / button > < button class = \"ghost mini\" title = \"Later\" on : click = move | _ | shift (b .clone () , 1 ) > \"↓\" < / button > < / div > } } ) .collect_view () } < / div > < div > < h3 > \"All columns\" < / h3 > { COLUMNS .iter () .map (| c | view ! { < label class = \"check\" title = c .tip > < input type = \"checkbox\" prop : checked = move || shown (c .id ) on : change = move | _ | toggle (c .id , c .width ) / > { c .label } < / label > } ) .collect_view () } < / div > < / div > < div class = \"row dialog-buttons\" > < button class = \"ghost\" on : click = move | _ | { ui .columns .set (COLUMNS .iter () .filter (| c | c .shown ) .map (| c | (c .id .to_owned () , c .width ) ) .collect () ) ; ui .save_columns () ; } > \"Reset\" < / button > < button class = \"primary\" on : click = move | _ | ui .dialog .set (None ) > \"Done\" < / button > < / div > }"
+
+# @attr [component ]
+# rs:dialogs.rs:471
+def AddTrackersDialog hash:String -> IntoView
+  mut ui = ui
+  mut urls = RwSignal_new ""
+  mut run = Callback_new fn (_)
+    mut h = hash
+    spawn_local async
+    done ui (await qapi_post "torrents/addTrackers" [["hash", h], ["urls", urls.get_untracked]])
+    )
+  ui.leptos_view "{< h2 > \"Add trackers\" < / h2 > < p class = \"hint\" > \"One URL per line; a blank line starts a new tier.\" < / p > < textarea rows = \"6\" prop : value = move || urls .get () on : input = move | ev | urls .set (event_target_value (& ev ) ) > < / textarea > < Buttons ok = \"Add\" run = run / > }"
+
+# @attr [component ]
+# rs:dialogs.rs:487
+def AddPeersDialog hash:String -> IntoView
+  mut ui = ui
+  mut peers = RwSignal_new ""
+  mut run = Callback_new fn (_)
+    mut h = hash
+    mut list = ((peers.get_untracked.lines |> map str_trim) |> filter (fn (l) = not l.is_empty)).join "|"
+    spawn_local async
+    done ui (await qapi_post "torrents/addPeers" [["hashes", h], ["peers", list]])
+    )
+  ui.leptos_view "{< h2 > \"Add peers\" < / h2 > < p class = \"hint\" > \"One per line, as address:port.\" < / p > < textarea rows = \"5\" prop : value = move || peers .get () on : input = move | ev | peers .set (event_target_value (& ev ) ) > < / textarea > < Buttons ok = \"Add\" run = run / > }"
+

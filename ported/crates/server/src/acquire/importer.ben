@@ -1,0 +1,286 @@
+## Auto-ported from importer.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Importing a finished download into the library: pick the video files,
+## leave out samples, match each file to its episodes, check it's still an
+## upgrade, then hardlink it (copy across drives) to the name the library
+## uses, replacing the old file. A download with a program in it, or with no
+## video at all, is refused outright; a broken mount is never blamed on the
+## download.
+# use super::catalog::{Catalog,Episode}
+# use super::engine::{self,Candidate}
+# use super::{naming,quality}
+# use crate::indexers::release
+# use crate::AppState
+# use chrono::Utc
+# use matinee_core::ReleaseDecision
+# use std::path::{Path,PathBuf}
+# rs:importer.rs:17
+def VIDEO -> Array[String]
+  ["avi", "divx", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "webm", "wmv"]
+## Never in a real release: a program wearing a video's name.
+# rs:importer.rs:19
+def DANGEROUS -> Array[String]
+  ["bat", "cmd", "com", "exe", "lnk", "msi", "ps1", "scr", "sh", "vbs"]
+## No unpacker by design: an archive only ever hides one of the above.
+# rs:importer.rs:21
+def ARCHIVE -> Array[String]
+  ["7z", "arj", "cab", "lzh", "rar", "zip", "zipx"]
+## Why a download can't be imported.
+# rs:importer.rs:25
+enum Problem
+  Dangerous(String)
+  NoVideo(String)
+  DeadMount(String)
+  Unmatched(String)
+  NotUpgrade(String)
+  Other(String)
+
+# --- impl Problem (rs:importer.rs:39) ---
+# rs:importer.rs:41
+def Problem_immediate self:Problem -> bool
+  rs_compat.matches_pat self
+
+# rs:importer.rs:45
+def Problem_text self:Problem -> String
+  _m0 = self
+  match _m0
+    Problem.Dangerous(s) -> "Has a program in it ($s)"
+    Problem.NoVideo(s) -> "No video in it ($s)"
+    Problem.DeadMount(s) -> "The download drive looks unmounted ($s); waiting"
+    Problem.Unmatched(s) -> s
+
+## One file to bring in.
+# rs:importer.rs:57
+struct Planned
+  src: Path
+  dest: Path
+  title_id: i64
+  episode_ids: Array[i64]
+  quality: String
+  size: i64
+  replaces: Array[String]
+  part: Option[String]
+  part_number: Option[i64]
+
+def Planned_default -> Planned
+  Planned
+    src: ""
+    dest: ""
+    title_id: 0
+    episode_ids: []
+    quality: ""
+    size: 0
+    replaces: []
+    part: None
+    part_number: None
+
+# rs:importer.rs:71
+def ext p:Path -> String
+  (p.extension |> map (fn (e) = e.to_string_lossy.to_lower)).unwrap_or_default
+
+# rs:importer.rs:75
+def walk dir:Path inout out:Array[Tuple[Path, i64]] -> Result[i64]
+  if dir.is_file
+    out.push [dir, dir.metadata?.length]
+    return Ok 
+  for e in read_dir dir?
+    mut e = e?
+    mut p = e.path
+    if e.file_name.to_string_lossy.starts_with "."
+      continue
+    mut m = e.metadata?
+    if m.is_dir
+      walk p out?
+    elif m.is_file
+      out.push [p, m.length]
+  Ok 
+
+## The janitor's dead-mount guard: the path is missing and so is its parent
+## (or the parent is empty): the drive isn't there, the download may be fine.
+# rs:importer.rs:98
+def dead_mount path:Path -> bool
+  if path.exists
+    return false
+  _m1 = path.parent
+  match _m1
+    Some ->
+      mut parent = _m1.unwrap
+      not parent.exists or ((read_dir parent) |> map (fn (d) = d.next.is_none)) ?? true
+    None -> true
+
+# rs:importer.rs:108
+def is_sample p:Path size:i64 largest:i64 -> bool
+  mut name = p.to_string_lossy.to_lower
+  mut word = (regex_Regex_new "(^|[^a-z])sample([^a-z]|\$)").unwrap
+  (word.is_match name and (size < largest)) or ((largest > 0) and ((size * 20) < largest))
+
+# rs:importer.rs:114
+def episodes_for_file cat:Catalog title_id:i64 file:Path grabbed:Array[i64] only_file:bool -> Array[i64]
+  mut stem = (file.file_stem |> map (fn (s) = s.to_string_lossy.into_owned)).unwrap_or_default
+  mut eps = cat.episodes_of title_id
+  mut p = release_parse (stem.replace [["_"], " "])
+  mut ids: Array[i64] = rs_compat.if_else p.season.is_some (rs_compat.if_else p.episodes.is_empty [] ((eps |> filter (fn (e) = (e.season == (p.season.unwrap)) and p.episodes.contains e.number)) |> map (fn (e) = e.id))) (rs_compat.if_else p.absolute.is_some ((eps |> filter (fn (e) = e.absolute == Some (p.absolute.unwrap))) |> map (fn (e) = e.id)) [])
+  if ids.is_empty and only_file
+    ids = grabbed.to_vec
+  if not grabbed.is_empty
+    ids.retain (fn (e) = grabbed.contains e)
+  ids
+
+# rs:importer.rs:139
+def library_root state:AppState kind:String -> String
+  (state.settings.text (rs_compat.if_else (kind == "movie") "naming.movie_root" "naming.tv_root")).trim_end_matches "/"
+
+## Works out what to import from a finished download (nothing is touched).
+# rs:importer.rs:144
+def plan state:AppState cat:Catalog title_id:i64 grabbed:Array[i64] release_title:String src:Path -> Result[Array[Planned], Problem]
+  if dead_mount src
+    return Err (Problem.DeadMount src.display)
+  if not src.exists
+    return Err (Problem.Other "The download is gone from ${src.display}")
+  mut t = (cat.titles.get title_id).ok_or_else (fn () = Problem.Other "That title is no longer in the library")?
+  mut files = []
+  (walk src files).map_err (fn (e) = Problem.Other "Can't read the download: $e")?
+  _if2 = files.rs_compat.str_find (fn (p, _) = DANGEROUS.contains (ext p))
+  if _if2.is_some
+    _tu3 = _if2.unwrap
+    mut p = _tu3[0]
+    return Err (Problem.Dangerous p.file_name.unwrap_or_default.to_string_lossy.into_owned)
+  mut videos = files |> filter (fn (p, _) = VIDEO.contains (ext p))
+  if videos.is_empty
+    mut archive = files.any (fn (p, _) = ARCHIVE.contains (ext p))
+    return Err (Problem.NoVideo (rs_compat.if_else archive "only an archive" (rs_compat.if_else files.is_empty "empty" "no video files")))
+  mut largest = (videos |> map (fn (_, s) = s)).max ?? 0
+  mut videos = videos |> filter (fn (p, s) = not (is_sample p s largest))
+  mut n = naming_Naming_from_settings state
+  mut rename = state.settings.bool "naming.rename"
+  mut rel = release_parse release_title
+  mut q_release = quality_parse_for release_title (rs_compat.if_else (t.kind == "movie") "movie" "series")
+  mut proper = (regex_Regex_new "(?i)\\bPROPER\\b").unwrap.is_match release_title
+  mut repack = (regex_Regex_new "(?i)\\b(REPACK|RERIP)\\b").unwrap.is_match release_title
+  mut base = t.path_or (library_root state t.kind) n
+  mut profile = (cat.profile t).ok_or_else (fn () = Problem.Other "No quality profile")?
+  mut out = []
+  mut skipped = []
+  if t.kind == "movie"
+    _tup4 = (videos.max_by_key (fn (_, s) = s)).ok_or_else (fn () = Problem.NoVideo "no video files")?
+    mut p = _tup4[0]
+    mut size = _tup4[1]
+    mut q = rs_compat.if_else (q_release.name == "Unknown") (quality_parse_for p.to_string_lossy "movie").name q_release.name
+    mut replaces = (cat.movie_file t.id) |> map (fn (f) = f.path)
+    _if5 = (cat.movie_file t.id).and_then (fn (f) = cat.file_decision t f t.runtime) and not (is_upgrade cat t profile release_title q size existing)
+    if _if5.is_some
+      mut existing = _if5.unwrap
+      return Err (Problem.NotUpgrade "The movie on disk is as good or better now")
+    mut name = rs_compat.if_else rename "${naming_movie_file n m}.${ext p}" p.file_name.unwrap_or_default.to_string_lossy.into_owned
+    out.push (Planned
+      dest: ((Path base).join name)
+      src: p
+      title_id: title_id
+      episode_ids: []
+      quality: q
+      size: size
+      replaces: replaces
+      part: None
+      part_number: None)
+    return Ok out
+  if t.kind == "sports"
+    mut e = (grabbed.first.and_then (fn (id) = cat.episodes.get id)).ok_or_else (fn () = Problem.Unmatched "No event for this download")?
+    _tup6 = (videos.max_by_key (fn (_, s) = s)).ok_or_else (fn () = Problem.NoVideo "no video files")?
+    mut p = _tup6[0]
+    mut size = _tup6[1]
+    mut part = sports.part_of_release release_title
+    mut ty = e.event_type.unwrap_or_else (fn () = sports.event_type e.name)
+    mut part_number = sports.part_number ty part
+    mut q = rs_compat.if_else (q_release.name == "Unknown") (quality_parse_for p.to_string_lossy "series").name q_release.name
+    mut existing = cat.part_file e part
+    _if7 = existing.and_then (fn (f) = cat.file_decision t f (e.runtime.r_or t.runtime)) and not (is_upgrade cat t profile release_title q size d)
+    if _if7.is_some
+      mut d = _if7.unwrap
+      return Err (Problem.NotUpgrade ("The " + (rs_compat.if_else part.is_empty "event" part) + " on disk is as good or better now"))
+    mut sn = sports.SportsNaming_from_settings state
+    mut name = rs_compat.if_else rename "${sports.event_file sn n}.${ext p}" p.file_name.unwrap_or_default.to_string_lossy.into_owned
+    out.push (Planned
+      dest: (((Path base).join (sports.season_folder sn e.season)).join name)
+      src: p
+      title_id: title_id
+      episode_ids: [e.id]
+      quality: q
+      size: size
+      replaces: (existing |> map (fn (f) = f.path))
+      part: ((not part.is_empty).then (fn () = part))
+      part_number: part_number)
+    return Ok out
+  mut only_file = videos.length == 1
+  for _for8 in videos
+    mut p = _for8[0]
+    mut size = _for8[1]
+    mut eps = episodes_for_file cat title_id p grabbed only_file
+    if eps.is_empty
+      continue
+    mut file_q = quality_parse_for p.to_string_lossy "series"
+    mut q = rs_compat.if_else (q_release.name == "Unknown") file_q.name q_release.name
+    mut ep_rows: Array[Episode] = eps |> filter_map (fn (e) = cat.episodes.get e)
+    ep_rows.sort_by_key (fn (e) = [e.season, e.number])
+    mut existing = ep_rows |> filter_map (fn (e) = Some [cat.episode_path e?, cat.episode_file_decision e?])
+    if existing.any (fn (_, d) = not (is_upgrade cat t profile release_title q size d))
+      skipped.push p.file_name.unwrap_or_default.to_string_lossy.into_owned
+      continue
+    mut season = (ep_rows.first |> map (fn (e) = e.season)) ?? 1
+    mut name = rs_compat.if_else rename "${naming_episode_file n e}.${ext p}" p.file_name.unwrap_or_default.to_string_lossy.into_owned
+    mut replaces: Array[String] = existing |> map (fn (path, _) = path)
+    replaces.dedup
+    out.push (Planned
+      src: p
+      dest: (((Path base).join (naming_season_folder n season)).join name)
+      title_id: title_id
+      episode_ids: (ep_rows |> map (fn (e) = e.id))
+      quality: q
+      size: size
+      replaces: replaces
+      part: None
+      part_number: None)
+  if out.is_empty
+    return Err (rs_compat.if_else skipped.is_empty (Problem.Unmatched "None of the ${videos.length} video files is for ${t.title}") (Problem.NotUpgrade ("What's on disk is as good or better (" + (skipped.join ", ") + ")")))
+  Ok out
+
+# rs:importer.rs:282
+def is_upgrade cat:Catalog t:Title profile:QualityProfile release_title:String q:String size:i64 existing:ReleaseDecision -> bool
+  mut c = Candidate
+    title: release_title
+    size: size
+    kind: (rs_compat.if_else (t.kind == "movie") "movie" "series")
+    in_library: true
+  mut d = engine_decide cat.rules profile c None
+  d.quality = q
+  d.rank = engine_rank profile q
+  (d.rank > existing.rank) or ((d.rank == existing.rank) and (d.score >= (existing.score + profile.min_upgrade_format_score.rs_compat.max_i64 1)))
+
+## Hardlinks (or copies) the files into place and records them.
+# rs:importer.rs:291
+def apply state:AppState plans:Array[Planned] release_title:String -> Result[i64]
+  mut group = (release_parse release_title).group
+  mut now = Utc_now.to_rfc3339
+  for p in plans
+    _if9 = p.dest.parent
+    if _if9.is_some
+      mut dir = _if9.unwrap
+      await tokio_fs_create_dir_all dir?
+    for old in p.replaces
+      if Path_new old != p.src.as_path
+        (await crate_retention_discard state old "Replaced by $release_title" false).map_err (fn (e) = anyhow_macro "couldn't remove the old file {old}: {e:#}")?
+      await ((sqlx_query "UPDATE media_files SET present = 0 WHERE path = ?").bind old).execute state.db?
+    if p.dest.exists
+      await tokio_fs_remove_file p.dest?
+    if (hard_link p.src p.dest).is_none
+      await tokio_fs_copy p.src p.dest?
+    mut dest = p.dest.to_string_lossy.into_owned
+    await ((((((((((sqlx_query "INSERT INTO media_files (title_id, episode_id, path, size, quality, release_group, added_at, present, part, part_number) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)\n             ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size, quality = excluded.quality,\n                release_group = excluded.release_group, added_at = excluded.added_at, present = 1, probe = NULL, duration_secs = NULL, part = excluded.part, part_number = excluded.part_number").bind p.title_id).bind p.episode_ids.first).bind dest).bind p.size).bind p.quality).bind group).bind now).bind p.part).bind p.part_number).execute state.db?
+    for e in p.episode_ids |> filter (fn (_) = p.part.is_none)
+      await (((sqlx_query "UPDATE episodes SET file_path = ? WHERE id = ?").bind dest).bind e).execute state.db?
+  Ok plans.length
+

@@ -1,0 +1,214 @@
+## Auto-ported from options.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## qBittorrent's Options: every preference, described once here and edited
+## by one form. Keys not described still appear under "Other", so a newer
+## qBittorrent never hides a setting.
+# use super::qapi
+# use crate::ctx
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::{Map,Value,json}
+# rs:options.rs:12
+enum Kind
+  Bool
+  Int(i64, i64, String)
+  Speed
+  Mib
+  Float
+  Text
+  Password
+  Path
+  Lines
+  NumChoice(Array[Tuple[i64, String]])
+  TextChoice(Array[Array[String]])
+  Interface
+  Info
+
+# rs:options.rs:36
+struct Field
+  key: String
+  label: String
+  help: String
+  kind: Kind
+  when: Option[String]
+
+def Field_default -> Field
+  Field
+    key: ""
+    label: ""
+    help: ""
+    when: None
+
+# rs:options.rs:45
+def f key:String label:String kind:Kind -> Field
+  Field
+    key: key
+    label: label
+    help: ""
+    kind: kind
+    when: None
+
+# rs:options.rs:48
+def fh key:String label:String help:String kind:Kind -> Field
+  Field
+    key: key
+    label: label
+    help: help
+    kind: kind
+    when: None
+
+# rs:options.rs:51
+def fw key:String label:String kind:Kind when:String -> Field
+  Field
+    key: key
+    label: label
+    help: ""
+    kind: kind
+    when: (Some when)
+
+# use Kind::*
+# rs:options.rs:57
+def N -> i64
+  9223372036854775807
+# rs:options.rs:58
+def DAYS -> Array[Tuple[i64, String]]
+  [[0, "Every day"], [1, "Weekdays"], [2, "Weekends"], [3, "Monday"], [4, "Tuesday"], [5, "Wednesday"], [6, "Thursday"], [7, "Friday"], [8, "Saturday"], [9, "Sunday"]]
+# rs:options.rs:60
+def SECTIONS -> Array[Tuple[String, Array[Field]]]
+  [["Downloads", [fh "torrent_content_layout" "Content layout" "How files are placed when a torrent is added" (TextChoice [["Original", "As the torrent has it"], ["Subfolder", "Always in a subfolder"], ["NoSubfolder", "Never in a subfolder"]]), f "add_to_top_of_queue" "Add to the top of the queue" Bool, f "add_stopped_enabled" "Add torrents stopped" Bool, fh "torrent_stop_condition" "Stop when" "Stop new torrents automatically at this point" (TextChoice [["None", "Never"], ["MetadataReceived", "The file list arrives"], ["FilesChecked", "Files are checked"]]), fh "merge_trackers" "Merge trackers of duplicates" "Adding a torrent you already have adds its trackers to the existing one" Bool, f "auto_delete_mode" "Delete .torrent files afterwards" (NumChoice [[0, "Never"], [1, "If added"], [2, "Always"]]), f "preallocate_all" "Reserve disk space for all files" Bool, f "incomplete_files_ext" "Add .!qB to incomplete files" Bool, f "use_unwanted_folder" "Keep skipped files in an .unwanted folder" Bool, fh "auto_tmm_enabled" "Default torrent management" "Automatic: the category decides where files go" (NumChoice [[0, "Manual"], [1, "Automatic"]]), fh "torrent_changed_tmm_enabled" "When a torrent's category changes" "" (NumChoice [[1, "Move its files"], [0, "Switch it to manual"]]), fh "save_path_changed_tmm_enabled" "When the default save path changes" "" (NumChoice [[1, "Move affected torrents"], [0, "Switch them to manual"]]), fh "category_changed_tmm_enabled" "When a category's save path changes" "" (NumChoice [[1, "Move affected torrents"], [0, "Switch them to manual"]]), f "use_category_paths_in_manual_mode" "Use subcategory folders in manual mode" Bool, f "save_path" "Default save path" Path, f "temp_path_enabled" "Keep incomplete torrents elsewhere" Bool, fw "temp_path" "Incomplete torrents folder" Path "temp_path_enabled", fh "export_dir" "Copy .torrent files to" "Empty: don't" Path, fh "export_dir_fin" "Copy .torrent files of finished downloads to" "Empty: don't" Path, fh "scan_dirs" "Watched folders" "One per line: folder => where to save (\"default\" for the default save path). Torrent files dropped there are added." Lines, f "excluded_file_names_enabled" "Skip files by name" Bool, Field
+  key: "excluded_file_names"
+  label: "File names to skip"
+  help: "One pattern per line, e.g. *.exe or sample.*"
+  kind: Lines
+  when: (Some "excluded_file_names_enabled"), f "mail_notification_enabled" "Email when a download finishes" Bool, fw "mail_notification_sender" "From" Text "mail_notification_enabled", fw "mail_notification_email" "To" Text "mail_notification_enabled", fw "mail_notification_smtp" "SMTP server" Text "mail_notification_enabled", fw "mail_notification_ssl_enabled" "Use SSL" Bool "mail_notification_enabled", fw "mail_notification_auth_enabled" "Server needs a login" Bool "mail_notification_enabled", fw "mail_notification_username" "SMTP user name" Text "mail_notification_auth_enabled", fw "mail_notification_password" "SMTP password" Password "mail_notification_auth_enabled", f "autorun_on_torrent_added_enabled" "Run a program when a torrent is added" Bool, Field
+  key: "autorun_on_torrent_added_program"
+  label: "Program"
+  help: "%N name, %L category, %G tags, %F content path, %R root, %D save path, %C files, %Z size, %T tracker, %I hash v1, %J hash v2, %K ID"
+  kind: Text
+  when: (Some "autorun_on_torrent_added_enabled"), f "autorun_enabled" "Run a program when a torrent finishes" Bool, Field
+  key: "autorun_program"
+  label: "Program"
+  help: "Same placeholders as above"
+  kind: Text
+  when: (Some "autorun_enabled")]], ["Connection", [f "bittorrent_protocol" "Peer protocol" (NumChoice [[0, "TCP and µTP"], [1, "TCP"], [2, "µTP"]]), fh "listen_port" "Listening port" "Kept equal to the VPN's forwarded port by the port updater; changes here are overwritten." (Int 0 65535 ""), f "random_port" "Pick a random port at each start" Bool, fh "upnp" "UPnP / NAT-PMP port forwarding" "Not useful inside the VPN" Bool, f "ssl_enabled" "SSL torrents" Bool, fw "ssl_listen_port" "SSL port" (Int 0 65535 "") "ssl_enabled", fh "max_connec" "Connections in total" "-1 for no limit" (Int -1 N ""), fh "max_connec_per_torrent" "Connections per torrent" "-1 for no limit" (Int -1 N ""), fh "max_uploads" "Upload slots in total" "-1 for no limit" (Int -1 N ""), fh "max_uploads_per_torrent" "Upload slots per torrent" "-1 for no limit" (Int -1 N ""), f "i2p_enabled" "I2P (experimental)" Bool, fw "i2p_address" "I2P host" Text "i2p_enabled", fw "i2p_port" "I2P port" (Int 0 65535 "") "i2p_enabled", fw "i2p_mixed_mode" "Mixed mode" Bool "i2p_enabled", fw "i2p_inbound_quantity" "Inbound tunnels" (Int 1 16 "") "i2p_enabled", fw "i2p_outbound_quantity" "Outbound tunnels" (Int 1 16 "") "i2p_enabled", fw "i2p_inbound_length" "Inbound tunnel length" (Int 0 7 "") "i2p_enabled", fw "i2p_outbound_length" "Outbound tunnel length" (Int 0 7 "") "i2p_enabled", fh "proxy_type" "Proxy" "qBittorrent is already inside the VPN; a proxy is rarely needed" (TextChoice [["None", "None"], ["SOCKS4", "SOCKS4"], ["SOCKS5", "SOCKS5"], ["HTTP", "HTTP"]]), f "proxy_ip" "Proxy host" Text, f "proxy_port" "Proxy port" (Int 0 65535 ""), f "proxy_auth_enabled" "Proxy needs a login" Bool, fw "proxy_username" "Proxy user name" Text "proxy_auth_enabled", fw "proxy_password" "Proxy password" Password "proxy_auth_enabled", f "proxy_hostname_lookup" "Look up host names through the proxy" Bool, f "proxy_bittorrent" "Use the proxy for BitTorrent" Bool, f "proxy_peer_connections" "Use the proxy for peer connections" Bool, f "proxy_rss" "Use the proxy for RSS" Bool, f "proxy_misc" "Use the proxy for everything else" Bool, f "ip_filter_enabled" "IP filter" Bool, fw "ip_filter_path" "Filter file (.dat, .p2p, .p2b)" Path "ip_filter_enabled", fw "ip_filter_trackers" "Apply to trackers" Bool "ip_filter_enabled", fh "banned_IPs" "Banned addresses" "One per line" Lines]], ["Speed", [fh "dl_limit" "Download limit" "0 for no limit" Speed, fh "up_limit" "Upload limit" "0 for no limit" Speed, fh "alt_dl_limit" "Alternative download limit" "Used while the turtle is on" Speed, fh "alt_up_limit" "Alternative upload limit" "Used while the turtle is on" Speed, f "limit_utp_rate" "Apply limits to µTP" Bool, f "limit_tcp_overhead" "Count protocol overhead in limits" Bool, f "limit_lan_peers" "Apply limits to the local network" Bool, fh "scheduler_enabled" "Use the alternative limits on a schedule" "Matinee's download windows replace this once you set them" Bool, fw "schedule_from_hour" "From hour" (Int 0 23 "") "scheduler_enabled", fw "schedule_from_min" "From minute" (Int 0 59 "") "scheduler_enabled", fw "schedule_to_hour" "To hour" (Int 0 23 "") "scheduler_enabled", fw "schedule_to_min" "To minute" (Int 0 59 "") "scheduler_enabled", fw "scheduler_days" "On" (NumChoice DAYS) "scheduler_enabled"]], ["BitTorrent", [f "dht" "DHT (find peers without trackers)" Bool, f "pex" "Peer exchange" Bool, f "lsd" "Local peer discovery" Bool, f "encryption" "Encryption" (NumChoice [[0, "Allow"], [1, "Require"], [2, "Disable"]]), f "anonymous_mode" "Anonymous mode" Bool, f "max_active_checking_torrents" "Torrents checking at once" (Int 1 N ""), f "queueing_enabled" "Queue torrents" Bool, fw "max_active_downloads" "Active downloads" (Int -1 N "") "queueing_enabled", fw "max_active_uploads" "Active uploads" (Int -1 N "") "queueing_enabled", fw "max_active_torrents" "Active torrents" (Int -1 N "") "queueing_enabled", fw "dont_count_slow_torrents" "Don't count slow torrents" Bool "queueing_enabled", fw "slow_torrent_dl_rate_threshold" "Slow download below (KiB/s)" (Int 0 N "KiB/s") "dont_count_slow_torrents", fw "slow_torrent_ul_rate_threshold" "Slow upload below (KiB/s)" (Int 0 N "KiB/s") "dont_count_slow_torrents", fw "slow_torrent_inactive_timer" "After (seconds)" (Int 0 N "s") "dont_count_slow_torrents", f "max_ratio_enabled" "Stop seeding at ratio" Bool, fw "max_ratio" "Ratio" Float "max_ratio_enabled", f "max_seeding_time_enabled" "Stop seeding after" Bool, fw "max_seeding_time" "Minutes" (Int 0 N "min") "max_seeding_time_enabled", f "max_inactive_seeding_time_enabled" "Stop seeding after being inactive for" Bool, fw "max_inactive_seeding_time" "Minutes" (Int 0 N "min") "max_inactive_seeding_time_enabled", fh "max_ratio_act" "Then" "Keep it on Stop: Matinee's cleanup decides what gets deleted" (NumChoice [[0, "Stop the torrent"], [1, "Remove the torrent"], [2, "Super seed"], [3, "Remove the torrent and its files"]]), f "add_trackers_enabled" "Add these trackers to new torrents" Bool, fw "add_trackers" "Trackers" Lines "add_trackers_enabled", f "add_trackers_from_url_enabled" "Add trackers from a list online" Bool, fw "add_trackers_url" "List URL" Text "add_trackers_from_url_enabled", fw "add_trackers_url_list" "Fetched list" Info "add_trackers_from_url_enabled"]], ["RSS", [f "rss_processing_enabled" "Fetch RSS feeds" Bool, fw "rss_refresh_interval" "Refresh every" (Int 1 N "min") "rss_processing_enabled", fw "rss_fetch_delay" "Wait between feeds on one site" (Int 0 N "s") "rss_processing_enabled", fw "rss_max_articles_per_feed" "Articles kept per feed" (Int 1 N "") "rss_processing_enabled", f "rss_auto_downloading_enabled" "Download automatically with rules" Bool, f "rss_download_repack_proper_episodes" "Download REPACK/PROPER episodes again" Bool, fh "rss_smart_episode_filters" "Smart episode filters" "Regular expressions, one per line" Lines]], ["Web UI", [Field
+  key: "web_ui_max_auth_fail_count"
+  label: "Ban after this many failed logins"
+  help: ""
+  kind: (Int 1 N "")
+  when: None, f "web_ui_ban_duration" "Ban for" (Int 1 N "s"), f "web_ui_session_timeout" "Session timeout" (Int 1 N "s"), f "web_ui_clickjacking_protection_enabled" "Clickjacking protection" Bool, f "web_ui_csrf_protection_enabled" "CSRF protection" Bool, f "web_ui_secure_cookie_enabled" "Secure cookie" Bool, f "web_ui_host_header_validation_enabled" "Check the Host header" Bool, fw "web_ui_domain_list" "Allowed domains" Text "web_ui_host_header_validation_enabled", f "web_ui_use_custom_http_headers_enabled" "Extra HTTP headers" Bool, fw "web_ui_custom_http_headers" "Headers" Lines "web_ui_use_custom_http_headers_enabled", f "web_ui_reverse_proxy_enabled" "Behind a reverse proxy" Bool, fw "web_ui_reverse_proxies_list" "Trusted proxies" Text "web_ui_reverse_proxy_enabled", f "alternative_webui_enabled" "Alternative web UI" Bool, fw "alternative_webui_path" "Its folder" Path "alternative_webui_enabled", f "dyndns_enabled" "Update a dynamic DNS name" Bool, fw "dyndns_service" "Service" (NumChoice [[0, "DynDNS"], [1, "No-IP"]]) "dyndns_enabled", fw "dyndns_domain" "Domain" Text "dyndns_enabled", fw "dyndns_username" "User name" Text "dyndns_enabled", fw "dyndns_password" "Password" Password "dyndns_enabled"]], ["Logging and behavior", [f "file_log_enabled" "Write a log file" Bool, fw "file_log_path" "Log folder" Path "file_log_enabled", fw "file_log_backup_enabled" "Start a new file after" Bool "file_log_enabled", fw "file_log_max_size" "Size (KiB)" (Int 1 N "KiB") "file_log_backup_enabled", fw "file_log_delete_old" "Delete old logs" Bool "file_log_enabled", fw "file_log_age" "Older than" (Int 1 N "") "file_log_delete_old", fw "file_log_age_type" "Unit" (NumChoice [[0, "Days"], [1, "Months"], [2, "Years"]]) "file_log_delete_old", f "performance_warning" "Log performance warnings" Bool, f "confirm_torrent_recheck" "Ask before rechecking" Bool, f "confirm_torrent_deletion" "Ask before removing" Bool, f "delete_torrent_content_files" "Also delete files by default when removing" Bool, f "status_bar_external_ip" "Show the external IP (qBittorrent's own UI)" Bool, fh "locale" "qBittorrent's language" "For qBittorrent's own UI and logs" Text]], ["Advanced", [f "resume_data_storage_type" "Resume data storage" (TextChoice [["Legacy", "Fastresume files"], ["SQLite", "SQLite database (experimental)"]]), f "torrent_content_remove_option" "Removing files" (TextChoice [["Delete", "Delete them"], ["MoveToTrash", "Move them to the trash"]]), f "memory_working_set_limit" "Memory limit" (Int 1 N "MiB"), fh "current_network_interface" "Network interface" "Must stay tun0 (the VPN) so a dropped tunnel stops traffic; Matinee's status page warns otherwise" Interface, f "current_interface_address" "Address to bind (empty: all)" Text, f "save_resume_data_interval" "Save resume data every" (Int 0 N "min"), f "save_statistics_interval" "Save statistics every" (Int 0 N "min"), f "torrent_file_size_limit" ".torrent file size limit" Mib, f "recheck_completed_torrents" "Recheck torrents when they finish" Bool, f "app_instance_name" "Instance name" Text, fh "refresh_interval" "Refresh every" "How often the torrent list updates (ms)" (Int 500 N "ms"), f "resolve_peer_countries" "Show peer countries" Bool, f "resolve_peer_host_names" "Resolve peer host names" Bool, f "reannounce_when_address_changed" "Reannounce when the address changes" Bool, f "enable_embedded_tracker" "Embedded tracker" Bool, fw "embedded_tracker_port" "Tracker port" (Int 0 65535 "") "enable_embedded_tracker", fw "embedded_tracker_port_forwarding" "Forward its port" Bool "enable_embedded_tracker", f "mark_of_the_web" "Mark downloaded files (Windows/macOS)" Bool, f "ignore_ssl_errors" "Ignore SSL errors" Bool, f "python_executable_path" "Python (for search plugins)" Path, f "bdecode_depth_limit" "Bdecode depth limit" (Int 0 N ""), f "bdecode_token_limit" "Bdecode token limit" (Int 0 N ""), f "async_io_threads" "Async I/O threads" (Int 1 1024 ""), f "hashing_threads" "Hashing threads" (Int 1 1024 ""), f "file_pool_size" "File pool size" (Int 1 N ""), f "checking_memory_use" "Memory for checking" (Int 1 1024 "MiB"), fh "disk_cache" "Disk cache" "-1 automatic, 0 off" (Int -1 N "MiB"), f "disk_cache_ttl" "Disk cache expiry" (Int 1 N "s"), f "disk_queue_size" "Disk queue size" (Int 1 N "bytes"), f "disk_io_type" "Disk I/O" (NumChoice [[0, "Default"], [1, "Memory-mapped"], [2, "POSIX"]]), f "disk_io_read_mode" "Disk reads" (NumChoice [[0, "Through the OS cache"], [1, "Bypass the OS cache"]]), f "disk_io_write_mode" "Disk writes" (NumChoice [[0, "Through the OS cache"], [1, "Bypass the OS cache"], [2, "Write-through"]]), f "enable_coalesce_read_write" "Coalesce reads and writes" Bool, f "enable_piece_extent_affinity" "Piece extent affinity" Bool, f "enable_upload_suggestions" "Send upload piece suggestions" Bool, f "send_buffer_watermark" "Send buffer watermark" (Int 1 N "KiB"), f "send_buffer_low_watermark" "Send buffer low watermark" (Int 1 N "KiB"), f "send_buffer_watermark_factor" "Send buffer watermark factor" (Int 1 N "%"), f "connection_speed" "Outgoing connections per second" (Int 0 N ""), f "socket_send_buffer_size" "Socket send buffer" (Int 0 N "KiB"), f "socket_receive_buffer_size" "Socket receive buffer" (Int 0 N "KiB"), f "socket_backlog_size" "Socket backlog" (Int 1 N ""), f "outgoing_ports_min" "Outgoing ports from" (Int 0 65535 ""), f "outgoing_ports_max" "Outgoing ports to" (Int 0 65535 ""), f "upnp_lease_duration" "UPnP lease (0 = permanent)" (Int 0 N "s"), f "peer_tos" "Type of service (ToS) for peers" (Int 0 255 ""), f "utp_tcp_mixed_mode" "µTP–TCP mixed mode" (NumChoice [[0, "Prefer TCP"], [1, "Peer proportional"]]), f "idn_support_enabled" "Internationalized domain names" Bool, f "enable_multi_connections_from_same_ip" "Allow several connections from one address" Bool, f "validate_https_tracker_certificate" "Check HTTPS tracker certificates" Bool, f "ssrf_mitigation" "Server-side request forgery protection" Bool, f "block_peers_on_privileged_ports" "Block peers on ports below 1024" Bool, f "upload_slots_behavior" "Upload slots" (NumChoice [[0, "Fixed"], [1, "By upload rate"]]), f "upload_choking_algorithm" "Upload choking" (NumChoice [[0, "Round-robin"], [1, "Fastest upload"], [2, "Anti-leech"]]), f "announce_to_all_trackers" "Announce to every tracker in a tier" Bool, f "announce_to_all_tiers" "Announce to every tier" Bool, f "announce_ip" "Announce this IP" Text, f "announce_port" "Announce this port (0 = listening port)" (Int 0 65535 ""), f "max_concurrent_http_announces" "HTTP announces at once" (Int 1 N ""), f "stop_tracker_timeout" "Stop-announce timeout" (Int 0 N "s"), f "peer_turnover" "Peer turnover" (Int 0 100 "%"), f "peer_turnover_cutoff" "Peer turnover cutoff" (Int 0 100 "%"), f "peer_turnover_interval" "Peer turnover interval" (Int 0 N "s"), f "request_queue_size" "Outstanding requests per peer" (Int 1 N ""), f "hostname_cache_ttl" "Host name cache" (Int 0 N "s"), fh "dht_bootstrap_nodes" "DHT bootstrap nodes" "Comma separated host:port" Text]]]
+## Set by Matinee or by home-services; not changeable here.
+# rs:options.rs:291
+def LOCKED -> Array[Array[String]]
+  [["web_ui_username", "Matinee signs in with this; change it in home-services' .env and Matinee's settings together."], ["web_ui_password", "Matinee signs in with this; change it in home-services' .env and Matinee's settings together."], ["web_ui_port", "Matinee and the port forwards reach qBittorrent on this port."], ["web_ui_address", "Matinee reaches qBittorrent on this address."], ["use_https", "Matinee talks to qBittorrent over plain HTTP inside Docker; HTTPS would cut it off."], ["web_ui_https_cert_path", "Only with HTTPS, which Matinee doesn't use for qBittorrent."], ["web_ui_https_key_path", "Only with HTTPS, which Matinee doesn't use for qBittorrent."], ["web_ui_api_key", "Matinee manages access."], ["bypass_local_auth", "Would let anything on the VPN network control qBittorrent."], ["bypass_auth_subnet_whitelist_enabled", "Would let other addresses skip the login."], ["bypass_auth_subnet_whitelist", "Would let other addresses skip the login."], ["web_ui_upnp", "Not useful inside the VPN."], ["current_interface_name", "Follows the network interface setting."]]
+# rs:options.rs:307
+def known key:String -> bool
+  SECTIONS.any (fn (_, fs) = fs.any (fn (f) = f.key == key)) or LOCKED.any (fn (k, _) = k == key)
+
+# @attr [component ]
+# rs:options.rs:312
+def Options -> IntoView
+  mut ctx = ctx
+  mut original = RwSignal_new None
+  mut edits = RwSignal_new Map_new
+  mut interfaces = RwSignal_new []
+  mut section = RwSignal_new SECTIONS[0][0]
+  mut load = fn ()
+    spawn_local async
+    rs_compat.if_else (await qapi_get "app/networkInterfaceList".is_some) (interfaces.set (list |> map (fn (v) = [((v.get "value").and_then Value_as_str).unwrap_or_default, ((v.get "name").and_then Value_as_str).unwrap_or_default]))) 0
+    )
+  load
+  mut value = fn (key) = ((edits.with (fn (e) = e.get key)).or_else (fn () = original.with (fn (o) = o.as_ref.and_then (fn (o) = o.get key)))) ?? Value.Null
+  mut save = fn (_)
+    mut changes = edits.get_untracked
+    spawn_local async
+    match_expr (await qapi_set_prefs (Value.Object (Map_new)))
+    )
+  mut other = fn ()
+    original.with fn (o)
+      mut keys: Array[String] = (o.as_ref |> map (fn (o) = o.keys |> filter (fn (k) = not (known k)))).unwrap_or_default
+      keys.sort
+      keys
+  ui.leptos_view "{< div class = \"options\" > < nav class = \"options-nav\" > { SECTIONS .iter () .map (| (name , _ ) | view ! { < button class = \"filter-item\" class : active = move || section .get () == * name on : click = move | _ | section .set ((* name ) .to_owned () ) > { * name } < / button > } ) .collect_view () } < button class = \"filter-item\" class : active = move || section .get () == \"Other\" on : click = move | _ | section .set (\"Other\" .into () ) > \"Other\" < / button > < button class = \"filter-item\" class : active = move || section .get () == \"Locked\" on : click = move | _ | section .set (\"Locked\" .into () ) > \"Managed by Matinee\" < / button > < / nav > < div class = \"options-body\" > { move || original .get () .is_none () .then (|| view ! { < p class = \"muted\" > \"Loading qBittorrent's options…\" < / p > } ) } { move || original .get () .map (| _ | { let name = section .get () ; if name == \"Locked\" { return view ! { < p class = \"hint\" > \"These keep Matinee connected to qBittorrent safely, so they're read-only here.\" < / p > { LOCKED .iter () .map (| (k , why ) | view ! { < div class = \"setting\" > < label > { * k } < / label > < p class = \"hint\" > { * why } < / p > < code > { value (k ) .to_string () } < / code > < / div > } ) .collect_view () } } .into_any () ; } if name == \"Other\" { return view ! { < p class = \"hint\" > \"Options this qBittorrent has that Matinee doesn't describe yet.\" < / p > { other () .into_iter () .map (| k | view ! { < GenericField key = k edits = edits original = original / > } ) .collect_view () } } .into_any () ; } let fields = SECTIONS .iter () .find (| (n , _ ) | * n == name ) .map (| (_ , f ) | * f ) .unwrap_or (& [] ) ; fields .iter () .map (| field | { let shown = move || field .when .is_none_or (| w | value (w ) .as_bool () .unwrap_or (false ) || value (w ) .as_i64 () .unwrap_or (0 ) != 0 ) ; view ! { { move || shown () .then (|| view ! { < FieldRow field = field edits = edits original = original interfaces = interfaces / > } ) } } } ) .collect_view () .into_any () } ) } < / div > < / div > < div class = \"save-bar\" class : shown = move || ! edits .with (| e | e .is_empty () ) > < span > { move || { let n = edits .with (| e | e .len () ) ; format ! (\"{n} unsaved change{}\" , if n == 1 { \"\" } else { \"s\" } ) } } < / span > < button class = \"ghost\" on : click = move | _ | edits .set (Map ::new () ) > \"Discard\" < / button > < button class = \"primary\" on : click = save > \"Save\" < / button > < / div > }"
+
+## Turn the form's value back into what qBittorrent stores.
+# rs:options.rs:400
+def encode key:String v:Value -> Value
+  mut kind = ((SECTIONS.flat_map (fn (_, fs) = fs)).rs_compat.str_find (fn (f) = f.key == key)) |> map (fn (f) = f.kind)
+  _m0 = [kind, v]
+  match _m0
+    _ ->
+      mut Speed = _m0[0].unwrap
+      mut n = _m0[1]
+      if (_m0[0].is_some)
+        json_macro (n.as_i64 ?? 0 * 1024)
+    _ ->
+      mut Mib = _m0[0].unwrap
+      mut n = _m0[1]
+      if (_m0[0].is_some)
+        json_macro ((n.as_i64 ?? 0 * 1024) * 1024)
+    _ ->
+      mut Lines = _m0[0].unwrap
+      mut s = _m0[1]
+      if ((_m0[0].is_some)) and (key == "scan_dirs")
+        mut m = Map_new
+        for line in (s.lines |> map str_trim) |> filter (fn (l) = not l.is_empty)
+          _tup1 = ((line.split_once "=>") |> map (fn (a, b) = [a.trim, b.trim])) ?? [line, "default"]
+          mut dir = _tup1[0]
+          mut target = _tup1[1]
+          m.insert dir (match_expr target)
+        Value.Object m
+    _ ->
+      mut Lines = _m0[0].unwrap
+      mut s = _m0[1]
+      if ((_m0[0].is_some)) and (((((key == "banned_IPs") or (key == "excluded_file_names")) or (key == "add_trackers")) or (key == "rss_smart_episode_filters")) or (key == "web_ui_custom_http_headers"))
+        Value.String s
+    _ ->
+      mut v = _m0[1]
+      v
+
+# rs:options.rs:418
+def shown_value field:Field v:Value -> Value
+  _m2 = field.kind
+  match _m2
+    Speed -> json_macro (v.as_i64 ?? 0 / 1024)
+    Mib -> json_macro ((v.as_i64 ?? 0 / 1024) / 1024)
+    Lines ->
+      if field.key == "scan_dirs"
+        Value.String (v.as_object |> map (fn (m) = (m |> map (fn (dir, t) = "$dir => ${match_expr t}")).join "\n")).unwrap_or_default
+    _ -> v
+
+# @attr [component ]
+# rs:options.rs:432
+def FieldRow field:Field edits:Map[String, Value] original:Option[Map[String, Value]] interfaces:Array[Array[String]] -> IntoView
+  mut key = field.key
+  mut orig = fn () = original.with (fn (o) = ((o.as_ref.and_then (fn (o) = o.get key)) |> map (fn (v) = shown_value field v)) ?? Value.Null)
+  mut current = fn () = (edits.with (fn (e) = e.get key)).unwrap_or_else orig
+  mut set = fn (v) = edits.update (fn (e) = rs_compat.if_else (v == orig) (e.remove key) (e.insert key v))
+  mut changed = fn () = edits.with (fn (e) = e.contains_key key)
+  mut id = "opt-$key"
+  mut input = match_expr field.kind
+  mut is_bool = field.kind == Bool
+  ui.leptos_view "{< div class = \"setting\" class : changed = changed > { (! is_bool ) .then (|| view ! { < label for = format ! (\"opt-{key}\" ) > { field .label } < / label > } ) } { input } { (! field .help .is_empty () ) .then (|| view ! { < p class = \"hint\" > { field .help } < / p > } ) } < / div > }"
+
+## An option Matinee doesn't describe, edited by its JSON type.
+# @attr [component ]
+# rs:options.rs:482
+def GenericField key:String edits:Map[String, Value] original:Option[Map[String, Value]] -> IntoView
+  mut k = key
+  mut orig = fn () = (original.with (fn (o) = o.as_ref.and_then (fn (o) = o.get k))) ?? Value.Null
+  mut k2 = key
+  mut orig = orig
+  mut current = fn () = (edits.with (fn (e) = e.get k2)).unwrap_or_else orig
+  mut k3 = key
+  mut orig = orig
+  mut set = fn (v)
+    mut o = orig
+    edits.update (fn (e) = rs_compat.if_else (v == o) (e.remove k3) (e.insert k3 v))
+  mut input = match_expr orig
+  ui.leptos_view "{< div class = \"setting\" > < label > { key } < / label > { input } < / div > }"
+

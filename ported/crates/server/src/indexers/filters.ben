@@ -1,0 +1,188 @@
+## Auto-ported from filters.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Cardigann filters: small text transforms applied to keywords and fields.
+## Unknown filters leave the text alone (and are logged once by the caller).
+# use super::template::{dotnet_regex,re_replace,render,Vars}
+# use chrono::{DateTime,Duration,NaiveDate,NaiveDateTime,TimeZone,Utc}
+# use regex::Regex
+# use serde_yaml::ValueasY
+## The filter's arguments as strings (a single scalar or a list).
+# rs:filters.rs:10
+def args a:Y -> Array[String]
+  _m0 = a
+  match _m0
+    Y.Sequence(s) -> s |> map scalar
+    Y.Null -> []
+    _ ->
+      mut other = _m0
+      [scalar other]
+
+# rs:filters.rs:18
+def scalar v:Y -> String
+  _m1 = v
+  match _m1
+    Y.String(s) -> s
+    Y.Number(n) -> n
+    Y.Bool(b) -> b
+    _ -> ""
+
+## Applies one filter. Returns None for a filter this engine doesn't know.
+# rs:filters.rs:28
+def apply name:String a:Array[String] s:String vars:Vars -> Option[String]
+  mut a0 = (a.first |> map String_as_str) ?? ""
+  mut a1 = ((a.get 1) |> map String_as_str) ?? ""
+  Some (match_expr name)
+
+# rs:filters.rs:74
+def html_decode s:String -> String
+  mut out = (((((s.replace ["&nbsp;", " "]).replace ["&lt;", "<"]).replace ["&gt;", ">"]).replace ["&quot;", "\""]).replace ["&#39;", "'"]).replace ["&apos;", "'"]
+  mut re = (Regex_new "&#(x?)([0-9a-fA-F]+);").unwrap
+  out = (re.replace_all out fn (c)
+    mut n = rs_compat.if_else (c[1] == "x") (u32_from_str_radix c[2] 16).ok c[2].parse.ok
+    ((n.and_then char_from_u32) |> map String_from).unwrap_or_default).into_owned
+  out.replace ["&amp;", "&"]
+
+# rs:filters.rs:86
+def strip_diacritics s:String -> String
+  s.rs_compat.str_chars |> map (fn (c) = match_expr c)
+
+## A .NET or Go date layout turned into a chrono format string.
+# rs:filters.rs:110
+def chrono_format layout:String -> String
+  if layout.contains "2006" or (layout.contains "Jan" and layout.contains "02")
+    mut f = layout
+    for _for2 in [["2006", "%Y"], ["January", "%B"], ["Jan", "%b"], ["Monday", "%A"], ["Mon", "%a"], ["MST", "%Z"], ["-07:00", "%:z"], ["-0700", "%z"], ["15", "%H"], ["01", "%m"], ["02", "%d"], ["03", "%I"], ["04", "%M"], ["05", "%S"], ["PM", "%p"], ["06", "%y"], ["_2", "%e"]]
+      mut g = _for2[0]
+      mut c = _for2[1]
+      f = f.replace [g, c]
+    return f
+  mut out = ""
+  mut chars = layout.rs_compat.str_chars
+  mut i = 0
+  while i < chars.length
+    mut c = chars[i]
+    mut n = 1
+    while ((i + n) < chars.length) and (chars[i + n] == c)
+      n += 1
+    mut tok = repeat_n c n
+    out += match_expr tok
+    i += n
+  out
+
+# rs:filters.rs:162
+def parse_date_fmt s:String layout:String -> Option[DateTime[Utc]]
+  mut f = chrono_format layout
+  mut s = s.trim
+  _if3 = DateTime_parse_from_str s f
+  if _if3.is_some
+    mut d = _if3.unwrap
+    return Some (d.with_timezone Utc)
+  _if4 = NaiveDateTime_parse_from_str s f
+  if _if4.is_some
+    mut d = _if4.unwrap
+    return Some (Utc.from_utc_datetime d)
+  _if5 = NaiveDate_parse_from_str s f
+  if _if5.is_some
+    mut d = _if5.unwrap
+    return (d.and_hms_opt 0 0 0) |> map (fn (d) = Utc.from_utc_datetime d)
+  parse_any_date s
+
+## "3 days ago", "1 month ago", "2 hours", "Last Month".
+# rs:filters.rs:178
+def relative_date s:String -> Option[DateTime[Utc]]
+  mut lower = s.to_lower
+  mut re = (Regex_new "(\\d+(?:\\.\\d+)?)\\s*(sec|min|hour|hr|day|week|month|mo|year|yr)").unwrap
+  mut total = Duration_zero
+  mut found = false
+  for c in re.captures_iter lower
+    mut n = c[1].parse.ok?
+    mut unit = match_expr c[2]
+    total += Duration_seconds (n * unit)
+    found = true
+  if not found
+    return fuzzy_date s
+  Some (Utc_now - total)
+
+# rs:filters.rs:203
+def fuzzy_date s:String -> Option[DateTime[Utc]]
+  mut lower = s.trim.to_lower
+  mut now = Utc_now
+  if (lower.starts_with "today" or lower.starts_with "now") or (lower == "just now")
+    return Some now
+  if lower.starts_with "yesterday"
+    return Some (now - Duration_days 1)
+  if lower.starts_with "last month"
+    return Some (now - Duration_days 30)
+  if lower.starts_with "last year"
+    return Some (now - Duration_days 365)
+  if lower.contains "ago"
+    return relative_date (lower.replace ["ago", ""])
+  parse_any_date s
+
+## Unix seconds, RFC 3339, or the usual date shapes.
+# rs:filters.rs:225
+def parse_any_date s:String -> Option[DateTime[Utc]]
+  mut s = s.trim
+  _if6 = s.parse
+  if _if6.is_some
+    mut n = _if6.unwrap
+    return (Utc.timestamp_opt (rs_compat.if_else (n > 100000000000) (n / 1000) n) 0).single
+  _if7 = DateTime_parse_from_rfc3339 s
+  if _if7.is_some
+    mut d = _if7.unwrap
+    return Some (d.with_timezone Utc)
+  _if8 = DateTime_parse_from_rfc2822 s
+  if _if8.is_some
+    mut d = _if8.unwrap
+    return Some (d.with_timezone Utc)
+  for f in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%m/%d/%Y %H:%M:%S", "%Y/%m/%d %H:%M"]
+    _if9 = NaiveDateTime_parse_from_str s f
+    if _if9.is_some
+      mut d = _if9.unwrap
+      return Some (Utc.from_utc_datetime d)
+  for f in ["%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y", "%b %d, %Y", "%d-%m-%Y"]
+    _if10 = NaiveDate_parse_from_str s f
+    if _if10.is_some
+      mut d = _if10.unwrap
+      return (d.and_hms_opt 0 0 0) |> map (fn (d) = Utc.from_utc_datetime d)
+  None
+
+## "1.4 GB", "700 MiB", "1,234,567", "2.3G" → bytes.
+# rs:filters.rs:250
+def parse_size s:String -> i64
+  mut s = (s.trim.replace [",", ""]).replace ["\u{a0}", " "]
+  mut re = (Regex_new "(?i)([\\d.]+)\\s*([kmgtp]?)(i?)(b|o|bytes?)?\\b").unwrap
+  _opt11 = re.captures s
+  if _opt11.is_none
+    return 0
+  mut c = _opt11.unwrap
+  mut n = c[1].parse ?? 0.0
+  mut mult = match_expr c[2].to_lower
+  n * mult
+
+# --- mod tests (rs:filters.rs:267) ---
+# use super::*
+# rs:filters.rs:271
+def text_filters -> i64
+  mut v = Vars_default
+  assert_eq_macro (apply "regexp" ["/(.+?)-torrent-\\d+\\.html"] "/Dune-2021-torrent-123.html" v).unwrap "Dune-2021"
+  assert_eq_macro (apply "re_replace" ["-", " "] "Dune-2021" v).unwrap "Dune 2021"
+  assert_eq_macro (apply "split" ["-", "0"] "3 days ago - x" v).unwrap "3 days ago "
+  assert_eq_macro (apply "querystring" ["id"] "/view?id=77&x=1" v).unwrap "77"
+  assert_eq_macro (apply "re_replace" ["(?i)\\bSeason[\\s\\.]+(\\d{1,2})\\b", "S\$1"] "Show Season 12" v).unwrap "Show S12"
+  assert_macro (apply "nosuchfilter" [] "x" v).is_none
+
+# rs:filters.rs:282
+def sizes_and_dates -> i64
+  assert_eq_macro (parse_size "1.5 GB") 1610612736
+  assert_eq_macro (parse_size "700 MiB") 734003200
+  assert_eq_macro (parse_size "1234") 1234
+  assert_macro (parse_date_fmt "2024-05-01 10:00:00 +08:00" "yyyy-MM-dd HH:mm:ss zzz").is_some
+  assert_macro (relative_date "3 days ago").is_some
+  assert_macro (parse_any_date "1700000000").is_some
+

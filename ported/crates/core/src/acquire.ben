@@ -1,0 +1,497 @@
+## Auto-ported from acquire.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Acquisition: qualities, custom formats, quality profiles, release rules,
+## and the decision the engine makes about one release.
+# use serde::{Deserialize,Serialize}
+## One quality (source × resolution), with its size limits in MB per minute
+## of running time (multiplied by the episodes a release covers).
+# rs:acquire.rs:10
+struct QualityDef
+  name: String
+  title: String
+  source: String
+  resolution: i64
+  min_mb_min: f64
+  preferred_mb_min: Option[f64]
+  max_mb_min: Option[f64]
+  rank: i64
+
+def QualityDef_default -> QualityDef
+  QualityDef
+    name: ""
+    title: ""
+    source: ""
+    resolution: 0
+    min_mb_min: 0.0
+    preferred_mb_min: None
+    max_mb_min: None
+    rank: 0
+
+## One condition of a custom format.
+# rs:acquire.rs:27
+struct FormatCondition
+  name: String
+  kind: String
+  value: String
+  min: Option[f64]
+  max: Option[f64]
+  negate: bool
+  required: bool
+
+def FormatCondition_default -> FormatCondition
+  FormatCondition
+    name: ""
+    kind: ""
+    value: ""
+    min: None
+    max: None
+    negate: false
+    required: false
+
+# rs:acquire.rs:44
+struct CustomFormat
+  id: i64
+  name: String
+  include_in_rename: bool
+  conditions: Array[FormatCondition]
+
+def CustomFormat_default -> CustomFormat
+  CustomFormat
+    id: 0
+    name: ""
+    include_in_rename: false
+    conditions: []
+
+## A rung of a profile: one quality, or a group of equal ones.
+# rs:acquire.rs:54
+struct ProfileItem
+  name: String
+  qualities: Array[String]
+  allowed: bool
+
+def ProfileItem_default -> ProfileItem
+  ProfileItem
+    name: ""
+    qualities: []
+    allowed: false
+
+# rs:acquire.rs:62
+struct QualityProfile
+  id: i64
+  name: String
+  kind: String
+  upgrade_allowed: bool
+  cutoff: String
+  min_format_score: i64
+  cutoff_format_score: i64
+  min_upgrade_format_score: i64
+  items: Array[ProfileItem]
+  scores: Array[Array[i64]]
+
+def QualityProfile_default -> QualityProfile
+  QualityProfile
+    id: 0
+    name: ""
+    kind: ""
+    upgrade_allowed: false
+    cutoff: ""
+    min_format_score: 0
+    cutoff_format_score: 0
+    min_upgrade_format_score: 0
+    items: []
+    scores: []
+
+## Must contain / must not contain (Sonarr's release profiles).
+# rs:acquire.rs:82
+struct ReleaseProfile
+  id: i64
+  name: String
+  enabled: bool
+  required: Array[String]
+  ignored: Array[String]
+  tags: Array[String]
+
+def ReleaseProfile_default -> ReleaseProfile
+  ReleaseProfile
+    id: 0
+    name: ""
+    enabled: false
+    required: []
+    ignored: []
+    tags: []
+
+## Everything the Quality tab edits, in one go.
+# rs:acquire.rs:96
+struct QualitySetup
+  qualities: Array[QualityDef]
+  formats: Array[CustomFormat]
+  profiles: Array[QualityProfile]
+  release_profiles: Array[ReleaseProfile]
+
+def QualitySetup_default -> QualitySetup
+  QualitySetup
+    qualities: []
+    formats: []
+    profiles: []
+    release_profiles: []
+
+## "Try a release" on the Quality tab (and the engine's input).
+# rs:acquire.rs:106
+struct TryRelease
+  title: String
+  size: i64
+  kind: String
+  runtime: Option[i64]
+  cached: bool
+  in_library: bool
+  profile_id: Option[i64]
+  flags: Array[String]
+
+def TryRelease_default -> TryRelease
+  TryRelease
+    title: ""
+    size: 0
+    kind: ""
+    runtime: None
+    cached: false
+    in_library: false
+    profile_id: None
+    flags: []
+
+## What the engine makes of one release.
+# rs:acquire.rs:122
+struct ReleaseDecision
+  quality: String
+  resolution: i64
+  source: String
+  languages: Array[String]
+  group: String
+  release_type: String
+  formats: Array[String]
+  score: i64
+  rank: i64
+  rejections: Array[String]
+  accepted: bool
+  meets_cutoff: bool
+
+def ReleaseDecision_default -> ReleaseDecision
+  ReleaseDecision
+    quality: ""
+    resolution: 0
+    source: ""
+    languages: []
+    group: ""
+    release_type: ""
+    formats: []
+    score: 0
+    rank: 0
+    rejections: []
+    accepted: false
+    meets_cutoff: false
+
+## A show or movie from the metadata services (Sonarr's Skyhook / Radarr's).
+# rs:acquire.rs:143
+struct MetaTitle
+  kind: String
+  tvdb_id: Option[i64]
+  tmdb_id: Option[i64]
+  imdb_id: Option[String]
+  title: String
+  year: Option[i64]
+  overview: String
+  status: String
+  runtime: Option[i64]
+  network: String
+  genres: Array[String]
+  certification: String
+  original_language: String
+  poster: Option[String]
+  fanart: Option[String]
+  first_aired: Option[String]
+  in_cinemas: Option[String]
+  digital_release: Option[String]
+  physical_release: Option[String]
+  alternative_titles: Array[String]
+  seasons: Array[i64]
+  series_type: String
+  last_aired: Option[String]
+  title_id: Option[i64]
+  episodes: Array[MetaEpisode]
+
+def MetaTitle_default -> MetaTitle
+  MetaTitle
+    kind: ""
+    tvdb_id: None
+    tmdb_id: None
+    imdb_id: None
+    title: ""
+    year: None
+    overview: ""
+    status: ""
+    runtime: None
+    network: ""
+    genres: []
+    certification: ""
+    original_language: ""
+    poster: None
+    fanart: None
+    first_aired: None
+    in_cinemas: None
+    digital_release: None
+    physical_release: None
+    alternative_titles: []
+    seasons: []
+    series_type: ""
+    last_aired: None
+    title_id: None
+    episodes: []
+
+# rs:acquire.rs:177
+struct MetaEpisode
+  tvdb_id: Option[i64]
+  season: i64
+  number: i64
+  absolute: Option[i64]
+  title: String
+  overview: String
+  air_date: Option[String]
+  air_date_utc: Option[String]
+  runtime: Option[i64]
+
+def MetaEpisode_default -> MetaEpisode
+  MetaEpisode
+    tvdb_id: None
+    season: 0
+    number: 0
+    absolute: None
+    title: ""
+    overview: ""
+    air_date: None
+    air_date_utc: None
+    runtime: None
+
+## Something Matinee wants: a missing episode or movie, or a file below the cutoff.
+# rs:acquire.rs:192
+struct WantedItem
+  title_id: i64
+  episode_id: Option[i64]
+  kind: String
+  title: String
+  year: Option[i64]
+  poster: Option[String]
+  season: Option[i64]
+  number: Option[i64]
+  episode_title: String
+  air_date: Option[String]
+  reason: String
+  file_quality: Option[String]
+  last_search: Option[String]
+  not_out_yet: bool
+
+def WantedItem_default -> WantedItem
+  WantedItem
+    title_id: 0
+    episode_id: None
+    kind: ""
+    title: ""
+    year: None
+    poster: None
+    season: None
+    number: None
+    episode_title: ""
+    air_date: None
+    reason: ""
+    file_quality: None
+    last_search: None
+    not_out_yet: false
+
+# rs:acquire.rs:215
+struct WantedReply
+  items: Array[WantedItem]
+  missing: i64
+  upgrades: i64
+
+def WantedReply_default -> WantedReply
+  WantedReply
+    items: []
+    missing: 0
+    upgrades: 0
+
+## One row of the shadow comparison: Matinee's pick next to the app's.
+# rs:acquire.rs:224
+struct ShadowDecision
+  id: i64
+  at: String
+  title_id: i64
+  title: String
+  poster: Option[String]
+  what: String
+  via: String
+  action: String
+  reason: String
+  release_title: String
+  indexer: String
+  quality: String
+  score: i64
+  cached: bool
+  size: i64
+  candidates: i64
+  arr_title: Option[String]
+  arr_quality: Option[String]
+  arr_score: Option[i64]
+  arr_at: Option[String]
+  verdict: String
+  message: Option[String]
+
+def ShadowDecision_default -> ShadowDecision
+  ShadowDecision
+    id: 0
+    at: ""
+    title_id: 0
+    title: ""
+    poster: None
+    what: ""
+    via: ""
+    action: ""
+    reason: ""
+    release_title: ""
+    indexer: ""
+    quality: ""
+    score: 0
+    cached: false
+    size: 0
+    candidates: 0
+    arr_title: None
+    arr_quality: None
+    arr_score: None
+    arr_at: None
+    verdict: ""
+    message: None
+
+# rs:acquire.rs:253
+struct ShadowSummary
+  verdicts: Array[Tuple[String, i64]]
+  arr_only: i64
+  modes: Array[Array[String]]
+  last_rss: Option[String]
+
+def ShadowSummary_default -> ShadowSummary
+  ShadowSummary
+    verdicts: []
+    arr_only: 0
+    modes: []
+    last_rss: None
+
+## How many library files Matinee's naming would name exactly as they are.
+# rs:acquire.rs:265
+struct NamingCheck
+  total: i64
+  same: i64
+  differences: Array[Array[String]]
+
+def NamingCheck_default -> NamingCheck
+  NamingCheck
+    total: 0
+    same: 0
+    differences: []
+
+## One of Matinee's own downloads, grab to library.
+# rs:acquire.rs:275
+struct QueueItem
+  id: i64
+  title_id: i64
+  title: String
+  poster: Option[String]
+  what: String
+  release_title: String
+  quality: String
+  route: String
+  state: String
+  progress: f64
+  message: Option[String]
+  added_at: String
+  updated_at: String
+
+def QueueItem_default -> QueueItem
+  QueueItem
+    id: 0
+    title_id: 0
+    title: ""
+    poster: None
+    what: ""
+    release_title: ""
+    quality: ""
+    route: ""
+    state: ""
+    progress: 0.0
+    message: None
+    added_at: ""
+    updated_at: ""
+
+## A release Matinee won't take again.
+# rs:acquire.rs:296
+struct BlocklistEntry
+  id: i64
+  title: String
+  release_title: String
+  reason: String
+  at: String
+
+def BlocklistEntry_default -> BlocklistEntry
+  BlocklistEntry
+    id: 0
+    title: ""
+    release_title: ""
+    reason: ""
+    at: ""
+
+## A title's acquisition settings (title page, owner).
+# rs:acquire.rs:307
+struct TitleAcquire
+  monitored: bool
+  profile_id: Option[i64]
+  min_availability: String
+  managed: bool
+  mode: String
+  monitor_new: String
+  series_type: String
+  seasons: Array[SeasonMonitor]
+  monitored_parts: String
+  event_types: String
+  keep: bool
+  delete_after_days: i64
+
+def TitleAcquire_default -> TitleAcquire
+  TitleAcquire
+    monitored: false
+    profile_id: None
+    min_availability: ""
+    managed: false
+    mode: ""
+    monitor_new: ""
+    series_type: ""
+    seasons: []
+    monitored_parts: ""
+    event_types: ""
+    keep: false
+    delete_after_days: 0
+
+# rs:acquire.rs:334
+struct SeasonMonitor
+  season: i64
+  episodes: i64
+  monitored: i64
+  have: i64
+
+def SeasonMonitor_default -> SeasonMonitor
+  SeasonMonitor
+    season: 0
+    episodes: 0
+    monitored: 0
+    have: 0
+

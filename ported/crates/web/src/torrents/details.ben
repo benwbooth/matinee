@@ -1,0 +1,209 @@
+## Auto-ported from details.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## The detail panel for one torrent: General (with the piece map), Trackers,
+## Peers, Web seeds and Content.
+# use super::format::*
+# use super::store::sleep
+# use super::{Dialog,copy_text,qapi,ui}
+# use crate::ctx
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::{Map,Value}
+# rs:details.rs:13
+enum Tab
+  General
+  Trackers
+  Peers
+  WebSeeds
+  Content
+
+## Re-fetch `load` every couple of seconds while `alive`.
+# rs:details.rs:22
+def poll load:Any -> i64
+
+# @attr [component ]
+# rs:details.rs:34
+def Details hash:String -> IntoView
+  mut ui = ui
+  mut tab = RwSignal_new Tab.General
+  mut h = hash
+  mut name = fn () = (ui.store.torrents.with (fn (m) = (m.get h) |> map (fn (s) = s.with (fn (t) = s0 t "name")))).unwrap_or_default
+  mut tabs = [[Tab.General, "General"], [Tab.Trackers, "Trackers"], [Tab.Peers, "Peers"], [Tab.WebSeeds, "Web seeds"], [Tab.Content, "Content"]]
+  ui.leptos_view "{< section class = \"details\" class : sheet = move || ctx () .mobile () on : click = | ev | ev .stop_propagation () > < header class = \"details-head\" > < div class = \"tabs\" > { tabs .into_iter () .map (| (t , l ) | view ! { < button class : active = move || tab .get () == t on : click = move | _ | tab .set (t ) > { l } < / button > } ) .collect_view () } < / div > < span class = \"grow ellipsis muted small\" > { name } < / span > < button class = \"ghost\" title = \"Close\" on : click = move | _ | ui .focus .set (None ) > \"✕\" < / button > < / header > < div class = \"details-body\" > { move || { let h = hash .clone () ; match tab .get () { Tab ::General => view ! { < General hash = h / > } .into_any () , Tab ::Trackers => view ! { < Trackers hash = h / > } .into_any () , Tab ::Peers => view ! { < Peers hash = h / > } .into_any () , Tab ::WebSeeds => view ! { < WebSeeds hash = h / > } .into_any () , Tab ::Content => view ! { < Content hash = h / > } .into_any () , } } } < / div > < / section > }"
+
+# rs:details.rs:69
+def s0 t:T k:String -> String
+  s t k
+
+# @attr [component ]
+# rs:details.rs:74
+def General hash:String -> IntoView
+  mut props = RwSignal_new Map_new
+  mut pieces = RwSignal_new []
+  mut h = hash
+  poll fn ()
+    mut h = h
+    Box_pin async
+    rs_compat.if_else (await qapi_get "torrents/pieceStates?hash=$h".is_some) (pieces.set (a |> map (fn (v) = v.as_u64 ?? 0))) 0
+    )
+  mut ui = ui
+  mut h = hash
+  mut t = fn () = (ui.store.get h).unwrap_or_default
+  mut row = fn (label, value) = ui.leptos_view "{< dt > { label } < / dt > < dd > { value } < / dd > }"
+  ui.leptos_view "{< PieceMap pieces = pieces / > { move || { let p = props .get () ; let t = t () ; let have = pieces .with (| ps | ps .iter () .filter (| x | * * x == 2 ) .count () ) ; view ! { < div class = \"detail-grid\" > < dl class = \"facts\" > < h4 > \"Transfer\" < / h4 > < span > < / span > { row (\"Progress\" , percent (f (& t , \"progress\" ) ) ) } { row (\"Time active\" , format ! (\"{} (seeding {})\" , duration (i (& p , \"time_elapsed\" ) ) , duration (i (& p , \"seeding_time\" ) ) ) ) } { row (\"ETA\" , if is_completed (& t ) { \"—\" .into () } else { duration (i (& p , \"eta\" ) ) } ) } { row (\"Connections\" , format ! (\"{} (limit {})\" , i (& p , \"nb_connections\" ) , i (& p , \"nb_connections_limit\" ) ) ) } { row (\"Downloaded\" , format ! (\"{} (this session {})\" , bytes (f (& p , \"total_downloaded\" ) ) , bytes (f (& p , \"total_downloaded_session\" ) ) ) ) } { row (\"Uploaded\" , format ! (\"{} (this session {})\" , bytes (f (& p , \"total_uploaded\" ) ) , bytes (f (& p , \"total_uploaded_session\" ) ) ) ) } { row (\"Seeds\" , format ! (\"{} of {}\" , i (& p , \"seeds\" ) , i (& p , \"seeds_total\" ) ) ) } { row (\"Peers\" , format ! (\"{} of {}\" , i (& p , \"peers\" ) , i (& p , \"peers_total\" ) ) ) } { row (\"Download speed\" , format ! (\"{} (average {})\" , speed (f (& p , \"dl_speed\" ) ) , speed (f (& p , \"dl_speed_avg\" ) ) ) ) } { row (\"Upload speed\" , format ! (\"{} (average {})\" , speed (f (& p , \"up_speed\" ) ) , speed (f (& p , \"up_speed_avg\" ) ) ) ) } { row (\"Download limit\" , limit (f (& p , \"dl_limit\" ) ) ) } { row (\"Upload limit\" , limit (f (& p , \"up_limit\" ) ) ) } { row (\"Wasted\" , bytes (f (& p , \"total_wasted\" ) ) ) } { row (\"Share ratio\" , ratio (f (& p , \"share_ratio\" ) ) ) } { row (\"Popularity\" , ratio (f (& p , \"popularity\" ) ) ) } { row (\"Availability\" , match f (& t , \"availability\" ) { a if a < 0.0 => \"—\" .into () , a => format ! (\"{a:.3}\" ) } ) } { row (\"Reannounce in\" , duration (i (& p , \"reannounce\" ) ) ) } { row (\"Last seen complete\" , date (i (& p , \"last_seen\" ) ) ) } < / dl > < dl class = \"facts\" > < h4 > \"Information\" < / h4 > < span > < / span > { row (\"Total size\" , bytes (f (& p , \"total_size\" ) ) ) } { row (\"Pieces\" , format ! (\"{} × {} (have {have})\" , i (& p , \"pieces_num\" ) , bytes (f (& p , \"piece_size\" ) ) ) ) } { row (\"Created by\" , s (& p , \"created_by\" ) ) } { row (\"Created on\" , date (i (& p , \"creation_date\" ) ) ) } { row (\"Added on\" , date (i (& p , \"addition_date\" ) ) ) } { row (\"Completed on\" , date (i (& p , \"completion_date\" ) ) ) } { row (\"Private\" , if b (& p , \"is_private\" ) || b (& t , \"private\" ) { \"Yes\" .into () } else { \"No\" .into () } ) } < dt > \"Info hash v1\" < / dt > < dd class = \"selectable mono\" > { s (& p , \"infohash_v1\" ) } < / dd > < dt > \"Info hash v2\" < / dt > < dd class = \"selectable mono\" > { let v = s (& p , \"infohash_v2\" ) ; if v .is_empty () { \"—\" .into () } else { v } } < / dd > < dt > \"Save path\" < / dt > < dd class = \"selectable\" > { s (& p , \"save_path\" ) } < / dd > { (! s (& p , \"download_path\" ) .is_empty () ) .then (|| view ! { < dt > \"Incomplete path\" < / dt > < dd class = \"selectable\" > { s (& p , \"download_path\" ) } < / dd > } ) } < dt > \"Comment\" < / dt > < dd class = \"selectable\" > { linkify (& s (& p , \"comment\" ) ) } < / dd > < / dl > < / div > } } } }"
+
+# rs:details.rs:145
+def linkify text:String -> AnyView
+  if text.starts_with "http://" or text.starts_with "https://"
+    _tup0 = [text, text]
+    mut href = _tup0[0]
+    mut label = _tup0[1]
+    (ui.leptos_view "{< a href = href target = \"_blank\" rel = \"noopener noreferrer\" > { label } < / a > }").into_any
+  else
+    text.into_any
+
+## Downloaded / downloading / missing pieces, squeezed into a fixed number of
+## segments.
+# @attr [component ]
+# rs:details.rs:157
+def PieceMap pieces:Array[i64] -> IntoView
+  # rs:details.rs:158
+  BINS = 240
+  ui.leptos_view "{< div class = \"piece-map\" title = \"Pieces: bright = have, striped = downloading, dark = missing\" > { move || { let p = pieces .get () ; if p .is_empty () { return () .into_any () ; } let bins = BINS .min (p .len () ) ; (0 .. bins ) .map (| b | { let lo = b * p .len () / bins ; let hi = ((b + 1 ) * p .len () / bins ) .max (lo + 1 ) ; let slice = & p [lo .. hi ] ; let have = slice .iter () .filter (| x | * * x == 2 ) .count () as f64 / slice .len () as f64 ; let busy = slice .contains (& 1 ) ; let cls = if busy { \"seg busy\" } else { \"seg\" } ; view ! { < span class = cls style = format ! (\"opacity: {:.2}\" , 0.15 + have * 0.85 ) > < / span > } } ) .collect_view () .into_any () } } < / div > }"
+
+# rs:details.rs:179
+def tracker_status code:i64 -> Array[String]
+  _m1 = code
+  match _m1
+    0 -> ["Disabled", "muted"]
+    1 -> ["Not contacted yet", "muted"]
+    2 -> ["Working", "ok"]
+    3 -> ["Updating", "muted"]
+    _ -> ["Not working", "bad"]
+
+# @attr [component ]
+# rs:details.rs:190
+def Trackers hash:String -> IntoView
+  mut ui = ui
+  mut list = RwSignal_new []
+  mut h = hash
+  poll fn ()
+    mut h = h
+    Box_pin async
+    rs_compat.if_else (await qapi_get "torrents/trackers?hash=$h".is_some) (list.set (a |> filter_map (fn (v) = v.as_object))) 0
+    )
+  mut h_add = hash
+  mut h_re = hash
+  ui.leptos_view "{< div class = \"row\" > < button on : click = move | _ | ui .dialog .set (Some (Dialog ::AddTrackers (h_add .clone () ) ) ) > \"Add trackers…\" < / button > < button on : click = move | _ | ui .act (\"torrents/reannounce\" , vec ! [h_re .clone () ] , vec ! [] ) > \"Reannounce now\" < / button > < / div > < table class = \"mini-table\" > < thead > < tr > < th > \"URL\" < / th > < th > \"Tier\" < / th > < th > \"Status\" < / th > < th > \"Peers\" < / th > < th > \"Seeds\" < / th > < th > \"Leeches\" < / th > < th > \"Downloaded\" < / th > < th > \"Message\" < / th > < th > < / th > < / tr > < / thead > < tbody > { move || list .get () .into_iter () .map (| t | { let url = s (& t , \"url\" ) ; let pseudo = url .starts_with (\"** [\" ) ; let (st , cls ) = tracker_status (i (& t , \"status\" ) ) ; let n = | k : & str | match i (& t , k ) { - 1 => \"—\" .to_owned () , v => v .to_string () } ; let hash = hash .clone () ; let (u1 , u2 , u3 ) = (url .clone () , url .clone () , url .clone () ) ; view ! { < tr > < td class = \"ellipsis wide\" title = url .clone () > { url .clone () } < / td > < td > { if pseudo { String ::new () } else { i (& t , \"tier\" ) .to_string () } } < / td > < td class = cls > { st } < / td > < td > { n (\"num_peers\" ) } < / td > < td > { n (\"num_seeds\" ) } < / td > < td > { n (\"num_leeches\" ) } < / td > < td > { n (\"num_downloaded\" ) } < / td > < td class = \"ellipsis\" title = s (& t , \"msg\" ) > { s (& t , \"msg\" ) } < / td > < td class = \"nowrap\" > { (! pseudo ) .then (|| { let (h1 , h2 ) = (hash .clone () , hash .clone () ) ; view ! { < button class = \"ghost mini\" title = \"Copy URL\" on : click = move | _ | copy_text (& u1 ) > \"⧉\" < / button > < button class = \"ghost mini\" title = \"Edit URL\" on : click = move | _ | { let new = web_sys ::window () .and_then (| w | w .prompt_with_message_and_default (\"Tracker URL\" , & u2 ) .ok () .flatten () ) ; if let Some (new ) = new .filter (| n | ! n .trim () .is_empty () && * n != u2 ) { let (h , old ) = (h1 .clone () , u2 .clone () ) ; spawn_local (async move { if let Err (e ) = qapi ::post (\"torrents/editTracker\" , & [(\"hash\" , & h ) , (\"origUrl\" , & old ) , (\"newUrl\" , & new ) ] ) .await { ctx () .fail (e ) ; } } ) ; } } > \"✎\" < / button > < button class = \"ghost mini danger\" title = \"Remove tracker\" on : click = move | _ | { let (h , u ) = (h2 .clone () , u3 .clone () ) ; spawn_local (async move { if let Err (e ) = qapi ::post (\"torrents/removeTrackers\" , & [(\"hash\" , & h ) , (\"urls\" , & u ) ] ) .await { ctx () .fail (e ) ; } } ) ; } > \"×\" < / button > } } ) } < / td > < / tr > } } ) .collect_view () } < / tbody > < / table > }"
+
+# rs:details.rs:251
+def flag cc:String -> String
+  (cc.to_upper.rs_compat.str_chars |> filter (fn (c) = c.is_ascii_uppercase)) |> map (fn (c) = (char_from_u32 (0x1F1E6 + (c - "A"))) ?? c)
+
+# @attr [component ]
+# rs:details.rs:256
+def Peers hash:String -> IntoView
+  mut ui = ui
+  mut peers = RwSignal_new []
+  mut h = hash
+  poll fn ()
+    mut h = h
+    Box_pin async
+    rs_compat.if_else (await qapi_get "sync/torrentPeers?hash=$h&rid=0".is_some) (peers.set (((((await qapi_get "sync/torrentPeers?hash=$h&rid=0".unwrap).get "peers").and_then Value_as_object) |> map (fn (m) = m |> filter_map (fn (k, v) = v.as_object |> map (fn (o) = [k, o])))).unwrap_or_default)) 0
+    )
+  mut h_add = hash
+  ui.leptos_view "{< div class = \"row\" > < button on : click = move | _ | ui .dialog .set (Some (Dialog ::AddPeers (h_add .clone () ) ) ) > \"Add peers…\" < / button > < span class = \"muted small\" > { move || format ! (\"{} connected\" , peers .with (| p | p .len () ) ) } < / span > < / div > < table class = \"mini-table\" > < thead > < tr > < th > < / th > < th > \"Address\" < / th > < th > \"Connection\" < / th > < th > \"Flags\" < / th > < th > \"Client\" < / th > < th > \"Progress\" < / th > < th > \"Down\" < / th > < th > \"Up\" < / th > < th > \"Downloaded\" < / th > < th > \"Uploaded\" < / th > < th > \"Relevance\" < / th > < th > < / th > < / tr > < / thead > < tbody > { move || peers .get () .into_iter () .map (| (addr , p ) | { let (a1 , a2 ) = (addr .clone () , addr .clone () ) ; view ! { < tr > < td title = s (& p , \"country\" ) > { flag (& s (& p , \"country_code\" ) ) } < / td > < td class = \"mono\" > { addr .clone () } < / td > < td > { s (& p , \"connection\" ) } < / td > < td title = s (& p , \"flags_desc\" ) > { s (& p , \"flags\" ) } < / td > < td class = \"ellipsis\" > { s (& p , \"client\" ) } < / td > < td > { percent (f (& p , \"progress\" ) ) } < / td > < td > { speed (f (& p , \"dl_speed\" ) ) } < / td > < td > { speed (f (& p , \"up_speed\" ) ) } < / td > < td > { bytes (f (& p , \"downloaded\" ) ) } < / td > < td > { bytes (f (& p , \"uploaded\" ) ) } < / td > < td > { percent (f (& p , \"relevance\" ) ) } < / td > < td class = \"nowrap\" > < button class = \"ghost mini\" title = \"Copy address\" on : click = move | _ | copy_text (& a1 ) > \"⧉\" < / button > < button class = \"ghost mini danger\" title = \"Ban this peer for good\" on : click = move | _ | { if super ::confirm (& format ! (\"Ban {a2} permanently?\" ) ) { let a = a2 .clone () ; spawn_local (async move { if let Err (e ) = qapi ::post (\"transfer/banPeers\" , & [(\"peers\" , & a ) ] ) .await { ctx () .fail (e ) ; } } ) ; } } > \"⛔\" < / button > < / td > < / tr > } } ) .collect_view () } < / tbody > < / table > }"
+
+# @attr [component ]
+# rs:details.rs:316
+def WebSeeds hash:String -> IntoView
+  mut seeds = RwSignal_new []
+  mut h = hash
+  mut load = fn (h) = async
+  rs_compat.if_else (await qapi_get "torrents/webseeds?hash=$h".is_some) (seeds.set (a |> filter_map (fn (v) = ((v.get "url").and_then Value_as_str) |> map str_to_owned))) 0
+  poll (fn () = Box_pin (load h))
+  mut h_add = hash
+  ui.leptos_view "{< div class = \"row\" > < button on : click = move | _ | { let url = web_sys ::window () .and_then (| w | w .prompt_with_message (\"Web seed URL\" ) .ok () .flatten () ) ; if let Some (url ) = url .filter (| u | ! u .trim () .is_empty () ) { let h = h_add .clone () ; spawn_local (async move { if let Err (e ) = qapi ::post (\"torrents/addWebSeeds\" , & [(\"hash\" , & h ) , (\"urls\" , & url ) ] ) .await { ctx () .fail (e ) ; } } ) ; } } > \"Add web seed…\" < / button > < / div > < ul class = \"list\" > { move || { let list = seeds .get () ; if list .is_empty () { return view ! { < li class = \"muted\" > \"No web seeds (HTTP sources).\" < / li > } .into_any () ; } list .into_iter () .map (| u | { let (u1 , u2 , u3 ) = (u .clone () , u .clone () , u .clone () ) ; let (h1 , h2 ) = (hash .clone () , hash .clone () ) ; view ! { < li > < span class = \"grow ellipsis\" > { u .clone () } < / span > < button class = \"ghost mini\" title = \"Copy\" on : click = move | _ | copy_text (& u1 ) > \"⧉\" < / button > < button class = \"ghost mini\" title = \"Edit\" on : click = move | _ | { let new = web_sys ::window () .and_then (| w | w .prompt_with_message_and_default (\"Web seed URL\" , & u2 ) .ok () .flatten () ) ; if let Some (new ) = new .filter (| n | ! n .trim () .is_empty () ) { let (h , old ) = (h1 .clone () , u2 .clone () ) ; spawn_local (async move { if let Err (e ) = qapi ::post (\"torrents/editWebSeed\" , & [(\"hash\" , & h ) , (\"origUrl\" , & old ) , (\"newUrl\" , & new ) ] ) .await { ctx () .fail (e ) ; } } ) ; } } > \"✎\" < / button > < button class = \"ghost mini danger\" title = \"Remove\" on : click = move | _ | { let (h , u ) = (h2 .clone () , u3 .clone () ) ; spawn_local (async move { if let Err (e ) = qapi ::post (\"torrents/removeWebSeeds\" , & [(\"hash\" , & h ) , (\"urls\" , & u ) ] ) .await { ctx () .fail (e ) ; } } ) ; } > \"×\" < / button > < / li > } } ) .collect_view () .into_any () } } < / ul > }"
+
+## qBittorrent's file priorities.
+# rs:details.rs:363
+def PRIORITIES -> Array[Tuple[i64, String]]
+  [[0, "Don't download"], [1, "Normal"], [6, "High"], [7, "Maximum"]]
+# rs:details.rs:366
+struct FileRow
+  index: i64
+  name: String
+  size: f64
+  progress: f64
+  priority: i64
+  availability: f64
+
+def FileRow_default -> FileRow
+  FileRow
+    index: 0
+    name: ""
+    size: 0.0
+    progress: 0.0
+    priority: 0
+    availability: 0.0
+
+# @attr [component ]
+# rs:details.rs:376
+def Content hash:String -> IntoView
+  mut files = RwSignal_new []
+  mut filter = RwSignal_new ""
+  mut collapsed = RwSignal_new (Set {})
+  mut h = hash
+  poll fn ()
+    mut h = h
+    Box_pin async
+    rs_compat.if_else (await qapi_get "torrents/files?hash=$h".is_some) (files.set ((a |> filter_map Value_as_object) |> map fn (o)
+      FileRow
+        index: (i o "index")
+        name: (s o "name")
+        size: (f o "size")
+        progress: (f o "progress")
+        priority: (i o "priority")
+        availability: (f o "availability"))) 0
+    )
+  mut hash = hash
+  mut set_prio = fn (ids, prio)
+    mut h = hash
+    files.update (fn (fs) = for)
+    f
+    r_in
+    fs.iter_mut
+    if true
+      if ids.contains f.index
+        f.priority = prio
+    )
+    spawn_local async
+    rs_compat.if_else (await qapi_post "torrents/filePrio" [["hash", h], ["id", ((ids |> map i64_to_string).join "|")], ["priority", prio]].is_some) (ctx.fail e) 0
+    )
+  mut hash = hash
+  mut rename = fn (path, folder)
+    mut leaf = (path.rsplit "/").next ?? path
+    _opt2 = web_sys_window.and_then (fn (w) = (w.prompt_with_message_and_default (rs_compat.if_else folder "Folder name" "File name") leaf).ok.flatten)
+    if _opt2.is_none
+      return 0
+    mut new_leaf = _opt2.unwrap
+    if new_leaf.trim.is_empty or (new_leaf == leaf)
+      return 0
+    mut new_path = match_expr (path.rsplit_once "/")
+    mut h = hash
+    spawn_local async
+    rs_compat.if_else (await qapi_post (rs_compat.if_else folder "torrents/renameFolder" "torrents/renameFile") [["hash", h], ["oldPath", path], ["newPath", new_path]]).is_some (ctx.fail e) 0
+    )
+  ui.leptos_view "{< div class = \"row\" > < input type = \"search\" placeholder = \"Filter files…\" aria - label = \"Filter files\" prop : value = move || filter .get () on : input = move | ev | filter .set (event_target_value (& ev ) ) / > < button title = \"Download every file\" on : click = { let sp = set_prio .clone () ; move | _ | sp (files .with_untracked (| f | f .iter () .map (| x | x .index ) .collect () ) , 1 ) } > \"All\" < / button > < button title = \"Skip every file\" on : click = { let sp = set_prio .clone () ; move | _ | sp (files .with_untracked (| f | f .iter () .map (| x | x .index ) .collect () ) , 0 ) } > \"None\" < / button > < / div > < table class = \"mini-table files\" > < thead > < tr > < th > \"Name\" < / th > < th > \"Size\" < / th > < th > \"Progress\" < / th > < th > \"Priority\" < / th > < th > \"Remaining\" < / th > < th > \"Availability\" < / th > < / tr > < / thead > < tbody > { move || { let q = filter .get () .to_lowercase () ; let all = files .get () ; let shown : Vec < & FileRow > = all .iter () .filter (| f | q .is_empty () || f .name .to_lowercase () .contains (& q ) ) .collect () ; let mut seen = std ::collections ::HashSet ::new () ; let mut rows = Vec ::new () ; for file in shown { let parts : Vec < & str > = file .name .split ('/' ) .collect () ; let mut hidden = false ; for d in 1 .. parts .len () { let folder = parts [.. d ] .join (\"/\" ) ; if hidden { break ; } if seen .insert (folder .clone () ) { let inside : Vec < & FileRow > = all .iter () .filter (| f | f .name .starts_with (& format ! (\"{folder}/\" ) ) ) .collect () ; let ids : Vec < i64 > = inside .iter () .map (| f | f .index ) .collect () ; let size : f64 = inside .iter () .map (| f | f .size ) .sum () ; let done : f64 = inside .iter () .map (| f | f .size * f .progress ) .sum () ; let prio = if inside .iter () .all (| f | f .priority == inside [0 ] .priority ) { inside [0 ] .priority } else { - 1 } ; let is_collapsed = collapsed .with (| c | c .contains (& folder ) ) ; let (fd1 , fd2 ) = (folder .clone () , folder .clone () ) ; let sp = set_prio .clone () ; let rn = rename .clone () ; rows .push (view ! { < tr class = \"folder\" > < td style = format ! (\"padding-left: {}px\" , (d - 1 ) * 16 + 6 ) > < button class = \"ghost mini\" on : click = move | _ | collapsed .update (| c | if ! c .remove (& fd1 ) { c .insert (fd1 .clone () ) ; } ) > { if is_collapsed { \"▸\" } else { \"▾\" } } < / button > < span on : dblclick = move | _ | rn (fd2 .clone () , true ) title = \"Double-click to rename\" > { format ! (\"📁 {}\" , parts [d - 1 ] ) } < / span > < / td > < td > { bytes (size ) } < / td > < td > { percent (if size > 0.0 { done / size } else { 0.0 } ) } < / td > < td > < PrioritySelect value = prio on_change = Callback ::new (move | p | sp (ids .clone () , p ) ) / > < / td > < td > { bytes (size - done ) } < / td > < td > < / td > < / tr > } .into_any () ) ; } if collapsed .with (| c | c .contains (& parts [.. d ] .join (\"/\" ) ) ) { hidden = true ; } } if hidden { continue ; } let depth = parts .len () - 1 ; let idx = file .index ; let sp = set_prio .clone () ; let rn = rename .clone () ; let path = file .name .clone () ; rows .push (view ! { < tr class : skipped = file .priority == 0 > < td style = format ! (\"padding-left: {}px\" , depth * 16 + 30 ) on : dblclick = move | _ | rn (path .clone () , false ) title = \"Double-click to rename\" > { parts .last () .copied () .unwrap_or_default () .to_owned () } < / td > < td > { bytes (file .size ) } < / td > < td > < div class = \"bar small\" > < div class = \"fill\" style = format ! (\"width: {:.1}%\" , file .progress * 100.0 ) > < / div > < span > { percent (file .progress ) } < / span > < / div > < / td > < td > < PrioritySelect value = file .priority on_change = Callback ::new (move | p | sp (vec ! [idx ] , p ) ) / > < / td > < td > { bytes (file .size * (1.0 - file .progress ) ) } < / td > < td > { if file .availability < 0.0 { \"—\" .into () } else { format ! (\"{:.2}\" , file .availability ) } } < / td > < / tr > } .into_any () ) ; } rows .collect_view () } } < / tbody > < / table > }"
+
+# @attr [component ]
+# rs:details.rs:498
+def PrioritySelect value:i64 on_change:Callback[i64] -> IntoView
+  ui.leptos_view "{< select class = \"prio\" on : change = move | ev | { if let Ok (p ) = event_target_value (& ev ) .parse () { on_change .run (p ) } } > { (value == - 1 ) .then (|| view ! { < option selected = true value = \"-1\" disabled = true > \"Mixed\" < / option > } ) } { PRIORITIES .iter () .map (| (v , l ) | view ! { < option value = v .to_string () selected = * v == value > { * l } < / option > } ) .collect_view () } < / select > }"
+

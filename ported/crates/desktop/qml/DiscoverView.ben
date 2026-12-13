@@ -1,0 +1,417 @@
+## Auto-ported from DiscoverView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml_import QtCore as QC
+# qml:DiscoverView.qml:12 (Item)
+ui.Box
+  id = dv
+  mut query: String = ""
+  # signal openTitle(int id)
+  # signal streamTitle(int id)
+  mut rows: Any = null
+  mut results: Any = null
+  mut browsing: Any = null
+  mut browseItems: Any = []
+  mut browsePage: i64 = 1
+  mut browseGenre: String = ""
+  mut genres: Any = []
+  mut browseDone: bool = false
+  mut browseLoading: bool = false
+  # qml:DiscoverView.qml:26 (QC.Settings)
+  ui.QC.Settings
+    id = prefs
+    category = "discover"
+    mut videoOnly: bool = false
+    mut releasedOnly: bool = true
+  filterQuery: String = "video=" + prefs.videoOnly + "&released=" + prefs.releasedOnly
+  # qml:DiscoverView.qml:33
+  def setFilter name:Any on:Any -> Any
+    { prefs[name] = on if(browsing) { browseItems =[]; browsePage = 1; browseDone = false; more() } else reload() }
+  # qml:DiscoverView.qml:39
+  def reload -> Any
+    { rows = null Async.get(App.m, "/api/discover?" + filterQuery, r => rows = r or[], e => { rows =[]; Async.onError(e) }) Async.get(App.m, "/api/discover/genres", g => genres = g or[],() => { }) }
+  Component.onCompleted = if(App.m and App.m.signedIn) reload()
+  onQueryChanged = searchTimer.restart()
+  # qml:DiscoverView.qml:46 (Timer)
+  ui.Timer
+    id = searchTimer
+    interval = 350
+    onTriggered = { const q = dv.query.trim() if(q.length < 2) { dv.results = null; return } Async.get(App.m, "/api/discover/search?q=" + encodeURIComponent(q), r => { if(q == = dv.query.trim()) dv.results = r or[] }) }
+  # qml:DiscoverView.qml:57
+  def open it:Any then:Any -> Any
+    { if(it.title_id) {(then == = "stream" ? streamTitle : openTitle)(it.title_id); return } if(App.role == = "kid" or App.role == = "guest") { Async.onError("Ask a grown-up for this one."); return } Async.send(App.m, "POST", "/api/discover/open", { kind : it.kind, tmdb_id : it.tmdb_id, tvdb_id : it.tvdb_id, imdb_id : it.imdb_id }, id =>(then == = "stream" ? streamTitle : openTitle)(id)) }
+  # qml:DiscoverView.qml:63
+  def add it:Any -> Any
+    { const req = { title_id : it.title_id, kind : it.kind, tmdb_id : it.tmdb_id, tvdb_id : it.tvdb_id, imdb_id : it.imdb_id, name : it.name, year : it.year, poster : it.poster, overview : it.overview or "" } Async.send(App.m, "POST", "/api/requests", req,() => { mark(it, "requested") App.toast(App.role == = "owner" ? "Added " + it.name + ": Matinee is looking for it." : "Asked for " + it.name + ".") }) }
+  # qml:DiscoverView.qml:71
+  def watch it:Any -> Any
+    { const entry = { kind : it.kind, title_id : it.title_id, tmdb_id : it.tmdb_id, tvdb_id : it.tvdb_id, imdb_id : it.imdb_id, name : it.name, year : it.year, poster : it.poster } if(it.on_watchlist and it.title_id) Async.send(App.m, "DELETE", "/api/watchlist/title/" + it.title_id, null,() => markList(it, false)) else if(!it.on_watchlist) Async.send(App.m, "POST", "/api/watchlist", entry,() => markList(it, true)) }
+  # qml:DiscoverView.qml:77
+  def patched list:Any it:Any f:Any -> Any
+    { return(list or[]).map(x => x.name == = it.name and x.year == = it.year and x.kind == = it.kind ? Object.assign({ }, x, f) : x) }
+  # qml:DiscoverView.qml:78
+  def mark it:Any status:Any -> Any
+    { apply(it, { status : status }) }
+  # qml:DiscoverView.qml:79
+  def markList it:Any on:Any -> Any
+    { apply(it, { on_watchlist : on }) }
+  # qml:DiscoverView.qml:80
+  def apply it:Any f:Any -> Any
+    { if(rows) rows = rows.map(r => Object.assign({ }, r, { items : patched(r.items, it, f) })) if(results) results = patched(results, it, f) if(browseItems.length) browseItems = patched(browseItems, it, f) }
+  # qml:DiscoverView.qml:87
+  def browse key:Any title:Any -> Any
+    { browsing = { key : key, title : title } browseGenre = "" browseItems =[] browsePage = 1 browseDone = false more() if(!genres.length) Async.get(App.m, "/api/discover/genres", g => genres = g or[]) }
+  # qml:DiscoverView.qml:96
+  def more -> Any
+    { if(!browsing or browseLoading or browseDone) return browseLoading = true const key = browsing.key, page = browsePage, genre = browseGenre, filters = filterQuery Async.get(App.m, "/api/discover/row/" + key + "?page=" + page + "&genre=" + encodeURIComponent(genre) + "&" + filters, r => { browseLoading = false if(!browsing or browsing.key != = key or browseGenre != = genre or filterQuery != = filters) return const fresh =(r or[]).filter(m => !browseItems.some(x => x.name == = m.name and x.year == = m.year)) if(!fresh.length) browseDone = true browseItems = browseItems.concat(fresh) browsePage = page + 1 Qt.callLater(grid.check) }, e => { browseLoading = false; browseDone = true; Async.onError(e) }) }
+  # qml:DiscoverView.qml:111
+  def browseGenreOf g:Any shows:Any -> Any
+    { browsing = { key : shows ? "popular_series" : "popular_movies", title : g, genre : true } browseGenre = g browseItems =[] browsePage = 1 browseDone = false more() }
+  # qml:DiscoverView.qml:119
+  def setGenre g:Any -> Any
+    { if(browsing and browsing.genre) browsing = Object.assign({ }, browsing, { title : g or "Everything popular" }); browseGenre = g; browseItems =[]; browsePage = 1; browseDone = false; more() }
+  # qml:DiscoverView.qml:122 (ListView)
+  ui.List
+    id = list
+    anchors.fill = parent
+    visible = dv.browsing == = null
+    topMargin = 18
+    bottomMargin = 30
+    spacing = 26
+    clip = true
+    boundsBehavior = Flickable.StopAtBounds
+    header:
+      # qml:DiscoverView.qml:132 (Item)
+      ui.Box
+        width = list.width
+        height = dv.results == = null and dv.genres.length ? genreBar.height + 18 : 0
+        visible = height > 0
+        # qml:DiscoverView.qml:136 (Row)
+        ui.Row
+          id = headToggles
+          x = 24
+          spacing = 8
+          # qml:DiscoverView.qml:140 (FilterToggle)
+          ui.FilterToggle
+            name = "releasedOnly"
+            label = "Released only"
+            tip = "Leave out movies and shows that aren't out yet"
+          # qml:DiscoverView.qml:141 (FilterToggle)
+          ui.FilterToggle
+            name = "videoOnly"
+            label = "On video only"
+            tip = "Only movies already out on digital or disc (shows stay)"
+        # qml:DiscoverView.qml:143 (ListView)
+        ui.List
+          id = genreBar
+          x = headToggles.x + headToggles.width + 10
+          width = parent.width - x - 24
+          height = Theme.controlHeight + 4
+          orientation = ListView.Horizontal
+          spacing = 8
+          clip = true
+          model = dv.genres
+          delegate:
+            # qml:DiscoverView.qml:152 (AbstractButton)
+            ui.AbstractButton
+              id = gchip
+              mut modelData: Any = None
+              height = Theme.controlHeight
+              width = gText.implicitWidth + 28
+              hoverEnabled = true
+              background:
+                # qml:DiscoverView.qml:158 (Rectangle)
+                ui.Rect
+                  radius = height / 2
+                  color = gchip.down ? Theme.accent : gchip.hovered ? Qt.rgba(0.75, 0.09, 0.18, 0.35) : Theme.field
+                  border.width = 1
+                  border.color = gchip.hovered ? Qt.rgba(0.88, 0.14, 0.25, 0.6) : "transparent"
+              contentItem:
+                # qml:DiscoverView.qml:164 (GLabel)
+                ui.GLabel
+                  id = gText
+                  text = gchip.modelData
+                  horizontalAlignment = Text.AlignHCenter
+                  color = "white"
+                  font.weight = Font.DemiBold
+              onClicked = dv.browseGenreOf(gchip.modelData, false)
+              # qml:DiscoverView.qml:166 (GTip)
+              ui.GTip
+                visible = gchip.hovered
+                text = "Popular " + gchip.modelData.toLowerCase() + " movies and shows"
+        # qml:DiscoverView.qml:169 (KineticWheel)
+        ui.KineticWheel
+          anchors.fill = genreBar
+          flickable = genreBar
+          horizontal = true
+        # qml:DiscoverView.qml:170 (RowArrows)
+        ui.RowArrows
+          flickable = genreBar
+          buttonSize = Theme.controlHeight
+    model = dv.results != = null ?[{ key : "results", title : dv.results.length ? "Results for “" + dv.query.trim() + "”" : "Nothing found for “" + dv.query.trim() + "”", items : dv.results }
+    ] = (dv.rows or[])
+    delegate:
+      # qml:DiscoverView.qml:174 (Column)
+      ui.Column
+        mut modelData: Any = None
+        width = list.width
+        spacing = 10
+        # qml:DiscoverView.qml:178 (Row)
+        ui.Row
+          x = 24
+          spacing = 12
+          # qml:DiscoverView.qml:181 (GLabel)
+          ui.GLabel
+            text = modelData.title
+            font.pixelSize = Theme.title
+            font.weight = Font.Bold
+            anchors.verticalCenter = parent.verticalCenter
+          # qml:DiscoverView.qml:182 (GButton)
+          ui.GButton
+            visible = modelData.key != = "results"
+            text = "See all ›"
+            tint = Theme.fgSecondary
+            tip = "Everything in this row, with a genre filter"
+            onClicked = dv.browse(modelData.key, modelData.title)
+        # qml:DiscoverView.qml:190 (Item)
+        ui.Box
+          width = parent.width
+          height = rowList.height
+          # qml:DiscoverView.qml:193 (ListView)
+          ui.List
+            id = rowList
+            width = parent.width
+            height = Math.round(150 * Theme.pt * 1.5) + 12
+            orientation = ListView.Horizontal
+            spacing = 14
+            leftMargin = 24
+            rightMargin = 24
+            topMargin = 6
+            clip = true
+            boundsBehavior = Flickable.StopAtBounds
+            model = modelData.items
+            delegate:
+              # qml:DiscoverView.qml:205 (DiscoverCard)
+              ui.DiscoverCard
+                mut modelData: Any = None
+                item = modelData
+                onOpen = it => dv.open(it, "")
+                onStream = it => dv.open(it, "stream")
+                onAdd = it => dv.add(it)
+                onWatchlist = it => dv.watch(it)
+          # qml:DiscoverView.qml:214 (KineticWheel)
+          ui.KineticWheel
+            flickable = rowList
+            horizontal = true
+            notch = Math.round(160 * Theme.pt)
+          # qml:DiscoverView.qml:215 (RowArrows)
+          ui.RowArrows
+            flickable = rowList
+    ScrollBar.vertical:
+      # qml:DiscoverView.qml:218 (ScrollBar)
+      ui.ScrollBar
+        policy = ScrollBar.AsNeeded
+  # qml:DiscoverView.qml:220 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = list
+    flickable = list
+    notch = 120
+    visible = list.visible
+  # qml:DiscoverView.qml:222 (Column)
+  ui.Column
+    visible = dv.rows == = null and dv.results == = null and dv.browsing == = null
+    x = 24
+    y = 24
+    spacing = 30
+    # qml:DiscoverView.qml:226 (Repeater)
+    ui.List
+      model = 3
+      # qml:DiscoverView.qml:228 (Column)
+      ui.Column
+        spacing = 12
+        # qml:DiscoverView.qml:230 (Rectangle)
+        ui.Rect
+          width = 160
+          height = 18
+          radius = 6
+          color = Theme.card
+        # qml:DiscoverView.qml:231 (Row)
+        ui.Row
+          spacing = 14
+          # qml:DiscoverView.qml:233 (Repeater)
+          ui.List
+            model = 7
+            # qml:DiscoverView.qml:233 (Rectangle)
+            ui.Rect
+              width = Math.round(150 * Theme.pt)
+              height = width * 1.5
+              radius = 10
+              color = Theme.card
+              opacity = 0.8
+  # qml:DiscoverView.qml:240 (Item)
+  ui.Box
+    anchors.fill = parent
+    visible = dv.browsing != = null
+    # qml:DiscoverView.qml:243 (Row)
+    ui.Row
+      id = browseBar
+      x = 16
+      y = 12
+      spacing = 10
+      # qml:DiscoverView.qml:247 (GButton)
+      ui.GButton
+        iconName = "go-previous"
+        flat = false
+        tip = "Back to Discover"
+        onClicked = dv.browsing = null
+      # qml:DiscoverView.qml:248 (GLabel)
+      ui.GLabel
+        text = dv.browsing ? dv.browsing.title : ""
+        font.pixelSize = Theme.title
+        font.bold = true
+        anchors.verticalCenter = parent.verticalCenter
+      # qml:DiscoverView.qml:249 (Segmented)
+      ui.Segmented
+        visible = dv.browsing != = null and dv.browsing.genre == = true
+        anchors.verticalCenter = parent.verticalCenter
+        model = [{ text : "Movies", tip : "Popular movies in this genre" }
+        ,:
+          text = "Shows", tip : "Popular shows in this genre"
+        current = dv.browsing and dv.browsing.key == = "popular_series" ? 1 : 0
+        onPicked = i => dv.browseGenreOf(dv.browseGenre, i == = 1)
+      # qml:DiscoverView.qml:256 (FilterToggle)
+      ui.FilterToggle
+        anchors.verticalCenter = parent.verticalCenter
+        name = "releasedOnly"
+        label = "Released only"
+        tip = "Leave out movies and shows that aren't out yet"
+      # qml:DiscoverView.qml:257 (FilterToggle)
+      ui.FilterToggle
+        anchors.verticalCenter = parent.verticalCenter
+        name = "videoOnly"
+        label = "On video only"
+        tip = "Only movies already out on digital or disc (shows stay)"
+    # qml:DiscoverView.qml:259 (ListView)
+    ui.List
+      id = chips
+      anchors.top = browseBar.bottom
+      anchors.topMargin = 10
+      x = 16
+      width = parent.width - 32
+      height = Theme.controlHeight + 4
+      orientation = ListView.Horizontal
+      spacing = 6
+      clip = true
+      model = [""].concat(dv.genres)
+      delegate:
+        # qml:DiscoverView.qml:270 (AbstractButton)
+        ui.AbstractButton
+          mut modelData: Any = None
+          height = Theme.controlHeight
+          width = chipText.implicitWidth + 24
+          on: bool = dv.browseGenre == = modelData
+          background:
+            # qml:DiscoverView.qml:275 (Rectangle)
+            ui.Rect
+              radius = height / 2
+              color = parent.on ? Theme.accent :(parent.hovered ? Theme.pressed : Theme.field)
+          contentItem:
+            # qml:DiscoverView.qml:276 (GLabel)
+            ui.GLabel
+              id = chipText
+              text = modelData or "All"
+              horizontalAlignment = Text.AlignHCenter
+              color = "white"
+          onClicked = dv.setGenre(modelData)
+    # qml:DiscoverView.qml:280 (KineticWheel)
+    ui.KineticWheel
+      anchors.fill = chips
+      flickable = chips
+      horizontal = true
+    # qml:DiscoverView.qml:281 (RowArrows)
+    ui.RowArrows
+      flickable = chips
+      buttonSize = Theme.controlHeight
+    # qml:DiscoverView.qml:282 (GridView)
+    ui.GridView
+      id = grid
+      anchors.top = chips.bottom
+      anchors.topMargin = 12
+      anchors.bottom = parent.bottom
+      width = parent.width
+      clip = true
+      columns: i64 = Math.max(1, Math.floor((width - 32) / Math.round(166 * Theme.pt)))
+      cellWidth = Math.floor((width - 32) / columns)
+      cellHeight = Math.round((cellWidth - 16) * 1.5) + 16
+      leftMargin = 16
+      bottomMargin = 24
+      model = dv.browseItems
+      delegate:
+        # qml:DiscoverView.qml:295 (Item)
+        ui.Box
+          mut modelData: Any = None
+          width = grid.cellWidth
+          height = grid.cellHeight
+          # qml:DiscoverView.qml:299 (DiscoverCard)
+          ui.DiscoverCard
+            anchors.horizontalCenter = parent.horizontalCenter
+            posterWidth = grid.cellWidth - 16
+            item = parent.modelData
+            onOpen = it => dv.open(it, "")
+            onStream = it => dv.open(it, "stream")
+            onAdd = it => dv.add(it)
+            onWatchlist = it => dv.watch(it)
+      # qml:DiscoverView.qml:313
+      def check -> Any
+        { if(dv.browsing and contentY + height > contentHeight - height) dv.more() }
+      onContentYChanged = check()
+      onContentHeightChanged = Qt.callLater(check)
+      onHeightChanged = Qt.callLater(check)
+      ScrollBar.vertical:
+        # qml:DiscoverView.qml:317 (ScrollBar)
+        ui.ScrollBar
+          policy = ScrollBar.AsNeeded
+    # qml:DiscoverView.qml:319 (KineticWheel)
+    ui.KineticWheel
+      anchors.fill = grid
+      flickable = grid
+      notch = 120
+    # qml:DiscoverView.qml:320 (BusyDots)
+    ui.BusyDots
+      anchors.horizontalCenter = parent.horizontalCenter
+      anchors.bottom = parent.bottom
+      anchors.bottomMargin = 12
+      running = dv.browseLoading
+  FilterToggle:
+    # qml:DiscoverView.qml:324 (AbstractButton)
+    ui.AbstractButton
+      id = vt
+      mut name: String = None
+      mut label: String = None
+      mut tip: String = None
+      height = Theme.controlHeight
+      width = vtText.implicitWidth + 28
+      hoverEnabled = true
+      checked = prefs[name]
+      onClicked = dv.setFilter(name, !prefs[name])
+      background:
+        # qml:DiscoverView.qml:334 (Rectangle)
+        ui.Rect
+          radius = height / 2
+          color = vt.checked ? Qt.rgba(0.05, 0.58, 0.53, 0.95) : vt.hovered ? Theme.pressed : Theme.field
+          border.width = 1
+          border.color = vt.checked ? Qt.rgba(0.2, 0.75, 0.68, 0.9) : "transparent"
+      contentItem:
+        # qml:DiscoverView.qml:340 (GLabel)
+        ui.GLabel
+          id = vtText
+          text = (vt.checked ? "✓ " : "") + vt.label
+          horizontalAlignment = Text.AlignHCenter
+          color = "white"
+          font.weight = Font.DemiBold
+      # qml:DiscoverView.qml:341 (GTip)
+      ui.GTip
+        visible = vt.hovered
+        text = vt.tip

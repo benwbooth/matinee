@@ -1,0 +1,861 @@
+## Auto-ported from Main.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml_import QtQuick . Window
+# qml_import QtCore as QC
+# qml_import GlobalMenu
+# qml_import Matinee
+# qml:Main.qml:11 (ApplicationWindow)
+ui.Window
+  id = win
+  # qml:Main.qml:16 (QC.Settings)
+  ui.QC.Settings
+    id = windowPlace
+    category = "window"
+    location = QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/window.ini"
+    mut width: i64 = 0
+    mut height: i64 = 0
+    mut maximized: bool = false
+    mut restored: bool = false
+    mut maximizeWhenShown: bool = false
+    # qml:Main.qml:25
+    def note -> Any
+      { if(!restored) return if(win.visibility == = Window.Maximized) maximized = true else if(win.visibility == = Window.Windowed) { maximized = false; width = win.width; height = win.height } }
+    Component.onCompleted = { if(width >= win.minimumWidth and height >= win.minimumHeight) { win.width = width; win.height = height } if(maximized) { if(win.visible) win.showMaximized(); else maximizeWhenShown = true } restored = true }
+  # qml:Main.qml:38 (QC.Settings)
+  ui.QC.Settings
+    id = lastSession
+    category = "session"
+    location = QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/session.ini"
+    mut state: String = ""
+  mut sessionRestored: bool = false
+  mut quitting: bool = false
+  sessionInTests: bool = m.env("MATINEE_TEST_RESTORE") == = "1"
+  # qml:Main.qml:47
+  def saveSession -> Any
+    { if((testing and !sessionInTests) or quitting or !sessionRestored or !m.signedIn) return lastSession.state = JSON.stringify({ page : page, titles : titleStack, sidebar : sidebarShown, calendar : calendarView.mode, season : titleView.season, search : search.text, playing : player.snapshot() }) lastSession.sync() }
+  # qml:Main.qml:55
+  def restoreSession -> Any
+    { if(sessionRestored) return sessionRestored = true if(testing and !sessionInTests) return let s = null try { s = JSON.parse(lastSession.state or "null") } catch(e) { } if(!s) return if(s.search) search.text = s.search if(s.page) page = s.page if(typeof s.season == = "number") titleView.restoreSeason = s.season if(Array.isArray(s.titles)) titleStack = s.titles.filter(t => typeof t == = "number") if(s.sidebar != = undefined) sidebarShown = s.sidebar if(s.calendar) calendarView.mode = s.calendar if(s.playing and s.playing.request) { player.startPaused = true const at = s.playing.position > 0 ? Math.max(0, s.playing.position - 3) : s.playing.request.start player.play(at == = undefined or at == = null ? s.playing.request : Object.assign({ }, s.playing.request, { start : at })) } }
+  onPageChanged = saveSession()
+  onTitleStackChanged = saveSession()
+  onSidebarShownChanged = saveSession()
+  # qml:Main.qml:78 (Connections)
+  ui.Connections
+    target = calendarView
+    # qml:Main.qml:78
+    def onModeChanged -> Any
+      { win.saveSession() }
+  # qml:Main.qml:79 (Connections)
+  ui.Connections
+    target = titleView
+    # qml:Main.qml:79
+    def onSeasonChanged -> Any
+      { win.saveSession() }
+  # qml:Main.qml:80 (Connections)
+  ui.Connections
+    target = player
+    # qml:Main.qml:80
+    def onActiveChanged -> Any
+      { win.saveSession() }
+  # qml:Main.qml:81 (Timer)
+  ui.Timer
+    interval = 10000
+    repeat = true
+    running = player.active and(!win.testing or win.sessionInTests)
+    onTriggered = win.saveSession()
+  # qml:Main.qml:82 (Connections)
+  ui.Connections
+    target = win
+    # qml:Main.qml:84
+    def onWidthChanged -> Any
+      { windowPlace.note() }
+    # qml:Main.qml:85
+    def onHeightChanged -> Any
+      { windowPlace.note() }
+    # qml:Main.qml:86
+    def onVisibilityChanged -> Any
+      { windowPlace.note() }
+    # qml:Main.qml:87
+    def onVisibleChanged -> Any
+      { if(win.visible and windowPlace.maximizeWhenShown) { windowPlace.maximizeWhenShown = false; win.showMaximized() } }
+  flags = Qt.Window | Qt.FramelessWindowHint
+  visible = true
+  width = 1280
+  height = 820
+  minimumWidth = 760
+  minimumHeight = 520
+  title = player.active and player.info ? player.info.title + " — Matinee" : "Matinee"
+  color = player.active ? "black" : Theme.window
+  # qml:Main.qml:102 (Matinee)
+  ui.Matinee
+    id = m
+  settings: Any = JSON.parse(m.settingsJson or "{}")
+  me: Any = JSON.parse(m.meJson or "{}")
+  # qml:Main.qml:107 (Binding)
+  ui.Binding
+    target = App
+    mut role: : = None
+    value = win.me.role or ""
+  mut page: String = "home"
+  mut titleStack: Any = []
+  openTitle: i64 = titleStack.length ? titleStack[titleStack.length - 1] : 0
+  anySheet: bool = signIn.visible or sourcesSheet.visible or settingsSheet.visible or helpWindow.visible or welcome.visible or aboutSheet.visible or keyGuide.visible
+  # qml:Main.qml:113
+  def putSetting k:Any v:Any -> Any
+    { const s = Object.assign({ }, settings); s[k] = v; m.saveSettings(JSON.stringify(s)) }
+  # qml:Main.qml:114
+  def go p:Any -> Any
+    { page = p; titleStack =[]; if(p == = "search") Qt.callLater(() => search.forceActiveFocus()) }
+  # qml:Main.qml:115
+  def openTitleId id:Any stream:Any -> Any
+    { titleView.autoStream = stream == = true; titleStack = titleStack.concat([id]) }
+  # qml:Main.qml:116
+  def openItem item:Any -> Any
+    { if(!item or !item.id) return titleStack = titleStack.concat([item.id]) }
+  # qml:Main.qml:120
+  def back -> Any
+    { if(titleStack.length) titleStack = titleStack.slice(0, - 1) }
+  mut pendingTitle: i64 = Number(m.env("MATINEE_OPEN_TITLE")) or 0
+  # qml:Main.qml:124
+  def openFromOutside id:Any -> Any
+    { if(win.visibility == = Window.Minimized) win.showNormal(); else win.show() win.raise() win.requestActivate() if(!(Number(id) > 0)) return console.log("matinee: opening title", id, "for another program") if(m.signedIn) openTitleId(Number(id), false) else pendingTitle = Number(id) }
+  # qml:Main.qml:133
+  def playItem item:Any -> Any
+    { if(item.locked) { toast.show("Ask a grown-up to let you watch this one."); return } play(item.episode_id ? { episode_id : item.episode_id, title_id : item.id } : { title_id : item.id }) }
+  # qml:Main.qml:137
+  def play req:Any -> Any
+    { player.play(req) }
+  # qml:Main.qml:138
+  def reload -> Any
+    { if(page == = "home") homeView.reload() else libraryView.reload() if(openTitle) titleView.load() }
+  # qml:Main.qml:144 (Binding)
+  ui.Binding
+    target = Theme
+    mut mode: : = None
+    value = win.settings.appearance or "auto"
+  Component.onCompleted = { App.m = m App.toaster =(msg, isError) => toast.show(msg,[], isError) App.keyGuider =(service, done) => keyGuide.openFor(service, done) Async.onError = e => toast.show(e,[], true) try { Theme.hearth = JSON.parse(m.env("MATINEE_HEARTH") or "{}") or { } } catch(e) { } m.setIconTheme(Theme.dark) m.start() firstSignIn.start() if(testing) testTimer.start() }
+  # qml:Main.qml:158 (Timer)
+  ui.Timer
+    id = firstSignIn
+    interval = 250
+    onTriggered = if(!m.starting and !m.signedIn and !signIn.visible) signIn.open()
+  # qml:Main.qml:159 (Connections)
+  ui.Connections
+    target = Theme
+    # qml:Main.qml:159
+    def onDarkChanged -> Any
+      { m.setIconTheme(Theme.dark) }
+  # qml:Main.qml:160 (Connections)
+  ui.Connections
+    target = m
+    # qml:Main.qml:162
+    def onSignedInChanged -> Any
+      { if(m.signedIn) { signIn.close() homeView.reload() libraryView.reload() if(!win.settings.welcomed and !win.testing) welcome.open() win.restoreSession() if(win.pendingTitle) { win.openTitleId(win.pendingTitle, false); win.pendingTitle = 0 } } else if(!m.starting) { if(player.active) player.stop() signIn.open() } }
+    # qml:Main.qml:175
+    def onStartingChanged -> Any
+      { if(!m.starting and !m.signedIn) signIn.open() }
+    # qml:Main.qml:176
+    def onNotify level:Any message:Any -> Any
+      { toast.show(message,[], level == = "error") }
+  # qml:Main.qml:178 (Connections)
+  ui.Connections
+    target = Qt.application
+    # qml:Main.qml:178
+    def onAboutToQuit -> Any
+      { win.saveSession(); win.quitting = true; if(player.active) player.stop(false) }
+  onClosing = { saveSession(); quitting = true; if(player.active) player.stop(false) }
+  # qml:Main.qml:182
+  def mk id:Any text:Any icon:Any enabled:Any -> Any
+    { return { id : id, text : text, icon : icon, enabled : enabled != = false, shortcut : Help.key(id) } }
+  menuModel: Any = [{ title : "Matinee", items :[mk("about", "About Matinee", "help-about"), { separator : true }, mk("settings", "Settings…", "preferences-system|configure"), mk("signout", "Sign Out", "system-log-out", m.signedIn), { separator : true }, mk("quit", "Quit Matinee", "application-exit")] }
+  ,:
+    title = "Go", items :[mk("home", "Home", "go-home"), mk("discover", "Discover", "compass|applications-internet"), mk("movies", "Movies", "video-x-generic"), mk("shows", "Shows", "video-television|video-x-generic"), mk("sports", "Sports", "applications-games|trophy"), { separator : true }
+    enabled = App.role == = "owner"
+  ,:
+    enabled = App.role == = "owner"
+  ,:
+    separator = true
+# qml:Main.qml:208 (,)
+ui.,
+  title = "View", items :[Object.assign(mk("sidebar", "Sidebar", "sidebar-show|view-left-pane"), { checkable : true, checked : sidebarShown }
+# qml:Main.qml:212 (,)
+ui.,
+  title = "Help", items :[mk("help", "Matinee Help", "help-contents|help-about"), mk("shortcutlist", "Keyboard Shortcuts", "input-keyboard|preferences-desktop-keyboard"), mk("welcome", "Welcome Tour", "help-hint|help-about")]
+# qml:Main.qml:218 (])
+ui.]
+# qml:Main.qml:219 (property)
+ui.property
+# qml:Main.qml:219 (bool)
+ui.bool
+# qml:Main.qml:219 (sidebarShown)
+ui.sidebarShown
+# qml:Main.qml:219 (:)
+ui.:
+# qml:Main.qml:219 (true)
+ui.true
+# qml:Main.qml:220 (function)
+ui.function
+# qml:Main.qml:220 (act)
+ui.act
+# qml:Main.qml:220 (()
+ui.(
+# qml:Main.qml:220 (id)
+ui.id
+# qml:Main.qml:220 ())
+ui.)
+  ):
+    about = aboutSheet.open()
+    settings = settingsSheet.open()
+    signout = m.signOut()
+    quit = Qt.quit()
+    home = go("home")
+    discover = go("discover")
+    movies = go("movies")
+    shows = go("shows")
+    sports = go("sports")
+    calendar = go("calendar")
+    history = go("history")
+    requests = go("requests")
+    downloads = if(App.role == = "owner") go("downloads")
+    server = if(App.role == = "owner") go("server")
+    search = go("search")
+    back = back()
+    refresh = reload()
+    sidebar = sidebarShown = !sidebarShown
+    fullscreenwin = win.visibility == = Window.FullScreen ? win.showNormal() : win.showFullScreen()
+    close = win.close()
+    help = helpWindow.openAt(0)
+    shortcutlist = helpWindow.openAt(1)
+    welcome = welcome.open()
+    account = if(m.signedIn) accountMenu.openAt(meButton, 0, - accountMenu.implicitHeight - 6)
+# qml:Main.qml:249 (function)
+ui.function
+# qml:Main.qml:249 (setIncognito)
+ui.setIncognito
+# qml:Main.qml:249 (()
+ui.(
+# qml:Main.qml:249 (on)
+ui.on
+# qml:Main.qml:249 ())
+ui.)
+  ,:
+    on = on
+  =>:
+    Incognito is on: nothing you watch here is saved. = "Incognito is off: watching is saved again.")
+# qml:Main.qml:255 (AppMenu)
+ui.AppMenu
+  id = accountMenu
+  flat = true
+  accent = Theme.accent
+  dark = Theme.dark
+  popupType = Popup.Item
+  model = [{ title : "Account", items :[Object.assign(mk("incognito", "Incognito", "view-hidden|view-private"), { checkable : true, checked : win.me.private == = true, inWindow : App.role == = "owner" or App.role == = "adult" }), { separator : true, inWindow : App.role == = "owner" or App.role == = "adult" }, Object.assign(mk("server", "Server Settings…", "preferences-system|configure"), { enabled : App.role == = "owner" }), mk("settings", "App Settings…", "preferences-desktop|configure"), { separator : true }, mk("signin", "Switch Server or Account…", "system-switch-user|user-identity"), mk("signout", "Sign Out", "system-log-out")] }
+  onTriggered = id => { if(id == = "incognito") win.setIncognito(!(win.me.private == = true)) else if(id == = "signin") signIn.open() else win.act(id) }
+# qml:Main.qml:277 (GlobalMenuBar)
+ui.GlobalMenuBar
+  id = globalMenu
+  window = win
+  model = win.menuModel
+  onTriggered = id => win.act(id)
+# qml:Main.qml:278 (onVisibleChanged)
+ui.onVisibleChanged
+# qml:Main.qml:278 (:)
+ui.:
+# qml:Main.qml:278 (if)
+ui.if
+# qml:Main.qml:278 (()
+ui.(
+# qml:Main.qml:278 (visible)
+ui.visible
+# qml:Main.qml:278 ())
+ui.)
+# qml:Main.qml:278 (Qt.callLater)
+ui.Qt.callLater
+# qml:Main.qml:278 (()
+ui.(
+# qml:Main.qml:278 (globalMenu.attach)
+ui.globalMenu.attach
+# qml:Main.qml:278 ())
+ui.)
+# qml:Main.qml:279 (AppMenu)
+ui.AppMenu
+  id = appMenu
+  model = win.menuModel
+  onTriggered = id => win.act(id)
+  accent = Theme.accent
+  dark = Theme.dark
+  popupType = Popup.Item
+# qml:Main.qml:289 (Repeater)
+ui.List
+  model = ["home", "discover", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
+  delegate:
+    # qml:Main.qml:291 (Item)
+    ui.Box
+      mut modelData: String = None
+      # qml:Main.qml:293 (Shortcut)
+      ui.Shortcut
+        sequences = (Help.entry(parent.modelData) or { keys :[] }
+        enabled = !win.anySheet and !player.active
+        onActivated = win.act(parent.modelData)
+# qml:Main.qml:300 (Shortcut)
+ui.Shortcut
+  sequences = ["Esc", "Backspace"]
+  enabled = !win.anySheet and !player.active and win.titleStack.length > 0 and !search.activeFocus
+  onActivated = win.back()
+# qml:Main.qml:303 (Item)
+ui.Box
+  id = shell
+  anchors.fill = parent
+  anchors.topMargin = 0.001
+  transform:
+    # qml:Main.qml:309 (Translate)
+    ui.Translate
+      x = 0.001
+  visible = !player.active
+  # qml:Main.qml:313 (Rectangle)
+  ui.Rect
+    id = toolbar
+    width = parent.width
+    height = Theme.toolbarHeight
+    color = Theme.toolbar
+    # qml:Main.qml:318 (Rectangle)
+    ui.Rect
+      anchors.bottom = parent.bottom
+      width = parent.width
+      height = 1
+      color = Theme.separator
+    # qml:Main.qml:321 (ChromeTitleArea)
+    ui.ChromeTitleArea
+      anchors.fill = parent
+      window = win
+      menuDark = Theme.dark
+      menuAccent = Theme.accent
+    # qml:Main.qml:322 (ChromeButtons)
+    ui.ChromeButtons
+      id = winButtons
+      anchors.right = parent.right
+      anchors.verticalCenter = parent.verticalCenter
+      window = win
+      fg = Theme.fg
+      bg = Theme.toolbar
+    # qml:Main.qml:330 (Row)
+    ui.Row
+      anchors.left = parent.left
+      anchors.leftMargin = 10
+      anchors.verticalCenter = parent.verticalCenter
+      spacing = 8
+      # qml:Main.qml:335 (GButton)
+      ui.GButton
+        iconName = "sidebar-show|view-left-pane"
+        tip = "Show or hide the sidebar"
+        checked = win.sidebarShown
+        onClicked = win.sidebarShown = !win.sidebarShown
+      # qml:Main.qml:341 (GButton)
+      ui.GButton
+        iconName = "go-previous"
+        enabled = win.titleStack.length > 0
+        tip = Help.tip("Back", "back")
+        onClicked = win.back()
+      # qml:Main.qml:347 (GLabel)
+      ui.GLabel
+        anchors.verticalCenter = parent.verticalCenter
+        leftPadding = 6
+        text = ({ home : "Home", discover : "Discover", movies : "Movies", shows : "Shows", sports : "Sports", search : "Search", calendar : "Calendar", history : "History", requests : "Requests", downloads : "Downloads", server : "Server Settings" }
+        font.bold = true
+        font.pixelSize = Theme.title
+    # qml:Main.qml:356 (Row)
+    ui.Row
+      anchors.right = winButtons.left
+      anchors.rightMargin = 12
+      anchors.verticalCenter = parent.verticalCenter
+      spacing = 8
+      # qml:Main.qml:363 (AbstractButton)
+      ui.AbstractButton
+        id = incognito
+        visible = win.me.private == = true
+        anchors.verticalCenter = parent.verticalCenter
+        width = Theme.controlHeight
+        height = Theme.controlHeight
+        hoverEnabled = true
+        background:
+          # qml:Main.qml:369 (Rectangle)
+          ui.Rect
+            radius = height / 2
+            color = incognito.hovered ? "#5b1222" : "transparent"
+        contentItem:
+          # qml:Main.qml:370 (Item)
+          ui.Box
+            # qml:Main.qml:370 (GIcon)
+            ui.GIcon
+              anchors.centerIn = parent
+              name = Theme.glyph("view-hidden|view-private")
+              size = 16
+              tint = "#ff8a99"
+        onClicked = win.setIncognito(false)
+        # qml:Main.qml:372 (GTip)
+        ui.GTip
+          visible = incognito.hovered
+          text = "Incognito is on: nothing you watch here goes into your history. Click to turn it off."
+      # qml:Main.qml:374 (GField)
+      ui.GField
+        id = search
+        width = Math.round(220 * Theme.pt)
+        iconName = "edit-find|system-search"
+        tip = Help.tip("Find a title by name", "search")
+        clearable = true
+        placeholderText = win.page == = "discover" ? "Search every movie and show" : "Search the library"
+        onTextChanged = if(text != = "" and win.page != = "search" and win.page != = "discover") { win.page = "search"; win.titleStack =[] }
+        Keys.onEscapePressed = { text = ""; win.go("home") }
+      # qml:Main.qml:385 (GButton)
+      ui.GButton
+        id = menuButton
+        iconName = "open-menu|application-menu"
+        tip = "Menu"
+        onClicked = appMenu.openBelow(menuButton)
+  # qml:Main.qml:395 (Rectangle)
+  ui.Rect
+    id = sidebar
+    anchors.top = toolbar.bottom
+    anchors.bottom = parent.bottom
+    width = win.sidebarShown ? Math.round(190 * Theme.pt) : 0
+    visible = width > 0
+    color = Theme.sidebar
+    clip = true Behavior on
+    width:
+      enabled = !Theme.reduceMotion
+      duration = Theme.normal
+      type = Easing.OutCubic
+  # qml:Main.qml:404 (Rectangle)
+  ui.Rect
+    anchors.right = parent.right
+    width = 1
+    height = parent.height
+    color = Theme.separator
+  # qml:Main.qml:405 (Column)
+  ui.Column
+    x = 10
+    y = 12
+    width = parent.width - 20
+    spacing = 2
+    # qml:Main.qml:410 (GLabel)
+    ui.GLabel
+      leftPadding = 8
+      text = "Library"
+      font.pixelSize = Theme.small
+      font.bold = true
+      color = Theme.fgSecondary
+      height = Theme.sidebarRow
+    # qml:Main.qml:411 (Repeater)
+    ui.List
+      model = [{ id : "home", text : "Home", icon : "go-home", tip : "What you're watching and what's new" }
+      ,:
+        id = "discover", text : "Discover", icon : "compass|applications-internet", tip : "Trending, popular and coming soon, in the library or not: add or stream anything"
+      ,:
+        id = "movies", text : "Movies", icon : "video-x-generic", tip : "Every movie"
+      ,:
+        id = "shows", text : "Shows", icon : "video-television|video-x-generic", tip : "Every show"
+      ,:
+        id = "sports", text : "Sports", icon : "applications-games|trophy", tip : "Leagues and events"
+      delegate:
+        # qml:Main.qml:419 (Rectangle)
+        ui.Rect
+          mut modelData: Any = None
+          width = parent.width
+          height = Theme.sidebarRow
+          radius = Theme.radius
+          current: bool = win.page == = modelData.id
+          color = current ? Theme.selectedInactive : rowHover.hovered ? Theme.hover : "transparent"
+          # qml:Main.qml:426 (HoverHandler)
+          ui.HoverHandler
+            id = rowHover
+          # qml:Main.qml:427 (TapHandler)
+          ui.MouseArea
+            onTapped = win.go(parent.modelData.id)
+          # qml:Main.qml:428 (Row)
+          ui.Row
+            x = 8
+            anchors.verticalCenter = parent.verticalCenter
+            spacing = 8
+            # qml:Main.qml:432 (GIcon)
+            ui.GIcon
+              name = Theme.glyph(modelData.icon)
+              size = 16
+              tint = Theme.accent
+              anchors.verticalCenter = parent.verticalCenter
+            # qml:Main.qml:433 (GLabel)
+            ui.GLabel
+              text = modelData.text
+              anchors.verticalCenter = parent.verticalCenter
+          # qml:Main.qml:435 (GTip)
+          ui.GTip
+            visible = rowHover.hovered
+            text = Help.tip(parent.modelData.tip, parent.modelData.id)
+    # qml:Main.qml:438 (Item)
+    ui.Box
+      width = 1
+      height = 12
+    # qml:Main.qml:439 (GLabel)
+    ui.GLabel
+      leftPadding = 8
+      text = "Activity"
+      font.pixelSize = Theme.small
+      font.bold = true
+      color = Theme.fgSecondary
+      height = Theme.sidebarRow
+    # qml:Main.qml:440 (Repeater)
+    ui.List
+      model = [{ id : "calendar", text : "Calendar", icon : "view-calendar|office-calendar", tip : "Episodes, movies and games coming up", owner : false }
+      ,:
+        id = "history", text : "History", icon : "document-open-recent|appointment-recurring", tip : "What you watched, and Clear History", owner : false
+      ,:
+        id = "requests", text : "Requests", icon : "mail-message|dialog-question", tip : "What the family asked for", owner : false
+      ,:
+        id = "downloads", text : "Downloads", icon : "folder-download|download", tip : "What qBittorrent and Premiumize are fetching", owner : true
+      ,:
+        id = "server", text : "Server Settings", icon : "preferences-system|configure", tip : "Everything the server does, explained", owner : true
+      delegate:
+        # qml:Main.qml:448 (Rectangle)
+        ui.Rect
+          mut modelData: Any = None
+          width = parent.width
+          height = Theme.sidebarRow
+          radius = Theme.radius
+          current: bool = win.page == = modelData.id and win.openTitle == = 0
+          color = current ? Theme.selectedInactive : rowHover2.hovered ? Theme.hover : "transparent"
+          # qml:Main.qml:455 (HoverHandler)
+          ui.HoverHandler
+            id = rowHover2
+          # qml:Main.qml:456 (TapHandler)
+          ui.MouseArea
+            onTapped = win.go(parent.modelData.id)
+          # qml:Main.qml:457 (Row)
+          ui.Row
+            x = 8
+            anchors.verticalCenter = parent.verticalCenter
+            spacing = 8
+            # qml:Main.qml:461 (GIcon)
+            ui.GIcon
+              name = Theme.glyph(modelData.icon)
+              size = 16
+              tint = Theme.accent
+              anchors.verticalCenter = parent.verticalCenter
+            # qml:Main.qml:462 (GLabel)
+            ui.GLabel
+              text = modelData.text
+              anchors.verticalCenter = parent.verticalCenter
+          # qml:Main.qml:464 (GTip)
+          ui.GTip
+            visible = rowHover2.hovered
+            text = parent.modelData.tip
+  # qml:Main.qml:469 (AbstractButton)
+  ui.AbstractButton
+    id = meButton
+    anchors.bottom = parent.bottom
+    anchors.bottomMargin = 8
+    x = 8
+    width = parent.width - 16
+    height = Math.round(40 * Theme.pt)
+    visible = m.signedIn
+    hoverEnabled = true
+    background:
+      # qml:Main.qml:478 (Rectangle)
+      ui.Rect
+        radius = Theme.radius
+        color = meButton.down or accountMenu.visible ? Theme.pressed : meButton.hovered ? Theme.hover : "transparent"
+    contentItem:
+      # qml:Main.qml:479 (Row)
+      ui.Row
+        spacing = 8
+        leftPadding = 8
+        # qml:Main.qml:482 (Rectangle)
+        ui.Rect
+          anchors.verticalCenter = parent.verticalCenter
+          width = 26
+          height = 26
+          radius = 13
+          color = Theme.accent
+          # qml:Main.qml:486 (GLabel)
+          ui.GLabel
+            anchors.centerIn = parent
+            text = (win.me.display_name or "?").charAt(0).toUpperCase()
+            color = "white"
+            font.bold = true
+            font.pixelSize = Theme.small
+        # qml:Main.qml:488 (Column)
+        ui.Column
+          anchors.verticalCenter = parent.verticalCenter
+          # qml:Main.qml:490 (GLabel)
+          ui.GLabel
+            text = win.me.display_name or ""
+            width = sidebar.width - 80
+            font.weight = Font.DemiBold
+          # qml:Main.qml:491 (GLabel)
+          ui.GLabel
+            text = win.me.private ? "Incognito" :(App.role == = "owner" ? "Owner" : App.role == = "adult" ? "Adult" : App.role == = "kid" ? "Kid" : "")
+            color = win.me.private ? "#ffb3bd" : Theme.fgTertiary
+            font.pixelSize = Theme.caption
+    onClicked = accountMenu.openAt(meButton, 0, - accountMenu.implicitHeight - 6)
+    # qml:Main.qml:495 (GTip)
+    ui.GTip
+      visible = meButton.hovered and !accountMenu.visible
+      text = "Your account: Incognito, settings, sign out"
+# qml:Main.qml:500 (Item)
+ui.Box
+  id = content
+  anchors.top = toolbar.bottom
+  anchors.bottom = parent.bottom
+  anchors.left = sidebar.right
+  anchors.right = parent.right
+  clip = true
+  # qml:Main.qml:508 (HomeView)
+  ui.HomeView
+    id = homeView
+    signedIn = m.signedIn
+    signingIn = m.starting
+    onSignInWanted = signIn.open()
+    anchors.fill = parent
+    visible = win.page == = "home" and win.openTitle == = 0
+    onOpen = i => win.openItem(i)
+    onPlay = i => win.playItem(i)
+  # qml:Main.qml:518 (DiscoverView)
+  ui.DiscoverView
+    id = discoverView
+    anchors.fill = parent
+    visible = win.page == = "discover" and win.openTitle == = 0
+    query = win.page == = "discover" ? search.text : ""
+    onOpenTitle = id => win.openTitleId(id, false)
+    onStreamTitle = id => win.openTitleId(id, true)
+    onVisibleChanged = if(visible and rows == = null and m.signedIn) reload()
+    incognito: bool = win.me.private == = true
+    onIncognitoChanged = { if(!incognito and browsing and(browsing.key == = "genre_erotica" or browseGenre == = "Erotica")) browsing = null if(rows != = null and m.signedIn) reload() else genres =[] }
+  # qml:Main.qml:534 (CalendarView)
+  ui.CalendarView
+    id = calendarView
+    anchors.fill = parent
+    visible = win.page == = "calendar" and win.openTitle == = 0
+    onOpenTitle = id => win.openTitleId(id, false)
+  # qml:Main.qml:535 (HistoryView)
+  ui.HistoryView
+    id = historyView
+    anchors.fill = parent
+    visible = win.page == = "history" and win.openTitle == = 0
+    onOpenTitle = id => win.openTitleId(id, false)
+  # qml:Main.qml:536 (RequestsView)
+  ui.RequestsView
+    id = requestsView
+    anchors.fill = parent
+    visible = win.page == = "requests" and win.openTitle == = 0
+  # qml:Main.qml:537 (DownloadsView)
+  ui.DownloadsView
+    id = downloadsView
+    anchors.fill = parent
+    visible = win.page == = "downloads" and win.openTitle == = 0
+    onOpenTitle = id => win.openTitleId(id, false)
+  # qml:Main.qml:538 (ServerSettingsView)
+  ui.ServerSettingsView
+    id = serverView
+    anchors.fill = parent
+    visible = win.page == = "server" and win.openTitle == = 0
+  # qml:Main.qml:539 (LibraryView)
+  ui.LibraryView
+    id = libraryView
+    anchors.fill = parent
+    visible = ["movies", "shows", "sports", "search"].indexOf(win.page) >= 0 and win.openTitle == = 0
+    kind = ({ movies : "movie", shows : "series", sports : "sports", search : "" }
+    query = win.page == = "search" ? search.text : ""
+    onOpen = i => win.openItem(i)
+    onPlay = i => win.playItem(i)
+  # qml:Main.qml:548 (TitleView)
+  ui.TitleView
+    id = titleView
+    anchors.fill = parent
+    visible = win.openTitle != = 0
+    titleId = win.openTitle
+    onPlay = req => win.play(req)
+    onBack = win.back()
+    onSources = t => sourcesSheet.openFor(t)
+  # qml:Main.qml:558 (DownloadsStrip)
+  ui.DownloadsStrip
+    id = downloadsStrip
+    anchors.right = parent.right
+    anchors.bottom = parent.bottom
+    anchors.rightMargin = 16
+    anchors.bottomMargin = 16
+    z = 50
+    live = m.signedIn and App.role == = "owner" and !player.active and win.page != = "downloads"
+    onShowAll = { open = false; win.go("downloads") }
+    onOpenTitle = id => { open = false; win.openTitleId(id, false) }
+    onImported = tid => { if(win.openTitle and(!tid or win.openTitle == = tid)) titleView.load() if(win.page == = "home") homeView.reload() else if(win.page == = "movies" or win.page == = "shows" or win.page == = "sports") libraryView.reload() }
+    # qml:Main.qml:573 (Connections)
+    ui.Connections
+      target = App
+      # qml:Main.qml:573
+      def onDownloadsOpen -> Any
+        { downloadsStrip.hidden = false; downloadsStrip.open = true; downloadsStrip.reload() }
+# qml:Main.qml:576 (Toast)
+ui.Toast
+  id = toast
+  anchors.horizontalCenter = parent.horizontalCenter
+  anchors.bottom = parent.bottom
+  anchors.bottomMargin = 24
+  z = 50
+# qml:Main.qml:583 (})
+ui.}
+# qml:Main.qml:585 (PlayerView)
+ui.PlayerView
+  id = player
+  anchors.fill = parent
+  visible = active
+  onClosed = { if(win.visibility == = Window.FullScreen) win.showNormal() if(win.page == = "home") homeView.reload() if(win.openTitle) titleView.load() }
+# qml:Main.qml:598 (SignInSheet)
+ui.SignInSheet
+  id = signIn
+# qml:Main.qml:599 (SourcesSheet)
+ui.SourcesSheet
+  id = sourcesSheet
+  onStream = req => win.play(req)
+# qml:Main.qml:600 (SettingsSheet)
+ui.SettingsSheet
+  id = settingsSheet
+# qml:Main.qml:601 (KeyGuide)
+ui.KeyGuide
+  id = keyGuide
+# qml:Main.qml:602 (HelpWindow)
+ui.HelpWindow
+  id = helpWindow
+# qml:Main.qml:603 (Welcome)
+ui.Welcome
+  id = welcome
+  onFinished = win.putSetting("welcomed", true)
+# qml:Main.qml:604 (Sheet)
+ui.Sheet
+  id = aboutSheet
+  title = "Matinee"
+  message = "Your home media library on the desktop: browse, play straight from the server with mpv, pick up where you left off.\nVersion " + Qt.application.version
+  buttons = [PushButton { primary : true; text : "OK"; onClicked : aboutSheet.close() }
+# qml:Main.qml:612 (readonly)
+ui.readonly
+# qml:Main.qml:612 (property)
+ui.property
+# qml:Main.qml:612 (string)
+ui.string
+# qml:Main.qml:612 (testSpec)
+ui.testSpec
+# qml:Main.qml:612 (:)
+ui.:
+# qml:Main.qml:612 (m.env)
+ui.m.env
+# qml:Main.qml:612 (()
+ui.(
+# qml:Main.qml:612 (MATINEE_TEST)
+ui.MATINEE_TEST
+# qml:Main.qml:612 ())
+ui.)
+# qml:Main.qml:613 (readonly)
+ui.readonly
+# qml:Main.qml:613 (property)
+ui.property
+# qml:Main.qml:613 (string)
+ui.string
+# qml:Main.qml:613 (shotPath)
+ui.shotPath
+# qml:Main.qml:613 (:)
+ui.:
+# qml:Main.qml:613 (m.env)
+ui.m.env
+# qml:Main.qml:613 (()
+ui.(
+# qml:Main.qml:613 (MATINEE_SCREENSHOT)
+ui.MATINEE_SCREENSHOT
+# qml:Main.qml:613 ())
+ui.)
+# qml:Main.qml:614 (readonly)
+ui.readonly
+# qml:Main.qml:614 (property)
+ui.property
+# qml:Main.qml:614 (bool)
+ui.bool
+# qml:Main.qml:614 (testing)
+ui.testing
+# qml:Main.qml:614 (:)
+ui.:
+# qml:Main.qml:614 (testSpec)
+ui.testSpec
+# qml:Main.qml:614 (!=)
+ui.!=
+# qml:Main.qml:614 (=)
+ui.=
+# qml:Main.qml:614 ()
+ui.
+# qml:Main.qml:614 (||)
+ui.||
+# qml:Main.qml:614 (shotPath)
+ui.shotPath
+# qml:Main.qml:614 (!=)
+ui.!=
+# qml:Main.qml:614 (=)
+ui.=
+# qml:Main.qml:614 ()
+ui.
+# qml:Main.qml:615 (property)
+ui.property
+# qml:Main.qml:615 (var)
+ui.var
+# qml:Main.qml:615 (testSteps)
+ui.testSteps
+# qml:Main.qml:615 (:)
+ui.:
+# qml:Main.qml:615 (testSpec)
+ui.testSpec
+# qml:Main.qml:615 (?)
+ui.?
+# qml:Main.qml:615 (testSpec.split)
+ui.testSpec.split
+# qml:Main.qml:615 (()
+ui.(
+# qml:Main.qml:615 (;)
+ui.;
+# qml:Main.qml:615 ().filter)
+ui.).filter
+# qml:Main.qml:615 (()
+ui.(
+# qml:Main.qml:615 (s)
+ui.s
+# qml:Main.qml:615 (=>)
+ui.=>
+# qml:Main.qml:615 (s)
+ui.s
+# qml:Main.qml:615 ())
+ui.)
+# qml:Main.qml:615 (:)
+ui.:
+# qml:Main.qml:615 ([)
+ui.[
+# qml:Main.qml:615 (])
+ui.]
+# qml:Main.qml:616 (property)
+ui.property
+# qml:Main.qml:616 (int)
+ui.int
+# qml:Main.qml:616 (testWait)
+ui.testWait
+# qml:Main.qml:616 (:)
+ui.:
+# qml:Main.qml:616 (4)
+ui.4
+# qml:Main.qml:617 (Timer)
+ui.Timer
+  id = testTimer
+  interval = 250
+  repeat = true
+  onTriggered = { if(win.testWait > 0) { win.testWait - -; return } if(m.starting) return if(!win.testSteps.length) { stop() if(win.shotPath) m.grabWindows(win.shotPath) Qt.quit() return } const s = win.testSteps.shift() const[cmd, arg] =[s.split("=")[0], s.split("=").slice(1).join("=")] console.log("matinee test:", s) win.testWait = 4 switch(cmd) { case "page" : win.go(arg); break case "keyguide" : keyGuide.openFor(arg); break case "title" : win.titleStack =[Number(arg)]; break case "search" : search.text = arg; break case "play" : win.play(JSON.parse(arg)); break case "act" : win.act(arg); break case "crop" : if(!player.autoCrop) player.toggleAutoCrop(); break case "controls" : player.poke(); break case "calmode" : calendarView.mode = arg; break case "subpanel" : player.showSubtitles(); break case "info" : player.showInfo(); break case "subscale" : player.setSubScale(Number(arg)); break case "size" : { const[w, h] = arg.split("x").map(Number); win.width = w; win.height = h; break } case "genre" : discoverView.browseGenreOf(arg.split(":")[0], arg.split(":")[1] == = "shows"); break case "signin" : { const[u, pw, dn] = arg.split(":"); Async.call(m, k => m.signIn(k, m.env("MATINEE_SERVER"), u, pw, dn or ""), r => console.log("matinee test: signed in:", r.ok, r.error)); break } case "mpv" : { const i = arg.indexOf(":"); player.setMpv(arg.slice(0, i), arg.slice(i + 1)); break } case "wait" : win.testWait = Number(arg or 8); break case "shot" : m.grabWindows(win.shotPath.replace(".png", "-" + arg + ".png")); break case "sheet" : { const sh = { settings : settingsSheet, help : helpWindow, welcome : welcome, signin : signIn, about : aboutSheet }; sh[arg].open(); break } } }
+# qml:Main.qml:659 (ChromeResizeEdges)
+ui.ChromeResizeEdges
+  anchors.fill = parent
+  z = 10000
+  window = win
+# qml:Main.qml:660 (})
+ui.}

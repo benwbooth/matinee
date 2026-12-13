@@ -1,0 +1,335 @@
+## Auto-ported from indexers.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Indexers and the releases they find.
+# use serde::{Deserialize,Serialize}
+## A configured indexer, as the owner sees it.
+# rs:indexers.rs:7
+struct IndexerInfo
+  id: i64
+  definition: String
+  name: String
+  description: String
+  site: String
+  enabled: bool
+  priority: i64
+  settings: Array[Array[String]]
+  last_ok: Option[String]
+  last_error: Option[String]
+  disabled_until: Option[String]
+  missing: bool
+  kind: String
+  language: String
+  links: Array[String]
+  categories: Array[i64]
+  options: IndexerOptions
+  signed_in_at: Option[String]
+  has_login: bool
+  failing_since: Option[String]
+  feed_url: String
+
+def IndexerInfo_default -> IndexerInfo
+  IndexerInfo
+    id: 0
+    definition: ""
+    name: ""
+    description: ""
+    site: ""
+    enabled: false
+    priority: 0
+    settings: []
+    last_ok: None
+    last_error: None
+    disabled_until: None
+    missing: false
+    kind: ""
+    language: ""
+    links: []
+    categories: []
+    signed_in_at: None
+    has_login: false
+    failing_since: None
+    feed_url: ""
+
+## Per-indexer switches, limits and seeding goals (Prowlarr's per-indexer
+## settings and sync profiles).
+# rs:indexers.rs:43
+struct IndexerOptions
+  rss: bool
+  auto_search: bool
+  interactive: bool
+  min_seeders: i64
+  seed_ratio: Option[f64]
+  seed_time: Option[i64]
+  pack_seed_time: Option[i64]
+  query_limit: Option[i64]
+  grab_limit: Option[i64]
+  limit_unit: String
+  prefer_magnet: bool
+  tags: Array[String]
+  debug: bool
+
+def IndexerOptions_default -> IndexerOptions
+  IndexerOptions
+    rss: false
+    auto_search: false
+    interactive: false
+    min_seeders: 0
+    seed_ratio: None
+    seed_time: None
+    pack_seed_time: None
+    query_limit: None
+    grab_limit: None
+    limit_unit: ""
+    prefer_magnet: false
+    tags: []
+    debug: false
+
+# --- impl IndexerOptions (rs:indexers.rs:66) ---
+# rs:indexers.rs:67
+def IndexerOptions_default -> IndexerOptions
+  IndexerOptions
+    rss: true
+    auto_search: true
+    interactive: true
+    min_seeders: 1
+    seed_ratio: None
+    seed_time: None
+    pack_seed_time: None
+    query_limit: None
+    grab_limit: None
+    limit_unit: "day"
+    prefer_magnet: true
+    tags: []
+    debug: false
+
+## One indexer's numbers over a period.
+# rs:indexers.rs:89
+struct IndexerStats
+  indexer_id: i64
+  name: String
+  queries: i64
+  failed: i64
+  rss: i64
+  grabs: i64
+  failed_grabs: i64
+  avg_ms: i64
+  results: i64
+  by_source: Array[Tuple[String, i64]]
+
+def IndexerStats_default -> IndexerStats
+  IndexerStats
+    indexer_id: 0
+    name: ""
+    queries: 0
+    failed: 0
+    rss: 0
+    grabs: 0
+    failed_grabs: 0
+    avg_ms: 0
+    results: 0
+    by_source: []
+
+## One logged query, grab, test or sign-in.
+# rs:indexers.rs:106
+struct QueryLog
+  id: i64
+  at: String
+  indexer_id: i64
+  indexer: String
+  kind: String
+  source: String
+  query: String
+  params: String
+  results: i64
+  ms: i64
+  error: Option[String]
+  title: Option[String]
+
+def QueryLog_default -> QueryLog
+  QueryLog
+    id: 0
+    at: ""
+    indexer_id: 0
+    indexer: ""
+    kind: ""
+    source: ""
+    query: ""
+    params: ""
+    results: 0
+    ms: 0
+    error: None
+    title: None
+
+## What Switch over did (or would do) in one app.
+# rs:indexers.rs:125
+struct ArrSwitch
+  app: String
+  changed: Array[String]
+  added: Array[String]
+  left: Array[String]
+  error: Option[String]
+
+def ArrSwitch_default -> ArrSwitch
+  ArrSwitch
+    app: ""
+    changed: []
+    added: []
+    left: []
+    error: None
+
+## A definition in the catalog (Prowlarr's files).
+# rs:indexers.rs:135
+struct DefinitionInfo
+  id: String
+  name: String
+  description: String
+  language: String
+  kind: String
+  links: Array[String]
+  settings: Array[SettingInfo]
+  needs_login: bool
+  has_login: bool
+  legacylinks: Array[String]
+  categories: Array[i64]
+
+def DefinitionInfo_default -> DefinitionInfo
+  DefinitionInfo
+    id: ""
+    name: ""
+    description: ""
+    language: ""
+    kind: ""
+    links: []
+    settings: []
+    needs_login: false
+    has_login: false
+    legacylinks: []
+    categories: []
+
+# rs:indexers.rs:154
+struct SettingInfo
+  name: String
+  label: String
+  kind: String
+  default: String
+  options: Array[Array[String]]
+
+def SettingInfo_default -> SettingInfo
+  SettingInfo
+    name: ""
+    label: ""
+    kind: ""
+    default: ""
+    options: []
+
+# rs:indexers.rs:165
+struct IndexerSave
+  definition: String
+  name: String
+  enabled: bool
+  priority: i64
+  settings: Array[Array[String]]
+  options: Option[IndexerOptions]
+
+def IndexerSave_default -> IndexerSave
+  IndexerSave
+    definition: ""
+    name: ""
+    enabled: false
+    priority: 0
+    settings: []
+    options: None
+
+## A release that can be streamed or downloaded.
+# rs:indexers.rs:179
+struct Source
+  title: String
+  indexer: String
+  indexer_id: i64
+  size: i64
+  seeders: Option[i64]
+  leechers: Option[i64]
+  date: Option[String]
+  magnet: Option[String]
+  download: Option[String]
+  details: Option[String]
+  infohash: Option[String]
+  cached: bool
+  resolution: i64
+  source: String
+  codec: String
+  hdr: Array[String]
+  audio: String
+  languages: Array[String]
+  pack: bool
+  group: String
+  score: i64
+  categories: Array[i64]
+  verdict: Option[ReleaseDecision]
+
+def Source_default -> Source
+  Source
+    title: ""
+    indexer: ""
+    indexer_id: 0
+    size: 0
+    seeders: None
+    leechers: None
+    date: None
+    magnet: None
+    download: None
+    details: None
+    infohash: None
+    cached: false
+    resolution: 0
+    source: ""
+    codec: ""
+    hdr: []
+    audio: ""
+    languages: []
+    pack: false
+    group: ""
+    score: 0
+    categories: []
+    verdict: None
+
+# rs:indexers.rs:215
+struct SourcesReply
+  sources: Array[Source]
+  errors: Array[Array[String]]
+  searched: Array[String]
+  done: bool
+  hidden: i64
+  max_gb: Option[f64]
+
+def SourcesReply_default -> SourcesReply
+  SourcesReply
+    sources: []
+    errors: []
+    searched: []
+    done: false
+    hidden: 0
+    max_gb: None
+
+## What to stream instead of a file on the drive.
+# rs:indexers.rs:231
+struct SourceRef
+  title: String
+  magnet: Option[String]
+  download: Option[String]
+  infohash: Option[String]
+  indexer_id: i64
+
+def SourceRef_default -> SourceRef
+  SourceRef
+    title: ""
+    magnet: None
+    download: None
+    infohash: None
+    indexer_id: 0
+

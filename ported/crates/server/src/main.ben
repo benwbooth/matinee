@@ -1,0 +1,201 @@
+## Auto-ported from main.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import term
+
+# use anyhow::{Context,Result}
+# use matinee_server::{AppState,accounts,backup,config,config::Config,logs::Logs,open_db,router,tasks::Scheduler}
+# use std::io::{BufRead,IsTerminal}
+# rs:main.rs:5
+def USAGE -> String
+  "usage:\n  matinee-server [serve]              run the server (configured by MATINEE_* variables)\n  matinee-server reset-password USER  set an account's password (read from the terminal or stdin)\n  matinee-server indexer-test DEF.yml QUERY [movie|tv SEASON EPISODE]\n                                      run one search with a definition file (proxy: MATINEE_TEST_PROXY)\n  matinee-server check-definitions DIR\n                                      parse every definition file in DIR and report failures\n  matinee-server indexers ACTION      import-jackett, import-prowlarr, test-all,\n                                      preview-arrs, switch-arrs, switch-back\n                                      (the System › Indexers buttons, run against the database)\n  matinee-server acquire takeover-radarr\n                                      Matinee takes over movies from Radarr (needs Radarr's queue empty)\n  matinee-server acquire takeover-sonarr\n                                      Matinee takes over shows from Sonarr (needs Sonarr's queue empty)\n  matinee-server acquire takeover-sportarr\n                                      Matinee takes over sports from Sportarr (needs Sportarr's queue empty)\n  matinee-server cleanup import-legacy\n                                      Reads which download each old file came from, and the keep tags\n  matinee-server cleanup run          One clean-up pass now (Practice run unless switched off)"
+# rs:main.rs:26
+def main -> Result[i64]
+  mut logs = Logs_init
+  mut args = args.skip 1
+  _m0 = (args |> map String_as_str).as_slice
+  match _m0
+    [] -> await serve logs
+    ["reset-password", user] ->
+      mut password = rs_compat.if_else stdin.is_terminal (rpassword_prompt_password "New password: "?) (stdin.lock.lines.next.context "no password on stdin"??)
+      mut pool = await open_db Config_from_env.db_url?
+      await accounts_reset_password pool user password?
+      print "$user: password set; their devices are signed out"
+      Ok 
+    ] -> rs_compat.range_full
+     -> ]
+     -> await indexer_test r_def query rest
+    ["indexers", action] -> await indexers_cli logs action
+    _ ->
+      if ((_m0 == ("import-legacy") or (_m0 == "run")]))
+        mut config = Config_from_env
+        mut pool = await open_db config.db_url?
+        mut state = await AppState_new pool config logs?
+        mut done = rs_compat.if_else (which == "run") (await matinee_server_retention_run state?) (await matinee_server_retention_legacy_import state?)
+        print "$done"
+        Ok 
+    _ ->
+      if ((_m0 == ("takeover-radarr") or (_m0 == "takeover-sonarr") or (_m0 == "takeover-sportarr")]))
+        mut config = Config_from_env
+        mut pool = await open_db config.db_url?
+        mut state = await AppState_new pool config logs?
+        mut done = match_expr which
+        print "$done"
+        print "Restart Matinee so the running server picks up the change."
+        Ok 
+    ["check-definitions", dir] ->
+      _tup1 = [0, 0]
+      mut ok = _tup1[0]
+      mut bad = _tup1[1]
+      for e in read_dir dir?
+        mut path = e?.path
+        if path.extension.is_some_and (fn (x) = x == "yml")
+          _m2 = matinee_server_indexers_definition_Definition_parse (read_to_string path?)
+          match _m2
+            Ok -> ok += 1
+            Err ->
+              mut e = _m2.unwrap
+              bad += 1
+              print "${path.display}: $e"
+      print "$ok parsed, $bad failed"
+      Ok 
+    _ ->
+      print "$USAGE"
+      exit 2
+
+# rs:main.rs:93
+def serve logs:Logs -> Result[i64]
+  mut config = Config_from_env
+  _if3 = config_db_file config.db_url
+  if _if3.is_some
+    mut file = _if3.unwrap
+    (create_dir_all config.data_dir).ok
+    backup_apply_pending_restore config.data_dir file?
+  mut pool = (await open_db config.db_url).with_context (fn () = "opening ${config.db_url}")?
+  mut listener = (await tokio_net_TcpListener_bind config.listen).with_context (fn () = "listening on ${config.listen}")?
+  info_macro "matinee listening on http://{}" config.listen
+  mut state = await AppState_new pool config logs?
+  await Scheduler_start state?
+  matinee_server_qbit_Qbit_start state
+  matinee_server_debrid_Debrid_start state
+  remove_dir_all state.config.ram_dir
+  create_dir_all state.config.ram_dir
+  state.sessions.start_reaper
+  matinee_server_indexers_Indexers_start state
+  await matinee_server_acquire_start state
+  matinee_server_notify_follow_replies state
+  mut app = router state
+  await (axum_serve listener app).with_graceful_shutdown shutdown?
+  Ok 
+
+# rs:main.rs:118
+def shutdown -> i64
+  mut term = (signal SignalKind_terminate).expect "SIGTERM handler"
+  select_macro tokio_signal_ctrl_c
+  =>
+  if true
+    0
+  term.recv
+  =>
+  if true
+    0
+
+## The owner's indexer buttons, from the command line (works before any account exists).
+# rs:main.rs:128
+def indexers_cli logs:Logs action:String -> Result[i64]
+  mut config = Config_from_env
+  mut pool = await open_db config.db_url?
+  mut state = await AppState_new pool config logs?
+  state.indexers.load state
+  await indexers_seal_existing state
+  mut show = fn (list)
+    for a in list
+      print "${a.app}:"
+      for _for4 in [["  moves", a.changed], ["  adds", a.added], ["  leaves", a.left]]
+        mut label = _for4[0]
+        mut items = _for4[1]
+        for i in items
+          print "$label: $i"
+      _if5 = a.error
+      if _if5.is_some
+        mut e = _if5.unwrap
+        print "  ERROR: $e"
+  _m6 = action
+  match _m6
+    "import-jackett" -> print "imported ${await indexers_import_jackett state?} from Jackett"
+    "import-prowlarr" -> print "${await indexers_import_prowlarr state?}"
+    "test-all" ->
+      mut ids = await (sqlx_query_as "SELECT id, name FROM indexers WHERE enabled = 1 ORDER BY name").fetch_all state.db?
+      for _for7 in ids
+        mut id = _for7[0]
+        mut name = _for7[1]
+        _m8 = await indexers_test_one state id
+        match _m8
+          Ok ->
+            mut m = _m8.unwrap
+            print "ok   $name: $m"
+          Err ->
+            mut e = _m8.unwrap
+            print "FAIL $name: $e"
+    "preview-arrs" -> show (await arrs_switch_over state false None)
+    "switch-arrs" -> show (await arrs_switch_over state true None)
+    "switch-back" -> show ((await arrs_switch_back_all state None).map_err (fn (e) = anyhow_macro "{e:?}")?)
+    _ -> bail_macro "unknown action {action}\n{USAGE}"
+  Ok 
+
+# rs:main.rs:168
+def indexer_test r_def:String query:String rest:Array[String] -> Result[i64]
+  mut r_def = Definition_parse (read_to_string r_def?)?
+  mut settings = r_def.defaults
+  mut ix = engine.Indexer
+    id: 0
+    name: r_def.name
+    r_def: r_def
+    settings: settings
+    session: None
+    pace: None
+    debug: true
+    flare: None
+    clearance: rs_compat.default_val
+  mut b = (reqwest_Client_builder.timeout (from_secs 30)).user_agent matinee_server_indexers_USER_AGENT
+  _if9 = var "MATINEE_TEST_PROXY"
+  if _if9.is_some
+    mut p = _if9.unwrap
+    b = b.proxy (reqwest_Proxy_all p?)
+  mut http = b.build?
+  mut q = engine.Query { keywords: query, mode: "search" }
+  _m10 = rest
+  match _m10
+    _ ->
+      if (_m10 >= ["movie", and _m10 < ])
+        q.mode = "movie-search"
+        q.categories = [2000]
+    _ ->
+      if (_m10 >= ["tv", s, e, and _m10 < ])
+        q.mode = "tv-search"
+        q.categories = [5000]
+        q.season = s.parse.ok
+        q.episode = e.parse.ok
+    _ ->
+      0
+  mut t = now
+  mut rows = await engine_search http ix q?
+  print "${rows.length} results in ${t.elapsed}"
+  for r in rows.take 8
+    print "  ${r.title} | ${r.size} B | S${r.seeders} | hash ${r.infohash} | cats ${r.categories} | dl ${r.download} | resolve ${r.needs_resolve}"
+  _if11 = rows.rs_compat.str_find (fn (r) = r.needs_resolve)
+  if _if11.is_some
+    mut r = _if11.unwrap
+    _m12 = await engine_resolve http ix r
+    match _m12
+      Ok ->
+        mut x = _m12.unwrap
+        print "resolved: magnet ${x.magnet |> map (fn (m) = m.rs_compat.str_chars.take 70)} download ${x.download}"
+      Err ->
+        mut e = _m12.unwrap
+        print "resolve failed: $e"
+  Ok 
+

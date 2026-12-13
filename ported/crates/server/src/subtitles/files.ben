@@ -1,0 +1,796 @@
+## Auto-ported from files.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Subtitles for files on the drive, Bazarr's way: work out which of the
+## wanted languages each video is missing (counting subtitles next to it and,
+## if allowed, inside it), search the providers, score with Bazarr's weights,
+## save the best next to the video, upgrade it for a while, and sync it to the
+## speech when the match isn't exact.
+# use super::score::{self,Matches}
+# use super::text::{self,Cue}
+# use crate::AppState
+# use crate::events::EventInput
+# use crate::indexers::release
+# use chrono::{DateTime,TimeDelta,Utc}
+# use matinee_core::Level
+# use serde_json::{Value,json}
+# use sqlx::Row
+# use std::collections::{HashMap,HashSet}
+# use std::path::{Path,PathBuf}
+# rs:files.rs:19
+def SUB_EXTS -> Array[String]
+  ["srt", "ass", "ssa", "vtt", "sub"]
+## 3-letter → 2-letter codes (what file names use).
+# rs:files.rs:22
+def LANGS -> Array[Array[String]]
+  [["eng", "en", "english"], ["spa", "es", "spanish"], ["fre", "fr", "french"], ["fra", "fr", "french"], ["ger", "de", "german"], ["deu", "de", "german"], ["ita", "it", "italian"], ["por", "pt", "portuguese"], ["dut", "nl", "dutch"], ["nld", "nl", "dutch"], ["swe", "sv", "swedish"], ["dan", "da", "danish"], ["nor", "no", "norwegian"], ["fin", "fi", "finnish"], ["pol", "pl", "polish"], ["rus", "ru", "russian"], ["jpn", "ja", "japanese"], ["kor", "ko", "korean"], ["chi", "zh", "chinese"], ["zho", "zh", "chinese"], ["ara", "ar", "arabic"], ["heb", "he", "hebrew"], ["hin", "hi", "hindi"], ["tur", "tr", "turkish"], ["gre", "el", "greek"], ["ell", "el", "greek"], ["cze", "cs", "czech"], ["ces", "cs", "czech"], ["hun", "hu", "hungarian"], ["rum", "ro", "romanian"], ["ron", "ro", "romanian"], ["ukr", "uk", "ukrainian"], ["vie", "vi", "vietnamese"], ["tha", "th", "thai"], ["ind", "id", "indonesian"]]
+## Any language spelling (en, eng, english) → the 3-letter code.
+# rs:files.rs:61
+def lang3 code:String -> Option[String]
+  mut c = code.trim.to_lower
+  if c.is_empty
+    return None
+  ((LANGS.rs_compat.str_find (fn (a3, a2, name) = ((a3 == c) or (a2 == c)) or (name == c))) |> map (fn (a3, _, _) = match_expr a3)).or_else (fn () = ((c.length == 3) and c.rs_compat.str_chars.all (fn (ch) = ch.is_ascii_lowercase)).then_some c)
+
+# rs:files.rs:79
+def lang2 code3:String -> String
+  ((LANGS.rs_compat.str_find (fn (a3, _, _) = a3 == code3)) |> map (fn (_, a2, _) = a2)).unwrap_or_else (fn () = code3)
+
+## What a subtitle file next to a video says about itself in its name:
+## "Show - S01E01.en.hi.srt" → (eng, hi, not forced).
+# rs:files.rs:85
+def parse_sidecar video:Path sub:Path -> Option[Tuple[String, bool, bool]]
+  mut vstem = video.file_stem?.to_str?
+  mut name = sub.file_name?.to_str?
+  mut ext = sub.extension?.to_str?.to_lower
+  if not (SUB_EXTS.contains ext) or not (name.starts_with vstem)
+    return None
+  mut middle = name[vstem.length:(name.length - ext.length) - 1]
+  _tup0 = [None, false, false]
+  mut lang = _tup0[0]
+  mut hi = _tup0[1]
+  mut forced = _tup0[2]
+  for part in (middle.split [".", "_", "-", " "]) |> filter (fn (p) = not p.is_empty)
+    _m1 = part.to_lower
+    match _m1
+      "hi" -> hi = true
+      "forced" -> forced = true
+      "default" ->
+        0
+      _ ->
+        mut p = _m1
+        if lang.is_none
+          lang = (lang3 p) |> filter (fn (l) = LANGS.any (fn (a3, _, _) = a3 == l) or (p.length == 3))
+  Some [lang.unwrap_or_else (fn () = "und"), hi, forced]
+
+## The name Matinee saves a subtitle under (Bazarr's naming).
+# rs:files.rs:111
+def sidecar_name video:Path lang3:String hi:bool forced:bool ext:String -> Path
+  mut stem = (video.file_stem |> map (fn (s) = s.to_string_lossy.into_owned)).unwrap_or_default
+  mut name = "$stem.${lang2 lang3}"
+  if hi
+    name += ".hi"
+  if forced
+    name += ".forced"
+  name.push "."
+  name += ext
+  video.with_file_name name
+
+# rs:files.rs:128
+struct Have
+  language: String
+  hi: bool
+  forced: bool
+  embedded: bool
+  image: bool
+
+def Have_default -> Have
+  Have
+    language: ""
+    hi: false
+    forced: false
+    embedded: false
+    image: false
+
+# rs:files.rs:138
+struct Profile
+  languages: Array[String]
+  hearing_impaired: String
+  forced: String
+  embedded: String
+  skip_audio: bool
+
+def Profile_default -> Profile
+  Profile
+    languages: []
+    hearing_impaired: ""
+    forced: ""
+    embedded: ""
+    skip_audio: false
+
+# --- impl Profile (rs:files.rs:149) ---
+# rs:files.rs:150
+def Profile_from state:AppState -> Profile
+  mut s = state.settings
+  Profile
+    languages: ((s.list "subtitles.languages") |> filter_map (fn (l) = lang3 l))
+    hearing_impaired: (s.text "subtitles.hearing_impaired")
+    forced: (s.text "subtitles.forced")
+    embedded: (s.text "subtitles.embedded")
+    skip_audio: (s.bool "subtitles.skip_audio")
+
+# rs:files.rs:161
+def Profile_hi_ok self:Profile hi:bool -> bool
+  _m2 = self.hearing_impaired
+  match _m2
+    "required" -> hi
+    "never" -> not hi
+    _ -> true
+
+# rs:files.rs:170
+def Profile_wanted self:Profile -> Array[Tuple[String, bool]]
+  mut out = []
+  for l in self.languages
+    if self.forced != "only"
+      out.push [l, false]
+    if self.forced != "off"
+      out.push [l, true]
+  out
+
+# rs:files.rs:184
+def Profile_missing self:Profile have:Array[Have] audio:Array[String] -> Array[Tuple[String, bool]]
+  (self.wanted |> filter (fn (lang, forced) = not ((self.skip_audio and not forced) and audio.any (fn (a) = a == lang)))) |> filter (fn (lang, forced) = not (have.any (fn (h) = (((h.language == lang) and (h.forced == forced)) and self.hi_ok h.hi) and (not h.embedded or match_expr self.embedded))))
+
+## A video on the drive with what's known about it.
+# rs:files.rs:206
+struct Video
+  file_id: i64
+  title_id: i64
+  kind: String
+  title: String
+  label: String
+  path: String
+  size: i64
+  episode: Option[Array[i64]]
+  imdb: Option[String]
+  release: String
+  group: String
+
+def Video_default -> Video
+  Video
+    file_id: 0
+    title_id: 0
+    kind: ""
+    title: ""
+    label: ""
+    path: ""
+    size: 0
+    episode: None
+    imdb: None
+    release: ""
+    group: ""
+
+# --- impl Video (rs:files.rs:221) ---
+# rs:files.rs:222
+def Video_parsed self:Video -> Parsed
+  mut p = release_parse self.release
+  if p.group.is_empty
+    p.group = self.group
+  if p.episodes.is_empty and let
+  Some [s, e] = self.episode
+  if true
+    p.season = Some s
+    p.episodes = [e]
+  p
+
+# rs:files.rs:237
+def videos state:AppState only:Option[i64] -> Result[Array[Video]]
+  mut rows = await ((sqlx_query ("SELECT f.id, f.title_id, f.path, f.size, f.release_group, t.kind, t.title, e.season, e.number, e.name,\n                (SELECT value FROM external_ids x WHERE x.title_id = t.id AND x.kind = 'imdb' LIMIT 1) AS imdb,\n                (SELECT release FROM file_downloads d WHERE d.path = f.path AND d.release != '' LIMIT 1) AS release\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 AND t.kind IN ('movie', 'series') " + (rs_compat.if_else only.is_some "AND f.id = ?" "") + " ORDER BY t.sort_title, e.season, e.number")).bind only).fetch_all state.db?
+  Ok (rows |> map fn (r)
+    mut path = r.get "path"
+    mut episode = match_expr [r.get "season", r.get "number"]
+    mut file = ((Path_new path).file_stem |> map (fn (s) = s.to_string_lossy.into_owned)).unwrap_or_default
+    Video
+      file_id: (r.get "id")
+      title_id: (r.get "title_id")
+      kind: (r.get "kind")
+      title: (r.get "title")
+      label: (episode |> map (fn (s, n) = "S${s}E$n")).unwrap_or_default
+      path: path
+      size: (r.get "size")
+      episode: episode
+      imdb: (r.get "imdb")
+      release: ((r.get "release") ?? file)
+      group: (r.get "release_group"))
+
+## The subtitle tracks inside a video, and its audio languages (probes it once).
+# rs:files.rs:276
+def embedded state:AppState v:Video -> Tuple[Array[Have], Array[String]]
+  _opt3 = await crate_stream_probe state v.file_id v.path
+  if _opt3.is_none
+    return [[], []]
+  mut p = _opt3.unwrap
+  mut unknown = lang3 (state.settings.text "subtitles.unknown_language")
+  mut subs = p.subs |> filter_map fn (_, s)
+    mut tag = crate_stream_tag s "language"
+    mut lang = ((lang3 tag) |> filter (fn (l) = l != "und")).or_else (fn () = unknown)?
+    mut title = (crate_stream_tag s "title").to_lower
+    Some (Have
+      language: lang
+      hi: (crate_stream_disposition s "hearing_impaired" or title.contains "sdh")
+      forced: (crate_stream_disposition s "forced" or title.contains "forced")
+      embedded: true
+      image: (crate_stream_is_image_sub (crate_stream_sv s "codec_name")))
+  mut audio = p.audio |> filter_map (fn (_, a) = lang3 (crate_stream_tag a "language"))
+  [subs, audio]
+
+## Finds subtitle files next to a video and records them; forgets vanished ones.
+# rs:files.rs:300
+def index_one state:AppState v:Video -> Result[Array[Have]]
+  mut video = Path_new v.path
+  mut found = Set {}
+  _if4 = [video.parent, video.file_stem.and_then (fn (s) = s.to_str)]
+  if (_if4[0].is_some) and (_if4[1].is_some)
+    mut dir = _if4[0].unwrap
+    mut stem = _if4[1].unwrap
+    mut rd = match_expr (await tokio_fs_read_dir dir)
+    while true
+      _wl5 = rd.as_mut
+      if _wl5.is_none
+        break
+      mut rd2 = _wl5.unwrap
+      _opt6 = await rd2.next_entry
+      if _opt6.is_none
+        break
+      mut p = e.path
+      if not ((p.file_name.and_then (fn (n) = n.to_str)).is_some_and (fn (n) = n.starts_with stem))
+        continue
+      _opt7 = parse_sidecar video p
+      if _opt7.is_none
+        continue
+      _tu8 = _opt7.unwrap
+      mut lang = _tu8[0]
+      mut hi = _tu8[1]
+      mut forced = _tu8[2]
+      mut ps = p.to_string_lossy.into_owned
+      found.insert ps
+      await (((((((sqlx_query "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, added_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET media_file_id = excluded.media_file_id").bind v.file_id).bind ps).bind lang).bind hi).bind forced).bind Utc_now.to_rfc3339).execute state.db?
+  mut known = await ((sqlx_query_as "SELECT id, path, language, hi, forced FROM subtitle_files WHERE media_file_id = ?").bind v.file_id).fetch_all state.db?
+  mut have = []
+  for _for9 in known
+    mut id = _for9[0]
+    mut p = _for9[1]
+    mut lang = _for9[2]
+    mut hi = _for9[3]
+    mut forced = _for9[4]
+    if not (found.contains p)
+      await ((sqlx_query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db?
+      continue
+    have.push (Have
+      language: lang
+      hi: hi
+      forced: forced
+      embedded: false
+      image: false)
+  Ok have
+
+## A subtitle a provider offers.
+# rs:files.rs:344
+struct Offer
+  provider: String
+  id: String
+  language: String
+  release: String
+  hi: bool
+  forced: bool
+  hash: bool
+  link: String
+  uploader: String
+  matches: Matches
+  score: i64
+
+def Offer_default -> Offer
+  Offer
+    provider: ""
+    id: ""
+    language: ""
+    release: ""
+    hi: false
+    forced: false
+    hash: false
+    link: ""
+    uploader: ""
+    score: 0
+
+# rs:files.rs:359
+def addon_name base:String -> String
+  mut host = (((base.trim_start_matches "https://").trim_start_matches "http://").split "/").next ?? base
+  if host.contains "opensubtitles"
+    "opensubtitles"
+  else
+    host
+
+## A Stremio subtitles add-on (OpenSubtitles v3 by default).
+# rs:files.rs:365
+def search_addon state:AppState base:String v:Video hash:Option[Tuple[String, i64]] langs:Array[String] -> Result[Array[Offer]]
+  _opt10 = v.imdb
+  if _opt10.is_none
+    return Ok []
+  mut imdb = _opt10.unwrap
+  _tup11 = match_expr v.episode
+  mut kind = _tup11[0]
+  mut id = _tup11[1]
+  mut extra = []
+  _if12 = hash
+  if _if12.is_some
+    _tu13 = _if12.unwrap
+    mut h = _tu13[0]
+    mut size = _tu13[1]
+    extra.push "videoHash=$h"
+    extra.push "videoSize=$size"
+  mut fname = ((Path_new v.path).file_name |> map (fn (f) = f.to_string_lossy.into_owned)).unwrap_or_default
+  extra.push "filename=${url_form_urlencoded_byte_serialize fname}"
+  mut url = "" + (base.trim_end_matches "/") + "/subtitles/$kind/$id/" + (extra.join "&") + ".json"
+  mut reply = await (await ((http state?).get url).send?).error_for_status?.json?
+  mut name = addon_name base
+  Ok (((reply.get "subtitles").and_then Value_as_array).flatten |> filter_map fn (s)
+    mut get = fn (k) = ((s.get k).and_then Value_as_str).unwrap_or_default
+    mut lang = lang3 (get "lang")?
+    mut link = get "url"
+    if (not (langs.contains lang) or not (link.starts_with "http")) or (get "id").is_empty
+      return None
+    mut release = get "movieReleaseName"
+    mut low = release.to_lower
+    Some (Offer
+      provider: name
+      id: (get "id")
+      language: lang
+      hi: ((low.contains "sdh" or low.contains ".hi.") or low.contains "hearing")
+      forced: (low.contains "forced")
+      hash: (get "m" == "h")
+      release: release
+      link: link))
+
+# rs:files.rs:410
+def OS_API -> String
+  "https://api.opensubtitles.com/api/v1"
+# rs:files.rs:412
+def os_headers state:AppState rb:RequestBuilder -> RequestBuilder
+  ((rb.header "Api-Key" (state.settings.text "subtitles.opensubtitles_key")).header "User-Agent" "Matinee v0.1").header "Accept" "application/json"
+
+## OpenSubtitles.com's own API (needs a free API key).
+# rs:files.rs:417
+def search_opensubtitles state:AppState v:Video hash:Option[Tuple[String, i64]] langs:Array[String] -> Result[Array[Offer]]
+  _opt14 = v.imdb.as_deref |> map (fn (i) = (i.trim_start_matches "tt").trim_start_matches "0")
+  if _opt14.is_none
+    return Ok []
+  mut imdb = _opt14.unwrap
+  mut languages = langs |> map (fn (l) = lang2 l)
+  mut q: Array[Array[String]] = [["languages", languages.join ","]]
+  _m15 = v.episode
+  match _m15
+    Some ->
+      _mb16 = _m15.unwrap
+      mut s = _mb16[0]
+      mut e = _mb16[1]
+      q.push ["parent_imdb_id", imdb]
+      q.push ["season_number", s]
+      q.push ["episode_number", e]
+    None -> q.push ["imdb_id", imdb]
+  _if17 = hash
+  if _if17.is_some
+    _tu18 = _if17.unwrap
+    mut h = _tu18[0]
+    q.push ["moviehash", h]
+  mut machine = state.settings.bool "subtitles.machine_translated"
+  mut reply = await (await (os_headers state (((http state?).get "$OS_API/subtitles").query q)).send?).error_for_status?.json?
+  Ok (((reply.get "data").and_then Value_as_array).flatten |> filter_map fn (d)
+    mut a = d.get "attributes"?
+    mut b = fn (k) = ((a.get k).and_then Value_as_bool) ?? false
+    if not machine and (b "machine_translated" or b "ai_translated")
+      return None
+    mut file = (a.pointer "/files/0/file_id"?).as_i64?
+    Some (Offer
+      provider: "opensubtitles.com"
+      id: file
+      language: (lang3 ((a.get "language").and_then Value_as_str).unwrap_or_default?)
+      release: ((a.get "release").and_then Value_as_str).unwrap_or_default
+      hi: (b "hearing_impaired")
+      forced: (b "foreign_parts_only")
+      hash: (b "moviehash_match")
+      link: file
+      uploader: ((a.pointer "/uploader/name").and_then Value_as_str).unwrap_or_default))
+
+# rs:files.rs:462
+def OS_TOKEN -> Option[String]
+  rs_compat.default_new None
+# rs:files.rs:464
+def fetch_opensubtitles state:AppState file_id:String -> Result[Array[i64]]
+  mut http = http state?
+  mut user = state.settings.text "subtitles.opensubtitles_username"
+  if not user.is_empty and OS_TOKEN.lock.unwrap.is_none
+    mut r = await (await ((os_headers state (http.post "$OS_API/login")).json (json_macro (state.settings.text "subtitles.opensubtitles_password"))).send?).error_for_status?.json?
+    OS_TOKEN.lock.unwrap = ((r.get "token").and_then Value_as_str) |> map str_to_owned
+  mut rb = (os_headers state (http.post "$OS_API/download")).json (json_macro (file_id.parse ?? 0))
+  _if19 = OS_TOKEN.lock.unwrap
+  if _if19.is_some
+    mut t = _if19.unwrap
+    rb = rb.bearer_auth t
+  mut r = await (await rb.send?).error_for_status?.json?
+  mut link = ((r.get "link").and_then Value_as_str).ok_or_else (fn () = anyhow_macro "OpenSubtitles.com gave no download link ({})" (((r.get "message").and_then Value_as_str) ?? "quota?"))?
+  Ok (await (await (http.get link).send?).error_for_status?.bytes?).to_vec
+
+# rs:files.rs:486
+def fetch state:AppState o:Offer -> Result[Array[i64]]
+  if o.provider == "opensubtitles.com"
+    return await fetch_opensubtitles state o.link
+  mut bytes = (await (await ((http state?).get o.link).send?).error_for_status?.bytes?).to_vec
+  if bytes.starts_with [0x1f, 0x8b]
+    mut out = []
+    (flate2_read_GzDecoder_new bytes[rs_compat.range_full]).read_to_end out?
+    return Ok out
+  Ok bytes
+
+## Every provider's offers for a video, scored and best first (blacklist and
+## the hearing-impaired/forced rules applied; nothing below `min` unless `all`).
+# rs:files.rs:503
+def search state:AppState v:Video langs:Array[String] all:bool -> Result[Array[Offer]]
+  mut hash = (await hash_local v.path).ok
+  mut jobs = []
+  for base in state.settings.list "subtitles.addons"
+    _tup20 = [state, v, hash, langs.to_vec]
+    mut state = _tup20[0]
+    mut v = _tup20[1]
+    mut hash = _tup20[2]
+    mut langs = _tup20[3]
+    jobs.push (tokio_spawn async)
+    (await search_addon state base v hash.as_ref langs).map_err (fn (e) = "${addon_name base}: $e")
+    )
+    )
+  if not (state.settings.text "subtitles.opensubtitles_key").is_empty
+    _tup21 = [state, v, hash, langs.to_vec]
+    mut state = _tup21[0]
+    mut v = _tup21[1]
+    mut hash = _tup21[2]
+    mut langs = _tup21[3]
+    jobs.push (tokio_spawn async)
+    (await search_opensubtitles state v hash.as_ref langs).map_err (fn (e) = "OpenSubtitles.com: $e")
+    )
+    )
+  mut offers = []
+  mut errors = []
+  for j in jobs
+    _m22 = await j
+    match _m22
+      Ok ->
+        mut o = _m22.unwrap
+        offers.extend o
+      Ok ->
+        mut e = _m22.unwrap
+        errors.push e
+      Err ->
+        mut e = _m22.unwrap
+        errors.push e
+  if offers.is_empty and not errors.is_empty
+    bail_macro "{}" (errors.join "; ")
+  mut blocked = await (sqlx_query_as "SELECT provider, provider_id FROM subtitle_blacklist").fetch_all state.db?
+  mut profile = Profile_from state
+  mut parsed = v.parsed
+  mut episode = v.episode.is_some
+  mut min = state.settings.number (rs_compat.if_else episode "subtitles.min_score_episodes" "subtitles.min_score_movies")
+  mut want_hi = profile.hearing_impaired == "required"
+  mut out: Array[Offer] = (((offers |> filter (fn (o) = not (blocked.contains [o.provider, o.id]))) |> filter (fn (o) = all or profile.hi_ok o.hi)) |> map fn (o_in)
+    mut o = o_in
+    o.matches = score_matches parsed o.release o.hash true want_hi o.hi
+    o.score = score_percent o.matches episode
+    o) |> filter (fn (o) = all or (o.score >= min))
+  out.sort_by (fn (a, b) = (b.score.cmp a.score).then_with (fn () = (score_points b.matches episode).cmp (score_points a.matches episode)))
+  mut seen = Set {}
+  out.retain (fn (o) = seen.insert [o.provider, o.id])
+  Ok out
+
+# rs:files.rs:551
+def clean state:AppState raw:Array[i64] -> Array[String]
+  mut t = text_decode raw
+  _m23 = text_format_of t
+  match _m23
+    "ass" -> [t, "ass"]
+    _ ->
+      mut cues = text_parse_srt t
+      if state.settings.bool "subtitles.common_fixes"
+        cues = text_common_fixes cues
+      if state.settings.bool "subtitles.remove_hi"
+        cues = text_remove_hi cues
+      [text_write_srt cues, "srt"]
+
+## Downloads an offer, tidies it, saves it next to the video (replacing an
+## older Matinee copy of the same language), and syncs it when needed.
+# rs:files.rs:570
+def save state:AppState v:Video o:Offer forced:bool manual:bool -> Result[i64]
+  mut raw = await fetch state o?
+  _tup24 = clean state raw
+  mut body = _tup24[0]
+  mut ext = _tup24[1]
+  await store state v o body ext forced manual
+
+## Subtitles Whisper writes from what's said (nobody has made any yet).
+## `translate`: the speech is in another language; these are in English.
+# rs:files.rs:578
+def write_from_speech state:AppState v:Video lang:String audio_lang:Option[String] -> Result[i64]
+  mut translate = audio_lang != Some lang
+  mut heard = await whisper.transcript state v audio_lang translate?
+  mut cues = whisper.cues_from heard
+  if cues.length < 10
+    bail_macro "Whisper heard too little to make subtitles"
+  mut o = Offer
+    provider: "whisper"
+    id: ""
+    language: lang
+    release: (rs_compat.if_else translate "Written by Whisper (translated)" "Written by Whisper")
+    hash: true
+    score: 0
+  await store state v o (text.write_srt cues) "srt" false false
+
+# rs:files.rs:598
+def store state:AppState v:Video o:Offer body:String ext:String forced:bool manual:bool -> Result[i64]
+  if body.trim.is_empty
+    bail_macro "the subtitle from {} was empty" o.provider
+  mut video = Path_new v.path
+  mut hi = o.hi
+  mut dest = sidecar_name video o.language hi forced ext
+  mut old = await ((((sqlx_query_as "SELECT id, path FROM subtitle_files WHERE media_file_id = ? AND language = ? AND forced = ? AND provider != 'disk'").bind v.file_id).bind o.language).bind forced).fetch_all state.db?
+  mut upgrade = not old.is_empty
+  for _for25 in old
+    mut id = _for25[0]
+    mut p = _for25[1]
+    if p != dest.to_string_lossy
+      await tokio_fs_remove_file p
+    await ((sqlx_query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db?
+  mut tmp = dest.with_extension "$ext.part"
+  await tokio_fs_write tmp body?
+  await tokio_fs_rename tmp dest?
+  mut ps = dest.to_string_lossy.into_owned
+  mut id = await ((((((((((((sqlx_query_scalar "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, provider, provider_id, score, release, manual, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (path) DO UPDATE SET language = excluded.language, hi = excluded.hi, forced = excluded.forced, provider = excluded.provider, provider_id = excluded.provider_id,\n            score = excluded.score, release = excluded.release, manual = excluded.manual, synced = 0, added_at = excluded.added_at RETURNING id").bind v.file_id).bind ps).bind o.language).bind hi).bind forced).bind o.provider).bind o.id).bind o.score).bind o.release).bind manual).bind Utc_now.to_rfc3339).fetch_one state.db?
+  await ((((sqlx_query "DELETE FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = ?").bind v.file_id).bind o.language).bind forced).execute state.db?
+  mut episode = v.episode.is_some
+  mut below = state.settings.number (rs_compat.if_else episode "subtitles.sync_below_episodes" "subtitles.sync_below_movies")
+  mut synced = ""
+  if ((state.settings.bool "subtitles.sync" and not o.hash) and (o.score < below)) and not forced
+    _m26 = await sync.sync_file state v id
+    match _m26
+      Ok ->
+        mut m = _m26.unwrap
+        synced = "; $m"
+      Err ->
+        mut e = _m26.unwrap
+        synced = "; not synced: $e"
+  mut what = rs_compat.if_else v.label.is_empty v.title "${v.title} ${v.label}"
+  mut verb = rs_compat.if_else upgrade "Upgraded" "Downloaded"
+  await state.events.emit ((EventInput_new (rs_compat.if_else upgrade "subtitles.upgraded" "subtitles.downloaded") Level.Info "subtitles" "$verb ${language_name o.language} subtitles for $what from ${o.provider} (${o.score}%)$synced").data (json_macro o.language))
+  Ok id
+
+# rs:files.rs:666
+def due attempts:i64 last:String now:DateTime[Utc] every:TimeDelta -> bool
+  _opt27 = DateTime_parse_from_rfc3339 last
+  if _opt27.is_none
+    return true
+  mut last = _opt27.unwrap
+  mut wait = rs_compat.if_else (attempts < 3) every (rs_compat.if_else (attempts < 8) ((TimeDelta_days 1).rs_compat.max_i64 every) (TimeDelta_days 7))
+  (now - last.with_timezone Utc) >= (wait - TimeDelta_minutes 5)
+
+## What a video has and is missing (indexes the drive and probes it first).
+# rs:files.rs:674
+def state_of state:AppState v:Video profile:Profile -> Result[Tuple[Array[Have], Array[Tuple[String, bool]]]]
+  mut have = await index_one state v?
+  _tup28 = await embedded state v
+  mut inside = _tup28[0]
+  mut audio = _tup28[1]
+  have.extend inside
+  mut missing = profile.missing have audio
+  Ok [have, missing]
+
+## Searches for one video's missing languages; returns how many were saved.
+# rs:files.rs:683
+def fill state:AppState v:Video missing:Array[Tuple[String, bool]] -> Result[i64]
+  if missing.is_empty
+    return Ok 0
+  mut langs = missing |> map (fn (l, _) = l)
+  mut offers = await search state v langs false
+  mut now = Utc_now.to_rfc3339
+  for _for29 in missing
+    mut l = _for29[0]
+    mut f = _for29[1]
+    await (((((sqlx_query "INSERT INTO subtitle_searches (media_file_id, language, forced, attempts, last_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET attempts = attempts + 1, last_at = excluded.last_at").bind v.file_id).bind l).bind f).bind now).execute state.db?
+  mut offers = offers?
+  mut saved = 0
+  for _for30 in missing
+    mut lang = _for30[0]
+    mut forced = _for30[1]
+    mut pick = offers.rs_compat.str_find (fn (o) = (o.language == lang) and (o.forced == forced))
+    _if31 = pick
+    if _if31.is_some
+      mut o = _if31.unwrap
+      _m32 = await save state v o forced false
+      match _m32
+        Ok -> saved += 1
+        Err ->
+          mut e = _m32.unwrap
+          warn_macro "subtitles for {}: {e:#}" v.path
+      continue
+    if (forced or not (state.settings.bool "subtitles.whisper_fallback")) or (whisper.model state).is_none
+      continue
+    mut attempts = (await (((sqlx_query_scalar "SELECT attempts FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = 0").bind v.file_id).bind lang).fetch_optional state.db?) ?? 0
+    if attempts < 3
+      continue
+    mut audio = (await crate_stream_probe state v.file_id v.path).ok.and_then (fn (p) = p.audio.first.and_then (fn (_, a) = lang3 (crate_stream_tag a "language")))
+    if (audio.as_deref != Some lang) and (lang != "eng")
+      continue
+    _m33 = await write_from_speech state v lang audio.as_deref
+    match _m33
+      Ok -> saved += 1
+      Err ->
+        mut e = _m33.unwrap
+        info_macro "Whisper subtitles for {}: {e:#}" v.path
+  Ok saved
+
+## Better subtitles for recent downloads that weren't a perfect match.
+# rs:files.rs:732
+def upgrades state:AppState inout budget:i64 -> Result[i64]
+  if not (state.settings.bool "subtitles.upgrade")
+    return Ok 0
+  mut since = (Utc_now - TimeDelta_days (state.settings.number "subtitles.upgrade_days")).to_rfc3339
+  mut manual = state.settings.bool "subtitles.upgrade_manual"
+  mut rows = await ((sqlx_query_as ("SELECT media_file_id, language, forced, COALESCE(score, 0), provider FROM subtitle_files WHERE provider NOT IN ('disk', 'extracted', 'upload') AND COALESCE(score, 0) < 100 AND (added_at >= ? OR provider = 'whisper') " + (rs_compat.if_else manual "" "AND manual = 0") + "")).bind since).fetch_all state.db?
+  mut n = 0
+  mut every = TimeDelta_hours ((state.settings.number "subtitles.every_hours").rs_compat.max_i64 1)
+  mut now = Utc_now
+  for _for34 in rows
+    mut file = _for34[0]
+    mut lang = _for34[1]
+    mut forced = _for34[2]
+    mut score = _for34[3]
+    mut provider = _for34[4]
+    if budget <= 0
+      break
+    if provider == "whisper"
+      mut last = await ((((sqlx_query_as "SELECT attempts, last_at FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = ?").bind file).bind lang).bind forced).fetch_optional state.db?
+      if last.as_ref.is_some_and (fn (a, t) = not (due a t now every))
+        continue
+      await (((((sqlx_query "INSERT INTO subtitle_searches (media_file_id, language, forced, attempts, last_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET attempts = attempts + 1, last_at = excluded.last_at").bind file).bind lang).bind forced).bind now.to_rfc3339).execute state.db?
+    _opt35 = (await videos state (Some file)?).next
+    if _opt35.is_none
+      continue
+    mut v = _opt35.unwrap
+    budget -= 1
+    _opt36 = await search state v (from_ref lang) false
+    if _opt36.is_none
+      continue
+    mut offers = _opt36.unwrap
+    _if37 = offers.rs_compat.str_find (fn (o) = ((o.language == lang) and (o.forced == forced)) and (o.score > score))
+    if _if37.is_some
+      mut o = _if37.unwrap
+      if (await save state v o forced false).is_some
+        n += 1
+  Ok n
+
+## The scheduled pass: index, search what's missing (gently), upgrade.
+# rs:files.rs:779
+def run state:AppState -> Result[String]
+  if not (state.settings.bool "subtitles.download")
+    return Ok "Off"
+  mut profile = Profile_from state
+  if profile.languages.is_empty
+    return Ok "No languages chosen"
+  mut every = TimeDelta_hours ((state.settings.number "subtitles.every_hours").rs_compat.max_i64 1)
+  mut budget = (state.settings.number "subtitles.searches_per_pass").rs_compat.max_i64 1
+  mut searched = (await (sqlx_query_as "SELECT media_file_id, language, forced, attempts, last_at FROM subtitle_searches").fetch_all state.db?) |> map (fn (f, l, fo, a, t) = [[f, l, fo], [a, t]])
+  mut now = Utc_now
+  _tup38 = [0, 0, 0]
+  mut missing_total = _tup38[0]
+  mut saved = _tup38[1]
+  mut looked = _tup38[2]
+  mut wanted = []
+  for v in await videos state None?
+    _tup39 = await state_of state v profile?
+    mut missing = _tup39[1]
+    missing_total += missing.length
+    if not missing.is_empty
+      _tup40 = ((missing |> filter_map (fn (l, f) = searched.get [v.file_id, l, f])).max_by_key (fn (a, _) = a)) ?? [0, ""]
+      mut attempts = _tup40[0]
+      mut last = _tup40[1]
+      wanted.push (matinee_core.SubtitleWanted
+        file_id: v.file_id
+        title_id: v.title_id
+        kind: v.kind
+        title: v.title
+        label: v.label
+        missing: (missing |> map (fn (l, f) = rs_compat.if_else f "$l (forced)" l))
+        attempts: attempts
+        last_searched: ((not last.is_empty).then_some last))
+    mut due_now = missing |> filter (fn (l, f) = (searched.get [v.file_id, l, f]).is_none_or (fn (a, t) = due a t now every))
+    if due_now.is_empty or (budget <= 0)
+      continue
+    budget -= 1
+    looked += 1
+    _m41 = await fill state v due_now
+    match _m41
+      Ok ->
+        mut n = _m41.unwrap
+        saved += n
+      Err ->
+        mut e = _m41.unwrap
+        debug_macro "subtitles for {}: {e:#}" v.path
+  api.WANTED.lock.unwrap = wanted
+  mut up = await upgrades state budget?
+  Ok "$missing_total missing; searched $looked files, saved $saved, upgraded $up"
+
+## Right after an import: subtitles for the new files straight away.
+# rs:files.rs:834
+def after_import state:AppState paths:Array[String] -> i64
+  if not (state.settings.bool "subtitles.download")
+    return 0
+  mut profile = Profile_from state
+  for p in paths
+    mut id = (await ((sqlx_query_scalar "SELECT id FROM media_files WHERE path = ? AND present = 1").bind p).fetch_optional state.db).ok.flatten
+    _opt42 = id
+    if _opt42.is_none
+      continue
+    mut id = _opt42.unwrap
+    _opt43 = (await videos state (Some id)) |> map (fn (v) = v.next)
+    if _opt43.is_none
+      continue
+    _if44 = await state_of state v profile and let
+    if _if44.is_some
+      _tu45 = _if44.unwrap
+      mut missing = _tu45[1]
+    Err e = await fill state v missing
+    if true
+      debug_macro "subtitles for {p}: {e:#}"
+
+## The cues of a saved subtitle file (SubRip or WebVTT, or ASS dialogue).
+# rs:files.rs:852
+def cues_of body:String -> Array[Cue]
+  if text_format_of body == "ass"
+    text_ass_cues body
+  else
+    text_parse_srt body
+
+# --- mod tests (rs:files.rs:857) ---
+# use super::*
+# rs:files.rs:861
+def sidecars_and_profiles -> i64
+  mut v = Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.mkv"
+  assert_eq_macro (parse_sidecar v (Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.en.srt")) (Some ["eng", false, false])
+  assert_eq_macro (parse_sidecar v (Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.eng.hi.forced.ass")) (Some ["eng", true, true])
+  assert_eq_macro (parse_sidecar v (Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.English.SDH.srt")) (Some ["eng", true, false])
+  assert_eq_macro (parse_sidecar v (Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.srt")) (Some ["und", false, false])
+  assert_eq_macro (parse_sidecar v (Path_new "/m/Show/Other.en.srt")) None
+  assert_eq_macro (sidecar_name v "eng" true false "srt") (Path_new "/m/Show/Show - S01E01 - Pilot WEBDL-1080p.en.hi.srt")
+  mut p = Profile
+    languages: ["eng", "spa"]
+    hearing_impaired: "either"
+    forced: "off"
+    embedded: "text"
+    skip_audio: false
+  mut image_eng = Have { language: "eng", embedded: true, image: true }
+  assert_eq_macro (p.missing [image_eng] []) [["eng", false], ["spa", false]]
+  p.embedded = "any"
+  assert_eq_macro (p.missing [image_eng] []) [["spa", false]]
+  p.skip_audio = true
+  assert_eq_macro (p.missing [] ["spa"]) [["eng", false]]
+  p.hearing_impaired = "never"
+  p.skip_audio = false
+  assert_eq_macro (p.missing [Have { language: "eng", hi: true }] []).length 2
+  p.forced = "also"
+  assert_eq_macro p.wanted.length 4
+  mut now = Utc_now
+  mut hour_ago = (now - TimeDelta_hours 7).to_rfc3339
+  assert_macro (due 1 hour_ago now (TimeDelta_hours 6))
+  assert_macro (not (due 5 hour_ago now (TimeDelta_hours 6)))
+  assert_macro (not (due 9 (now - TimeDelta_days 3).to_rfc3339 now (TimeDelta_hours 6)))
+

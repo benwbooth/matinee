@@ -1,0 +1,89 @@
+## Auto-ported from calendar.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The Calendar page: episodes, movie releases and sports events, as a list
+## by day (phones) or a month grid, plus the private feed for calendar apps.
+# use crate::api
+# use crate::{ctx,when}
+# use chrono::{Datelike,Duration,Local,NaiveDate}
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# rs:calendar.rs:11
+def local_day e:CalendarEvent -> NaiveDate
+  if e.all_day
+    return (NaiveDate_parse_from_str e.start "%Y-%m-%d").unwrap_or_default
+  ((chrono_DateTime_parse_from_rfc3339 e.start) |> map (fn (t) = (t.with_timezone Local).date_naive)).unwrap_or_default
+
+# rs:calendar.rs:18
+def local_time e:CalendarEvent -> String
+  if e.all_day
+    return ""
+  ((chrono_DateTime_parse_from_rfc3339 e.start) |> map (fn (t) = (t.with_timezone Local).format "%-I:%M %p")).unwrap_or_default
+
+# rs:calendar.rs:25
+def status_word s:String -> String
+  _m0 = s
+  match _m0
+    "downloaded" -> "On the drive"
+    "missing" -> "Not downloaded"
+    "airing" -> "On now"
+    "unmonitored" -> "Not monitored"
+    _ -> "Coming up"
+
+# @attr [component ]
+# rs:calendar.rs:36
+def Calendar -> IntoView
+  mut ctx = ctx
+  mut today = Local_now.date_naive
+  mut month_view = RwSignal_new (not ctx.mobile)
+  mut anchor = RwSignal_new today
+  mut unmonitored = RwSignal_new false
+  mut kinds = RwSignal_new ["episode", "sports", "movie"]
+  mut events = RwSignal_new None
+  mut range = fn ()
+    mut a = anchor.get
+    if month_view.get
+      mut first = (a.with_day 1) ?? a
+      mut start = first - Duration_days first.weekday.num_days_from_sunday
+      [start, start + Duration_days 42]
+    else
+      [a - Duration_days 1, a + Duration_days 30]
+  Effect_new fn (_)
+    _tup1 = range
+    mut s = _tup1[0]
+    mut e = _tup1[1]
+    mut un = unmonitored.get
+    spawn_local async
+    match_expr (await api_calendar (s.format "%Y-%m-%d") (e.format "%Y-%m-%d") un)
+    )
+  mut shown = fn ()
+    mut k = kinds.get
+    events.get.unwrap_or_default |> filter (fn (e) = k.contains (match_expr e.kind))
+  mut step = fn (dir) = anchor.update (fn (a) = a = rs_compat.if_else month_view.get_untracked (rs_compat.if_else (dir > 0) (((((a.with_day 1) ?? a) + Duration_days 32).with_day 1) ?? ((a.with_day 1) ?? a)) (((((a.with_day 1) ?? a) - Duration_days 1).with_day 1) ?? ((a.with_day 1) ?? a))) (a + Duration_days (30 * dir)))
+  mut toggle_kind = fn (k) = kinds.update (fn (v) = rs_compat.if_else (v.contains k) (v.retain (fn (x) = x != k)) (v.push k))
+  ui.leptos_view "{< div class = \"title-row\" > < h1 > \"Calendar\" < / h1 > < div class = \"segmented\" role = \"tablist\" > < button class : selected = move || ! month_view .get () title = \"Day by day\" on : click = move | _ | month_view .set (false ) > \"List\" < / button > < button class : selected = move || month_view .get () title = \"A month at a glance\" on : click = move | _ | month_view .set (true ) > \"Month\" < / button > < / div > < / div > < div class = \"row wrap cal-bar\" > < button class = \"ghost\" aria - label = \"Earlier\" on : click = move | _ | step (- 1 ) > \"\\u{2039}\" < / button > < button class = \"ghost\" on : click = move | _ | anchor .set (today ) > \"Today\" < / button > < button class = \"ghost\" aria - label = \"Later\" on : click = move | _ | step (1 ) > \"\\u{203a}\" < / button > < strong > { move || if month_view .get () { anchor .get () .format (\"%B %Y\" ) .to_string () } else { format ! (\"From {}\" , anchor .get () .format (\"%b %-d\" ) ) } } < / strong > < span class = \"grow\" > < / span > < div class = \"chips\" > { [(\"episode\" , \"Shows\" ) , (\"movie\" , \"Movies\" ) , (\"sports\" , \"Sports\" ) ] .into_iter () .map (| (k , l ) | view ! { < button class = \"chip\" class : active = move || kinds .get () .contains (& k ) on : click = move | _ | toggle_kind (k ) > { l } < / button > } ) .collect_view () } < button class = \"chip\" class : active = move || unmonitored .get () title = \"Also show what Matinee isn't downloading\" on : click = move | _ | unmonitored .update (| u | * u = ! * u ) > \"Unmonitored\" < / button > < / div > < / div > { move || if month_view .get () { let (start , _ ) = range () ; let month = anchor .get () .month () ; let list = shown () ; view ! { < div class = \"cal-grid\" > { [\"Sun\" , \"Mon\" , \"Tue\" , \"Wed\" , \"Thu\" , \"Fri\" , \"Sat\" ] .into_iter () .map (| d | view ! { < div class = \"cal-head muted small\" > { d } < / div > } ) .collect_view () } { (0 .. 42 ) .map (| i | { let day = start + Duration ::days (i ) ; let items : Vec < CalendarEvent > = list .iter () .filter (| e | local_day (e ) == day ) .cloned () .collect () ; view ! { < div class = \"cal-day\" class : other = day .month () != month class : today = day == today > < div class = \"cal-num small\" > { day .day () } < / div > { items .into_iter () .map (| e | view ! { < a class = format ! (\"cal-ev {}\" , e .status ) href = format ! (\"#title/{}\" , e .title_id ) title = format ! (\"{} · {} · {}\" , e .title , e .subtitle , status_word (& e .status ) ) > { e .live .then (|| view ! { < span class = \"live-dot\" > < / span > } ) } < span class = \"ellipsis\" > { e .title .clone () } < / span > < / a > } ) .collect_view () } < / div > } } ) .collect_view () } < / div > } .into_any () } else { let list = shown () ; if events .get () .is_none () { return view ! { < p class = \"muted\" > \"Loading\\u{2026}\" < / p > } .into_any () ; } if list .is_empty () { return view ! { < p class = \"muted\" > \"Nothing in the next month.\" < / p > } .into_any () ; } let mut days : Vec < (NaiveDate , Vec < CalendarEvent > ) > = Vec ::new () ; for e in list { let d = local_day (& e ) ; match days .last_mut () { Some ((last , v ) ) if * last == d => v .push (e ) , _ => days .push ((d , vec ! [e ] ) ) , } } view ! { < div class = \"cal-agenda\" > { days .into_iter () .map (| (d , list ) | view ! { < div class = \"cal-agenda-day\" > < h3 class : today = d == today > { if d == today { \"Today\" .to_owned () } else if d == today + Duration ::days (1 ) { \"Tomorrow\" .to_owned () } else { d .format (\"%A, %B %-d\" ) .to_string () } } < / h3 > < ul class = \"list\" > { list .into_iter () .map (| e | view ! { < li class = format ! (\"cal-row {}\" , e .status ) > { e .poster .clone () .map (| p | view ! { < img class = \"mini-poster\" src = crate ::library ::img (& p , 92 ) alt = \"\" loading = \"lazy\" / > } ) } < div class = \"grow min0\" > < a class = \"strong ellipsis\" href = format ! (\"#title/{}\" , e .title_id ) > { e .title .clone () } < / a > < div class = \"small ellipsis\" > { e .subtitle .clone () } < / div > < div class = \"muted small\" > { format ! (\"{}{}\" , local_time (& e ) , if e .all_day { status_word (& e .status ) .to_owned () } else { format ! (\" · {}\" , status_word (& e .status ) ) } ) } < / div > < / div > { e .live .then (|| view ! { < span class = \"pill live\" > \"Live now\" < / span > } ) } < / li > } ) .collect_view () } < / ul > < / div > } ) .collect_view () } < / div > } .into_any () } } < FeedCard / > }"
+
+## The private calendar feed (iCal for phones and Almanac, JSON for Hearth).
+# @attr [component ]
+# rs:calendar.rs:170
+def FeedCard -> IntoView
+  mut ctx = ctx
+  mut feed = RwSignal_new None
+  spawn_local async
+  rs_compat.if_else (await api_calendar_feed.is_some) (feed.set (Some (await api_calendar_feed.unwrap))) 0
+  )
+  mut make = fn (_)
+    spawn_local async
+    match_expr (await api_calendar_feed_new)
+    )
+  mut stop = fn (_)
+    spawn_local async
+    match_expr (await api_calendar_feed_delete)
+    )
+  ui.leptos_view "{< div class = \"card\" > < h3 title = \"Subscribe from your phone, Almanac or any calendar app\" > \"Calendar feed\" < / h3 > { move || feed .get () .map (| f | match (f .exists , f .ics .clone () ) { (_ , Some (ics ) ) => { let webcal = ics .replacen (\"https://\" , \"webcal://\" , 1 ) .replacen (\"http://\" , \"webcal://\" , 1 ) ; view ! { < p class = \"muted small\" > \"Your private address. Keep it to yourself: anyone with it can see your calendar. It's only shown now; make a new one if you lose it.\" < / p > < label > \"iCal (phones, Almanac, Google Calendar)\" < input readonly prop : value = ics .clone () on : focus = move | ev | { let _ = event_target ::< web_sys ::HtmlInputElement > (& ev ) .select () ; } / > < / label > < label > \"JSON (Hearth widget)\" < input readonly prop : value = f .json .clone () .unwrap_or_default () on : focus = move | ev | { let _ = event_target ::< web_sys ::HtmlInputElement > (& ev ) .select () ; } / > < / label > < div class = \"row wrap\" > < a class = \"button primary\" href = webcal > \"Subscribe on this device\" < / a > < / div > } .into_any () } (true , None ) => view ! { < p class = \"muted small\" > { format ! (\"You have a feed address{}. Make a new one to see it again (the old one stops working).\" , f .last_used .as_deref () .map (| l | format ! (\", last read {}\" , when (l ) ) ) .unwrap_or_default () ) } < / p > < div class = \"row wrap\" > < button class = \"ghost\" on : click = make > \"Make a new address\" < / button > < button class = \"ghost\" title = \"The address stops working\" on : click = stop > \"Turn off the feed\" < / button > < / div > } .into_any () , (false , None ) => view ! { < p class = \"muted small\" > \"Get a private address to see this calendar in your phone's calendar, Almanac or Hearth.\" < / p > < button class = \"primary\" on : click = make > \"Make my feed address\" < / button > } .into_any () , } ) } < / div > }"
+

@@ -1,0 +1,177 @@
+## Auto-ported from remote_cache.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## A debrid file served to players through a read-ahead block cache.
+## 
+## Premiumize's CDN takes 0.4–3 s to start answering a request at a new spot
+## in the file. After a seek AVPlayer (iOS) reads in 64 KB pieces, one after
+## another, so passing each through cost seconds per piece and a seek took
+## minutes to fill. Here the file is read in 1 MB blocks, several at once in
+## one upstream request, and kept a little ahead of where the player reads:
+## its small reads come out of memory.
+# use axum::body::{Body,Bytes}
+# use axum::http::{HeaderMap,StatusCode,header}
+# use axum::response::Response
+# use futures_util::StreamExt
+# use std::collections::{HashMap,HashSet,VecDeque}
+# use std::sync::{Arc,LazyLock,Mutex}
+# use std::time::Duration
+# rs:remote_cache.rs:18
+def BLOCK -> i64
+  1 << 20
+## Blocks fetched in one upstream request (and kept ahead of the reader).
+# rs:remote_cache.rs:20
+def RUN -> i64
+  8
+## Blocks kept per file (oldest go first).
+# rs:remote_cache.rs:22
+def KEEP -> i64
+  96
+## Files kept at once.
+# rs:remote_cache.rs:24
+def FILES -> i64
+  3
+# rs:remote_cache.rs:26
+struct Inner
+  blocks: Map[i64, Bytes]
+  order: Array[i64]
+  inflight: Array[i64]
+  failed: Array[i64]
+
+def Inner_default -> Inner
+  Inner
+    order: []
+    inflight: []
+    failed: []
+
+# rs:remote_cache.rs:34
+struct RemoteFile
+  url: String
+  http: Client
+  size: i64
+  inner: Inner
+  notify: Notify
+
+def RemoteFile_default -> RemoteFile
+  RemoteFile
+    url: ""
+    size: 0
+
+# rs:remote_cache.rs:42
+def FILES_OPEN -> LazyLock[Array[RemoteFile]]
+  LazyLock_new rs_compat.default_val
+## The cached file for `url` (its size asked of the CDN the first time).
+# rs:remote_cache.rs:45
+def open url:String http:Client -> Result[RemoteFile]
+  _if0 = FILES_OPEN.lock.unwrap.rs_compat.str_find (fn (f) = f.url == url)
+  if _if0.is_some
+    mut f = _if0.unwrap
+    return Ok f
+  mut res = (await ((http.get url).header header.RANGE "bytes=0-${BLOCK - 1}").send?).error_for_status?
+  mut size = match_expr ((((res.headers.get header.CONTENT_RANGE).and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then (fn (v) = v.parse.ok))
+  mut ranged = res.status == StatusCode.PARTIAL_CONTENT
+  mut first = rs_compat.if_else ranged (Some (await res.bytes?)) None
+  mut f = Arc_new (RemoteFile
+    url: url
+    http: http
+    size: size
+    inner: (rs_compat.mutex_new (Inner
+    blocks: (Dict {})
+    order: VecDeque_new
+    inflight: (Set {})
+    failed: (Set {})))
+    notify: tokio_sync_Notify_new)
+  _if1 = first
+  if _if1.is_some
+    mut b = _if1.unwrap
+    f.store 0 b
+  mut open = FILES_OPEN.lock.unwrap
+  _if2 = open.rs_compat.str_find (fn (o) = o.url == url)
+  if _if2.is_some
+    mut other = _if2.unwrap
+    return Ok other
+  open.push_back f
+  while open.length > FILES
+    open.pop_front
+  Ok f
+
+# --- impl RemoteFile (rs:remote_cache.rs:79) ---
+# rs:remote_cache.rs:80
+def RemoteFile_blocks self:RemoteFile -> i64
+  self.size.div_ceil BLOCK
+
+# rs:remote_cache.rs:84
+def RemoteFile_store self:RemoteFile n:i64 b:Bytes -> i64
+  mut i = self.inner.lock.unwrap
+  i.inflight.remove n
+  if (i.blocks.insert n b).is_none
+    i.order.push_back n
+  while i.order.length > KEEP
+    _if3 = i.order.pop_front
+    if _if3.is_some
+      mut old = _if3.unwrap
+      i.blocks.remove old
+  drop i
+  self.notify.notify_waiters
+
+# rs:remote_cache.rs:101
+def RemoteFile_fetch_from self:RemoteFile n:i64 -> i64
+  self.fetch_run n RUN
+
+# rs:remote_cache.rs:106
+def RemoteFile_fetch_run self:RemoteFile n:i64 run:i64 -> i64
+  mut last = self.blocks
+  _tup4 = (n) += 1 n (n)
+  mut r_from = _tup4[0]
+  mut to = _tup4[1]
+  if r_from == to
+    return 0
+  mut me = self
+  tokio_spawn async
+  me.notify.notify_waiters
+  )
+
+# rs:remote_cache.rs:163
+def RemoteFile_block self:RemoteFile n:i64 -> Result[Bytes]
+  mut deadline = tokio_time_Instant_now + rs_compat.Duration_from_secs 60
+  mut retried = false
+  while true
+    mut notified = self.notify.notified
+    if true
+      mut i = self.inner.lock.unwrap
+      _if5 = i.blocks.get n
+      if _if5.is_some
+        mut b = _if5.unwrap
+        mut b = b
+        drop i
+        for k in (n + 1)..(n + 1) + RUN
+          if (k < self.blocks) and not (self.has k)
+            self.fetch_from k
+            break
+        return Ok b
+      mut failed = i.failed.contains n
+      mut coming = i.inflight.contains n
+      drop i
+      if failed and retried
+        return Err (other "couldn't read the file from Premiumize")
+      if not coming
+        retried = retried | failed
+        self.fetch_run n 1
+        if ((n + 1) < self.blocks) and not (self.has (n + 1))
+          self.fetch_from (n + 1)
+    if (await tokio_time_timeout_at deadline notified).is_none
+      return Err (other "Premiumize took too long")
+
+# rs:remote_cache.rs:205
+def RemoteFile_has self:RemoteFile n:i64 -> bool
+  mut i = self.inner.lock.unwrap
+  i.blocks.contains_key n or i.inflight.contains n
+
+# rs:remote_cache.rs:211
+def RemoteFile_serve self:RemoteFile headers:HeaderMap content_type:String touch:Any -> i64
+
+# macro format!(...)

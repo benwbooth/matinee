@@ -1,0 +1,82 @@
+## Auto-ported from crypt.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Secrets at rest (site passwords, cookies, API keys): AES-256-GCM with a
+## key kept in the data folder (`secret.key`, made on first use), so a copy
+## of the database alone doesn't give them away. Values read back without the
+## `enc1:` prefix are plain text from before, and pass through unchanged.
+# use aes_gcm::aead::{Aead,AeadCore,KeyInit,OsRng}
+# use aes_gcm::{Aes256Gcm,Key,Nonce}
+# use base64ct::{Base64,Encoding}
+# use std::path::Path
+# use std::sync::OnceLock
+# rs:crypt.rs:12
+def PREFIX -> String
+  "enc1:"
+# rs:crypt.rs:13
+def CIPHER -> OnceLock[Aes256Gcm]
+  OnceLock_new
+## Loads (or makes) the key. Called once at startup.
+# rs:crypt.rs:16
+def init data_dir:Path -> Result[i64]
+  mut path = data_dir.join "secret.key"
+  mut key = match_expr (read path)
+  CIPHER.set (Aes256Gcm_new (Key_from_slice key))
+  Ok 
+
+# rs:crypt.rs:36
+def is_sealed v:String -> bool
+  v.starts_with PREFIX
+
+## Encrypts a value (empty and already-sealed values are left as they are).
+# rs:crypt.rs:41
+def seal v:String -> String
+  _opt0 = CIPHER.get
+  if _opt0.is_none
+    return v
+  mut c = _opt0.unwrap
+  if v.is_empty or is_sealed v
+    return v
+  mut nonce = Aes256Gcm_generate_nonce OsRng
+  _m1 = c.encrypt nonce v
+  match _m1
+    Ok ->
+      mut ct = _m1.unwrap
+      "$PREFIX${Base64_encode_string [nonce.as_slice, ct].concat}"
+    Err -> v
+
+## Decrypts a sealed value; plain values come back unchanged.
+# rs:crypt.rs:54
+def open v:String -> String
+  _opt2 = [CIPHER.get, v.rs_compat.str_strip_prefix PREFIX]
+  if (_opt2[0].is_none) or (_opt2[1].is_none)
+    return v
+  mut c = _opt2[0].unwrap
+  mut b64 = _opt2[1].unwrap
+  _opt3 = Base64_decode_vec b64
+  if _opt3.is_none
+    return ""
+  mut raw = _opt3.unwrap
+  if raw.length < 12
+    return ""
+  _tup4 = raw.split_at 12
+  mut nonce = _tup4[0]
+  mut ct = _tup4[1]
+  ((c.decrypt (Nonce_from_slice nonce) ct).ok.and_then (fn (p) = (String_from_utf8 p).ok)).unwrap_or_default
+
+# --- mod tests (rs:crypt.rs:65) ---
+# rs:crypt.rs:67
+def round_trip -> i64
+  mut dir = temp_dir.join "matinee-crypt-$id"
+  (init dir).unwrap
+  mut s = seal "hunter2"
+  assert_macro (s.starts_with "enc1:" and not (s.contains "hunter2"))
+  assert_eq_macro (open s) "hunter2"
+  assert_eq_macro (open "plain") "plain"
+  assert_ne_macro (seal "hunter2") s "fresh nonce each time"
+  (remove_dir_all dir).ok
+

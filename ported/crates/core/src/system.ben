@@ -1,0 +1,345 @@
+## Auto-ported from system.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Types for the System pages: settings, tags, history, tasks, health,
+## backups, logs and access tokens.
+# use serde::{Deserialize,Serialize}
+## How serious something is. Ordered so the worst of several wins with `max`.
+# rs:system.rs:9
+enum Level
+  Info
+  Warning
+  Error
+
+# --- impl Level (rs:system.rs:15) ---
+# rs:system.rs:16
+def Level_as_str self:Level -> String
+  _m0 = self
+  match _m0
+    Level.Info -> "info"
+    Level.Warning -> "warning"
+    Level.Error -> "error"
+
+# rs:system.rs:24
+def Level_parse s:String -> Option[Level]
+  _m1 = s
+  match _m1
+    "info" -> Some Level.Info
+    "warning" -> Some Level.Warning
+    "error" -> Some Level.Error
+    _ -> None
+
+## The kind of value a setting holds, with its limits.
+# rs:system.rs:37
+enum SettingKind
+  Text
+  Number { min: i64, max: i64, unit: String }
+  Toggle
+  Choice { options: Array[Array[String]] }
+  List
+  Secret
+
+## A setting with its explanation and current value (`GET /api/settings`).
+# rs:system.rs:50
+struct Setting
+  key: String
+  section: String
+  label: String
+  help: String
+  kind: SettingKind
+  default: Value
+  value: Value
+
+def Setting_default -> Setting
+  Setting
+    key: ""
+    section: ""
+    label: ""
+    help: ""
+
+## `PATCH /api/settings`: key → new value (`null` restores the default).
+# type SettingsUpdate = Map[String, Value]
+# rs:system.rs:64
+struct Tag
+  id: i64
+  name: String
+  color: String
+
+def Tag_default -> Tag
+  Tag
+    id: 0
+    name: ""
+    color: ""
+
+## `POST /api/tags`, `PATCH /api/tags/{id}`.
+# rs:system.rs:72
+struct TagInput
+  name: String
+  color: String
+
+def TagInput_default -> TagInput
+  TagInput
+    name: ""
+    color: ""
+
+## One entry in the history log, also pushed live over `/api/events`.
+# rs:system.rs:80
+struct Event
+  id: i64
+  at: String
+  kind: String
+  level: Level
+  source: String
+  message: String
+  user_id: Option[i64]
+  user_name: Option[String]
+  data: Value
+
+def Event_default -> Event
+  Event
+    id: 0
+    at: ""
+    kind: ""
+    source: ""
+    message: ""
+    user_id: None
+    user_name: None
+
+## `GET /api/history` answer: newest first; pass `before` = last id for more.
+# rs:system.rs:97
+struct HistoryPage
+  events: Array[Event]
+  more: bool
+
+def HistoryPage_default -> HistoryPage
+  HistoryPage
+    events: []
+    more: false
+
+# rs:system.rs:104
+enum TaskState
+  Idle
+  Queued
+  Running
+
+## A scheduled job (`GET /api/tasks`).
+# rs:system.rs:112
+struct TaskInfo
+  name: String
+  label: String
+  help: String
+  interval_secs: i64
+  state: TaskState
+  started_at: Option[String]
+  last_finished_at: Option[String]
+  last_result: Option[String]
+  last_message: Option[String]
+  last_duration_ms: Option[i64]
+  next_run_at: Option[String]
+
+def TaskInfo_default -> TaskInfo
+  TaskInfo
+    name: ""
+    label: ""
+    help: ""
+    interval_secs: 0
+    started_at: None
+    last_finished_at: None
+    last_result: None
+    last_message: None
+    last_duration_ms: None
+    next_run_at: None
+
+## One health check (`GET /api/health`).
+# rs:system.rs:130
+struct HealthCheck
+  name: String
+  label: String
+  level: Level
+  message: String
+  since: String
+  checked_at: String
+
+def HealthCheck_default -> HealthCheck
+  HealthCheck
+    name: ""
+    label: ""
+    message: ""
+    since: ""
+    checked_at: ""
+
+# rs:system.rs:142
+struct HealthReport
+  level: Level
+  checks: Array[HealthCheck]
+  disks: Array[DiskUsage]
+  containers: Array[ContainerState]
+  vpn: Option[VpnStatus]
+
+def HealthReport_default -> HealthReport
+  HealthReport
+    checks: []
+    disks: []
+    containers: []
+    vpn: None
+
+# rs:system.rs:153
+struct DiskUsage
+  label: String
+  path: String
+  total_bytes: i64
+  free_bytes: i64
+
+def DiskUsage_default -> DiskUsage
+  DiskUsage
+    label: ""
+    path: ""
+    total_bytes: 0
+    free_bytes: 0
+
+# rs:system.rs:161
+struct ContainerState
+  name: String
+  state: String
+  status: String
+
+def ContainerState_default -> ContainerState
+  ContainerState
+    name: ""
+    state: ""
+    status: ""
+
+## What `pia-vpn` reports in its status file.
+# rs:system.rs:171
+struct VpnStatus
+  state: String
+  server: Option[String]
+  region: Option[String]
+  port: Option[i64]
+  kill_switch_verified_at: Option[String]
+  updated_at: Option[String]
+  exit_ip: Option[String]
+
+def VpnStatus_default -> VpnStatus
+  VpnStatus
+    state: ""
+    server: None
+    region: None
+    port: None
+    kill_switch_verified_at: None
+    updated_at: None
+    exit_ip: None
+
+## Is torrent traffic protected? `GET /api/health/vpn` (owner): the VPN,
+## its kill switch and forwarded port, and qBittorrent's side of it, each a
+## plain fact plus a headline and explanation for the indicator.
+# rs:system.rs:187
+struct TorrentVpn
+  level: Level
+  headline: String
+  explanation: String
+  vpn_up: bool
+  vpn_state: String
+  region: Option[String]
+  server: Option[String]
+  exit_ip: Option[String]
+  exit_country: Option[String]
+  exit_city: Option[String]
+  ip_differs_from_home: Option[bool]
+  kill_switch: bool
+  kill_switch_checked_at: Option[String]
+  forwarded_port: Option[i64]
+  listen_port: Option[i64]
+  port_matches: bool
+  bound_to_vpn: bool
+  qbit_status: Option[String]
+  connectable: bool
+  checked_at: Option[String]
+
+def TorrentVpn_default -> TorrentVpn
+  TorrentVpn
+    headline: ""
+    explanation: ""
+    vpn_up: false
+    vpn_state: ""
+    region: None
+    server: None
+    exit_ip: None
+    exit_country: None
+    exit_city: None
+    ip_differs_from_home: None
+    kill_switch: false
+    kill_switch_checked_at: None
+    forwarded_port: None
+    listen_port: None
+    port_matches: false
+    bound_to_vpn: false
+    qbit_status: None
+    connectable: false
+    checked_at: None
+
+# rs:system.rs:226
+struct BackupFile
+  name: String
+  size_bytes: i64
+  created_at: String
+  kind: String
+
+def BackupFile_default -> BackupFile
+  BackupFile
+    name: ""
+    size_bytes: 0
+    created_at: ""
+    kind: ""
+
+# rs:system.rs:235
+struct LogLine
+  at: String
+  level: String
+  target: String
+  message: String
+
+def LogLine_default -> LogLine
+  LogLine
+    at: ""
+    level: ""
+    target: ""
+    message: ""
+
+## An access token for scripts and widgets (the value is shown only once).
+# rs:system.rs:244
+struct AccessToken
+  id: i64
+  name: String
+  created_at: String
+  last_used: Option[String]
+
+def AccessToken_default -> AccessToken
+  AccessToken
+    id: 0
+    name: ""
+    created_at: ""
+    last_used: None
+
+# rs:system.rs:252
+struct NewAccessToken
+  name: String
+
+def NewAccessToken_default -> NewAccessToken
+  NewAccessToken
+    name: ""
+
+## `POST /api/me/tokens` answer: the only time the token itself is shown.
+# rs:system.rs:258
+struct CreatedToken
+  token: AccessToken
+  secret: String
+
+def CreatedToken_default -> CreatedToken
+  CreatedToken
+    secret: ""
+

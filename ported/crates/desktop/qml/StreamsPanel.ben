@@ -1,0 +1,273 @@
+## Auto-ported from StreamsPanel.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:StreamsPanel.qml:8 (Item)
+ui.Box
+  id = sp
+  mut target: Any = null
+  mut reply: Any = null
+  mut error: String = ""
+  mut busy: i64 = - 1
+  mut instantOnly: bool = false
+  mut showBig: bool = false
+  # signal stream(var req)
+  # signal playFile(var req)
+  sources: Any = reply ? reply.sources.filter(s => !instantOnly or s.cached) :[]
+  searching: bool = target != = null and(reply == = null or !reply.done) and error == = ""
+  onTargetChanged = restart(false)
+  # qml:StreamsPanel.qml:24
+  def restart fresh:Any -> Any
+    { reply = null error = "" instantOnly = false showBig = false poll.stop() if(target) ask(fresh == = true) }
+  # qml:StreamsPanel.qml:32
+  def ask fresh:Any -> Any
+    { const t = target const q =(t.episode_id ? "episode_id=" + t.episode_id : "title_id=" + t.title_id) +(fresh ? "&fresh=true" : "") + "&device=computer" +(sp.showBig ? "&all=true" : "") Async.get(App.m, "/api/sources?" + q, r => { if(sp.target != = t) return sp.reply = r if(!r.done) poll.restart() }, e => { if(sp.target == = t) sp.error = e }) }
+  # qml:StreamsPanel.qml:42 (Timer)
+  ui.Timer
+    id = poll
+    interval = 1500
+    onTriggered = if(sp.target) sp.ask(false)
+  # qml:StreamsPanel.qml:44
+  def quality s:Any -> Any
+    { const res = s.resolution >= 2160 ? "4K" : s.resolution >= 1080 ? "1080p" : s.resolution >= 720 ? "720p" : s.resolution > 0 ? s.resolution + "p" : "" return[res,(s.hdr or[]).join(" "), s.source, s.codec, s.audio].filter(x => x).join(" · ") }
+  mut fileInfo: Any = null
+  fileId: i64 = target and target.file and target.file.id ? target.file.id : 0
+  onFileIdChanged = { fileInfo = null const id = fileId if(id > 0) Async.get(App.m, "/api/files/" + id + "/info", r => { if(id == = sp.fileId) sp.fileInfo = r },() => { }) }
+  # qml:StreamsPanel.qml:57
+  def fileLine f:Any -> Any
+    { const i = sp.fileInfo if(!i) return f and f.size > 0 ? App.size(f.size) : "" const pic = i.width >= 3000 or i.height >= 2000 ? "4K" : i.width >= 1800 or i.height >= 1000 ? "1080p" : i.width >= 1200 or i.height >= 700 ? "720p" : i.height + "p" const a =(i.audio or[])[0] const ch = a and a.channels ?(a.channels == = 6 ? "5.1" : a.channels == = 8 ? "7.1" : a.channels == = 2 ? "stereo" : a.channels + " ch") : "" const bits = / 10 /.test(i.pix_fmt or "") ? " 10-bit" : "" const line =[pic + " (" + i.width + "×" + i.height + ")", String(i.video_codec or "").toUpperCase() + bits, i.hdr, a ?[String(a.codec or "").toUpperCase(), ch].filter(x => x).join(" ") : "", i.size > 0 ? App.size(i.size) : "", i.bitrate > 0 ?(i.bitrate / 1e6).toFixed(1) + " Mbit/s" : ""].filter(x => x).join("  ·  ") return line +(i.release ? "\n" + i.release : "") }
+  # qml:StreamsPanel.qml:69
+  def ref s:Any -> Any
+    { return { title : s.title, magnet : s.magnet, download : s.download, infohash : s.infohash, indexer_id : s.indexer_id } }
+  # qml:StreamsPanel.qml:71 (Column)
+  ui.Column
+    id = head
+    width = parent.width
+    spacing = 6
+    # qml:StreamsPanel.qml:75 (Row)
+    ui.Row
+      width = parent.width
+      spacing = 8
+      # qml:StreamsPanel.qml:78 (GLabel)
+      ui.GLabel
+        text = "Streams"
+        font.pixelSize = Theme.title
+        font.bold = true
+        anchors.verticalCenter = parent.verticalCenter
+      # qml:StreamsPanel.qml:79 (BusyDots)
+      ui.BusyDots
+        anchors.verticalCenter = parent.verticalCenter
+        running = sp.searching
+      # qml:StreamsPanel.qml:80 (GLabel)
+      ui.GLabel
+        anchors.verticalCenter = parent.verticalCenter
+        visible = sp.reply != = null
+        text = sp.reply ? sp.sources.length +(sp.searching ? " so far" : "") : ""
+        color = Theme.fgSecondary
+        font.pixelSize = Theme.small
+    # qml:StreamsPanel.qml:88 (GLabel)
+    ui.GLabel
+      width = parent.width
+      text = sp.target ? sp.target.label : ""
+      color = Theme.fgSecondary
+      font.pixelSize = Theme.small
+      visible = text != = ""
+    # qml:StreamsPanel.qml:89 (GSwitch)
+    ui.GSwitch
+      visible = sp.reply != = null and(sp.reply.hidden > 0 or sp.showBig)
+      text = sp.showBig ? "Showing bigger ones" : "Show " +(sp.reply ? sp.reply.hidden : 0) + " over " +(sp.reply ? sp.reply.max_gb : 0) + " GB"
+      tip = "Streams over the computer's size limit (Server Settings › Streaming) are hidden: full Blu-ray copies take long to start and fill the drive."
+      checked = sp.showBig
+      onToggled = { sp.showBig = checked; sp.ask(false) }
+    # qml:StreamsPanel.qml:96 (GSwitch)
+    ui.GSwitch
+      visible = sp.reply != = null and sp.reply.sources.some(s => s.cached)
+      text = "Instant only"
+      tip = "Only releases Premiumize already has: they start straight away"
+      checked = sp.instantOnly
+      onToggled = sp.instantOnly = checked
+  # qml:StreamsPanel.qml:105 (ListView)
+  ui.List
+    id = list
+    anchors.top = head.bottom
+    anchors.topMargin = 10
+    anchors.bottom = foot.visible ? foot.top : parent.bottom
+    anchors.bottomMargin = foot.visible ? 8 : 0
+    width = parent.width
+    clip = true
+    spacing = 4
+    header:
+      # qml:StreamsPanel.qml:114 (Item)
+      ui.Box
+        width = list.width
+        height = sp.target and sp.target.onDrive ? driveRow.height + 4 : 0
+        visible = height > 0
+        # qml:StreamsPanel.qml:118 (Rectangle)
+        ui.Rect
+          id = driveRow
+          width = parent.width
+          height = Math.max(Math.round(52 * Theme.pt), driveCol.implicitHeight + 18)
+          radius = 10
+          color = driveHover.hovered ? Qt.rgba(0.75, 0.09, 0.18, 0.35) : Qt.rgba(0.75, 0.09, 0.18, 0.22)
+          border.width = 1
+          border.color = Qt.rgba(0.88, 0.14, 0.25, 0.5)
+          # qml:StreamsPanel.qml:126 (HoverHandler)
+          ui.HoverHandler
+            id = driveHover
+            cursorShape = Qt.PointingHandCursor
+          # qml:StreamsPanel.qml:127 (TapHandler)
+          ui.MouseArea
+            onTapped = sp.playFile({ title_id : sp.target.title_id, episode_id : sp.target.episode_id }
+          # qml:StreamsPanel.qml:128 (Column)
+          ui.Column
+            id = driveCol
+            x = 14
+            width = parent.width - 28 - atOnce.width - 10
+            anchors.verticalCenter = parent.verticalCenter
+            spacing = 2
+            # qml:StreamsPanel.qml:134 (GLabel)
+            ui.GLabel
+              text = "▶  On your drive"
+              font.bold = true
+            # qml:StreamsPanel.qml:136 (GLabel)
+            ui.GLabel
+              width = parent.width
+              visible = text != = ""
+              text = sp.fileLine(sp.target ? sp.target.file : null)
+              color = Theme.fgSecondary
+              font.pixelSize = Theme.caption
+              wrapMode = Text.Wrap
+              elide = Text.ElideNone
+          # qml:StreamsPanel.qml:146 (GLabel)
+          ui.GLabel
+            id = atOnce
+            anchors.right = parent.right
+            anchors.rightMargin = 14
+            anchors.verticalCenter = parent.verticalCenter
+            text = "plays at once"
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.small
+    model = sp.sources
+    delegate:
+      # qml:StreamsPanel.qml:150 (Rectangle)
+      ui.Rect
+        mut modelData: Any = None
+        mut index: i64 = None
+        width = list.width
+        height = col.implicitHeight + 16
+        radius = 10
+        color = rowHover.hovered ? Qt.rgba(1, 1, 1, 0.07) : Theme.card
+        border.width = 1
+        border.color = Qt.rgba(1, 1, 1, 0.05)
+        # qml:StreamsPanel.qml:159 (HoverHandler)
+        ui.HoverHandler
+          id = rowHover
+          cursorShape = Qt.PointingHandCursor
+        # qml:StreamsPanel.qml:160 (TapHandler)
+        ui.MouseArea
+          onTapped = sp.stream({ title_id : sp.target.title_id, episode_id : sp.target.episode_id, source : sp.ref(modelData) }
+        # qml:StreamsPanel.qml:161 (Column)
+        ui.Column
+          id = col
+          x = 12
+          anchors.verticalCenter = parent.verticalCenter
+          width = parent.width - 24 - dlButton.width
+          spacing = 3
+          # qml:StreamsPanel.qml:167 (Row)
+          ui.Row
+            spacing = 7
+            # qml:StreamsPanel.qml:169 (Rectangle)
+            ui.Rect
+              visible = modelData.cached
+              height = 17
+              width = instant.implicitWidth + 12
+              radius = 8.5
+              color = Theme.blue
+              anchors.verticalCenter = parent.verticalCenter
+              # qml:StreamsPanel.qml:174 (GLabel)
+              ui.GLabel
+                id = instant
+                anchors.centerIn = parent
+                text = "INSTANT"
+                color = "white"
+                font.pixelSize = 9 * Theme.pt
+                font.weight = Font.Black
+            # qml:StreamsPanel.qml:176 (GLabel)
+            ui.GLabel
+              text = sp.quality(modelData) or "Unknown quality"
+              font.weight = Font.DemiBold
+          # qml:StreamsPanel.qml:178 (GLabel)
+          ui.GLabel
+            width = parent.width
+            text = modelData.title
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.caption
+            elide = Text.ElideMiddle
+          # qml:StreamsPanel.qml:179 (GLabel)
+          ui.GLabel
+            text = [App.size(modelData.size), modelData.seeders != = null and modelData.seeders != = undefined ? "👤 " + modelData.seeders : "", modelData.indexer].filter(x => x).join("   ")
+            color = Theme.fgTertiary
+            font.pixelSize = Theme.caption
+          # qml:StreamsPanel.qml:185 (GLabel)
+          ui.GLabel
+            v: Any = modelData.verdict
+            visible = !!v
+            width = parent.width
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+            font.pixelSize = Theme.caption
+            color = v and v.rejections and v.rejections.length ? Qt.rgba(1, 0.45, 0.45, 1) : Theme.fgSecondary
+            text = !v ? "" :[v.quality, "score " + Number(v.score).toLocaleString(Qt.locale(), "f", 0),(v.formats or[]).join(", ")].filter(x => x).join("   ") +(v.rejections and v.rejections.length ? "\nWouldn't be picked: " + v.rejections.join("; ") : "")
+        # qml:StreamsPanel.qml:197 (GButton)
+        ui.GButton
+          id = dlButton
+          anchors.right = parent.right
+          anchors.rightMargin = 6
+          anchors.verticalCenter = parent.verticalCenter
+          opacity = rowHover.hovered ? 1 : 0
+          iconName = "download|folder-download"
+          enabled = sp.busy < 0
+          forTitle: bool = App.role == = "owner" and sp.target != = null and sp.target.title_id > 0
+          tip = forTitle ? "Download this release as " +(sp.target.label or "this title") + "'s file (it replaces what's on the drive)" : "Download it to the drive instead (Premiumize if it has it, else qBittorrent)"
+          onClicked = { sp.busy = index if(forTitle) { const body = { title_id : sp.target.title_id, episode_ids : sp.target.episode_id ?[sp.target.episode_id] :[], source : sp.ref(modelData), size : modelData.size or 0, cached : modelData.cached == = true } Async.send(App.m, "POST", "/api/acquire/grab", body, r => { sp.busy = - 1; App.toast(r.message) }, e => { sp.busy = - 1; App.toast(e, true) }) return } Async.send(App.m, "POST", "/api/downloads/add", { links :[modelData.magnet or modelData.download], route : "auto", category : "" }, r => { sp.busy = - 1 const one =(r or[])[0] or { } App.toast(one.ok ? "Downloading: " + one.message :(one.message or "Couldn't add it."), !one.ok) }, e => { sp.busy = - 1; App.toast(e, true) }) }
+    ScrollBar.vertical:
+      # qml:StreamsPanel.qml:226 (ScrollBar)
+      ui.ScrollBar
+        policy = ScrollBar.AsNeeded
+  # qml:StreamsPanel.qml:228 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = list
+    flickable = list
+    notch = 100
+  # qml:StreamsPanel.qml:231 (Column)
+  ui.Column
+    id = foot
+    anchors.bottom = parent.bottom
+    width = parent.width
+    spacing = 6
+    visible = sp.reply != = null and sp.reply.done and((sp.reply.errors or[]).length > 0)
+    # qml:StreamsPanel.qml:237 (GLabel)
+    ui.GLabel
+      width = parent.width
+      text = { if(!sp.reply) return "" const errs = sp.reply.errors or[] const slow = errs.filter(e => String(e[1]).startsWith("still searching")).map(e => e[0]) const failed = errs.filter(e => !String(e[1]).startsWith("still searching")).map(e => e[0]) return[slow.length ? "Still searching: " + slow.join(", ") : "", failed.length ? "Couldn't search: " + failed.join(", ") : ""].filter(x => x).join("\n") }
+      color = Theme.fgTertiary
+      font.pixelSize = Theme.caption
+      wrapMode = Text.Wrap
+      elide = Text.ElideNone
+    # qml:StreamsPanel.qml:251 (GButton)
+    ui.GButton
+      text = "Search Again"
+      tint = Theme.blue
+      tip = "A fresh search (slow sites' releases are in by now)"
+      onClicked = sp.restart(true)
+  # qml:StreamsPanel.qml:253 (GLabel)
+  ui.GLabel
+    anchors.centerIn = list
+    width = list.width - 20
+    visible = sp.error != = "" or(sp.reply != = null and sp.reply.done and sp.sources.length == = 0)
+    text = sp.error or "No releases found."
+    color = Theme.fgSecondary
+    horizontalAlignment = Text.AlignHCenter
+    wrapMode = Text.Wrap
+    elide = Text.ElideNone

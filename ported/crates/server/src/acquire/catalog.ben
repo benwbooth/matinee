@@ -1,0 +1,476 @@
+## Auto-ported from catalog.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The library as acquisition sees it: what's monitored, what's on disk, what's
+## wanted (missing, or below the profile's cutoff), and which title and
+## episodes a release name belongs to.
+# use super::engine::{self,Candidate,Rules}
+# use super::{quality,store}
+# use crate::indexers::{release,title_names}
+# use crate::AppState
+# use chrono::{DateTime,NaiveDate,Utc}
+# use matinee_core::*
+# use regex::Regex
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::sync::LazyLock
+# rs:catalog.rs:16
+def DAILY -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\b((?:19|20)\\d{2})[.\\- _](\\d{2})[.\\- _](\\d{2})\\b").unwrap)
+# rs:catalog.rs:19
+struct Title
+  id: i64
+  kind: String
+  title: String
+  year: Option[i64]
+  series_type: String
+  monitored: bool
+  runtime: Option[i64]
+  poster: Option[String]
+  profile_id: Option[i64]
+  imdb: Option[String]
+  tvdb: Option[i64]
+  tmdb: Option[i64]
+  available: bool
+  path: Option[String]
+  monitored_parts: Option[String]
+
+def Title_default -> Title
+  Title
+    id: 0
+    kind: ""
+    title: ""
+    year: None
+    series_type: ""
+    monitored: false
+    runtime: None
+    poster: None
+    profile_id: None
+    imdb: None
+    tvdb: None
+    tmdb: None
+    available: false
+    path: None
+    monitored_parts: None
+
+# --- impl Title (rs:catalog.rs:41) ---
+# rs:catalog.rs:43
+def Title_path_or self:Title root:String n:Naming -> String
+  _m0 = self.path
+  match _m0
+    Some ->
+      mut p = _m0.unwrap
+      if not p.is_empty
+        p
+    _ ->
+      if self.kind == "movie"
+        mut m = naming.MovieName
+          title: self.title
+          year: self.year
+          quality_full: ""
+          release_group: ""
+          imdb: self.imdb.as_deref
+          tmdb: self.tmdb
+          edition: ""
+        "$root/${naming.movie_folder n m}"
+    _ -> "$root/${naming.series_folder n self.title self.year}"
+
+# rs:catalog.rs:56
+struct Episode
+  id: i64
+  title_id: i64
+  season: i64
+  number: i64
+  absolute: Option[i64]
+  name: String
+  air_date: Option[String]
+  aired: bool
+  early: bool
+  monitored: bool
+  runtime: Option[i64]
+  file_path: Option[String]
+  event_id: Option[String]
+  event_type: Option[String]
+  monitored_parts: Option[String]
+
+def Episode_default -> Episode
+  Episode
+    id: 0
+    title_id: 0
+    season: 0
+    number: 0
+    absolute: None
+    name: ""
+    air_date: None
+    aired: false
+    early: false
+    monitored: false
+    runtime: None
+    file_path: None
+    event_id: None
+    event_type: None
+    monitored_parts: None
+
+# rs:catalog.rs:80
+struct File
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  path: String
+  size: i64
+  quality: String
+  part: Option[String]
+  release: Option[String]
+
+def File_default -> File
+  File
+    title_id: None
+    episode_id: None
+    path: ""
+    size: 0
+    quality: ""
+    part: None
+    release: None
+
+## Why something is wanted.
+# rs:catalog.rs:96
+enum Want
+  Missing
+  Upgrade(ReleaseDecision)
+
+# rs:catalog.rs:102
+struct Catalog
+  titles: Map[i64, Title]
+  episodes: Map[i64, Episode]
+  by_title: Map[i64, Array[i64]]
+  files_by_episode: Map[i64, File]
+  files_by_path: Map[String, File]
+  files_by_part: Map[Tuple[i64, String], File]
+  files_by_title: Map[i64, File]
+  names: Map[String, Array[i64]]
+  setup: QualitySetup
+  rules: Rules
+
+# rs:catalog.rs:115
+def now_aired air_utc:Option[String] air:Option[String] now:DateTime[Utc] -> bool
+  _if1 = air_utc.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)
+  if _if1.is_some
+    mut t = _if1.unwrap
+    return t.with_timezone Utc <= now
+  (air.and_then (fn (d) = (NaiveDate_parse_from_str d "%Y-%m-%d").ok)).is_some_and (fn (d) = d < now.date_naive)
+
+# rs:catalog.rs:122
+def date_passed d:Option[String] now:DateTime[Utc] plus_days:i64 -> bool
+  (d.and_then (fn (t) = ((DateTime_parse_from_rfc3339 t).ok |> map (fn (x) = x.with_timezone Utc)).or_else (fn () = ((NaiveDate_parse_from_str (t.get (0..10)?) "%Y-%m-%d").ok.and_then (fn (n) = n.and_hms_opt 0 0 0)) |> map (fn (n) = n.and_utc)))).is_some_and (fn (t) = (t + chrono_TimeDelta_days plus_days) <= now)
+
+# rs:catalog.rs:127
+def load state:AppState -> Result[Catalog]
+  mut now = Utc_now
+  mut setup = await store_load state?
+  mut rules = store_rules setup
+  mut titles = Dict {}
+  mut names: Map[String, Array[i64]] = Dict {}
+  mut ids = await (sqlx_query_as "SELECT title_id, kind, value FROM external_ids").fetch_all state.db?
+  mut id_of = fn (t, k) = (ids.rs_compat.str_find (fn (x, kk, _) = (x == t) and (kk == k))) |> map (fn (_, _, v) = v)
+  for r in await (sqlx_query "SELECT id, kind, title, original_title, year, series_type, monitored, runtime, poster, quality_profile_id, release_digital, release_physical, in_cinemas, min_availability, path, monitored_parts FROM titles").fetch_all state.db?
+    mut id = r.get "id"
+    _tup2 = [r.get "title", r.get "original_title", r.get "year"]
+    mut title = _tup2[0]
+    mut original = _tup2[1]
+    mut year = _tup2[2]
+    for n in title_names title original.as_deref year
+      (names.entry n).or_default.push id
+    mut kind = r.get "kind"
+    _tup3 = [r.get "release_digital", r.get "release_physical", r.get "in_cinemas"]
+    mut digital = _tup3[0]
+    mut physical = _tup3[1]
+    mut cinemas = _tup3[2]
+    mut min_avail = r.get "min_availability"
+    mut available = ((((((kind != "movie") or min_avail.eq_ignore_ascii_case "announced") or (min_avail.eq_ignore_ascii_case "inCinemas" and ((date_passed cinemas.as_deref now 0 or date_passed digital.as_deref now 0) or date_passed physical.as_deref now 0))) or date_passed digital.as_deref now 0) or date_passed physical.as_deref now 0) or ((digital.is_none and physical.is_none) and date_passed cinemas.as_deref now 90)) or (((digital.is_none and physical.is_none) and cinemas.is_none) and year.is_some_and (fn (y) = y < (now.format "%Y").parse ?? 9999))
+    titles.insert id (Title
+      id: id
+      kind: kind
+      title: title
+      year: year
+      series_type: (r.get "series_type")
+      monitored: (r.get "monitored")
+      runtime: ((r.get "runtime") |> filter (fn (x) = x > 0))
+      poster: (r.get "poster")
+      profile_id: (r.get "quality_profile_id")
+      imdb: (id_of id "imdb")
+      tvdb: ((id_of id "tvdb").and_then (fn (v) = v.parse.ok))
+      tmdb: ((id_of id "tmdb").and_then (fn (v) = v.parse.ok))
+      available: available
+      path: (r.get "path")
+      monitored_parts: (r.get "monitored_parts"))
+  for _for4 in await (sqlx_query_as "SELECT title_id, norm FROM title_aliases").fetch_all state.db?
+    mut id = _for4[0]
+    mut norm = _for4[1]
+    mut list = (names.entry norm).or_default
+    if not (list.contains id)
+      list.push id
+    _if5 = norm.rs_compat.str_strip_prefix "the "
+    if _if5.is_some
+      mut rest = _if5.unwrap
+      (names.entry rest).or_default.push id
+  mut episodes = Dict {}
+  mut by_title: Map[i64, Array[i64]] = Dict {}
+  for r in await (sqlx_query "SELECT id, title_id, season, number, absolute, name, air_date, air_date_utc, monitored, runtime, file_path, event_id, event_type, monitored_parts FROM episodes").fetch_all state.db?
+    _tup6 = [r.get "air_date", r.get "air_date_utc"]
+    mut air = _tup6[0]
+    mut air_utc = _tup6[1]
+    mut e = Episode
+      id: (r.get "id")
+      title_id: (r.get "title_id")
+      season: (r.get "season")
+      number: (r.get "number")
+      absolute: (r.get "absolute")
+      name: (r.get "name")
+      aired: (now_aired air_utc.as_deref air.as_deref now)
+      early: (not (now_aired air_utc.as_deref air.as_deref now) and now_aired air_utc.as_deref air.as_deref (now + chrono_TimeDelta_days 7))
+      air_date: air
+      monitored: (r.get "monitored")
+      runtime: ((r.get "runtime") |> filter (fn (x) = x > 0))
+      file_path: (r.get "file_path")
+      event_id: (r.get "event_id")
+      event_type: (r.get "event_type")
+      monitored_parts: (r.get "monitored_parts")
+    (by_title.entry e.title_id).or_default.push e.id
+    episodes.insert e.id e
+  for ids in by_title.values
+    mut eps: Array[Tuple[i64, i64, i64, bool]] = ((ids |> filter_map (fn (i) = episodes.get i)) |> filter (fn (e) = e.season > 0)) |> map (fn (e) = [e.season, e.number, e.id, e.aired])
+    eps.sort
+    for w in eps.windows 2
+      if (((w[0][0] == w[1][0]) and w[0][3]) and not w[1][3]) and let
+      Some e = episodes.get_mut w[1][2]
+      if true
+        e.early = true
+  mut files_by_episode = Dict {}
+  mut files_by_title = Dict {}
+  mut files_by_path = Dict {}
+  mut files_by_part = Dict {}
+  for r in await (sqlx_query "SELECT title_id, episode_id, path, size, quality, part,\n                (SELECT d.release FROM file_downloads d WHERE d.path = m.path AND d.release IS NOT NULL AND d.release != '' ORDER BY d.at DESC LIMIT 1) AS release\n         FROM media_files m WHERE present = 1").fetch_all state.db?
+    mut release = ((r.get "release") |> map (fn (n) = ((n.rsplit "    -    ").next ?? n).trim)) |> filter (fn (n) = not n.is_empty)
+    mut f = File
+      title_id: (r.get "title_id")
+      episode_id: (r.get "episode_id")
+      path: (r.get "path")
+      size: (r.get "size")
+      quality: (r.get "quality")
+      part: (r.get "part")
+      release: release
+    files_by_path.insert f.path f
+    _if7 = [f.episode_id, f.part]
+    if (_if7[0].is_some) and (_if7[1].is_some)
+      mut e = _if7[0].unwrap
+      mut p = _if7[1].unwrap
+      files_by_part.insert [e, p] f
+    _m8 = [f.episode_id, f.title_id]
+    match _m8
+      _ ->
+        mut e = _m8[0].unwrap
+        if (_m8[0].is_some)
+          files_by_episode.insert e f
+      _ ->
+        mut t = _m8[1].unwrap
+        if (_m8[0].is_none) and (_m8[1].is_some)
+          files_by_title.insert t f
+      _ ->
+        0
+  Ok (Catalog
+    titles: titles
+    episodes: episodes
+    by_title: by_title
+    files_by_episode: files_by_episode
+    files_by_path: files_by_path
+    files_by_part: files_by_part
+    files_by_title: files_by_title
+    names: names
+    setup: setup
+    rules: rules)
+
+# --- impl Catalog (rs:catalog.rs:250) ---
+# rs:catalog.rs:251
+def Catalog_profile self:Catalog t:Title -> Option[QualityProfile]
+  (t.profile_id.and_then (fn (id) = self.setup.profiles.rs_compat.str_find (fn (p) = p.id == id))).or_else (fn () = default_profile self.setup t.kind)
+
+# rs:catalog.rs:256
+def Catalog_wanted_parts self:Catalog e:Episode -> Array[String]
+  mut ty = e.event_type.unwrap_or_else (fn () = sports.event_type e.name)
+  if (sports.parts_of ty).is_empty
+    return [""]
+  mut league = (self.titles.get e.title_id).and_then (fn (t) = t.monitored_parts)
+  mut list = ((e.monitored_parts |> filter (fn (p) = not p.trim.is_empty)).r_or league).unwrap_or_else (fn () = "Main Card")
+  (((list.split ",") |> map (fn (p) = p.trim)) |> filter (fn (p) = not p.is_empty)) |> map (fn (p) = rs_compat.if_else (p.eq_ignore_ascii_case "Full Event") "" p)
+
+# rs:catalog.rs:271
+def Catalog_part_file self:Catalog e:Episode part:String -> Option[File]
+  if part.is_empty
+    return (self.episode_file e) |> filter (fn (f) = (f.part.as_deref ?? "").is_empty)
+  self.files_by_part.get [e.id, part]
+
+# rs:catalog.rs:279
+def Catalog_sports_want self:Catalog e:Episode part:String any_better:bool -> Option[Want]
+  mut t = self.titles.get e.title_id?
+  if ((not t.monitored or not e.monitored) or not e.aired) or not ((self.wanted_parts e).any (fn (p) = p == part))
+    return None
+  _m9 = self.part_file e part
+  match _m9
+    None -> Some Want.Missing
+    Some ->
+      mut f = _m9.unwrap
+      self.upgrade t f (e.runtime.r_or t.runtime) any_better
+
+# rs:catalog.rs:290
+def Catalog_episodes_of self:Catalog title_id:i64 -> Array[Episode]
+  mut v: Array[Episode] = (self.by_title.get title_id).flatten |> filter_map (fn (id) = self.episodes.get id)
+  v.sort_by_key (fn (e) = [e.season, e.number])
+  v
+
+# rs:catalog.rs:297
+def Catalog_file_decision self:Catalog t:Title f:File runtime:Option[i64] -> Option[ReleaseDecision]
+  mut profile = self.profile t?
+  mut file_name = (f.path.rsplit "/").next ?? f.path
+  mut file_name = ((file_name.rsplit_once ".") |> map (fn (n, _) = n)) ?? file_name
+  mut name = f.release.as_deref ?? file_name
+  mut c = Candidate
+    title: name
+    size: f.size
+    kind: (rs_compat.if_else (t.kind == "movie") "movie" "series")
+    runtime: runtime
+    in_library: true
+  mut d = engine_decide self.rules profile c None
+  if not f.quality.is_empty
+    d.quality = quality_from_app_name f.quality
+    d.rank = engine_rank profile d.quality
+  d.meets_cutoff = engine_meets_cutoff profile d
+  Some d
+
+# rs:catalog.rs:313
+def Catalog_episode_file self:Catalog e:Episode -> Option[File]
+  (self.files_by_episode.get e.id).or_else (fn () = e.file_path.as_ref.and_then (fn (p) = self.files_by_path.get p))
+
+# rs:catalog.rs:320
+def Catalog_upgrade self:Catalog t:Title f:File runtime:Option[i64] any_better:bool -> Option[Want]
+  mut p = self.profile t?
+  if not p.upgrade_allowed
+    return None
+  mut d = self.file_decision t f runtime?
+  mut below = rs_compat.if_else any_better (not d.meets_cutoff) (d.rank < engine_cutoff_rank p)
+  below.then_some (Want.Upgrade d)
+
+# rs:catalog.rs:331
+def Catalog_episode_want_with self:Catalog e:Episode any_better:bool -> Option[Want]
+  mut t = self.titles.get e.title_id?
+  if t.kind == "sports"
+    return (self.wanted_parts e).find_map (fn (p) = self.sports_want e p any_better)
+  if (not t.monitored or not e.monitored) or not (e.aired or (e.early and (e.season > 0)))
+    return None
+  _m10 = self.episode_file e
+  match _m10
+    None -> Some Want.Missing
+    Some ->
+      mut f = _m10.unwrap
+      self.upgrade t f (e.runtime.r_or t.runtime) any_better
+
+# rs:catalog.rs:348
+def Catalog_movie_want_with self:Catalog t:Title any_better:bool -> Option[Want]
+  if not t.available
+    return None
+  self.movie_want_any t any_better
+
+# rs:catalog.rs:356
+def Catalog_movie_want_any self:Catalog t:Title any_better:bool -> Option[Want]
+  if (t.kind != "movie") or not t.monitored
+    return None
+  _m11 = self.files_by_title.get t.id
+  match _m11
+    None -> Some Want.Missing
+    Some ->
+      mut f = _m11.unwrap
+      self.upgrade t f t.runtime any_better
+
+# rs:catalog.rs:366
+def Catalog_movie_file self:Catalog title_id:i64 -> Option[File]
+  self.files_by_title.get title_id
+
+# rs:catalog.rs:370
+def Catalog_episode_path self:Catalog e:Episode -> Option[String]
+  (self.episode_file e) |> map (fn (f) = f.path)
+
+# rs:catalog.rs:375
+def Catalog_episode_file_decision self:Catalog e:Episode -> Option[ReleaseDecision]
+  mut t = self.titles.get e.title_id?
+  mut f = self.episode_file e?
+  self.file_decision t f (e.runtime.r_or t.runtime)
+
+# rs:catalog.rs:382
+def Catalog_episode_want self:Catalog e:Episode -> Option[Want]
+  self.episode_want_with e true
+
+# rs:catalog.rs:386
+def Catalog_movie_want self:Catalog t:Title -> Option[Want]
+  self.movie_want_with t true
+
+# rs:catalog.rs:395
+def Catalog_wanted self:Catalog -> Array[Tuple[Title, Option[Episode], Want]]
+  self.wanted_list false
+
+# rs:catalog.rs:400
+def Catalog_wanted_list self:Catalog unreleased:bool -> Array[Tuple[Title, Option[Episode], Want]]
+  mut out = []
+  for t in self.titles.values
+    if t.kind == "movie"
+      _if12 = rs_compat.if_else unreleased (self.movie_want_any t true) (self.movie_want_with t true)
+      if _if12.is_some
+        mut w = _if12.unwrap
+        out.push [t, None, w]
+    else
+      for e in self.episodes_of t.id
+        _if13 = self.episode_want_with e false
+        if _if13.is_some
+          mut w = _if13.unwrap
+          out.push [t, Some e, w]
+  out
+
+# rs:catalog.rs:419
+def Catalog_match_release self:Catalog release_title:String -> Option[Tuple[i64, Array[i64]]]
+  for t in self.titles.values |> filter (fn (t) = t.kind == "sports")
+    mut eps = self.episodes_of t.id
+    mut events = eps |> map (fn (e) = sports.Event { id: e.id, title: e.name, date: e.air_date.as_deref })
+    _if14 = sports.match_event release_title t.title events
+    if _if14.is_some
+      mut ev = _if14.unwrap
+      return Some [t.id, [ev.id]]
+  mut p = release_parse release_title
+  mut ids: Array[i64] = (self.names.get p.name).unwrap_or_default
+  _if15 = p.year and let
+  if _if15.is_some
+    mut y = _if15.unwrap
+  Some more = self.names.get "${p.name} $y"
+  if true
+    ids.extend more
+  ids.sort
+  ids.dedup
+  mut is_tv = ((p.season.is_some or not p.episodes.is_empty) or p.absolute.is_some) or DAILY.is_match release_title
+  mut found: Array[Title] = (ids |> filter_map (fn (i) = self.titles.get i)) |> filter (fn (t) = (t.kind != "sports") and ((t.kind == "movie") != is_tv))
+  if (found.length > 1) and let
+  Some y = p.year
+  if true
+    found.sort_by_key (fn (t) = (t.year |> map (fn (ty) = (ty - y).abs)) ?? 99)
+    found.truncate 1
+  mut t = found.first?
+  if t.kind == "movie"
+    _if16 = [p.year, t.year] and ((y - ty).abs > 1)
+    if (_if16[0].is_some) and (_if16[1].is_some)
+      mut y = _if16[0].unwrap
+      mut ty = _if16[1].unwrap
+      return None
+    return Some [t.id, []]
+  mut eps = self.episodes_of t.id
+  mut picked = rs_compat.if_else p.season.is_some (rs_compat.if_else (p.pack or p.episodes.is_empty) ((eps |> filter (fn (e) = ((e.season >= (p.season.unwrap)) and (e.season <= (p.season_to ?? (p.season.unwrap)))) and (e.season > 0))) |> map (fn (e) = e.id)) ((eps |> filter (fn (e) = (e.season == (p.season.unwrap)) and p.episodes.contains e.number)) |> map (fn (e) = e.id))) (rs_compat.if_else p.absolute.is_some ((eps |> filter (fn (e) = e.absolute == Some (p.absolute.unwrap))) |> map (fn (e) = e.id)) (rs_compat.if_else (DAILY.captures release_title.is_some) ((eps |> filter (fn (e) = e.air_date.as_deref == Some ("${(DAILY.captures release_title.unwrap)[1]}-${(DAILY.captures release_title.unwrap)[2]}-${(DAILY.captures release_title.unwrap)[3]}"))) |> map (fn (e) = e.id)) []))
+  (not picked.is_empty).then_some [t.id, picked]
+

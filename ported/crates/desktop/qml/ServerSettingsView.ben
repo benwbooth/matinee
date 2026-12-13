@@ -1,0 +1,396 @@
+## Auto-ported from ServerSettingsView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:ServerSettingsView.qml:8 (Item)
+ui.Box
+  id = sv
+  mut list: Any = null
+  mut edits: Any = ({ }
+  mut group: String = "general"
+  mut query: String = ""
+  mut advanced: bool = false
+  editCount: i64 = Object.keys(edits).length
+  groups: Any = [{ id : "general", title : "General", about : "The server's name and address, and notifications on your phone", sections :["General", "Notifications"] }
+  ,:
+    id = "getting", title : "Getting new things", about : "How Matinee looks for and grabs what you add: how often, which sites, where details come from", sections :["Acquisition", "Indexers", "Metadata"]
+  ,:
+    id = "downloads", title : "Downloads", about : "Premiumize, qBittorrent, when downloads run and how fast", sections :["Downloads", "Premiumize", "qBittorrent"]
+  ,:
+    id = "streams", title : "Streaming", about : "How big and how sharp the streams you're offered are, on a phone and on a computer", sections :["Streams"]
+  ,:
+    id = "naming", title : "File names", about : "Where things go on the drive and how files and folders are named", sections :["Naming"]
+  ,:
+    id = "subtitles", title : "Subtitles", about : "Which languages, finding them, and syncing them to the speech", sections :["Subtitles"]
+  ,:
+    id = "cleanup", title : "Clean-up", about : "When watched files are deleted, and what happens when the drive fills up", sections :["Clean-up"]
+  ,:
+    id = "requests", title : "Requests & Discover", about : "What family members can ask for, and what Discover shows", sections :["Requests", "Discover"]
+  ,:
+    id = "library", title : "Library", about : "Where the library is and what Matinee reads into it", sections :["Library", "Library import"]
+  ,:
+    id = "maintenance", title : "Maintenance", about : "Backups, history, logs, health checks and the VPN", sections :["Backups", "History", "Logs", "Health", "VPN"]
+  # qml:ServerSettingsView.qml:29
+  def groupOf section:Any -> Any
+    { for(const g of groups) if(g.sections.indexOf(section) >= 0) return g.id; return "general" }
+  # qml:ServerSettingsView.qml:30
+  def retired k:Any -> Any
+    { return / ^ library \.(sonarr | radarr | sportarr) _ /.test(k) or["library.jellyfin_url", "library.jellyfin_username", "library.jellyfin_password", "requests.seerr_dir"].indexOf(k) >= 0 or / ^ requests \.(radarr | sonarr) _ /.test(k) or / ^ acquire \ .. * _mode $ /.test(k) }
+  # qml:ServerSettingsView.qml:34
+  def isAdvanced k:Any -> Any
+    { return retired(k) or / ^(vpn | metadata | indexers) \./.test(k) or["health.docker_url", "health.containers", "health.media_path", "qbit.url", "qbit.username", "qbit.password", "notify.ntfy_reply_url", "cleanup.legacy_dir", "cleanup.categories_movies", "cleanup.categories_shows", "cleanup.categories_sports", "downloads.debrid_dir", "downloads.debrid_retries", "downloads.debrid_lifetime_hours", "downloads.debrid_cleanup_minutes", "downloads.debrid_parallel", "subtitles.whisper_model", "subtitles.addons", "subtitles.searches_per_pass", "logs.level", "library.path_map", "library.stremio_storage", "library.jellyfin_db", "library.jellyfin_metadata", "acquire.searches_per_hour"].indexOf(k) >= 0 }
+  # qml:ServerSettingsView.qml:41
+  def reload -> Any
+    { Async.get(App.m, "/api/settings", r => { sv.list = r or[]; sv.edits =({ }) }) }
+  onVisibleChanged = if(visible and list == = null and App.m and App.m.signedIn) reload()
+  # qml:ServerSettingsView.qml:43
+  def valueOf s:Any -> Any
+    { return edits.hasOwnProperty(s.key) ? edits[s.key] : s.value }
+  # qml:ServerSettingsView.qml:44
+  def setValue s:Any v:Any -> Any
+    { const e = Object.assign({ }, edits) if(JSON.stringify(v) == = JSON.stringify(s.value)) delete e[s.key]; else e[s.key] = v edits = e }
+  # qml:ServerSettingsView.qml:49
+  def save -> Any
+    { Async.send(App.m, "PATCH", "/api/settings", edits, r => { sv.list = r; sv.edits =({ }); App.toast("Saved.") }) }
+  shown: Any = { if(!list) return[] const q = query.trim().toLowerCase() return list.filter(s => advanced or !isAdvanced(s.key)).filter(s => q ?(s.label + " " + s.help + " " + s.section + " " + s.key).toLowerCase().indexOf(q) >= 0 : groupOf(s.section) == = group) }
+  sections: Any = { const out =[] for(const s of shown) if(out.indexOf(s.section) < 0) out.push(s.section) return out }
+  current: Any = groups.find(g => g.id == = group) or groups[0]
+  # qml:ServerSettingsView.qml:67 (Column)
+  ui.Column
+    id = nav
+    x = 20
+    y = 16
+    width = Math.round(220 * Theme.pt)
+    spacing = 2
+    # qml:ServerSettingsView.qml:72 (GField)
+    ui.GField
+      width = parent.width
+      placeholderText = "Find a setting"
+      iconName = "edit-find|system-search"
+      clearable = true
+      text = sv.query
+      onTextChanged = sv.query = text
+    # qml:ServerSettingsView.qml:80 (Item)
+    ui.Box
+      width = 1
+      height = 8
+    # qml:ServerSettingsView.qml:81 (Repeater)
+    ui.List
+      model = sv.groups
+      delegate:
+        # qml:ServerSettingsView.qml:83 (AbstractButton)
+        ui.AbstractButton
+          mut modelData: Any = None
+          width = nav.width
+          height = Theme.sidebarRow + 4
+          hoverEnabled = true
+          on: bool = sv.group == = modelData.id and sv.query.trim() == = ""
+          changed: i64 = sv.list ? sv.list.filter(s => sv.groupOf(s.section) == = modelData.id and JSON.stringify(s.value) != = JSON.stringify(s.default)).length : 0
+          background:
+            # qml:ServerSettingsView.qml:90 (Rectangle)
+            ui.Rect
+              radius = Theme.radius
+              color = parent.on ? Theme.selectedInactive : parent.hovered ? Theme.hover : "transparent"
+          contentItem:
+            # qml:ServerSettingsView.qml:91 (Item)
+            ui.Box
+              # qml:ServerSettingsView.qml:92 (GLabel)
+              ui.GLabel
+                x = 10
+                anchors.verticalCenter = parent.verticalCenter
+                text = modelData.title
+                color = parent.parent.on ? Theme.accentBright : Theme.fg
+                font.weight = Font.DemiBold
+              # qml:ServerSettingsView.qml:93 (Rectangle)
+              ui.Rect
+                visible = parent.parent.changed > 0
+                anchors.right = parent.right
+                anchors.rightMargin = 8
+                anchors.verticalCenter = parent.verticalCenter
+                width = Math.max(20, cnt.implicitWidth + 10)
+                height = 18
+                radius = 9
+                color = Theme.field
+                # qml:ServerSettingsView.qml:97 (GLabel)
+                ui.GLabel
+                  id = cnt
+                  anchors.centerIn = parent
+                  text = parent.parent.parent.changed
+                  font.pixelSize = Theme.caption
+          onClicked = { sv.group = modelData.id; sv.query = "" }
+          # qml:ServerSettingsView.qml:101 (GTip)
+          ui.GTip
+            visible = parent.hovered
+            text = modelData.about
+    # qml:ServerSettingsView.qml:104 (Item)
+    ui.Box
+      width = 1
+      height = 10
+    # qml:ServerSettingsView.qml:105 (GSwitch)
+    ui.GSwitch
+      width = nav.width
+      text = sv.advanced ? "Showing advanced" : "Show advanced"
+      tip = "Addresses, folders, logins, tuning and settings for apps that are switched off"
+      checked = sv.advanced
+      onToggled = sv.advanced = checked
+  # qml:ServerSettingsView.qml:115 (Flickable)
+  ui.Scroll
+    id = flick
+    anchors.left = nav.right
+    anchors.leftMargin = 24
+    anchors.right = parent.right
+    anchors.top = parent.top
+    anchors.bottom = saveBar.visible ? saveBar.top : parent.bottom
+    contentHeight = body.y + body.height + 40
+    clip = true
+    boundsBehavior = Flickable.StopAtBounds
+    ScrollBar.vertical:
+      # qml:ServerSettingsView.qml:125 (ScrollBar)
+      ui.ScrollBar
+        policy = ScrollBar.AsNeeded
+    # qml:ServerSettingsView.qml:126 (Column)
+    ui.Column
+      id = body
+      y = 16
+      width = flick.width - 24
+      spacing = 14
+      # qml:ServerSettingsView.qml:131 (GLabel)
+      ui.GLabel
+        text = sv.query.trim() ? "Settings matching “" + sv.query.trim() + "”" : sv.current.title
+        font.pixelSize = Theme.large
+        font.bold = true
+      # qml:ServerSettingsView.qml:132 (GLabel)
+      ui.GLabel
+        width = parent.width
+        text = sv.query.trim() ?(sv.advanced ? "" : "Advanced settings aren't searched while they're hidden.") : sv.current.about
+        color = Theme.fgSecondary
+        wrapMode = Text.Wrap
+        elide = Text.ElideNone
+        visible = text != = ""
+      # qml:ServerSettingsView.qml:133 (GLabel)
+      ui.GLabel
+        visible = sv.list != = null and sv.shown.length == = 0
+        text = "Nothing here."
+        color = Theme.fgSecondary
+      # qml:ServerSettingsView.qml:134 (Repeater)
+      ui.List
+        model = sv.sections
+        delegate:
+          # qml:ServerSettingsView.qml:136 (Rectangle)
+          ui.Rect
+            mut modelData: Any = None
+            width = body.width
+            height = secCol.implicitHeight + 24
+            radius = 12
+            color = Theme.card
+            border.width = 1
+            border.color = Qt.rgba(1, 1, 1, 0.05)
+            # qml:ServerSettingsView.qml:144 (Column)
+            ui.Column
+              id = secCol
+              x = 16
+              y = 12
+              width = parent.width - 32
+              # qml:ServerSettingsView.qml:148 (GLabel)
+              ui.GLabel
+                text = modelData.toUpperCase()
+                color = Theme.fgSecondary
+                font.pixelSize = Theme.caption
+                font.bold = true
+                font.letterSpacing = 1
+                bottomPadding = 6
+              # qml:ServerSettingsView.qml:149 (Repeater)
+              ui.List
+                model = sv.shown.filter(s => s.section == = modelData)
+                delegate:
+                  # qml:ServerSettingsView.qml:151 (SettingRow)
+                  ui.SettingRow
+                    width = secCol.width
+                    setting = modelData
+                    view = sv
+  # qml:ServerSettingsView.qml:158 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = flick
+    flickable = flick
+    notch = 120
+  # qml:ServerSettingsView.qml:159 (BusyDots)
+  ui.BusyDots
+    anchors.centerIn = parent
+    running = sv.list == = null
+  # qml:ServerSettingsView.qml:161 (Rectangle)
+  ui.Rect
+    id = saveBar
+    visible = sv.editCount > 0
+    anchors.bottom = parent.bottom
+    width = parent.width
+    height = 56
+    color = Theme.toolbar
+    # qml:ServerSettingsView.qml:168 (Rectangle)
+    ui.Rect
+      width = parent.width
+      height = 1
+      color = Theme.separator
+    # qml:ServerSettingsView.qml:169 (Row)
+    ui.Row
+      anchors.right = parent.right
+      anchors.rightMargin = 24
+      anchors.verticalCenter = parent.verticalCenter
+      spacing = 10
+      # qml:ServerSettingsView.qml:174 (GLabel)
+      ui.GLabel
+        anchors.verticalCenter = parent.verticalCenter
+        text = sv.editCount +(sv.editCount == = 1 ? " unsaved change" : " unsaved changes")
+        color = Theme.fgSecondary
+      # qml:ServerSettingsView.qml:175 (PushButton)
+      ui.PushButton
+        text = "Discard"
+        onClicked = sv.edits =({ }
+      # qml:ServerSettingsView.qml:176 (PushButton)
+      ui.PushButton
+        primary = true
+        text = "Save"
+        onClicked = sv.save()
+  SettingRow:
+    # qml:ServerSettingsView.qml:180 (Item)
+    ui.Box
+      id = row
+      mut setting: Any = ({ }
+      mut view: Any = null
+      val: Any = view ? view.valueOf(setting) : null
+      changed: bool = JSON.stringify(setting.value) != = JSON.stringify(setting.default)
+      kind: String = setting.kind ? setting.kind.type or "" : ""
+      opts: Any = setting.kind or null
+      stacked: bool = width < Math.round(560 * Theme.pt)
+      height = stacked ? text.implicitHeight + ctl.height + 30 : Math.max(text.implicitHeight, ctl.height) + 22
+      # qml:ServerSettingsView.qml:192 (Rectangle)
+      ui.Rect
+        visible = row.changed
+        x = - 16
+        width = 3
+        height = parent.height - 10
+        y = 5
+        radius = 1.5
+        color = Theme.accent
+      # qml:ServerSettingsView.qml:193 (Column)
+      ui.Column
+        id = text
+        y = 11
+        width = row.stacked ? parent.width : parent.width - ctl.width - 24
+        spacing = 3
+        # qml:ServerSettingsView.qml:198 (Flow)
+        ui.Flow
+          width = parent.width
+          spacing = 6
+          # qml:ServerSettingsView.qml:201 (GLabel)
+          ui.GLabel
+            width = Math.min(implicitWidth, parent.width)
+            text = row.setting.label
+            font.weight = Font.DemiBold
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+          # qml:ServerSettingsView.qml:202 (Rectangle)
+          ui.Rect
+            visible = row.changed
+            height = 16
+            width = chg.implicitWidth + 12
+            radius = 8
+            color = Qt.rgba(0.75, 0.09, 0.18, 0.3)
+            # qml:ServerSettingsView.qml:205 (GLabel)
+            ui.GLabel
+              id = chg
+              anchors.centerIn = parent
+              text = "Changed"
+              font.pixelSize = Theme.caption
+              color = Theme.accentBright
+          # qml:ServerSettingsView.qml:207 (Rectangle)
+          ui.Rect
+            visible = row.view and row.view.retired(row.setting.key)
+            height = 16
+            width = ret.implicitWidth + 12
+            radius = 8
+            color = Theme.field
+            # qml:ServerSettingsView.qml:210 (GLabel)
+            ui.GLabel
+              id = ret
+              anchors.centerIn = parent
+              text = "Retired app"
+              font.pixelSize = Theme.caption
+              color = Theme.fgSecondary
+        # qml:ServerSettingsView.qml:213 (GLabel)
+        ui.GLabel
+          width = parent.width
+          text = row.setting.help
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.small
+          wrapMode = Text.Wrap
+          elide = Text.ElideNone
+      # qml:ServerSettingsView.qml:215 (Column)
+      ui.Column
+        id = ctl
+        x = row.stacked ? 0 : parent.width - width
+        y = row.stacked ? text.y + text.implicitHeight + 8 : 11
+        width = row.stacked ? parent.width : Math.min(Math.round(280 * Theme.pt), Math.round(parent.width * 0.42))
+        spacing = 4
+        # qml:ServerSettingsView.qml:221 (GField)
+        ui.GField
+          visible = row.kind == = "text" or row.kind == = "secret" or row.kind == = "number"
+          width = parent.width
+          echoMode = row.kind == = "secret" ? TextInput.Password : TextInput.Normal
+          placeholderText = row.kind == = "secret" ?(row.setting.value == = "set" ? "Saved; type to replace" : "Not set") : ""
+          text = row.kind == = "secret" ?(row.view and row.view.edits.hasOwnProperty(row.setting.key) ? row.val : "") : row.val == = null or row.val == = undefined ?
+           = String(row.val)
+          onTextEdited = { if(row.kind == = "number") { const n = parseInt(text); if(!isNaN(n)) row.view.setValue(row.setting, n) } else row.view.setValue(row.setting, text) }
+          tip = row.kind == = "number" and row.opts ? "From " + row.opts.min + " to " + row.opts.max +(row.opts.unit ? " " + row.opts.unit : "") : ""
+        # qml:ServerSettingsView.qml:234 (PushButton)
+        ui.PushButton
+          visible = row.setting.key == = "tmdb.api_key" or row.setting.key == = "omdb.api_key"
+          text = row.setting.value == = "set" ? "Change Key…" : "Get a Key…"
+          tip = "Step by step: get a free key and check it works"
+          onClicked = App.keyGuide(row.setting.key.split(".")[0], list => { sv.list = list }
+        # qml:ServerSettingsView.qml:240 (GLabel)
+        ui.GLabel
+          visible = row.kind == = "number" and row.opts and row.opts.unit
+          text = row.opts ? row.opts.unit or "" : ""
+          color = Theme.fgTertiary
+          font.pixelSize = Theme.caption
+        # qml:ServerSettingsView.qml:241 (GSwitch)
+        ui.GSwitch
+          visible = row.kind == = "toggle"
+          checked = row.val == = true
+          onToggled = row.view.setValue(row.setting, checked)
+        # qml:ServerSettingsView.qml:246 (GCombo)
+        ui.GCombo
+          visible = row.kind == = "choice"
+          width = parent.width
+          model = row.kind == = "choice" and row.opts and row.opts.options ? row.opts.options.map(o => o[1]) :[]
+          currentIndex = row.kind == = "choice" and row.opts and row.opts.options ? row.opts.options.findIndex(o => o[0] == = row.val) : - 1
+          onActivated = i => row.view.setValue(row.setting, row.opts.options[i][0])
+        # qml:ServerSettingsView.qml:253 (Rectangle)
+        ui.Rect
+          visible = row.kind == = "list"
+          width = parent.width
+          height = Math.round(90 * Theme.pt)
+          radius = 8
+          color = Theme.field
+          # qml:ServerSettingsView.qml:259 (ScrollView)
+          ui.Scroll
+            anchors.fill = parent
+            anchors.margins = 4
+            # qml:ServerSettingsView.qml:262 (TextArea)
+            ui.TextArea
+              text = Array.isArray(row.val) ? row.val.join("\n") : String(row.val or "")
+              color = Theme.fg
+              font.family = Theme.family
+              font.pixelSize = Theme.small
+              renderType = Text.NativeRendering
+              wrapMode = TextEdit.Wrap
+              background = null
+              onTextChanged = if(activeFocus) row.view.setValue(row.setting, text.split("\n").map(x => x.trim()).filter(x => x))
+        # qml:ServerSettingsView.qml:274 (GButton)
+        ui.GButton
+          visible = row.changed
+          text = "Reset"
+          tint = Theme.blue
+          tip = "Back to the default: " +(typeof row.setting.default == = "string" ?(row.setting.default or "empty") : JSON.stringify(row.setting.default))
+          onClicked = row.view.setValue(row.setting, null)

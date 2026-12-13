@@ -1,0 +1,46 @@
+## Auto-ported from error.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+# use axum::http::StatusCode
+# use axum::response::{IntoResponse,Response}
+# rs:error.rs:5
+enum AppError
+  NotFound
+  Unauthorized
+  Forbidden
+  TooManyAttempts
+  BadRequest(String)
+  Fetching { name: String, progress: f64 }
+  Internal(Error)
+
+# type AppResult = Result[T, AppError]
+# --- impl AppError (From[E]) (rs:error.rs:19) ---
+# rs:error.rs:20
+def AppError_from e:E -> AppError
+  AppError.Internal e
+
+# rs:error.rs:25
+def bad msg:String -> AppError
+  AppError.BadRequest msg
+
+# --- impl AppError (rs:error.rs:29) ---
+# rs:error.rs:30
+def AppError_into_response self:AppError -> Response
+  _m0 = self
+  match _m0
+    AppError.NotFound -> [StatusCode.NOT_FOUND, "not found"].into_response
+    AppError.Unauthorized -> [StatusCode.UNAUTHORIZED, "sign in first"].into_response
+    AppError.Forbidden -> [StatusCode.FORBIDDEN, "this account can't do that"].into_response
+    AppError.TooManyAttempts ->
+      [StatusCode.TOO_MANY_REQUESTS, "too many attempts, try again in a few minutes"].into_response
+    AppError.BadRequest(msg) -> [StatusCode.BAD_REQUEST, msg].into_response
+    AppError.Fetching { name, progress } ->
+      [StatusCode.ACCEPTED, axum.Json (json_macro progress)].into_response
+    AppError.Internal(e) ->
+      error_macro "internal error: {e:#}"
+      [StatusCode.INTERNAL_SERVER_ERROR, "internal error"].into_response
+

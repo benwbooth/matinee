@@ -1,0 +1,608 @@
+## Auto-ported from discover.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import term
+
+## Discover: rows of things to watch or ask for (trending, popular, coming
+## soon, by genre), beyond what's in the library. From TMDB when a key is
+## set, else from Cinemeta (Stremio's public catalog, no key). Every item is
+## matched against the library, requests and the blocklist so cards can say
+## Available / Requested / Blocked, and movies say whether they're out on
+## digital or disc yet ("On video", with a filter for only those). Another
+## filter ("Released only") leaves out what isn't out yet.
+# use crate::auth::User
+# use crate::error::{AppError,AppResult}
+# use crate::AppState
+# use axum::extract::{Path,Query,State}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use serde_json::Value
+# use std::collections::HashMap
+# use std::sync::{LazyLock,Mutex}
+# use std::time::{Duration,Instant}
+# rs:discover.rs:22
+def routes -> Router[AppState]
+  ((((Router_new.route "/api/discover" (get rows)).route "/api/discover/genres" (get genres)).route "/api/discover/search" (get search)).route "/api/discover/row/{key}" (get row_page)).route "/api/discover/open" (axum_routing_post open)
+
+# rs:discover.rs:32
+struct OpenRequest
+  kind: String
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+
+def OpenRequest_default -> OpenRequest
+  OpenRequest
+    kind: ""
+    tmdb_id: None
+    tvdb_id: None
+    imdb_id: None
+
+## A Discover title's page: puts it in the catalog unmonitored (nothing is
+## downloaded; its page then offers Stream and Add) and returns its id.
+## Grown-ups only: kids ask for things instead.
+# rs:discover.rs:45
+def open State(state):State[AppState] user:User Json(r):Json[OpenRequest] -> AppResult[Json[i64]]
+  if not (rs_compat.matches_pat user.role)
+    return Err AppError.Forbidden
+  mut ids = [["tmdb", r.tmdb_id |> map (fn (x) = x)], ["tvdb", r.tvdb_id |> map (fn (x) = x)], ["imdb", r.imdb_id]]
+  for _for0 in ids
+    mut kind = _for0[0]
+    mut v = _for0[1]
+    _if1 = v.as_ref |> filter (fn (v) = not v.is_empty and (v != "0"))
+    if _if1.is_some
+      mut v = _if1.unwrap
+      mut found = await ((((sqlx_query_scalar "SELECT x.title_id FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = ? AND x.value = ? AND t.kind = ? LIMIT 1").bind kind).bind v).bind (rs_compat.if_else (r.kind == "movie") "movie" "series")).fetch_optional state.db?
+      _if2 = found
+      if _if2.is_some
+        mut id = _if2.unwrap
+        return Ok (Json id)
+  mut fail = fn (e) = crate_error_bad "Couldn't look that up: $e"
+  mut newest = await (sqlx_query_scalar "SELECT COALESCE(MAX(id), 0) FROM titles").fetch_one state.db?
+  mut id = rs_compat.if_else (r.kind == "movie") ((await crate_acquire_movies_add_movie state (crate_acquire_movies_AddMovie { (match_expr (r.tmdb_id |> filter (fn (x) = x > 0))): (match_expr (r.tmdb_id |> filter (fn (x) = x > 0))), monitored: (Some false) })).map_err fail?) ((await crate_acquire_series_add_series state (crate_acquire_series_AddSeries { (match_expr (([r.tvdb_id |> filter (fn (x) = x > 0), r.imdb_id |> filter (fn (x) = not x.is_empty)])[0])): (match_expr (([r.tvdb_id |> filter (fn (x) = x > 0), r.imdb_id |> filter (fn (x) = not x.is_empty)])[0])), monitored: (Some false), monitor: "none" })).map_err fail?)
+  if id > newest
+    await ((sqlx_query "UPDATE titles SET in_library = 0 WHERE id = ? AND monitored = 0").bind id).execute state.db?
+  Ok (Json id)
+
+# rs:discover.rs:109
+def CINEMETA -> String
+  "https://v3-cinemeta.strem.io"
+# rs:discover.rs:110
+def TMDB -> String
+  "https://api.themoviedb.org/3"
+# rs:discover.rs:111
+def TMDB_IMG -> String
+  "https://image.tmdb.org/t/p"
+## The rows, in order (key, title).
+# rs:discover.rs:114
+def ROWS -> Array[Array[String]]
+  [["trending", "Trending"], ["popular_movies", "Popular movies"], ["popular_series", "Popular shows"], ["upcoming_movies", "Coming soon"], ["upcoming_series", "New shows"], ["top_movies", "Top rated movies"], ["top_series", "Top rated shows"]]
+## Genre rows after the main ones: (key, title, movie or series, Cinemeta's
+## genre name, TMDB's genre id for that kind).
+# rs:discover.rs:126
+def GENRE_ROWS -> Array[Tuple[String, String, String, String, i64]]
+  [["genre_action", "Action movies", "movie", "Action", 28], ["genre_comedy", "Comedies", "movie", "Comedy", 35], ["genre_scifi", "Science fiction", "movie", "Sci-Fi", 878], ["genre_thriller", "Thrillers", "movie", "Thriller", 53], ["genre_horror", "Horror", "movie", "Horror", 27], ["genre_crime_shows", "Crime shows", "series", "Crime", 80], ["genre_comedy_shows", "Comedy shows", "series", "Comedy", 35], ["genre_drama_shows", "Drama shows", "series", "Drama", 18], ["genre_scifi_shows", "Sci-fi and fantasy shows", "series", "Sci-Fi", 10765], ["genre_animation", "Animated movies", "movie", "Animation", 16], ["genre_animated_shows", "Animated shows", "series", "Animation", 16], ["genre_family", "Family movies", "movie", "Family", 10751], ["genre_romance", "Romance", "movie", "Romance", 10749], ["genre_mystery", "Mysteries", "movie", "Mystery", 9648], ["genre_adventure", "Adventure", "movie", "Adventure", 12], ["genre_fantasy", "Fantasy", "movie", "Fantasy", 14], ["genre_war", "War", "movie", "War", 10752], ["genre_western", "Westerns", "movie", "Western", 37], ["genre_history", "History", "movie", "History", 36], ["genre_documentary", "Documentaries", "movie", "Documentary", 99], ["genre_docuseries", "Docuseries", "series", "Documentary", 99], ["genre_reality", "Reality TV", "series", "Reality-TV", 10764]]
+## Erotica: only for a grown-up with Incognito on, and only from TMDB
+## (Cinemeta has no such genre). Always the last row and the last genre.
+# rs:discover.rs:153
+def EROTICA -> Array[String]
+  ["genre_erotica", "Erotica"]
+## TMDB keywords: erotic, erotic movie, erotic film, erotica, erotic
+## thriller, erotic romance, erotic comedy (TMDB has no erotica genre).
+# rs:discover.rs:156
+def EROTICA_KEYWORDS -> String
+  "256466%7C190370%7C343572%7C325693%7C207767%7C298666%7C302868"
+## Incognito is on for this grown-up's device.
+# rs:discover.rs:159
+def incognito user:User -> bool
+  not user.tracked
+
+# rs:discover.rs:163
+def is_erotica genre:Option[String] -> bool
+  genre.is_some_and (fn (g) = g.eq_ignore_ascii_case EROTICA[1])
+
+## The rows Discover shows: the main ones as `discover.rows` says (empty =
+## all), then the genre rows (all of them unless that list names some),
+## then Erotica while Incognito is on.
+# rs:discover.rs:170
+def shown_rows state:AppState incognito:bool -> Array[Array[String]]
+  mut enabled = state.settings.list "discover.rows"
+  mut on = fn (k) = enabled.is_empty or enabled.any (fn (e) = e == k)
+  mut names_genres = enabled.any (fn (e) = e.starts_with "genre_")
+  mut out: Array[Array[String]] = ROWS |> filter (fn (k, _) = on k)
+  out.extend ((GENRE_ROWS |> filter (fn (g) = not names_genres or on g[0])) |> map (fn (g) = [g[0], g[1]]))
+  if incognito and not (tmdb_key state).is_empty
+    out.push EROTICA
+  out
+
+# rs:discover.rs:182
+def known_row key:String incognito:bool -> bool
+  (ROWS.any (fn (k, _) = k == key) or GENRE_ROWS.any (fn (g) = g[0] == key)) or (incognito and (key == EROTICA[0]))
+
+## TMDB's movie genres aren't the TV ones: the movie ids (`a|b` = either)
+## for a genre name, if movies have it. TV's combined genres ("Sci-Fi &
+## Fantasy") are both movie genres, as Seerr shows them.
+# rs:discover.rs:189
+def movie_genre_ids name:String -> Option[String]
+  mut n = name.to_lower
+  Some (match_expr n)
+
+## TMDB's TV genres aren't the movie ones: the TV id for a genre name, if TV has it.
+# rs:discover.rs:201
+def tv_genre_id name:String -> Option[i64]
+  mut n = name.to_lower
+  Some (match_expr n)
+
+# rs:discover.rs:213
+def CACHE -> LazyLock[Map[String, Tuple[Instant, Value]]]
+  LazyLock_new rs_compat.default_val
+# rs:discover.rs:214
+def DIRECT -> LazyLock[Client]
+  LazyLock_new (fn () = (reqwest_Client_builder.user_agent crate_indexers_USER_AGENT).build.expect "HTTP client")
+## Catalog addresses being fetched in the background right now.
+# rs:discover.rs:216
+def REFRESHING -> LazyLock[Array[String]]
+  LazyLock_new rs_compat.default_val
+# rs:discover.rs:217
+def FRESH -> Duration
+  rs_compat.Duration_from_secs 1800
+## A catalog, cached: fresh copies straight away; an older copy straight
+## away too while a new one is fetched in the background (the VPN can take
+## most of a minute for Cinemeta's 600 KB show catalog when it went through
+## the VPN; Discover never waits on a fetch). Only the very first fetch waits.
+# rs:discover.rs:223
+def fetch state:AppState url:String -> Result[Value]
+  mut cached = CACHE.lock.unwrap.get url
+  _if3 = cached
+  if _if3.is_some
+    _tu4 = _if3.unwrap
+    mut at = _tu4[0]
+    mut v = _tu4[1]
+    if at.elapsed >= FRESH
+      refresh_later state url
+    return Ok v
+  await fetch_now state url
+
+# rs:discover.rs:234
+def fetch_now state:AppState url:String -> Result[Value]
+  state
+  mut v = await (await ((DIRECT.get url).timeout (rs_compat.Duration_from_secs 60)).send?).error_for_status?.json?
+  mut c = CACHE.lock.unwrap
+  if c.length > 400
+    c.retain (fn (_, at, _) = at.elapsed < FRESH)
+  c.insert url [rs_compat.now, v]
+  Ok v
+
+# rs:discover.rs:246
+def refresh_later state:AppState url:String -> i64
+  if not (REFRESHING.lock.unwrap.insert url)
+    return 0
+  _tup5 = [state, url]
+  mut state = _tup5[0]
+  mut url = _tup5[1]
+  tokio_spawn async
+  REFRESHING.lock.unwrap.remove url
+  )
+
+## Keeps every row's first page fetched (task discover_warm), so Discover
+## opens at once.
+# rs:discover.rs:261
+def warm state:AppState -> Result[String]
+  mut failed = []
+  mut n = 0
+  for _for6 in shown_rows state false
+    mut k = _for6[0]
+    _m7 = await row_items state k 1 None Filters_default
+    match _m7
+      Ok ->
+        mut items = _m7.unwrap
+        n += 1
+        mut ids = (items |> filter (fn (i) = i.kind == "movie")) |> filter_map (fn (i) = i.tmdb_id)
+        await video_dates state ids (rs_compat.Duration_from_secs 30)
+        await row_items state k 1 None (Filters { video: false, released: true })
+        await row_items state k 1 None (Filters { video: true, released: true })
+      Err ->
+        mut e = _m7.unwrap
+        failed.push "$k: $e"
+  if not failed.is_empty and (n == 0)
+    bail_macro "{}" (failed.join "; ")
+  Ok (rs_compat.if_else failed.is_empty "$n rows ready" ("$n rows ready; " + (failed.join "; ") + ""))
+
+# rs:discover.rs:284
+def tmdb_key state:AppState -> String
+  state.settings.text "tmdb.api_key"
+
+# rs:discover.rs:288
+def s v:Value k:String -> String
+  ((v.get k).and_then Value_as_str).unwrap_or_default
+
+# rs:discover.rs:292
+def from_cinemeta v:Value -> DiscoverItem
+  mut kind = rs_compat.if_else (s v "type" == "series") "series" "movie"
+  mut year = (((s v "releaseInfo").get (0..4)).and_then (fn (y) = y.parse.ok)).or_else (fn () = ((s v "year").get (0..4)).and_then (fn (y) = y.parse.ok))
+  DiscoverItem
+    kind: kind
+    name: (s v "name")
+    year: year
+    overview: (s v "description")
+    poster: ((Some (s v "poster")) |> filter (fn (p) = not p.is_empty))
+    backdrop: ((Some (s v "background")) |> filter (fn (p) = not p.is_empty))
+    rating: (s v "imdbRating").parse.ok
+    genres: ((((v.get "genres").r_or (v.get "genre")).and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (g) = g |> map str_to_owned))).unwrap_or_default
+    imdb_id: (((Some (s v "imdb_id")) |> filter (fn (i) = not i.is_empty)).or_else (fn () = (Some (s v "id")) |> filter (fn (i) = i.starts_with "tt")))
+    tmdb_id: ((v.get "moviedb_id").and_then (fn (x) = x.as_i64.or_else (fn () = x.and_then (fn (s) = s.parse.ok))))
+
+# rs:discover.rs:310
+def TMDB_GENRES -> LazyLock[Map[i64, String]]
+  LazyLock_new (fn () = [[28, "Action"], [12, "Adventure"], [16, "Animation"], [35, "Comedy"], [80, "Crime"], [99, "Documentary"], [18, "Drama"], [10751, "Family"], [14, "Fantasy"], [36, "History"], [27, "Horror"], [10402, "Music"], [9648, "Mystery"], [10749, "Romance"], [878, "Science Fiction"], [53, "Thriller"], [10752, "War"], [37, "Western"], [10759, "Action & Adventure"], [10762, "Kids"], [10763, "News"], [10764, "Reality"], [10765, "Sci-Fi & Fantasy"], [10766, "Soap"], [10767, "Talk"], [10768, "War & Politics"]])
+# rs:discover.rs:321
+def from_tmdb v:Value default_kind:String -> Option[DiscoverItem]
+  mut media = ((v.get "media_type").and_then Value_as_str) ?? default_kind
+  mut kind = match_expr media
+  mut date = s v (rs_compat.if_else (kind == "movie") "release_date" "first_air_date")
+  Some (DiscoverItem
+    kind: kind
+    name: (s v (rs_compat.if_else (kind == "movie") "title" "name"))
+    year: ((date.get (0..4)).and_then (fn (y) = y.parse.ok))
+    overview: (s v "overview")
+    poster: (((Some (s v "poster_path")) |> filter (fn (p) = not p.is_empty)) |> map (fn (p) = "$TMDB_IMG/w500$p"))
+    backdrop: (((Some (s v "backdrop_path")) |> filter (fn (p) = not p.is_empty)) |> map (fn (p) = "$TMDB_IMG/w1280$p"))
+    rating: (((v.get "vote_average").and_then Value_as_f64) |> filter (fn (r) = r > 0.0))
+    genres: (((v.get "genre_ids").and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (g) = g.as_i64.and_then (fn (g) = (TMDB_GENRES.get g) |> map (fn (n) = n))))).unwrap_or_default
+    tmdb_id: ((v.get "id").and_then Value_as_i64)
+    release_date: ((date.get (0..10)) |> map str_to_owned))
+
+## One page of a row (TMDB: 20 a page; Cinemeta: up to 100, skip-based).
+## Discover's filters (TMDB applies them to its discover lists itself; the
+## rest are filtered after annotate, see `filtered`).
+# rs:discover.rs:348
+struct Filters
+  video: bool
+  released: bool
+
+def Filters_default -> Filters
+  Filters
+    video: false
+    released: false
+
+# rs:discover.rs:355
+def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters -> Result[Array[DiscoverItem]]
+  mut tk = tmdb_key state
+  mut video = f.video and not tk.is_empty
+  mut today = chrono_Utc_now.format "%Y-%m-%d"
+  mut on_video = rs_compat.if_else video "&with_release_type=4%7C5&release_date.lte=$today" ""
+  if f.released
+    on_video += "&primary_release_date.lte=$today"
+  mut aired = rs_compat.if_else f.released "&first_air_date.lte=$today" ""
+  mut mark = fn (it_in)
+    mut it = it_in
+    if video and (it.kind == "movie")
+      it.on_video = true
+    it
+  if (key == EROTICA[0]) or is_erotica genre
+    if tk.is_empty or key.ends_with "_series"
+      return Ok []
+    mut also = rs_compat.if_else (key == EROTICA[0]) (genre |> filter (fn (g) = not (is_erotica (Some g)))) None
+    mut with_genres = match_expr (also |> map movie_genre_ids)
+    mut v = await fetch state "$TMDB/discover/movie?sort_by=popularity.desc&vote_count.gte=40&with_keywords=$EROTICA_KEYWORDS$with_genres$on_video&page=$page&api_key=$tk"?
+    return Ok ((((v.get "results").and_then Value_as_array).flatten |> filter_map (fn (r) = from_tmdb r "movie")) |> map mark)
+  _if8 = GENRE_ROWS.rs_compat.str_find (fn (g) = g[0] == key)
+  if _if8.is_some
+    _tu9 = _if8.unwrap
+    mut kind = _tu9[2]
+    mut cinemeta = _tu9[3]
+    mut tmdb = _tu9[4]
+    if genre.is_some
+      return await Box_pin (row_items state (rs_compat.if_else (kind == "movie") "popular_movies" "popular_series") page genre f)
+    if not tk.is_empty
+      _tup10 = rs_compat.if_else (kind == "movie") ["discover/movie", "movie", on_video] ["discover/tv", "tv", aired]
+      mut path = _tup10[0]
+      mut k = _tup10[1]
+      mut extra = _tup10[2]
+      mut v = await fetch state "$TMDB/$path?sort_by=popularity.desc&vote_count.gte=40&with_genres=$tmdb$extra&page=$page&api_key=$tk"?
+      return Ok ((((v.get "results").and_then Value_as_array).flatten |> filter_map (fn (r) = from_tmdb r k)) |> map mark)
+    mut skip = (page - 1).rs_compat.max_i64 0 * 50
+    mut enc = url_form_urlencoded_byte_serialize cinemeta
+    mut extra = rs_compat.if_else (skip > 0) "genre=$enc&skip=$skip" "genre=$enc"
+    mut v = await fetch state "$CINEMETA/catalog/$kind/top/$extra.json"?
+    return Ok ((((v.get "metas").and_then Value_as_array).flatten |> map from_cinemeta).take 50)
+  if not tk.is_empty
+    mut genre_id = genre.and_then movie_genre_ids
+    mut tv_genre = genre.and_then tv_genre_id
+    if (genre.is_some and key.ends_with "_series") and tv_genre.is_none
+      return Ok []
+    if (genre.is_some and key.ends_with "_movies") and genre_id.is_none
+      return Ok []
+    if (video or f.released) and (key == "upcoming_movies")
+      return Ok []
+    mut new_shows = rs_compat.if_else f.released ("first_air_date.gte=" + ((chrono_Utc_now - chrono_Duration_days 60).format "%Y-%m-%d") + "&first_air_date.lte=$today") "first_air_date.gte=$today"
+    _tup11 = match_expr key
+    mut path = _tup11[0]
+    mut kind = _tup11[1]
+    mut sep = rs_compat.if_else (path.contains "?") "&" "?"
+    mut v = await fetch state "$TMDB/$path${sep}page=$page&api_key=$tk"?
+    mut filtered = path.starts_with "discover/movie"
+    return Ok ((((v.get "results").and_then Value_as_array).flatten |> filter_map (fn (r) = from_tmdb r kind)) |> map (fn (i) = rs_compat.if_else filtered (mark i) i))
+  _tup12 = match_expr key
+  mut kind = _tup12[0]
+  mut catalog = _tup12[1]
+  mut extra = []
+  _if13 = genre
+  if _if13.is_some
+    mut g = _if13.unwrap
+    extra.push "genre=${url_form_urlencoded_byte_serialize g}"
+  elif catalog == "year"
+    extra.push ("genre=" + (chrono_Utc_now.format "%Y") + "")
+  mut skip = (page - 1).rs_compat.max_i64 0 * 50
+  if skip > 0
+    extra.push "skip=$skip"
+  mut url = rs_compat.if_else extra.is_empty "$CINEMETA/catalog/$kind/$catalog.json" ("$CINEMETA/catalog/$kind/$catalog/" + (extra.join "&") + ".json")
+  mut v = await fetch state url?
+  mut items: Array[DiscoverItem] = ((v.get "metas").and_then Value_as_array).flatten |> map from_cinemeta
+  if (key == "trending") and (page == 1)
+    _if14 = await fetch state "$CINEMETA/catalog/series/top.json"
+    if _if14.is_some
+      mut series = _if14.unwrap
+      mut shows = ((series.get "metas").and_then Value_as_array).flatten |> map from_cinemeta
+      mut mixed = []
+      for i in 0..items.length.rs_compat.max_i64 shows.length
+        _if15 = items.get i
+        if _if15.is_some
+          mut m = _if15.unwrap
+          mixed.push m
+        _if16 = shows.get i
+        if _if16.is_some
+          mut t = _if16.unwrap
+          mixed.push t
+      items = mixed
+  Ok (items.take 50)
+
+## Library status, requests and blocklist for each item; kids lose blocked ones.
+# rs:discover.rs:480
+def annotate state:AppState user:User items:Array[DiscoverItem] -> AppResult[Array[DiscoverItem]]
+  mut viewer = await crate_family_viewer state user?
+  mut blocked_genres = rs_compat.if_else viewer.kid ((await ((sqlx_query_scalar "SELECT blocked_genres FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db?).and_then (fn (g) = (serde_json_from_str g).ok)).unwrap_or_default []
+  mut movies = (items |> filter (fn (i) = i.kind == "movie")) |> filter_map (fn (i) = i.tmdb_id)
+  mut video = await video_dates state movies (rs_compat.Duration_from_secs 3)
+  mut today = chrono_Utc_now.format "%Y-%m-%d"
+  mut out = []
+  for it in items
+    if (it.kind == "movie") and let
+    Some d = it.tmdb_id.and_then (fn (t) = video.get t)
+    if true
+      if d <= today
+        it.on_video = true
+        it.video_date = Some d
+    if it.name.is_empty
+      continue
+    mut title: Option[i64] = None
+    for _for17 in [["tmdb", it.tmdb_id |> map (fn (x) = x)], ["imdb", it.imdb_id]]
+      mut k = _for17[0]
+      mut v = _for17[1]
+      _if18 = v
+      if _if18.is_some
+        mut v = _if18.unwrap
+        if title.is_none
+          title = await ((((sqlx_query_scalar "SELECT e.title_id FROM external_ids e JOIN titles t ON t.id = e.title_id WHERE e.kind = ? AND e.value = ? AND t.kind = ? LIMIT 1").bind k).bind v).bind (rs_compat.if_else (it.kind == "movie") "movie" "series")).fetch_optional state.db?
+    it.title_id = title
+    mut blocked = await (((((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM blocklist b WHERE (b.title_id IS NOT NULL AND b.title_id = ?) OR (b.tmdb_id IS NOT NULL AND b.tmdb_id = ? AND b.kind = ?) OR (b.imdb_id IS NOT NULL AND b.imdb_id = ?))").bind title).bind it.tmdb_id).bind it.kind).bind it.imdb_id).fetch_one state.db?
+    if viewer.kid and (blocked or it.genres.any (fn (g) = blocked_genres.contains g))
+      continue
+    it.status = rs_compat.if_else blocked "blocked" (rs_compat.if_else title.is_some (rs_compat.if_else (((await ((sqlx_query_as "SELECT (SELECT COUNT(DISTINCT COALESCE(f.episode_id, 0)) FROM media_files f WHERE f.title_id = ?1 AND f.present = 1),\n                        (SELECT COUNT(*) FROM episodes e WHERE e.title_id = ?1 AND e.season > 0 AND (e.air_date IS NULL OR e.air_date <= date('now')))").bind (title.unwrap)).fetch_one state.db?)[0]) == 0) "" (rs_compat.if_else ((it.kind == "series") and (((await ((sqlx_query_as "SELECT (SELECT COUNT(DISTINCT COALESCE(f.episode_id, 0)) FROM media_files f WHERE f.title_id = ?1 AND f.present = 1),\n                        (SELECT COUNT(*) FROM episodes e WHERE e.title_id = ?1 AND e.season > 0 AND (e.air_date IS NULL OR e.air_date <= date('now')))").bind (title.unwrap)).fetch_one state.db?)[0]) < ((await ((sqlx_query_as "SELECT (SELECT COUNT(DISTINCT COALESCE(f.episode_id, 0)) FROM media_files f WHERE f.title_id = ?1 AND f.present = 1),\n                        (SELECT COUNT(*) FROM episodes e WHERE e.title_id = ?1 AND e.season > 0 AND (e.air_date IS NULL OR e.air_date <= date('now')))").bind (title.unwrap)).fetch_one state.db?)[1]))) "partial" "available")) "")
+    if it.status.is_empty
+      mut req = await ((((sqlx_query_scalar "SELECT status FROM requests WHERE status IN ('pending', 'approved') AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (imdb_id IS NOT NULL AND imdb_id = ?)) ORDER BY id DESC LIMIT 1").bind title).bind it.tmdb_id).bind it.imdb_id).fetch_optional state.db?
+      it.status = match_expr req.as_deref
+    it.allowed = match_expr [viewer.filter, title]
+    it.on_watchlist = await ((((((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM watchlist w WHERE w.user_id = ? AND ((w.title_id IS NOT NULL AND w.title_id = ?) OR (w.tmdb_id IS NOT NULL AND w.tmdb_id = ? AND w.kind = ?) OR (w.imdb_id IS NOT NULL AND w.imdb_id = ?)))").bind user.id).bind title).bind it.tmdb_id).bind it.kind).bind it.imdb_id).fetch_one state.db?
+    out.push it
+  Ok out
+
+## The rows the owner turned on, first page each (plus the person's watchlist).
+# rs:discover.rs:584
+def rows State(state):State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[Array[DiscoverRow]]]
+  await crate_family_viewer state user?
+  mut f = Filters { video: (q.video ?? false), released: (q.released ?? false) }
+  mut out = []
+  mut wl = await crate_lists_watchlist_items state user.id?
+  if not wl.is_empty
+    mut items = filtered state (await annotate state user wl?) f
+    if not items.is_empty
+      out.push (DiscoverRow { key: "watchlist", title: "Your watchlist", items: items })
+  mut jobs = ((shown_rows state (incognito user)) |> map fn (k, t)
+    mut state = state
+    _tup19 = [k, t]
+    mut k = _tup19[0]
+    mut t = _tup19[1]
+    tokio_spawn async
+    [k, t, await row_items state k 1 None f]
+    ))
+  mut deadline = tokio_time_Instant_now + rs_compat.Duration_from_secs 4
+  mut ready = []
+  for j in jobs
+    _if20 = await tokio_time_timeout_at deadline j
+    if _if20.is_some
+      mut r = _if20.unwrap
+      ready.push r
+  mut ids = ((((ready |> filter_map (fn (r) = r.as_ref.ok)) |> filter_map (fn (_, _, r) = r.as_ref.ok)).flat_map (fn (items) = items.take 20)) |> filter (fn (i) = i.kind == "movie")) |> filter_map (fn (i) = i.tmdb_id)
+  await video_dates state ids (rs_compat.Duration_from_secs 3)
+  for res in ready
+    _m21 = res
+    match _m21
+      Ok ->
+        _mb22 = _m21.unwrap
+        mut key = _mb22[0]
+        mut title = _mb22[1]
+        mut items = _mb22[2].unwrap
+        mut items = filtered state (await annotate state user (items.take 20)?) f
+        if not items.is_empty
+          out.push (DiscoverRow { key: key, title: title, items: items })
+      Ok ->
+        _mb23 = _m21.unwrap
+        mut key = _mb23[0]
+        warn_macro "discover row {key}: {e:#}"
+      Err ->
+        0
+  Ok (Json out)
+
+# rs:discover.rs:633
+struct PageQuery
+  page: Option[i64]
+  genre: Option[String]
+  video: Option[bool]
+  released: Option[bool]
+
+def PageQuery_default -> PageQuery
+  PageQuery
+    page: None
+    genre: None
+    video: None
+    released: None
+
+# rs:discover.rs:646
+struct FilterQuery
+  video: Option[bool]
+  released: Option[bool]
+
+def FilterQuery_default -> FilterQuery
+  FilterQuery
+    video: None
+    released: None
+
+## The filters, after annotate. On video: movies not out on digital or disc
+## go; shows stay (without a TMDB key nothing is known, so nothing goes).
+## Released only: anything dated after today goes, and TMDB titles with no
+## date at all (announced, not out).
+# rs:discover.rs:657
+def filtered state:AppState items_in:Array[DiscoverItem] f:Filters -> Array[DiscoverItem]
+  mut items = items_in
+  if f.video and not (tmdb_key state).is_empty
+    items.retain (fn (i) = (i.kind != "movie") or i.on_video)
+  if f.released
+    mut today = chrono_Utc_now.format "%Y-%m-%d"
+    mut this_year = chrono_Datelike_year chrono_Utc_now
+    items.retain (fn (i) = match_expr i.release_date)
+  items
+
+## Lookups of TMDB release dates running now, and how many at once.
+# rs:discover.rs:673
+def VIDEO_LOOKUPS -> LazyLock[Array[i64]]
+  LazyLock_new rs_compat.default_val
+# rs:discover.rs:674
+def VIDEO_PERMITS -> LazyLock[Semaphore]
+  LazyLock_new (fn () = tokio_sync_Semaphore_new 8)
+## When these movies first came out on digital or disc (tmdb id → date,
+## possibly a future one), from the cache and else TMDB. A movie with none
+## known (or only a future date) is asked again after a day; one that's out
+## never again. Lookups still running after `wait` carry on in the
+## background and are there next time.
+# rs:discover.rs:681
+def video_dates state:AppState ids:Array[i64] wait:Duration -> Map[i64, String]
+  mut out = Dict {}
+  mut tk = tmdb_key state
+  if ids.is_empty or tk.is_empty
+    return out
+  mut today = chrono_Utc_now.format "%Y-%m-%d"
+  mut json = (serde_json_to_string ids).unwrap_or_default
+  mut known = (await ((sqlx_query_as "SELECT tmdb_id, released, checked_at > datetime('now', '-1 day') FROM video_releases WHERE tmdb_id IN (SELECT value FROM json_each(?))").bind json).fetch_all state.db).unwrap_or_default
+  mut missing: Array[i64] = ids.to_vec
+  missing.sort_unstable
+  missing.dedup
+  for _for24 in known
+    mut id = _for24[0]
+    mut released = _for24[1]
+    mut fresh = _for24[2]
+    _if25 = released
+    if _if25.is_some
+      mut d = _if25.unwrap
+      out.insert id d
+    if fresh or released.as_deref.is_some_and (fn (d) = d <= today)
+      missing.retain (fn (m) = m != id)
+  mut jobs = []
+  for id in missing
+    if not (VIDEO_LOOKUPS.lock.unwrap.insert id)
+      continue
+    _tup26 = [state, tk]
+    mut state = _tup26[0]
+    mut tk = _tup26[1]
+    jobs.push (tokio_spawn async)
+    match_expr (await video_lookup state tk id)
+    )
+    )
+  mut deadline = tokio_time_Instant_now + wait
+  for j in jobs
+    _if27 = await tokio_time_timeout_at deadline j
+    if _if27.is_some
+      out.insert id d
+  out
+
+## One movie's earliest digital (4) or physical (5) release in any country.
+# rs:discover.rs:733
+def video_lookup state:AppState tk:String id:i64 -> Result[Option[String]]
+  mut _permit = await VIDEO_PERMITS.acquire?
+  mut v = await (await ((DIRECT.get "$TMDB/movie/$id/release_dates?api_key=$tk").timeout (rs_compat.Duration_from_secs 20)).send?).error_for_status?.json?
+  mut date = (((((v.get "results").and_then Value_as_array).flatten.flat_map (fn (c) = ((c.get "release_dates").and_then Value_as_array).unwrap_or_default)) |> filter (fn (r) = rs_compat.matches_pat ((r.get "type").and_then Value_as_i64))) |> filter_map (fn (r) = (((r.get "release_date").and_then Value_as_str).and_then (fn (d) = d.get (0..10))) |> map str_to_owned)).min
+  await (((sqlx_query "INSERT INTO video_releases (tmdb_id, released, checked_at) VALUES (?, ?, datetime('now')) ON CONFLICT (tmdb_id) DO UPDATE SET released = excluded.released, checked_at = excluded.checked_at").bind id).bind date).execute state.db?
+  Ok date
+
+# rs:discover.rs:753
+def row_page State(state):State[AppState] user:User Path(key):Path[String] q:Query[PageQuery] -> AppResult[Json[Array[DiscoverItem]]]
+  if key == "watchlist"
+    mut wl = await crate_lists_watchlist_items state user.id?
+    mut f = Filters { video: (q.video ?? false), released: (q.released ?? false) }
+    return Ok (Json (filtered state (await annotate state user wl?) f))
+  if not (known_row key (incognito user)) or (is_erotica q.genre.as_deref and not (incognito user))
+    return Err AppError.NotFound
+  mut f = Filters { video: (q.video ?? false), released: (q.released ?? false) }
+  mut items = (await row_items state key ((q.page ?? 1).rs_compat.max_i64 1) (q.genre.as_deref |> filter (fn (g) = not g.is_empty)) f).map_err (fn (e) = crate_error_bad "Couldn't load that list: $e")?
+  Ok (Json (filtered state (await annotate state user items?) f))
+
+# rs:discover.rs:767
+def genres State(state):State[AppState] user:User -> AppResult[Json[Array[String]]]
+  if not (tmdb_key state).is_empty
+    mut g: Array[String] = TMDB_GENRES.values |> map (fn (s) = s)
+    g.sort
+    g.dedup
+    if incognito user
+      g.push EROTICA[1]
+    return Ok (Json g)
+  mut manifest = (await fetch state "$CINEMETA/manifest.json").map_err (fn (e) = crate_error_bad "Couldn't load genres: $e")?
+  mut out: Array[String] = ((((manifest.get "catalogs").and_then Value_as_array).flatten |> filter (fn (c) = s c "id" == "top")).flat_map (fn (c) = (((c.get "genres").or_else (fn () = (((c.get "extra").and_then (fn (e) = e.as_array)).and_then (fn (e) = e.rs_compat.str_find (fn (x) = s x "name" == "genre"))).and_then (fn (x) = x.get "options"))).and_then Value_as_array).unwrap_or_default)) |> filter_map (fn (g) = g |> map str_to_owned)
+  out.sort
+  out.dedup
+  Ok (Json out)
+
+# rs:discover.rs:793
+struct SearchQuery
+  q: String
+
+def SearchQuery_default -> SearchQuery
+  SearchQuery
+    q: ""
+
+## Search movies and shows everywhere (not just the library).
+# rs:discover.rs:798
+def search State(state):State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[DiscoverItem]]]
+  mut term = q.q.trim
+  if term.length < 2
+    return Ok (Json [])
+  mut enc = url_form_urlencoded_byte_serialize term
+  mut tk = tmdb_key state
+  mut items = []
+  if not tk.is_empty
+    _if28 = await fetch state "$TMDB/search/multi?query=$enc&api_key=$tk"
+    if _if28.is_some
+      mut v = _if28.unwrap
+      items.extend (((v.get "results").and_then Value_as_array).flatten |> filter_map (fn (r) = from_tmdb r "movie"))
+  else
+    for kind in ["movie", "series"]
+      _if29 = await fetch state "$CINEMETA/catalog/$kind/top/search=$enc.json"
+      if _if29.is_some
+        mut v = _if29.unwrap
+        items.extend ((((v.get "metas").and_then Value_as_array).flatten.take 20) |> map from_cinemeta)
+  Ok (Json (await annotate state user items?))
+

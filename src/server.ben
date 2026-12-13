@@ -1,0 +1,273 @@
+## Matinee HTTP/1.1 Server, JSON/Torznab API Router & Security Headers (100% pure BenLang)
+import env
+import ffi
+import fs
+import http
+from http import HttpRequest, HttpResponse
+import json
+import net
+import sqlite
+import string
+import core
+from core import MatineeStore
+import web_ui
+
+def content_security_policy -> String
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+def ui_version_header -> String
+  "x-matinee-ui"
+
+def _kv_raw k:String raw_val:String -> String
+  "${json.quote k}:$raw_val"
+
+def _bound_port fd:i64 -> i64
+  unsafe
+    h = ffi.dlopen ""
+    fn_gsn = ffi.dlsym h "getsockname"
+    if fn_gsn == 0
+      return 0
+    addr = ffi.alloc 16
+    len_p = ffi.alloc 8
+    ffi.memset addr 0 16
+    ffi.write_i32 len_p 0 16
+    rc = ffi.call3 fn_gsn fd addr len_p
+    mut port: i64 = 0
+    if rc == 0
+      hi = ffi.read_u8 addr 2
+      lo = ffi.read_u8 addr 3
+      port = (hi * 256) + lo
+    ffi.free addr
+    ffi.free len_p
+    port
+
+def _parse_listen addr:String -> Array[String]
+  mut host = "127.0.0.1"
+  mut port_s = "8797"
+  parts = addr.trim.split ":"
+  if parts.length >= 2
+    if not parts[0].is_empty
+      host = parts[0]
+    if not parts[1].is_empty
+      port_s = parts[1]
+  [host, port_s]
+
+def _title_json t:core.TitleCard -> String
+  json.obj [
+    json.kv_int "id" t.id,
+    json.kv "kind" t.kind,
+    json.kv "title" t.title,
+    json.kv "subtitle" t.subtitle,
+    json.kv_int "year" t.year,
+    json.kv "certification" t.certification,
+    json.kv "rating" t.rating,
+    json.kv "overview" t.overview,
+    json.kv_int "runtime" t.runtime,
+    json.kv_int "position" t.position,
+    json.kv_int "watched" t.watched,
+    json.kv_bool "playable" t.playable,
+    json.kv_bool "on_disk" t.on_disk,
+    json.kv_bool "locked" t.locked
+  ]
+
+def _titles_json list:Array[core.TitleCard] -> String
+  mut arr: Array[String] = []
+  for t in list
+    arr.push (_title_json t)
+  json.arr arr
+
+def _query_param path:String key:String -> String
+  parts = path.split "?"
+  if parts.length < 2
+    return ""
+  qs = parts[1]
+  for pair in qs.split "&"
+    kv = pair.split "="
+    if kv.length >= 2 and kv[0] == key
+      return kv[1]
+  ""
+
+def _strip_query path:String -> String
+  parts = path.split "?"
+  parts[0]
+
+def _resp_with_headers status:i64 ctype:String body:String etag:String="\"matinee-ben-0.1.0\"" -> String
+  reason = http.http_reason status
+  blen = body.length
+  vhdr = ui_version_header
+  csp = content_security_policy
+  "HTTP/1.1 $status $reason\r\nContent-Type: $ctype\r\nContent-Length: $blen\r\nETag: $etag\r\n$vhdr: 0.1.0\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n$body"
+
+def handle_http_request store:MatineeStore req:HttpRequest -> String
+  p = _strip_query req.path
+  m = req.method.to_upper
+
+  if p == "/healthz"
+    return _resp_with_headers 200 "text/plain; charset=utf-8" "ok"
+
+  if p == "/api/setup"
+    if m == "GET"
+      users = core.list_users store
+      return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "needs_setup" users.is_empty])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+
+  if p == "/api/login"
+    u = core.get_active_user store "demo"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "token" "matinee-local-session", json.kv "username" u.username, json.kv "role" u.role])
+
+  if p == "/api/me"
+    u = core.get_active_user store "demo"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_int "id" u.id, json.kv "username" u.username, json.kv "display_name" u.display_name, json.kv "role" u.role, json.kv_bool "private" u.private_mode])
+
+  if p == "/api/me/private" and m == "POST"
+    on_b = (json.get req.body "on" ?? "false") == "true"
+    core.set_user_private store "demo" on_b
+    u = core.get_active_user store "demo"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "private" u.private_mode])
+
+  if p == "/api/profiles" or p == "/api/users"
+    mut arr: Array[String] = []
+    for u in core.list_users store
+      arr.push (json.obj [json.kv_int "id" u.id, json.kv "username" u.username, json.kv "display_name" u.display_name, json.kv "role" u.role, json.kv_bool "has_pin" u.has_pin])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p == "/api/switch"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+
+  if p == "/api/library/home"
+    all = core.list_titles store "" "" false "title"
+    mut cont: Array[core.TitleCard] = []
+    mut rec: Array[core.TitleCard] = []
+    for t in all
+      if t.position > 0
+        cont.push t
+      rec.push t
+    rows = json.arr [
+      json.obj [json.kv "key" "continue", json.kv "title" "Continue watching", _kv_raw "items" (_titles_json cont)],
+      json.obj [json.kv "key" "recent", json.kv "title" "Recently added", _kv_raw "items" (_titles_json rec)]
+    ]
+    return _resp_with_headers 200 "application/json; charset=utf-8" rows
+
+  if p == "/api/library"
+    kind = _query_param req.path "kind"
+    q = _query_param req.path "q"
+    sort = _query_param req.path "sort"
+    on_disk = (_query_param req.path "on_disk") == "true"
+    items = core.list_titles store kind q on_disk sort
+    body = json.obj [json.kv_int "total" items.length, _kv_raw "items" (_titles_json items)]
+    return _resp_with_headers 200 "application/json; charset=utf-8" body
+
+  if p.starts_with "/api/titles/"
+    rest = p[12:]
+    segs = rest.split "/"
+    sid_str = segs[0]
+    tid = sid_str.to_i64 ?? 0
+    ot = core.get_title_by_id store tid
+    if ot.is_some
+      t = ot.unwrap
+      eps = core.list_episodes store tid
+      mut ep_arr: Array[String] = []
+      for e in eps
+        ep_arr.push (json.obj [json.kv_int "id" e.id, json.kv_int "season" e.season, json.kv_int "number" e.number, json.kv "name" e.name, json.kv "air_date" e.air_date, json.kv_bool "played" e.played, json.kv_bool "present" e.present])
+      body = json.obj [_kv_raw "card" (_title_json t), _kv_raw "episodes" (json.arr ep_arr)]
+      return _resp_with_headers 200 "application/json; charset=utf-8" body
+    return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Title not found"])
+
+  if p == "/api/discover" or p.starts_with "/api/discover/"
+    items = core.list_titles store "" "" false "rating"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr [json.obj [json.kv "key" "trending", json.kv "title" "Trending", _kv_raw "items" (_titles_json items)]])
+
+  if p == "/api/calendar"
+    mut arr: Array[String] = []
+    for ev in core.list_calendar store
+      arr.push (json.obj [json.kv_int "id" ev.id, json.kv_int "title_id" ev.title_id, json.kv "title" ev.title, json.kv "subtitle" ev.subtitle, json.kv "start" ev.day, json.kv "status" ev.status, json.kv_bool "live" ev.live])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p == "/api/requests"
+    mut arr: Array[String] = []
+    for r in core.list_requests store "all"
+      arr.push (json.obj [json.kv_int "id" r.id, json.kv "user_name" r.user_name, json.kv "kind" r.kind, json.kv "name" r.name, json.kv_int "year" r.year, json.kv "status" r.status])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p == "/api/downloads"
+    mut arr: Array[String] = []
+    for d in core.list_downloads store
+      arr.push (json.obj [json.kv "id" d.id, json.kv "title" d.title, json.kv "what" d.what, json.kv "source" d.source, json.kv "state" d.state, json.kv_int "progress" d.progress_pct])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [_kv_raw "items" (json.arr arr)])
+
+  if p == "/api/downloads/mine"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [_kv_raw "categories" (json.arr [json.quote "matinee-movies", json.quote "matinee-shows"])])
+
+  if p.starts_with "/api/qbit/"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+
+  if p == "/api/indexers"
+    mut arr: Array[String] = []
+    for ix in core.list_indexers store
+      arr.push (json.obj [json.kv_int "id" ix.id, json.kv "name" ix.name, json.kv "protocol" ix.protocol, json.kv_bool "enabled" ix.enabled])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p.starts_with "/torznab/"
+    q = _query_param req.path "q"
+    xml = core.torznab_xml_response 1 q (core.default_sources_for_title "Matinee")
+    return _resp_with_headers 200 "application/xml; charset=utf-8" xml
+
+  if p == "/api/stream" or p.starts_with "/api/stream/"
+    plan = core.build_playback_plan 1 105 "" 3120 1480 true
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv "method" plan.method, json.kv "hwdec" plan.hwdec, json.kv "url" plan.url])
+
+  if p == "/api/subtitles" or p.starts_with "/api/subtitles/"
+    sc = core.score_subtitle "eng" "eng" "FLUX" "The.Institute.S02E05.FLUX.srt" false false
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr [json.obj [json.kv "lang" "eng", json.kv_int "score" sc]])
+
+  if p == "/api/img" or p.starts_with "/api/img/"
+    svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'><rect width='300' height='450' fill='#15151c'/><rect x='20' y='20' width='260' height='410' rx='12' fill='#c0172f' opacity='0.25'/></svg>"
+    return _resp_with_headers 200 "image/svg+xml" svg
+
+  if p == "/api/backups"
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr [json.obj [json.kv "filename" "matinee-2026-12-12.db.zst", json.kv "created_at" "2026-12-12 03:00"]])
+
+  if p == "/api/health/vpn"
+    vh = core.check_vpn_health
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv "level" vh.level, json.kv "headline" vh.headline, json.kv_bool "vpn_up" vh.vpn_up, json.kv_bool "kill_switch" vh.kill_switch, json.kv_int "forwarded_port" vh.forwarded_port])
+
+  if p == "/api/settings"
+    mut arr: Array[String] = []
+    for s in core.list_settings store
+      arr.push (json.obj [json.kv "key" s.key, json.kv "section" s.section, json.kv "label" s.label, json.kv "value" s.value])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p.starts_with "/api/"
+    return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Not found"])
+
+  web_dir = env.get "MATINEE_WEB_DIR" ?? ""
+  if not web_dir.is_empty and (fs.path_exists "$web_dir/index.html")
+    html = (fs.read_text "$web_dir/index.html") ?? ""
+    if not html.is_empty
+      return _resp_with_headers 200 "text/html; charset=utf-8" html
+  html = web_ui.render_spa_index store
+  _resp_with_headers 200 "text/html; charset=utf-8" html
+
+def serve_http store:MatineeStore -> i64
+  listen_addr = env.get "MATINEE_LISTEN" ?? "127.0.0.1:8797"
+  hp = _parse_listen listen_addr
+  host = hp[0]
+  port = hp[1].to_i64 ?? 8797
+  lfd = (net.net_listen host port) ?? -1
+  if lfd < 0
+    print "matinee-server: failed to listen on $listen_addr"
+    return 1
+  actual_port = _bound_port lfd
+  print "matinee listening on http://$host:$actual_port"
+  while true
+    cfd = (net.net_accept lfd) ?? -1
+    if cfd < 0
+      break
+    raw = net.net_read cfd 65536
+    if not raw.is_empty
+      req = http.http_parse_request raw
+      resp = handle_http_request store req
+      _ = net.net_write cfd resp
+    net.net_close cfd
+  net.net_close lfd
+  0

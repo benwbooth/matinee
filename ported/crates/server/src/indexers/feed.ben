@@ -1,0 +1,413 @@
+## Auto-ported from feed.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee's own Torznab feeds, one per indexer (`/torznab/{id}/api`), so
+## Sonarr, Radarr, Sportarr (and any other tool) search through Matinee the
+## way they searched through Prowlarr. Like the old debrid-cache-proxy, a
+## release Premiumize already has carries `tag=internal`, which those apps
+## rank first. Download links point back here (`/torznab/{id}/dl`), so site
+## cookies and passkeys never leave Matinee.
+# use super::definition::{newznab_id,Definition}
+# use super::engine::Query
+# use super::{feed_base,feed_key,load_any,mark_cached,search_with,to_source,Purpose,SearchOpts}
+# use crate::AppState
+# use axum::extract::{Path,QueryasQ,State}
+# use axum::http::{header,HeaderMap,StatusCode}
+# use axum::response::{IntoResponse,Response}
+# use axum::routing::get
+# use axum::Router
+# use base64ct::{Base64UrlUnpadded,Encoding}
+# use matinee_core::{Source,SourceRef}
+# use serde::{Deserialize,Serialize}
+# use sha2::{Digest,Sha256}
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::sync::{LazyLock,Mutex}
+# use std::time::Duration
+# rs:feed.rs:26
+def routes -> Router[AppState]
+  (Router_new.route "/torznab/{id}/api" (get api)).route "/torznab/{id}/dl" (get download)
+
+# rs:feed.rs:32
+struct Params
+  t: String
+  apikey: String
+  q: String
+  season: String
+  ep: String
+  imdbid: String
+  tvdbid: String
+  tmdbid: String
+  cat: String
+  limit: Option[i64]
+  offset: Option[i64]
+
+def Params_default -> Params
+  Params
+    t: ""
+    apikey: ""
+    q: ""
+    season: ""
+    ep: ""
+    imdbid: ""
+    tvdbid: ""
+    tmdbid: ""
+    cat: ""
+    limit: None
+    offset: None
+
+# rs:feed.rs:46
+def xml_escape s:String -> String
+  ((((s.replace ["&", "&amp;"]).replace ["<", "&lt;"]).replace [">", "&gt;"]).replace ["\"", "&quot;"]).replace ["'", "&apos;"]
+
+# rs:feed.rs:50
+def xml status:StatusCode body:String -> Response
+  [status, [[header.CONTENT_TYPE, "application/rss+xml; charset=utf-8"]], body].into_response
+
+# rs:feed.rs:54
+def error code:i64 text:String -> Response
+  xml StatusCode.OK "<?xml version=\"1.0\" encoding=\"UTF-8\"?><error code=\"$code\" description=\"${xml_escape text}\"/>"
+
+# rs:feed.rs:59
+def key_ok state:AppState given:String headers:HeaderMap -> bool
+  mut want = feed_key state
+  mut header_key = ((headers.get "x-api-key").and_then (fn (v) = v.to_str.ok)).unwrap_or_default
+  (not given.is_empty and (given == want)) or (not header_key.is_empty and (header_key == want))
+
+## Which app is asking, from its User-Agent.
+# rs:feed.rs:66
+def source_of headers:HeaderMap -> String
+  mut ua = ((headers.get header.USER_AGENT).and_then (fn (v) = v.to_str.ok)).unwrap_or_default.to_lower
+  if ua.contains "sonarr"
+    "sonarr"
+  elif ua.contains "radarr"
+    "radarr"
+  elif ua.contains "sportarr"
+    "sportarr"
+  else
+    "torznab"
+
+## Standard Newznab category names.
+# rs:feed.rs:80
+def CATEGORY_NAMES -> Array[Tuple[i64, String]]
+  [[1000, "Console"], [2000, "Movies"], [2010, "Movies/Foreign"], [2020, "Movies/Other"], [2030, "Movies/SD"], [2040, "Movies/HD"], [2045, "Movies/UHD"], [2050, "Movies/BluRay"], [2060, "Movies/3D"], [2070, "Movies/DVD"], [2080, "Movies/WEB-DL"], [2090, "Movies/x265"], [3000, "Audio"], [4000, "PC"], [5000, "TV"], [5010, "TV/WEB-DL"], [5020, "TV/Foreign"], [5030, "TV/SD"], [5040, "TV/HD"], [5045, "TV/UHD"], [5050, "TV/Other"], [5060, "TV/Sport"], [5070, "TV/Anime"], [5080, "TV/Documentary"], [5090, "TV/x265"], [6000, "XXX"], [7000, "Books"], [8000, "Other"]]
+# rs:feed.rs:88
+def category_name id:i64 -> String
+  ((CATEGORY_NAMES.rs_compat.str_find (fn (i, _) = i == id)) |> map (fn (_, n) = n)) ?? "Other"
+
+## The Newznab categories (top level and children) a definition maps to.
+# rs:feed.rs:93
+def categories r_def:Option[Definition] -> Array[i64]
+  mut out: Array[i64] = match_expr r_def
+  out.sort
+  out.dedup
+  out
+
+# rs:feed.rs:103
+def caps name:String r_def:Option[Definition] -> String
+  mut params = fn (mode, always)
+    mut p: Array[String] = always |> map (fn (s) = s)
+    _if0 = r_def
+    if _if0.is_some
+      mut d = _if0.unwrap
+      for x in (d.caps.modes.get mode).flatten
+        if rs_compat.matches_pat x and not (p.contains x)
+          p.push x
+    p.join ","
+  mut cats = categories r_def
+  mut cat_xml = ""
+  for top in cats |> filter (fn (c) = (c % 1000) == 0)
+    cat_xml += "<category id=\"$top\" name=\"${category_name top}\">"
+    for sub in cats |> filter (fn (c) = ((c % 1000) != 0) and (((c / 1000) * 1000) == top))
+      cat_xml += "<subcat id=\"$sub\" name=\"${category_name sub}\"/>"
+    cat_xml += "</category>"
+  mut has = fn (c) = cats.any (fn (x) = ((x / 1000) * 1000) == c)
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"Matinee: ${xml_escape name}\"/>\n  <limits default=\"100\" max=\"100\"/>\n  <searching>\n    <search available=\"yes\" supportedParams=\"q\"/>\n    <tv-search available=\"" + (rs_compat.if_else (has 5000 or r_def.is_none) "yes" "no") + "\" supportedParams=\"" + (params "tv-search" ["q", "season", "ep"]) + "\"/>\n    <movie-search available=\"" + (rs_compat.if_else (has 2000 or r_def.is_none) "yes" "no") + "\" supportedParams=\"" + (params "movie-search" ["q"]) + "\"/>\n    <music-search available=\"no\" supportedParams=\"q\"/>\n    <audio-search available=\"no\" supportedParams=\"q\"/>\n    <book-search available=\"no\" supportedParams=\"q\"/>\n  </searching>\n  <categories>$cat_xml</categories>\n</caps>"
+
+## A title from the catalog for an id, when the site can't search by ids.
+# rs:feed.rs:150
+def title_for state:AppState kind:String value:String -> Option[Tuple[String, Option[i64]]]
+  mut r = (await (((sqlx_query "SELECT t.title, t.year FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = ? AND x.value = ? LIMIT 1").bind kind).bind value).fetch_optional state.db).ok??
+  Some [search_words (r.get "title"), r.get "year"]
+
+# rs:feed.rs:158
+struct Link
+  i: i64
+  t: String
+  m: Option[String]
+  d: Option[String]
+  h: Option[String]
+
+def Link_default -> Link
+  Link
+    i: 0
+    t: ""
+    m: None
+    d: None
+    h: None
+
+## HMAC-SHA256 (so only links Matinee made are fetched through the VPN).
+# rs:feed.rs:170
+def hmac key:Array[i64] msg:Array[i64] -> String
+  mut k = array_repeat 0 64
+  if key.length > 64
+    k[0:32].copy_from_slice (Sha256_digest key)
+  else
+    k[0:key.length].copy_from_slice key
+  mut inner = (k |> map (fn (b) = b ^ 0x36)).chain msg
+  mut inner = Sha256_digest inner
+  mut outer = (k |> map (fn (b) = b ^ 0x5c)).chain inner
+  ((Sha256_digest outer).take 16) |> map (fn (b) = "$b")
+
+# rs:feed.rs:183
+def dl_url state:AppState s:Source -> String
+  mut link = Link
+    i: s.indexer_id
+    t: s.title
+    m: s.magnet
+    d: (s.download.r_or s.details)
+    h: s.infohash
+  mut payload = Base64UrlUnpadded_encode_string (serde_json_to_string link).unwrap_or_default
+  mut key = feed_key state
+  mut sig = hmac key payload
+  mut file = url_form_urlencoded_byte_serialize s.title
+  "${feed_base state}/torznab/${s.indexer_id}/dl?apikey=$key&link=$payload&sig=$sig&file=$file"
+
+# rs:feed.rs:194
+struct DlParams
+  apikey: String
+  link: String
+  sig: String
+
+def DlParams_default -> DlParams
+  DlParams
+    apikey: ""
+    link: ""
+    sig: ""
+
+# rs:feed.rs:200
+def download State(state):State[AppState] Path(id):Path[i64] headers:HeaderMap p:Q[DlParams] -> Response
+  if not (key_ok state p.apikey headers)
+    return [StatusCode.UNAUTHORIZED, "wrong API key"].into_response
+  mut key = feed_key state
+  if hmac key p.link != p.sig
+    return [StatusCode.FORBIDDEN, "that link wasn't made by Matinee"].into_response
+  _opt1 = ((Base64UrlUnpadded_decode_vec p.link).ok.and_then (fn (b) = (serde_json_from_slice b).ok)) |> filter (fn (l) = l.i == id)
+  if _opt1.is_none
+    return [StatusCode.BAD_REQUEST, "bad link"].into_response
+  mut link = _opt1.unwrap
+  mut src = SourceRef
+    title: link.t
+    magnet: link.m
+    download: link.d
+    infohash: link.h
+    indexer_id: link.i
+  _m2 = await fetch_release state src (source_of headers)
+  match _m2
+    Ok ->
+      _mb3 = _m2.unwrap
+      mut m = _mb3[0].unwrap
+      mut None = _mb3[1]
+      [StatusCode.FOUND, [[header.LOCATION, m]]].into_response
+    Ok ->
+      _mb4 = _m2.unwrap
+      mut bytes = _mb4[1].unwrap
+      mut name = link.t.rs_compat.str_chars |> map (fn (c) = rs_compat.if_else (c.is_alphanumeric or " .-_[]()".contains c) c "_")
+      [StatusCode.OK, [[header.CONTENT_TYPE, "application/x-bittorrent"], [header.CONTENT_DISPOSITION, "attachment; filename=\"$name.torrent\""]], bytes].into_response
+    Ok ->
+      _mb5 = _m2.unwrap
+      mut None = _mb5[0]
+      mut None = _mb5[1]
+      [StatusCode.NOT_FOUND, "that release has no link"].into_response
+    Err ->
+      mut e = _m2.unwrap
+      [StatusCode.BAD_GATEWAY, "$e"].into_response
+
+## Info hashes found by reading detail pages or .torrent files, by link.
+# rs:feed.rs:226
+def HASHES -> LazyLock[Map[String, Option[String]]]
+  LazyLock_new rs_compat.default_val
+## Finds hashes for releases that only have a details page or a .torrent link
+## (a bounded wait; whatever isn't done in time stays unmarked).
+# rs:feed.rs:230
+def fill_hashes state:AppState inout list:Array[Source] -> i64
+  mut jobs = []
+  for _for6 in list.iter_mut.enumerate
+    mut i = _for6[0]
+    mut s = _for6[1]
+    if s.infohash.is_some
+      continue
+    mut key = (s.download.r_or s.details).unwrap_or_default
+    if key.is_empty
+      continue
+    _if7 = HASHES.lock.unwrap.get key
+    if _if7.is_some
+      mut known = _if7.unwrap
+      s.infohash = known
+      continue
+    if jobs.length >= 15
+      continue
+    _tup8 = [state, SourceRef
+      title: s.title
+      magnet: s.magnet
+      download: s.download
+      infohash: None
+      indexer_id: s.indexer_id]
+    mut state = _tup8[0]
+    mut src = _tup8[1]
+    jobs.push [i, key, tokio_spawn async]
+    match_expr (await engine.grab ((http_no_redirect state).ok?) None (((await resolve_source state src).ok?).download?)).ok?
+    )
+    )
+    )
+  mut deadline = tokio_time_Instant_now + rs_compat.Duration_from_secs 12
+  for _for9 in jobs
+    mut i = _for9[0]
+    mut key = _for9[1]
+    mut job = _for9[2]
+    _m10 = await tokio_time_timeout_at deadline job
+    match _m10
+      Ok ->
+        mut h = _m10.unwrap
+        HASHES.lock.unwrap.insert key h
+        list[i].infohash = h
+      _ ->
+        0
+  mut m = HASHES.lock.unwrap
+  if m.length > 20000
+    m.clear
+
+# rs:feed.rs:277
+def pub_date date:Option[String] -> String
+  (date.and_then (fn (d) = ((chrono_DateTime_parse_from_rfc3339 d).ok |> map (fn (t) = t.to_rfc2822)).or_else (fn () = (chrono_DateTime_parse_from_rfc2822 d).ok |> map (fn (t) = t.to_rfc2822)))).unwrap_or_else (fn () = chrono_Utc_now.to_rfc2822)
+
+# rs:feed.rs:282
+def api State(state):State[AppState] Path(id):Path[i64] headers:HeaderMap p:Q[Params] -> Response
+  mut p = p[0]
+  if not (key_ok state p.apikey headers)
+    return error 100 "Invalid API Key"
+  _opt11 = await ((sqlx_query "SELECT * FROM indexers WHERE id = ?").bind id).fetch_optional state.db
+  if _opt11.is_none
+    return error 201 "No such indexer"
+  mut name = row.get "name"
+  mut ix = await load_any state row
+  mut r_def = ix.as_ref.and_then (fn (i) = i.r_def)
+  mut t = p.t.to_lower
+  if t == "caps"
+    return xml StatusCode.OK (caps name r_def.as_ref)
+  mut mode = match_expr t
+  if not (row.get "enabled")
+    return error 900 "This indexer is switched off in Matinee"
+  mut num = fn (s) = s.trim.parse.ok
+  mut imdb = ((Some p.imdbid.trim) |> filter (fn (s) = not s.is_empty)) |> map (fn (i) = rs_compat.if_else (i.starts_with "tt") i "tt$i")
+  _tup12 = [num p.tvdbid, num p.tmdbid]
+  mut tvdb = _tup12[0]
+  mut tmdb = _tup12[1]
+  mut cats = (p.cat.split ",") |> filter_map (fn (c) = c.trim.parse.ok)
+  mut keywords = p.q.trim
+  mut year = None
+  if keywords.is_empty and ((imdb.is_some or tvdb.is_some) or tmdb.is_some)
+    mut supports = fn (param) = r_def.as_ref.is_some_and (fn (d) = d.supports mode param)
+    mut usable = ((imdb.is_some and supports "imdbid") or (tvdb.is_some and supports "tvdbid")) or (tmdb.is_some and supports "tmdbid")
+    if not usable
+      mut found = match_expr [imdb, tvdb, tmdb]
+      _m13 = found
+      match _m13
+        Some ->
+          _mb14 = _m13.unwrap
+          mut words = _mb14[0]
+          mut y = _mb14[1]
+          keywords = words
+          year = y |> filter (fn (_) = mode == "movie-search")
+          _if15 = year
+          if _if15.is_some
+            mut y = _if15.unwrap
+            keywords = "$keywords $y"
+        None -> return xml StatusCode.OK (results state name id [] row)
+  mut rss = ((keywords.is_empty and imdb.is_none) and tvdb.is_none) and tmdb.is_none
+  mut query = Query
+    keywords: keywords
+    mode: mode
+    season: (num p.season)
+    episode: (num p.ep)
+    imdb: imdb
+    tvdb: tvdb
+    tmdb: tmdb
+    year: year
+    categories: cats
+  mut only = [id]
+  mut opts = SearchOpts { purpose: (rs_compat.if_else rss Purpose.Rss Purpose.Automatic), source: (source_of headers), only: (Some only) }
+  _tup16 = await search_with state [query] opts
+  mut found = _tup16[0]
+  mut errors = _tup16[1]
+  if found.is_empty and let
+  Some [_, e] = errors.first
+  if true
+    return error 900 e
+  mut list: Array[Source] = found |> map to_source
+  if not cats.is_empty
+    mut fits = fn (c) = cats.any (fn (w) = rs_compat.if_else ((w % 1000) == 0) (((c / 1000) * 1000) == w) (c == w))
+    list.retain (fn (s) = s.categories.is_empty or s.categories.any (fn (c) = fits c))
+    for s in list
+      if s.categories.is_empty
+        s.categories = [cats[0]]
+  list.sort_by (fn (a, b) = (b.date.cmp a.date).then (b.seeders.cmp a.seeders))
+  mut offset = p.offset ?? 0
+  mut limit = (p.limit ?? 100).rs_compat.clamp_i64 1 100
+  mut page: Array[Source] = (list.skip offset).take limit
+  if not (crate_debrid_key state).is_empty
+    await fill_hashes state page
+    await mark_cached state page
+  xml StatusCode.OK (results state name id page row)
+
+# rs:feed.rs:366
+def results state:AppState name:String id:i64 list:Array[Source] row:SqliteRow -> String
+  mut ratio = (row.try_get "seed_ratio").ok.flatten
+  mut seed_time = (row.try_get "seed_time").ok.flatten
+  mut kind = ((state.indexers.get (row.get "definition")) |> map (fn (d) = d.kind)).unwrap_or_else (fn () = "public")
+  mut items = ""
+  for s in list
+    mut dl = xml_escape (dl_url state s)
+    mut attrs = ""
+    mut attr = fn (n, v) = attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+    for c in s.categories
+      attr "category" c
+    attr "size" s.size
+    _if17 = s.seeders
+    if _if17.is_some
+      mut se = _if17.unwrap
+      attr "seeders" se
+      attr "peers" (se + s.leechers ?? 0)
+    _if18 = s.infohash
+    if _if18.is_some
+      mut h = _if18.unwrap
+      attr "infohash" h
+    _if19 = s.magnet
+    if _if19.is_some
+      mut m = _if19.unwrap
+      attr "magneturl" m
+    attr "downloadvolumefactor" "1"
+    attr "uploadvolumefactor" "1"
+    _if20 = ratio
+    if _if20.is_some
+      mut r = _if20.unwrap
+      attr "minimumratio" r
+    _if21 = seed_time
+    if _if21.is_some
+      mut t = _if21.unwrap
+      attr "minimumseedtime" (t * 60)
+    if s.cached
+      attr "tag" "internal"
+    mut guid = ((s.infohash.r_or s.details).r_or s.download).unwrap_or_else (fn () = s.title)
+    items += "<item><title>${xml_escape s.title}</title><guid isPermaLink=\"false\">${xml_escape guid}</guid><type>${xml_escape kind}</type>" + ((s.details.as_ref |> map (fn (d) = "<comments>${xml_escape d}</comments>")).unwrap_or_default) + "<pubDate>${pub_date s.date.as_deref}</pubDate><size>${s.size}</size><link>$dl</link>" + ((s.categories.first |> map (fn (c) = "<category>$c</category>")).unwrap_or_default) + "<enclosure url=\"$dl\" length=\"${s.size}\" type=\"application/x-bittorrent\"/>$attrs</item>"
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><atom:link href=\"${feed_base state}/torznab/$id/api\" rel=\"self\" type=\"application/rss+xml\"/><title>Matinee: ${xml_escape name}</title><description>Matinee's feed for ${xml_escape name}</description>$items</channel></rss>"
+
+# --- mod tests (rs:feed.rs:423) ---
+# rs:feed.rs:425
+def hmac_matches_rfc4231 -> i64
+  assert_eq_macro (hmac "Jefe" "what do ya want for nothing?") "5bdcc146bf60754e6a042426089575c7"
+

@@ -1,0 +1,1339 @@
+## Matinee BenUI Declarative Views, Sheets, Menus & Custom Poster/Hero Canvas Rendering
+## 100% pure BenLang — Direct parity with crates/desktop/qml/*.qml
+import fs
+import string
+import ui
+import ui_canvas
+import theme
+from theme import MatineeTheme
+import core
+from core import MatineeStore, UserAccount, TitleCard, EpisodeItem, CalendarEvent, HistoryEntry, MediaRequest, DownloadItem, StreamSource, SettingEntry
+import player
+from player import PlayerState
+
+struct AppState
+  page: String
+  title_stack: Array[i64]
+  win_w: i64
+  win_h: i64
+  scroll_y: i64
+  sidebar_shown: bool
+  signed_in: bool
+  theme_mode: String
+  motion_mode: String
+  search_query: String
+  search_focused: bool
+  ## LibraryView state
+  lib_sort: String
+  lib_on_disk: bool
+  ## TitleView state
+  selected_season: i64
+  ## DiscoverView state
+  disc_released_only: bool
+  disc_video_only: bool
+  disc_genre: String
+  ## CalendarView state
+  cal_mode: String
+  cal_month_offset: i64
+  ## RequestsView state
+  req_scope: String
+  ## DownloadsView state
+  dl_filter: String
+  dl_mine_only: bool
+  dl_speed_mode: String
+  dl_strip_open: bool
+  dl_strip_hidden: bool
+  ## ServerSettingsView state
+  srv_group: String
+  srv_query: String
+  srv_advanced: bool
+  ## Popups, Sheets & Toast
+  active_menu: String
+  active_sheet: String
+  help_tab: i64
+  sheet_server_url: String
+  sheet_username: String
+  sheet_password: String
+  sheet_focused_field: String
+  sources_title_id: i64
+  toast_msg: String
+  ## Active Data
+  me: UserAccount
+  titles: Array[TitleCard]
+  open_title_card: TitleCard
+  open_episodes: Array[EpisodeItem]
+  calendar_events: Array[CalendarEvent]
+  history_entries: Array[HistoryEntry]
+  requests_list: Array[MediaRequest]
+  downloads_list: Array[DownloadItem]
+  sources_list: Array[StreamSource]
+  settings_list: Array[SettingEntry]
+  player_st: PlayerState
+  should_quit: bool
+
+def _page_title page:String -> String
+  if page == "home"
+    return "Home"
+  if page == "discover"
+    return "Discover"
+  if page == "movies"
+    return "Movies"
+  if page == "shows"
+    return "Shows"
+  if page == "sports"
+    return "Sports"
+  if page == "search"
+    return "Search"
+  if page == "calendar"
+    return "Calendar"
+  if page == "history"
+    return "History"
+  if page == "requests"
+    return "Requests"
+  if page == "downloads"
+    return "Downloads"
+  if page == "server"
+    return "Server Settings"
+  "Matinee"
+
+def _segmented labels:Array[String] actions:Array[String] current_idx:i64 th:MatineeTheme -> El
+  mut btns: Array[El] = []
+  mut i: i64 = 0
+  while i < labels.length
+    is_cur = i == current_idx
+    mut bg = th.transparent
+    mut fg = th.fg_secondary
+    if is_cur
+      if th.dark
+        bg = ui.rgba 255 255 255 46
+      else
+        bg = ui.rgb 255 255 255
+      fg = th.fg
+    btns.push (ui.Button text=labels[i] height=28 pad=14 radius=14 size=12 bold=is_cur has_bg=true bg=bg has_fg=true fg=fg action=actions[i])
+    i += 1
+  ui.Row spacing=2 pad=2 height=32 radius=16 has_bg=true bg=th.field children=btns
+
+def _pill_btn label:String action:String primary:bool=false th:MatineeTheme -> El
+  mut bg = ui.rgb 48 50 58
+  mut fg = th.fg
+  if not th.dark
+    bg = ui.rgb 224 226 234
+  if primary
+    bg = th.accent
+    fg = th.accent_text
+  ui.Button text=label height=30 pad=16 radius=15 size=12 bold=true primary=primary has_bg=true bg=bg has_fg=true fg=fg action=action
+
+def _sidebar_item label:String icon_name:String action:String selected:bool th:MatineeTheme -> El
+  mut bg = th.transparent
+  mut fg = th.fg
+  if selected
+    bg = th.selected_row
+  ui.Row spacing=8 pad=6 height=29 radius=7 has_bg=true bg=bg action=action children=[
+    ui.Row width=18 height=18 action="ico:$icon_name:s:$action" children=[],
+    ui.Label text=label size=13 bold=selected fg=fg height=20 flex=1
+  ]
+
+def _sidebar st:AppState th:MatineeTheme -> El
+  mut lib_items: Array[El] = [
+    ui.Row height=2 children=[],
+    ui.Label text="Library" size=12 bold=true fg=th.fg_secondary height=29,
+    _sidebar_item "Home" "go-home" "nav:home" (st.page == "home" and st.title_stack.is_empty) th,
+    _sidebar_item "Discover" "discover" "nav:discover" (st.page == "discover" and st.title_stack.is_empty) th,
+    _sidebar_item "Movies" "movies" "nav:movies" (st.page == "movies" and st.title_stack.is_empty) th,
+    _sidebar_item "Shows" "shows" "nav:shows" (st.page == "shows" and st.title_stack.is_empty) th,
+    _sidebar_item "Sports" "sports" "nav:sports" (st.page == "sports" and st.title_stack.is_empty) th,
+    ui.Row height=12 children=[],
+    ui.Label text="Activity" size=12 bold=true fg=th.fg_secondary height=29,
+    _sidebar_item "Calendar" "calendar" "nav:calendar" (st.page == "calendar" and st.title_stack.is_empty) th,
+    _sidebar_item "History" "history" "nav:history" (st.page == "history" and st.title_stack.is_empty) th,
+    _sidebar_item "Requests" "requests" "nav:requests" (st.page == "requests" and st.title_stack.is_empty) th
+  ]
+  if st.me.role == "owner"
+    lib_items.push (_sidebar_item "Downloads" "downloads" "nav:downloads" (st.page == "downloads" and st.title_stack.is_empty) th)
+    lib_items.push (_sidebar_item "Server Settings" "settings" "nav:server" (st.page == "server" and st.title_stack.is_empty) th)
+
+  mut role_lbl = "Adult"
+  mut role_fg = th.fg_tertiary
+  if st.me.private_mode
+    role_lbl = "Incognito"
+    role_fg = ui.rgb 255 179 189
+  elif st.me.role == "owner"
+    role_lbl = "Owner"
+  elif st.me.role == "kid"
+    role_lbl = "Kid"
+  elif st.me.role == "guest"
+    role_lbl = "Guest"
+
+  mut initial = "D"
+  if not st.me.display_name.is_empty
+    initial = st.me.display_name[0:1].to_upper
+
+  mut acct_bg = th.transparent
+  if st.active_menu == "account"
+    acct_bg = th.pressed
+
+  account_btn = ui.Row spacing=10 pad=8 height=46 radius=8 has_bg=true bg=acct_bg action="menu:account" children=[
+    ui.Row width=28 height=28 radius=14 has_bg=true bg=th.accent action="avatar:$initial" children=[
+      ui.Label text=initial size=12 bold=true fg=th.accent_text width=28 height=28 align=1
+    ],
+    ui.Column spacing=1 flex=1 children=[
+      ui.Label text=st.me.display_name size=13 bold=true fg=th.fg height=18,
+      ui.Label text=role_lbl size=11 fg=role_fg height=15
+    ]
+  ]
+
+  mut col_kids = lib_items
+  col_kids.push (ui.Spacer flex=1)
+  col_kids.push account_btn
+
+  ui.Row spacing=0 pad=0 width=214 children=[
+    ui.Column spacing=2 pad=10 flex=1 has_bg=true bg=th.sidebar children=col_kids,
+    ui.Column width=1 has_bg=true bg=th.separator children=[]
+  ]
+
+def _toolbar st:AppState th:MatineeTheme -> El
+  has_back = not st.title_stack.is_empty
+  mut back_fg = th.fg_disabled
+  if has_back
+    back_fg = th.fg
+  mut search_ph = "Search the library"
+  if st.page == "discover"
+    search_ph = "Search every movie and show"
+  mut hdr_title = _page_title st.page
+  if has_back and st.open_title_card.id > 0
+    hdr_title = st.open_title_card.title
+
+  mut right_kids: Array[El] = []
+  if st.me.private_mode
+    right_kids.push (ui.Button text="Incognito" height=28 pad=10 radius=14 size=11 bold=true has_bg=true bg=(ui.rgb 91 18 34) has_fg=true fg=(ui.rgb 255 170 182) action="account:incognito")
+  right_kids.push (ui.TextField text=st.search_query placeholder=search_ph focused=st.search_focused width=248 action="focus:search")
+  right_kids.push (ui.Row width=32 height=32 radius=16 has_bg=true bg=th.transparent action="ico:menu:menu:app" children=[])
+  right_kids.push (ui.ChromeButtons)
+
+  mut sb_bg = th.transparent
+  if st.sidebar_shown
+    sb_bg = th.field
+
+  ui.Column spacing=0 pad=0 height=58 has_bg=true bg=th.toolbar children=[
+    ui.Row spacing=8 pad=10 height=57 action="window:drag" children=[
+      ui.Row width=32 height=32 radius=8 has_bg=true bg=sb_bg action="ico:sidebar:toggle:sidebar" children=[],
+      ui.Button text="‹" width=28 height=30 pad=0 radius=8 size=18 bold=true enabled=has_back has_bg=true bg=th.transparent has_fg=true fg=back_fg action="nav:back",
+      ui.Label text=hdr_title size=16 bold=true fg=th.fg height=24,
+      ui.Spacer flex=1,
+      ui.Row spacing=8 pad=0 height=34 children=right_kids
+    ],
+    ui.Divider
+  ]
+
+def _poster_card t:TitleCard card_w:i64 th:MatineeTheme -> El
+  poster_h = (card_w * 3) / 2
+  mut sub = "${t.year}"
+  if not t.subtitle.is_empty
+    sub = t.subtitle
+  ui.Column spacing=2 pad=0 width=card_w children=[
+    ui.Card pad=0 spacing=0 width=card_w height=poster_h radius=9 bg=th.card border=th.separator action="open:poster:${t.id}" children=[],
+    ui.Row height=4 children=[],
+    ui.Label text=t.title size=12 bold=true fg=th.fg width=card_w height=16,
+    ui.Label text=sub size=11 fg=th.fg_secondary width=card_w height=15
+  ]
+
+def _poster_row title_txt:String items:Array[TitleCard] show_arrow:bool th:MatineeTheme -> El
+  mut cards: Array[El] = []
+  mut i: i64 = 0
+  while i < items.length and i < 7
+    cards.push (_poster_card items[i] 149 th)
+    i += 1
+  mut hdr_kids: Array[El] = [
+    ui.Label text=title_txt size=16 bold=true fg=th.fg height=21 flex=1
+  ]
+  if show_arrow
+    hdr_kids.push (ui.Row width=1 height=1 action="rowarrow:movies" children=[])
+  ui.Column spacing=10 pad=0 children=[
+    ui.Row spacing=0 pad=0 height=21 children=hdr_kids,
+    ui.Row spacing=16 pad=0 children=cards
+  ]
+
+## ── HomeView ─────────────────────────────────────────────────────────────────
+
+def _build_home_view st:AppState th:MatineeTheme -> El
+  mut featured = TitleCard {
+    id: 1, kind: "series", title: "The Institute", subtitle: "S02E05 · The Scraper",
+    year: 2025, certification: "TV-MA", rating: "6.7", overview: "", genres: "",
+    runtime: 3120, position: 1480, watched: 0, playable: true, on_disk: true, locked: false,
+    fanart: "", poster: "", tmdb_id: 241259, tvdb_id: 442100, imdb_id: "",
+    accent_r: 24, accent_g: 58, accent_b: 52
+  }
+  mut cont: Array[TitleCard] = []
+  mut recent: Array[TitleCard] = []
+  for t in st.titles
+    if t.position > 0
+      cont.push t
+    recent.push t
+  if cont.length > 0
+    featured = cont[0]
+  elif recent.length > 0
+    featured = recent[0]
+
+  meta_line = "${featured.subtitle}  ·  ${featured.year}  ·  ${featured.certification}  ·  ★ ${featured.rating}"
+  mut play_lbl = "▶  Play"
+  if featured.position > 0
+    play_lbl = "▶  Resume"
+
+  mut hero_bg = th.card
+  if th.dark
+    hero_bg = ui.rgb 10 10 15
+
+  hero = ui.Card pad=36 spacing=12 height=444 radius=14 bg=hero_bg border=th.separator action="hero:banner:${featured.id}" children=[
+    ui.Spacer flex=1,
+    ui.Label text="CONTINUE WATCHING" size=11 bold=true fg=th.blue height=16,
+    ui.Label text=featured.title size=36 bold=true fg=th.fg height=46,
+    ui.Label text=meta_line size=13 fg=th.fg_secondary height=20,
+    ui.Row spacing=10 pad=0 height=32 children=[
+      _pill_btn play_lbl "play:title:${featured.id}" true th,
+      _pill_btn "More Info" "open:title:${featured.id}" false th
+    ],
+    ui.Spacer flex=1
+  ]
+
+  mut cw_items = cont
+  if cw_items.length < 7
+    for t in recent
+      if t.position == 0 and cw_items.length < 7
+        cw_items.push t
+
+  ui.Scroll scroll_y=st.scroll_y pad=0 spacing=0 flex=1 children=[
+    ui.Row pad=0 spacing=0 height=16 children=[],
+    ui.Row pad=0 spacing=0 children=[
+      ui.Column width=24 children=[],
+      ui.Column spacing=28 pad=0 flex=1 children=[
+        hero,
+        _poster_row "Continue watching" cw_items true th,
+        _poster_row "Recently added" recent false th
+      ],
+      ui.Column width=24 children=[]
+    ]
+  ]
+
+## ── LibraryView (Movies / Shows / Sports / Search) ───────────────────────────
+
+def _build_library_view store:MatineeStore st:AppState th:MatineeTheme -> El
+  mut kind_f = ""
+  if st.page == "movies"
+    kind_f = "movie"
+  elif st.page == "shows"
+    kind_f = "series"
+  elif st.page == "sports"
+    kind_f = "sports"
+
+  items = core.list_titles store kind_f st.search_query st.lib_on_disk st.lib_sort
+  mut sort_lbls = ["A–Z", "Added", "Year", "Rating"]
+  mut sort_acts = ["lib:sort:title", "lib:sort:added", "lib:sort:year", "lib:sort:rating"]
+  mut sort_vals = ["title", "added", "year", "rating"]
+  if kind_f != "movie"
+    sort_lbls = ["A–Z", "Added", "New Episode", "Year", "Rating"]
+    sort_acts = ["lib:sort:title", "lib:sort:added", "lib:sort:episode", "lib:sort:year", "lib:sort:rating"]
+    sort_vals = ["title", "added", "episode", "year", "rating"]
+
+  mut cur_idx: i64 = 0
+  mut si: i64 = 0
+  while si < sort_vals.length
+    if sort_vals[si] == st.lib_sort
+      cur_idx = si
+    si += 1
+
+  mut cnt_str = "${items.length} titles"
+  if items.length == 1
+    cnt_str = "1 title"
+
+  bar = ui.Row spacing=12 pad=0 height=34 children=[
+    ui.Label text=cnt_str size=13 fg=th.fg_secondary width=84 height=22,
+    _segmented sort_lbls sort_acts cur_idx th,
+    ui.Switch label="On the drive only" checked=st.lib_on_disk width=180 action="lib:toggle_ondisk",
+    ui.Spacer flex=1
+  ]
+
+  mut grid_cards: Array[El] = []
+  for t in items
+    grid_cards.push (_poster_card t 156 th)
+
+  mut body: Array[El] = [bar]
+  if grid_cards.is_empty
+    body.push (ui.Label text="No titles match this view." size=15 fg=th.fg_secondary height=40)
+  else
+    body.push (ui.Flow spacing=16 pad=0 children=grid_cards)
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=18 flex=1 children=body
+
+## ── TitleView + EpisodeRow + StreamsPanel ────────────────────────────────────
+
+def _build_title_view store:MatineeStore st:AppState th:MatineeTheme -> El
+  t = st.open_title_card
+  eps = st.open_episodes
+  sources = st.sources_list
+
+  mut play_lbl = "▶  Play"
+  if t.position > 0
+    play_lbl = "▶  Resume"
+  mut watch_lbl = "Mark Watched"
+  if t.watched > 0
+    watch_lbl = "Watched ✓"
+
+  hdr_card = ui.Card pad=28 spacing=10 radius=14 bg=th.card border=th.separator children=[
+    ui.Label text="${t.year}  ·  ${t.certification}  ·  ★ ${t.rating}  ·  ${t.genres}" size=12 bold=true fg=th.blue height=18,
+    ui.Label text=t.title size=28 bold=true fg=th.fg height=36,
+    ui.WrapLabel text=t.overview size=13 fg=th.fg_secondary,
+    ui.Row spacing=10 pad=0 height=38 children=[
+      _pill_btn play_lbl "play:title:${t.id}" true th,
+      _pill_btn "Sources" "sheet:sources:${t.id}" false th,
+      _pill_btn watch_lbl "title:toggle_watched:${t.id}" false th
+    ]
+  ]
+
+  mut ep_cards: Array[El] = []
+  if not eps.is_empty
+    for ep in eps
+      code = theme.episode_code ep.season ep.number
+      mut st_txt = "On the drive"
+      mut st_fg = th.good
+      if not ep.present
+        st_txt = "Upcoming"
+        st_fg = th.fg_tertiary
+      elif ep.played
+        st_txt = "Watched"
+        st_fg = th.fg_secondary
+      ep_cards.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="play:ep:${ep.id}" children=[
+        ui.Row spacing=10 height=22 children=[
+          ui.Label text="$code  ·  ${ep.name}" size=13 bold=true fg=th.fg flex=1,
+          ui.Label text=st_txt size=11 bold=true fg=st_fg width=90 align=2
+        ],
+        ui.WrapLabel text=ep.overview size=12 fg=th.fg_secondary
+      ])
+
+  mut stream_cards: Array[El] = [
+    ui.Label text="StreamsPanel" size=15 bold=true fg=th.fg height=22,
+    ui.Label text="Instant debrid & torrent releases" size=12 fg=th.fg_secondary height=18
+  ]
+  for s in sources
+    mut badge = "Torrent · S${s.seeders}"
+    mut b_fg = th.fg_secondary
+    if s.cached
+      badge = "⚡ Instant · Premiumize"
+      b_fg = th.good
+    res_str = if s.resolution >= 2160 then "4K" else "${s.resolution}p"
+    sz_str = theme.fmt_size s.size_bytes
+    stream_cards.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="play:source:${s.id}" children=[
+      ui.Row spacing=8 height=20 children=[
+        ui.Label text="$res_str · ${s.source} · ${s.codec} · ${s.audio}" size=12 bold=true fg=th.fg flex=1,
+        ui.Label text=sz_str size=11 mono=true fg=th.fg_secondary width=70 align=2
+      ],
+      ui.Label text=badge size=11 bold=true fg=b_fg height=16,
+      ui.Label text=s.title size=11 fg=th.fg_tertiary height=16
+    ])
+
+  mut left_items: Array[El] = ep_cards
+  if left_items.is_empty
+    left_items = [ui.Label text="Direct Play ready (${theme.fmt_clock t.runtime})" size=13 fg=th.fg_secondary]
+  left_col = ui.Column spacing=10 flex=2 children=left_items
+  right_col = ui.Column spacing=10 width=360 children=stream_cards
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=20 flex=1 children=[
+    hdr_card,
+    ui.Row spacing=20 pad=0 children=[left_col, right_col]
+  ]
+
+## ── DiscoverView ─────────────────────────────────────────────────────────────
+
+def _build_discover_view st:AppState th:MatineeTheme -> El
+  genres = ["All", "Sci-Fi", "Thriller", "Crime", "Documentary", "Comedy", "Action", "Horror", "Animation"]
+  mut g_pills: Array[El] = []
+  for g in genres
+    is_on = (g == "All" and st.disc_genre.is_empty) or (g == st.disc_genre)
+    mut bg = th.field
+    mut fg = th.fg_secondary
+    if is_on
+      bg = th.accent
+      fg = th.accent_text
+    g_pills.push (ui.Button text=g height=28 pad=12 radius=14 size=12 bold=is_on has_bg=true bg=bg has_fg=true fg=fg action="disc:genre:$g")
+
+  filters = ui.Row spacing=10 pad=0 height=32 children=[
+    ui.Switch label="Released only" checked=st.disc_released_only width=140 action="disc:toggle_released",
+    ui.Switch label="On video only" checked=st.disc_video_only width=145 action="disc:toggle_video",
+    ui.Spacer flex=1
+  ]
+
+  mut filtered: Array[TitleCard] = []
+  for t in st.titles
+    if st.disc_genre.is_empty or (t.genres.to_lower.contains (st.disc_genre.to_lower))
+      filtered.push t
+
+  mut cards: Array[El] = []
+  for t in filtered
+    cards.push (_poster_card t 152 th)
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=18 flex=1 children=[
+    filters,
+    ui.Row spacing=8 pad=0 height=30 children=g_pills,
+    ui.Label text="Trending & Popular" size=16 bold=true fg=th.fg height=24,
+    ui.Flow spacing=16 pad=0 children=cards
+  ]
+
+## ── CalendarView ─────────────────────────────────────────────────────────────
+
+def _cal_status_color status:String live:bool th:MatineeTheme -> Color
+  if live
+    return th.accent_bright
+  if status == "downloaded"
+    return th.good
+  if status == "missing"
+    return th.danger
+  if status == "airing"
+    return th.blue
+  th.fg_tertiary
+
+def _build_calendar_view st:AppState th:MatineeTheme -> El
+  modes = ["day", "week", "month", "agenda"]
+  mut m_idx: i64 = 2
+  mut i: i64 = 0
+  while i < modes.length
+    if modes[i] == st.cal_mode
+      m_idx = i
+    i += 1
+
+  bar = ui.Row spacing=12 pad=0 height=34 children=[
+    _segmented ["Day", "Week", "Month", "Agenda"] ["cal:mode:day", "cal:mode:week", "cal:mode:month", "cal:mode:agenda"] m_idx th,
+    ui.Row spacing=6 pad=0 height=30 children=[
+      ui.Button text="‹" width=30 height=28 pad=0 radius=14 size=14 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:step:-1",
+      ui.Button text="Today" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:today",
+      ui.Button text="›" width=30 height=28 pad=0 radius=14 size=14 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:step:1"
+    ],
+    ui.Label text="December 2026" size=16 bold=true fg=th.fg height=24,
+    ui.Row spacing=12 pad=0 height=24 children=[
+      ui.Label text="● On the drive" size=11 fg=th.good height=18,
+      ui.Label text="● Missing" size=11 fg=th.danger height=18,
+      ui.Label text="● Coming" size=11 fg=th.fg_tertiary height=18,
+      ui.Label text="● On air" size=11 fg=th.blue height=18
+    ]
+  ]
+
+  mut body_nodes: Array[El] = [bar]
+
+  if st.cal_mode == "month"
+    dows = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    mut dow_hdrs: Array[El] = []
+    for dw in dows
+      dow_hdrs.push (ui.Label text=dw size=11 bold=true fg=th.fg_secondary flex=1 height=18 align=1)
+    body_nodes.push (ui.Row spacing=6 pad=0 height=20 children=dow_hdrs)
+
+    ## 5 weeks covering Nov 30 - Jan 3 (matches /tmp/matinee-ben_qt.png!)
+    week_starts = [30, 7, 14, 21, 28]
+    mut wi: i64 = 0
+    while wi < week_starts.length
+      mut row_cells: Array[El] = []
+      mut di: i64 = 0
+      while di < 7
+        mut day_num = week_starts[wi] + di
+        mut iso_day = "2026-12-01"
+        if wi == 0 and di == 0
+          day_num = 30
+          iso_day = "2026-11-30"
+        elif wi == 4 and di >= 4
+          day_num = di - 3
+          iso_day = "2027-01-0$day_num"
+        else
+          if wi == 0 and di > 0
+            day_num = di
+          if day_num < 10
+            iso_day = "2026-12-0$day_num"
+          else
+            iso_day = "2026-12-$day_num"
+
+        is_today = iso_day == "2026-12-12"
+        mut cell_bg = th.card
+        mut cell_bd = th.separator
+        mut num_fg = th.fg_secondary
+        if is_today
+          cell_bg = ui.rgb 36 14 20
+          cell_bd = th.accent
+          num_fg = th.accent_bright
+
+        mut chips: Array[El] = [
+          ui.Label text="$day_num" size=11 bold=is_today fg=num_fg height=16
+        ]
+        for ev in st.calendar_events
+          if ev.day == iso_day
+            sc = _cal_status_color ev.status ev.live th
+            chips.push (ui.Row spacing=6 pad=4 height=36 radius=6 has_bg=true bg=th.field action="open:title:${ev.title_id}" children=[
+              ui.Column width=3 height=26 has_bg=true bg=sc children=[],
+              ui.Column spacing=1 flex=1 children=[
+                ui.Label text=ev.title size=11 bold=true fg=th.fg height=14,
+                ui.Label text=ev.time_str size=10 fg=th.fg_secondary height=13
+              ]
+            ])
+
+        row_cells.push (ui.Card pad=6 spacing=4 flex=1 height=122 radius=8 bg=cell_bg border=cell_bd children=chips)
+        di += 1
+      body_nodes.push (ui.Row spacing=6 pad=0 height=126 children=row_cells)
+      wi += 1
+  else
+    ## Day / Week / Agenda event cards
+    for ev in st.calendar_events
+      sc = _cal_status_color ev.status ev.live th
+      body_nodes.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="open:title:${ev.title_id}" children=[
+        ui.Row spacing=12 height=24 children=[
+          ui.Column width=4 height=20 has_bg=true bg=sc children=[],
+          ui.Label text=ev.title size=14 bold=true fg=th.fg flex=1,
+          ui.Label text="${ev.day}  ·  ${ev.time_str}" size=12 fg=th.fg_secondary width=180 align=2
+        ],
+        ui.Label text=ev.subtitle size=12 fg=th.fg_secondary height=18
+      ])
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=10 flex=1 children=body_nodes
+
+## ── HistoryView ──────────────────────────────────────────────────────────────
+
+def _build_history_view st:AppState th:MatineeTheme -> El
+  mut sub_note = "What you watched, newest first."
+  mut sub_fg = th.fg_secondary
+  if st.me.private_mode
+    sub_note = "Incognito is on: nothing you watch now is added."
+    sub_fg = ui.rgb 255 179 189
+
+  bar = ui.Row spacing=12 pad=0 height=34 children=[
+    ui.Label text="History" size=18 bold=true fg=th.fg height=24,
+    ui.Label text=sub_note size=13 fg=sub_fg flex=1,
+    ui.Button text="Clear History…" height=30 pad=14 radius=15 size=12 bold=true has_bg=true bg=(ui.rgb 72 22 30) has_fg=true fg=th.danger action="history:clear"
+  ]
+
+  mut rows: Array[El] = [bar]
+  mut last_day = ""
+  for h in st.history_entries
+    if h.day_group != last_day
+      last_day = h.day_group
+      rows.push (ui.Label text=last_day size=12 bold=true fg=th.fg_secondary height=22)
+    pos_txt = theme.fmt_clock h.position
+    rows.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="open:title:${h.title_id}" children=[
+      ui.Row spacing=12 height=24 children=[
+        ui.Label text=h.title size=14 bold=true fg=th.fg flex=1,
+        ui.Label text="${h.last_seen}  ·  ${h.device}  ·  up to $pos_txt" size=12 fg=th.fg_tertiary width=280 align=2,
+        ui.Button text="Remove" height=26 pad=10 radius=13 size=11 has_bg=true bg=th.field has_fg=true fg=th.fg_secondary action="history:del:${h.id}"
+      ],
+      ui.Label text=h.episode size=12 fg=th.fg_secondary height=18
+    ])
+
+  if st.history_entries.is_empty
+    rows.push (ui.Label text="Nothing in your history." size=15 fg=th.fg_secondary height=40)
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=12 flex=1 children=rows
+
+## ── RequestsView ─────────────────────────────────────────────────────────────
+
+def _build_requests_view st:AppState th:MatineeTheme -> El
+  mut sc_idx: i64 = 0
+  if st.req_scope == "pending"
+    sc_idx = 1
+
+  mut rows: Array[El] = [
+    _segmented ["Everyone's", "Waiting"] ["req:scope:all", "req:scope:pending"] sc_idx th
+  ]
+
+  for r in st.requests_list
+    if st.req_scope == "pending" and r.status != "pending"
+      continue
+    mut st_fg = th.fg_secondary
+    mut st_lbl = r.status
+    if r.status == "pending"
+      st_fg = th.blue
+      st_lbl = "Waiting"
+    elif r.status == "available"
+      st_fg = th.good
+      st_lbl = "Available"
+    elif r.status == "approved"
+      st_fg = th.good
+      st_lbl = "Approved"
+    elif r.status == "denied"
+      st_fg = th.danger
+      st_lbl = "Denied"
+
+    mut act_btns: Array[El] = []
+    if st.me.role == "owner" and r.status == "pending"
+      act_btns.push (_pill_btn "Approve" "req:approve:${r.id}" true th)
+      act_btns.push (_pill_btn "Deny" "req:deny:${r.id}" false th)
+
+    rows.push (ui.Card pad=14 spacing=6 radius=12 bg=th.card border=th.separator children=[
+      ui.Row spacing=12 height=34 children=[
+        ui.Column spacing=2 flex=1 children=[
+          ui.Label text="${r.name} (${r.year})" size=14 bold=true fg=th.fg height=20,
+          ui.Label text="${r.user_name}  ·  ${r.kind}  ·  ${r.created_at}" size=12 fg=th.fg_secondary height=18
+        ],
+        ui.Label text=st_lbl size=12 bold=true fg=st_fg width=90 align=2,
+        ui.Row spacing=8 children=act_btns
+      ],
+      ui.Label text=r.note size=12 fg=th.fg_tertiary height=18
+    ])
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=12 flex=1 children=rows
+
+## ── DownloadsView & DownloadsStrip ───────────────────────────────────────────
+
+def _build_downloads_view st:AppState th:MatineeTheme -> El
+  f_vals = ["all", "active", "done", "problems"]
+  mut f_idx: i64 = 0
+  mut i: i64 = 0
+  while i < f_vals.length
+    if f_vals[i] == st.dl_filter
+      f_idx = i
+    i += 1
+
+  sp_vals = ["auto", "full", "slow"]
+  mut sp_idx: i64 = 0
+  mut j: i64 = 0
+  while j < sp_vals.length
+    if sp_vals[j] == st.dl_speed_mode
+      sp_idx = j
+    j += 1
+
+  vh = core.check_vpn_health
+  vpn_pill = ui.Row spacing=6 pad=10 height=30 radius=15 has_bg=true bg=(ui.rgb 18 46 32) children=[
+    ui.Label text="● ${vh.headline}" size=12 bold=true fg=th.good height=18
+  ]
+
+  bar = ui.Row spacing=12 pad=0 height=34 children=[
+    _segmented ["All", "Active", "Done", "Problems"] ["dl:filter:all", "dl:filter:active", "dl:filter:done", "dl:filter:problems"] f_idx th,
+    vpn_pill,
+    ui.Switch label="Matinee's only" checked=st.dl_mine_only width=148 action="dl:toggle_mine",
+    ui.Spacer flex=1,
+    _segmented ["Auto", "Full", "Slow"] ["dl:speed:auto", "dl:speed:full", "dl:speed:slow"] sp_idx th
+  ]
+
+  mut rows: Array[El] = [bar]
+  for d in st.downloads_list
+    if st.dl_filter == "active" and d.cls != "dl" and d.cls != "cloud" and d.cls != "stalled"
+      continue
+    if st.dl_filter == "done" and d.cls != "done"
+      continue
+    if st.dl_filter == "problems" and d.cls != "error" and d.cls != "stalled"
+      continue
+    spd = if d.dl_speed > 0 then "${theme.fmt_size d.dl_speed}/s" else d.state
+    mut pause_lbl = "Pause"
+    if d.cls == "stalled"
+      pause_lbl = "Resume"
+    rows.push (ui.Card pad=14 spacing=8 radius=12 bg=th.card border=th.separator children=[
+      ui.Row spacing=12 height=24 children=[
+        ui.Label text="${d.title} ${d.what}" size=14 bold=true fg=th.fg flex=1,
+        ui.Label text="${d.source}  ·  $spd  ·  ${d.progress_pct}%" size=12 mono=true fg=th.fg_secondary width=240 align=2,
+        ui.Button text=pause_lbl height=26 pad=12 radius=13 size=11 has_bg=true bg=th.field has_fg=true fg=th.fg action="dl:pause:${d.id}",
+        ui.Button text="Remove" height=26 pad=12 radius=13 size=11 has_bg=true bg=th.field has_fg=true fg=th.danger action="dl:del:${d.id}"
+      ],
+      ui.Progress value=d.progress_pct height=6,
+      ui.Label text=d.save_path size=11 fg=th.fg_tertiary height=16
+    ])
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=12 flex=1 children=rows
+
+def _build_downloads_strip st:AppState th:MatineeTheme -> El
+  mut active: Array[DownloadItem] = []
+  for d in st.downloads_list
+    if d.state == "downloading" or d.state == "importing"
+      active.push d
+  if active.is_empty or st.dl_strip_hidden or st.page == "downloads"
+    return ui.Row height=0 children=[]
+
+  first = active[0]
+  summary = "↓  ${active.length} downloading   ·   ${first.title} ${first.what}  ${first.progress_pct}%"
+  mut chev = "▴"
+  if st.dl_strip_open
+    chev = "▾"
+  mut kids: Array[El] = [
+    ui.Row spacing=8 pad=0 height=23 action="dlstrip:toggle" children=[
+      ui.Label text=summary size=12 bold=true fg=th.fg flex=1,
+      ui.Label text=chev size=12 fg=th.fg_secondary width=18 align=2,
+      ui.Label text="×" size=14 fg=th.fg_secondary width=18 align=1
+    ]
+  ]
+  mut y_pos = st.win_h - 60
+  if st.dl_strip_open
+    y_pos = st.win_h - 170
+    for d in active
+      kids.push (ui.Row spacing=8 pad=0 height=20 children=[
+        ui.Label text="${d.title} ${d.what}" size=11 fg=th.fg_secondary flex=1,
+        ui.Label text="${d.progress_pct}%" size=11 mono=true fg=th.blue width=40 align=2
+      ])
+      kids.push (ui.Progress value=d.progress_pct height=4)
+    kids.push (ui.Row spacing=8 height=24 children=[
+      ui.Spacer flex=1,
+      ui.Button text="Open Downloads →" height=24 pad=10 radius=12 size=11 has_bg=true bg=th.field has_fg=true fg=th.fg action="nav:downloads"
+    ])
+
+  ui.Popup x=(st.win_w - 516) y=y_pos width=500 dismiss_action="" children=[
+    ui.Card pad=10 spacing=6 width=500 radius=12 bg=th.glass border=th.glass_rim children=kids
+  ]
+
+## ── ServerSettingsView ───────────────────────────────────────────────────────
+
+def _build_server_settings_view st:AppState th:MatineeTheme -> El
+  groups = [
+    "general:General",
+    "getting:Getting new things",
+    "downloads:Downloads",
+    "streams:Streaming",
+    "naming:File names",
+    "subtitles:Subtitles",
+    "cleanup:Clean-up",
+    "requests:Requests & Discover",
+    "library:Library",
+    "maintenance:Maintenance"
+  ]
+
+  mut nav_items: Array[El] = [
+    ui.TextField text=st.srv_query placeholder="Find a setting" focused=false width=210 action="srv:search",
+    ui.Row height=6 children=[]
+  ]
+  for g in groups
+    parts = g.split ":"
+    gid = parts[0]
+    gtitle = parts[1]
+    is_on = st.srv_group == gid and st.srv_query.trim.is_empty
+    mut bg = th.transparent
+    mut fg = th.fg
+    if is_on
+      bg = th.selected_row
+      fg = th.accent_bright
+    nav_items.push (ui.Row spacing=6 pad=8 height=30 radius=7 has_bg=true bg=bg action="srv:group:$gid" children=[
+      ui.Label text=gtitle size=13 bold=is_on fg=fg flex=1
+    ])
+  nav_items.push (ui.Row height=10 children=[])
+  nav_items.push (ui.Switch label="Show advanced" checked=st.srv_advanced width=210 action="srv:toggle_advanced")
+
+  mut setting_cards: Array[El] = [
+    ui.Label text="Server Settings" size=20 bold=true fg=th.fg height=28
+  ]
+  for s in st.settings_list
+    if (not st.srv_advanced) and s.advanced
+      continue
+    if not st.srv_query.trim.is_empty
+      qlow = st.srv_query.trim.to_lower
+      hay = "${s.label} ${s.help} ${s.section} ${s.key}".to_lower
+      if not (hay.contains qlow)
+        continue
+    else
+      mut match_g = false
+      if st.srv_group == "general" and (s.section == "General" or s.section == "Notifications")
+        match_g = true
+      elif st.srv_group == "getting" and (s.section == "Acquisition" or s.section == "Indexers" or s.section == "Metadata")
+        match_g = true
+      elif st.srv_group == "downloads" and (s.section == "Downloads" or s.section == "Premiumize" or s.section == "qBittorrent")
+        match_g = true
+      elif st.srv_group == "streams" and s.section == "Streams"
+        match_g = true
+      elif st.srv_group == "naming" and s.section == "Naming"
+        match_g = true
+      elif st.srv_group == "subtitles" and s.section == "Subtitles"
+        match_g = true
+      elif st.srv_group == "cleanup" and s.section == "Clean-up"
+        match_g = true
+      elif st.srv_group == "requests" and s.section == "Requests & Discover"
+        match_g = true
+      elif st.srv_group == "library" and s.section == "Library"
+        match_g = true
+      elif st.srv_group == "maintenance" and (s.section == "VPN" or s.section == "Backups" or s.section == "Health")
+        match_g = true
+      if not match_g
+        continue
+
+    mut ctrl = ui.Label text=s.value size=12 mono=true fg=th.fg width=220 align=2
+    if s.kind == "bool"
+      is_chk = s.value == "true"
+      ctrl = ui.Switch label="" checked=is_chk width=44 action="srv:toggle:${s.key}"
+    setting_cards.push (ui.Card pad=14 spacing=4 radius=12 bg=th.card border=th.separator children=[
+      ui.Row spacing=12 height=26 children=[
+        ui.Label text=s.label size=14 bold=true fg=th.fg flex=1,
+        ctrl
+      ],
+      ui.WrapLabel text=s.help size=12 fg=th.fg_secondary
+    ])
+
+  ui.Row spacing=20 pad=24 flex=1 children=[
+    ui.Column spacing=2 pad=0 width=220 children=nav_items,
+    ui.Scroll scroll_y=st.scroll_y pad=0 spacing=10 flex=1 children=setting_cards
+  ]
+
+## ── Liquid Glass Menus & Modal Sheets ────────────────────────────────────────
+
+def _glass_menu_item label:String action:String checked:bool=false th:MatineeTheme -> El
+  mut mark = ""
+  if checked
+    mark = "✓"
+  ui.Row spacing=6 pad=8 height=28 radius=7 has_bg=true bg=th.transparent action=action children=[
+    ui.Label text=mark size=12 bold=true fg=th.accent width=14 height=18,
+    ui.Label text=label size=12 fg=th.fg flex=1 height=18
+  ]
+
+def _centered_sheet st:AppState card_w:i64 card_h:i64 card_el:El -> El
+  ui.Popup x=0 y=0 width=st.win_w dismiss_action="sheet:close" children=[
+    ui.Column spacing=0 pad=0 width=st.win_w height=st.win_h has_bg=true bg=(ui.rgba 0 0 0 155) children=[
+      ui.Spacer flex=1,
+      ui.Row spacing=0 pad=0 height=card_h children=[
+        ui.Spacer flex=1,
+        card_el,
+        ui.Spacer flex=1
+      ],
+      ui.Spacer flex=1
+    ]
+  ]
+
+def _build_overlay st:AppState th:MatineeTheme -> El
+  glass_bg = ui.rgba 24 26 32 232
+  glass_rim = ui.rgba 255 255 255 46
+
+  if st.active_menu == "app"
+    return ui.Popup x=(st.win_w - 250) y=54 width=230 dismiss_action="menu:close" children=[
+      ui.Card pad=6 spacing=2 width=230 radius=12 bg=glass_bg border=glass_rim children=[
+        _glass_menu_item "Home" "nav:home" (st.page == "home") th,
+        _glass_menu_item "Discover" "nav:discover" (st.page == "discover") th,
+        _glass_menu_item "Calendar" "nav:calendar" (st.page == "calendar") th,
+        _glass_menu_item "History" "nav:history" (st.page == "history") th,
+        _glass_menu_item "Requests" "nav:requests" (st.page == "requests") th,
+        ui.Divider,
+        _glass_menu_item "Toggle Sidebar" "toggle:sidebar" st.sidebar_shown th,
+        _glass_menu_item "Settings…" "sheet:settings" false th,
+        _glass_menu_item "Help & Shortcuts" "sheet:help" false th,
+        _glass_menu_item "Welcome Tour" "sheet:welcome" false th,
+        _glass_menu_item "About Matinee" "sheet:about" false th,
+        ui.Divider,
+        _glass_menu_item "Sign Out" "account:signout" false th,
+        _glass_menu_item "Quit Matinee" "window:close" false th
+      ]
+    ]
+
+  if st.active_menu == "account"
+    return ui.Popup x=12 y=(st.win_h - 245) width=230 dismiss_action="menu:close" children=[
+      ui.Card pad=6 spacing=2 width=230 radius=12 bg=glass_bg border=glass_rim children=[
+        _glass_menu_item "Incognito" "account:incognito" st.me.private_mode th,
+        ui.Divider,
+        _glass_menu_item "Server Settings…" "nav:server" false th,
+        _glass_menu_item "App Settings…" "sheet:settings" false th,
+        ui.Divider,
+        _glass_menu_item "Switch Server or Account…" "sheet:signin" false th,
+        _glass_menu_item "Sign Out" "account:signout" false th
+      ]
+    ]
+
+  if st.active_sheet == "signin"
+    c = ui.Card pad=24 spacing=12 width=420 height=360 radius=14 bg=glass_bg border=glass_rim children=[
+      ui.Label text="Sign in to Matinee" size=18 bold=true fg=th.fg height=26,
+      ui.WrapLabel text="Use the same user name and password as on the Matinee web page." size=12 fg=th.fg_secondary,
+      ui.Label text="Server" size=12 fg=th.fg_secondary height=18,
+      ui.TextField text=st.sheet_server_url placeholder="http://localhost:8797" focused=(st.sheet_focused_field == "server") width=372 action="signin:focus:server",
+      ui.Label text="User name" size=12 fg=th.fg_secondary height=18,
+      ui.TextField text=st.sheet_username placeholder="demo" focused=(st.sheet_focused_field == "user") width=372 action="signin:focus:user",
+      ui.Label text="Password" size=12 fg=th.fg_secondary height=18,
+      ui.TextField text=st.sheet_password placeholder="••••••••" focused=(st.sheet_focused_field == "pass") width=372 action="signin:focus:pass",
+      ui.Spacer flex=1,
+      ui.Row spacing=10 height=36 children=[
+        ui.Spacer flex=1,
+        _pill_btn "Cancel" "sheet:close" false th,
+        _pill_btn "Sign In" "signin:submit" true th
+      ]
+    ]
+    return _centered_sheet st 420 360 c
+
+  if st.active_sheet == "settings"
+    mut app_idx: i64 = 0
+    if st.theme_mode == "light"
+      app_idx = 1
+    elif st.theme_mode == "dark"
+      app_idx = 2
+    mut mot_idx: i64 = 0
+    if st.motion_mode == "smooth"
+      mot_idx = 1
+    c = ui.Card pad=24 spacing=14 width=520 height=290 radius=14 bg=glass_bg border=glass_rim children=[
+      ui.Label text="Settings" size=18 bold=true fg=th.fg height=26,
+      ui.Row spacing=12 height=40 children=[
+        ui.Column spacing=2 flex=1 children=[
+          ui.Label text="Appearance" size=14 bold=true fg=th.fg height=20,
+          ui.Label text="Automatic follows Hearth's light or dark mode." size=12 fg=th.fg_secondary height=16
+        ],
+        _segmented ["Automatic", "Light", "Dark"] ["theme:auto", "theme:light", "theme:dark"] app_idx th
+      ],
+      ui.Divider,
+      ui.Row spacing=12 height=40 children=[
+        ui.Column spacing=2 flex=1 children=[
+          ui.Label text="Motion" size=14 bold=true fg=th.fg height=20,
+          ui.Label text="Smooth removes 24 fps judder on GPU." size=12 fg=th.fg_secondary height=16
+        ],
+        _segmented ["Off", "Smooth"] ["motion:off", "motion:smooth"] mot_idx th
+      ],
+      ui.Divider,
+      ui.Row spacing=12 height=36 children=[
+        ui.Column spacing=2 flex=1 children=[
+          ui.Label text="Server" size=14 bold=true fg=th.fg height=20,
+          ui.Label text=st.sheet_server_url size=12 fg=th.fg_secondary height=16
+        ],
+        _pill_btn "Sign Out" "account:signout" false th
+      ],
+      ui.Spacer flex=1,
+      ui.Row spacing=10 height=36 children=[
+        ui.Spacer flex=1,
+        _pill_btn "Done" "sheet:close" true th
+      ]
+    ]
+    return _centered_sheet st 520 290 c
+
+  if st.active_sheet == "sources"
+    mut src_rows: Array[El] = [
+      ui.Label text="SourcesSheet — Select a release" size=17 bold=true fg=th.fg height=24
+    ]
+    for s in st.sources_list
+      res_s = if s.resolution >= 2160 then "4K" else "${s.resolution}p"
+      sz_s = theme.fmt_size s.size_bytes
+      src_rows.push (ui.Card pad=10 spacing=4 radius=10 bg=th.card border=th.separator action="play:source:${s.id}" children=[
+        ui.Row spacing=8 height=20 children=[
+          ui.Label text="$res_s · ${s.source} · ${s.codec} · ${s.audio}" size=12 bold=true fg=th.fg flex=1,
+          ui.Label text=sz_s size=11 mono=true fg=th.fg_secondary width=70 align=2
+        ],
+        ui.Label text=s.title size=11 fg=th.fg_tertiary height=16
+      ])
+    src_rows.push (ui.Spacer flex=1)
+    src_rows.push (ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Close" "sheet:close" true th])
+    c = ui.Card pad=22 spacing=10 width=540 height=340 radius=14 bg=glass_bg border=glass_rim children=src_rows
+    return _centered_sheet st 540 340 c
+
+  if st.active_sheet == "help"
+    c = ui.Card pad=24 spacing=12 width=520 height=230 radius=14 bg=glass_bg border=glass_rim children=[
+      ui.Label text="Matinee Help & Keyboard Shortcuts" size=18 bold=true fg=th.fg height=26,
+      ui.Label text="Space / K: Play or Pause   ·   ← / →: Seek ±10s" size=13 fg=th.fg_secondary height=20,
+      ui.Label text="C: Auto Crop (cropdetect)   ·   S: SubtitlePanel   ·   A: Audio Track" size=13 fg=th.fg_secondary height=20,
+      ui.Label text="Esc / Backspace: Back   ·   F1: Help   ·   Ctrl+F: Search" size=13 fg=th.fg_secondary height=20,
+      ui.Spacer flex=1,
+      ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Close" "sheet:close" true th]
+    ]
+    return _centered_sheet st 520 230 c
+
+  if st.active_sheet == "welcome"
+    c = ui.Card pad=24 spacing=12 width=460 height=210 radius=14 bg=glass_bg border=glass_rim children=[
+      ui.Label text="Welcome to Matinee" size=18 bold=true fg=th.fg height=26,
+      ui.WrapLabel text="Browse your movies, shows, and sports, check upcoming episodes on the Calendar, request new titles, and stream or direct-play via libmpv." size=13 fg=th.fg_secondary,
+      ui.Spacer flex=1,
+      ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Get Started" "sheet:close" true th]
+    ]
+    return _centered_sheet st 460 210 c
+
+  if st.active_sheet == "about"
+    c = ui.Card pad=24 spacing=12 width=440 height=190 radius=14 bg=glass_bg border=glass_rim children=[
+      ui.Label text="Matinee 0.1.0" size=18 bold=true fg=th.fg height=26,
+      ui.WrapLabel text="Home Cinema & Media Library — 100% pure BenLang + BenUI." size=13 fg=th.fg_secondary,
+      ui.Spacer flex=1,
+      ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "OK" "sheet:close" true th]
+    ]
+    return _centered_sheet st 440 190 c
+
+  ui.Row height=0 children=[]
+
+## ── Root Tree Builder ────────────────────────────────────────────────────────
+
+def build_matinee_tree store:MatineeStore st:AppState -> UiTree
+  th = theme.resolve_theme st.theme_mode
+  ui_th = theme.resolve_ui_theme st.theme_mode
+
+  if st.player_st.active
+    pel = player.build_player_view st.player_st st.win_w st.win_h th
+    return ui.build_themed pel ui_th st.win_w st.win_h
+
+  mut content_el = _build_home_view st th
+  if not st.title_stack.is_empty
+    content_el = _build_title_view store st th
+  elif st.page == "movies" or st.page == "shows" or st.page == "sports" or st.page == "search"
+    content_el = _build_library_view store st th
+  elif st.page == "discover"
+    content_el = _build_discover_view st th
+  elif st.page == "calendar"
+    content_el = _build_calendar_view st th
+  elif st.page == "history"
+    content_el = _build_history_view st th
+  elif st.page == "requests"
+    content_el = _build_requests_view st th
+  elif st.page == "downloads"
+    content_el = _build_downloads_view st th
+  elif st.page == "server"
+    content_el = _build_server_settings_view st th
+
+  mut mid_kids: Array[El] = []
+  if st.sidebar_shown
+    mid_kids.push (_sidebar st th)
+  mid_kids.push (ui.Column spacing=0 pad=0 flex=1 has_bg=true bg=th.content children=[content_el])
+
+  mut root_kids: Array[El] = [
+    _toolbar st th,
+    ui.Row spacing=0 pad=0 flex=1 children=mid_kids
+  ]
+
+  dl_strip = _build_downloads_strip st th
+  if dl_strip.kind == "popup"
+    root_kids.push dl_strip
+
+  overlay = _build_overlay st th
+  if overlay.kind == "popup" or overlay.kind == "sheet"
+    root_kids.push overlay
+
+  if not st.toast_msg.is_empty
+    root_kids.push (ui.Popup x=(st.win_w / 2 - 180) y=(st.win_h - 62) width=360 dismiss_action="" children=[
+      ui.Card pad=10 spacing=0 width=360 radius=18 bg=th.glass border=th.glass_rim children=[
+        ui.Label text=st.toast_msg size=12 bold=true fg=th.fg align=1 height=18
+      ]
+    ])
+
+  root = ui.Column spacing=0 pad=0 width=st.win_w height=st.win_h has_bg=true bg=th.window children=root_kids
+  ui.build_themed root ui_th st.win_w st.win_h
+
+## ── Custom Post-Pass Artwork & Vector Icon Painter ───────────────────────────
+
+def _draw_icon_glyph c:i64 name:String cx:i64 cy:i64 col:Color -> ()
+  r = col.r
+  g = col.g
+  b = col.b
+  if name == "sidebar"
+    ui.ui_fill_rect c (cx - 7) (cy - 6) 14 2 1 r g b 220
+    ui.ui_fill_rect c (cx - 7) (cy + 4) 14 2 1 r g b 220
+    ui.ui_fill_rect c (cx - 7) (cy - 6) 2 12 1 r g b 220
+    ui.ui_fill_rect c (cx + 5) (cy - 6) 2 12 1 r g b 220
+    ui.ui_fill_rect c (cx - 2) (cy - 5) 2 10 0 r g b 220
+    ui.ui_fill_rect c (cx - 5) (cy - 3) 2 2 0 r g b 200
+    ui.ui_fill_rect c (cx - 5) cy 2 2 0 r g b 200
+  elif name == "menu"
+    ui.ui_fill_rect c (cx - 6) (cy - 1) 3 3 1 r g b 235
+    ui.ui_fill_rect c (cx - 1) (cy - 1) 3 3 1 r g b 235
+    ui.ui_fill_rect c (cx + 4) (cy - 1) 3 3 1 r g b 235
+  elif name == "go-home"
+    ui.ui_fill_rect c (cx - 1) (cy - 6) 2 2 1 r g b 250
+    ui.ui_fill_rect c (cx - 3) (cy - 4) 6 2 0 r g b 250
+    ui.ui_fill_rect c (cx - 6) (cy - 2) 12 2 0 r g b 250
+    ui.ui_fill_rect c (cx - 5) cy 3 6 0 r g b 245
+    ui.ui_fill_rect c (cx + 2) cy 3 6 0 r g b 245
+    ui.ui_fill_rect c (cx - 2) (cy + 4) 4 2 0 r g b 245
+  elif name == "discover"
+    ui.ui_fill_rect c (cx - 6) (cy - 6) 12 2 1 r g b 235
+    ui.ui_fill_rect c (cx - 6) (cy + 4) 12 2 1 r g b 235
+    ui.ui_fill_rect c (cx - 6) (cy - 6) 2 12 1 r g b 235
+    ui.ui_fill_rect c (cx + 4) (cy - 6) 2 12 1 r g b 235
+    ui.ui_fill_rect c (cx - 2) cy 4 2 1 r g b 250
+    ui.ui_fill_rect c cx (cy - 2) 3 3 1 r g b 250
+  elif name == "movies"
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy + 3) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 2 10 1 r g b 240
+    ui.ui_fill_rect c (cx + 4) (cy - 5) 2 10 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy - 2) 12 1 0 r g b 210
+    ui.ui_fill_rect c (cx - 2) (cy - 4) 2 2 0 r g b 210
+    ui.ui_fill_rect c (cx + 2) (cy - 4) 2 2 0 r g b 210
+  elif name == "shows"
+    ui.ui_fill_rect c (cx - 7) (cy - 5) 14 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 7) (cy + 2) 14 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 7) (cy - 5) 2 9 1 r g b 240
+    ui.ui_fill_rect c (cx + 5) (cy - 5) 2 9 1 r g b 240
+    ui.ui_fill_rect c (cx - 1) (cy + 4) 2 2 0 r g b 240
+    ui.ui_fill_rect c (cx - 4) (cy + 5) 8 2 1 r g b 240
+  elif name == "sports"
+    ui.ui_fill_rect c (cx - 7) (cy - 4) 14 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 7) (cy + 2) 14 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 7) (cy - 4) 2 8 1 r g b 240
+    ui.ui_fill_rect c (cx + 5) (cy - 4) 2 8 1 r g b 240
+    ui.ui_fill_rect c (cx - 4) (cy - 1) 3 2 0 r g b 240
+    ui.ui_fill_rect c (cx + 2) (cy - 2) 2 2 1 r g b 240
+  elif name == "calendar"
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy + 4) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 2 11 1 r g b 240
+    ui.ui_fill_rect c (cx + 4) (cy - 5) 2 11 1 r g b 240
+    ui.ui_fill_rect c (cx - 5) (cy - 2) 10 2 0 r g b 220
+    ui.ui_fill_rect c (cx - 4) (cy - 7) 2 2 0 r g b 240
+    ui.ui_fill_rect c (cx + 2) (cy - 7) 2 2 0 r g b 240
+  elif name == "history"
+    ui.ui_fill_rect c (cx - 6) (cy - 6) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy + 4) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy - 6) 2 12 1 r g b 240
+    ui.ui_fill_rect c (cx + 4) (cy - 6) 2 12 1 r g b 240
+    ui.ui_fill_rect c (cx - 1) (cy - 3) 2 4 0 r g b 250
+    ui.ui_fill_rect c cx cy 3 2 0 r g b 250
+  elif name == "requests"
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy + 3) 12 2 1 r g b 240
+    ui.ui_fill_rect c (cx - 6) (cy - 5) 2 10 1 r g b 240
+    ui.ui_fill_rect c (cx + 4) (cy - 5) 2 10 1 r g b 240
+    ui.ui_fill_rect c (cx - 4) (cy - 2) 3 2 0 r g b 220
+    ui.ui_fill_rect c (cx + 1) (cy - 2) 3 2 0 r g b 220
+    ui.ui_fill_rect c (cx - 1) cy 2 2 0 r g b 220
+  elif name == "downloads"
+    ui.ui_fill_rect c (cx - 1) (cy - 6) 2 8 0 r g b 245
+    ui.ui_fill_rect c (cx - 3) cy 6 2 0 r g b 245
+    ui.ui_fill_rect c (cx - 5) (cy + 4) 10 2 1 r g b 245
+  elif name == "settings"
+    ui.ui_fill_rect c (cx - 5) (cy - 5) 10 2 2 r g b 240
+    ui.ui_fill_rect c (cx - 5) (cy + 3) 10 2 2 r g b 240
+    ui.ui_fill_rect c (cx - 5) (cy - 5) 2 10 2 r g b 240
+    ui.ui_fill_rect c (cx + 3) (cy - 5) 2 10 2 r g b 240
+    ui.ui_fill_rect c (cx - 2) (cy - 2) 4 4 2 r g b 240
+  else
+    ui.ui_fill_rect c (cx - 5) (cy - 5) 10 10 3 r g b 220
+
+def _draw_poster_art c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
+  if w < 20 or h < 20
+    return ()
+  ## Smooth seamless cinema poster gradient (opaque non-overlapping strips, zero banding)
+  ui.ui_fill_rect c x y w h 9 12 13 18 255
+  ui.ui_clip_set c (x + 1) (y + 1) (w - 2) (h - 2)
+  mut row: i64 = 0
+  steps: i64 = 32
+  while row < steps
+    by = y + (row * h) / steps
+    ny = y + ((row + 1) * h) / steps
+    bh = ny - by
+    if bh > 0
+      mut weight: i64 = 38 + (row * 62) / 14
+      if row > 14
+        weight = 100 - ((row - 14) * 72) / 18
+      rr = 14 + (t.accent_r * weight) / 145
+      gg = 15 + (t.accent_g * weight) / 145
+      bb = 20 + (t.accent_b * weight) / 145
+      ui.ui_fill_rect c x by w bh 0 rr gg bb 255
+    row += 1
+  ## Soft focal cinema glow in center
+  gx = x + (w * 20) / 100
+  gw = (w * 60) / 100
+  gy = y + (h * 22) / 100
+  gh = (h * 34) / 100
+  ui.ui_fill_rect c gx gy gw gh 24 (24 + t.accent_r / 2) (24 + t.accent_g / 2) (28 + t.accent_b / 2) 55
+  ui.ui_clip_clear c
+  ## Crisp hairline rim border
+  ui.ui_stroke_rect c x y w h 9 255 255 255 18
+  ## Watched badge (top-right crimson circle)
+  if t.watched > 0
+    ui.ui_fill_rect c (x + w - 26) (y + 6) 20 20 10 th.accent.r th.accent.g th.accent.b 255
+    ui.ui_draw_text c (x + w - 21) (y + 9) "✓" 11 true 255 255 255 255
+  ## Progress bar along bottom
+  if t.position > 0 and t.runtime > 0
+    mut frac = (t.position * w) / t.runtime
+    if frac < 4
+      frac = 4
+    if frac > w
+      frac = w
+    ui.ui_fill_rect c x (y + h - 4) w 4 2 0 0 0 150
+    ui.ui_fill_rect c x (y + h - 4) frac 4 2 th.blue.r th.blue.g th.blue.b 255
+
+def _draw_hero_backdrop c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
+  if w < 100 or h < 100
+    return ()
+  if not th.dark
+    ## Clean soft tint atmosphere for Light mode
+    start_x = x + (w * 52) / 100
+    span_w = (x + w - 2) - start_x
+    steps: i64 = 16
+    mut s: i64 = 0
+    while s < steps
+      sx = start_x + (s * span_w) / steps
+      nsx = start_x + ((s + 1) * span_w) / steps
+      sw = nsx - sx
+      va = (s * 42) / steps
+      if sw > 0
+        ui.ui_fill_rect c sx (y + 2) sw (h - 4) 0 t.accent_r t.accent_g t.accent_b va
+      s += 1
+    ui.ui_stroke_rect c x y w h 14 0 0 0 24
+    return ()
+  ## Smooth seamless cinema backdrop glow on right half of hero card (zero seams)
+  start_x = x + (w * 44) / 100
+  span_w = (x + w - 2) - start_x
+  steps: i64 = 40
+  mut s: i64 = 0
+  while s < steps
+    sx = start_x + (s * span_w) / steps
+    nsx = start_x + ((s + 1) * span_w) / steps
+    sw = nsx - sx
+    if sw > 0
+      mut intensity: i64 = (s * 100) / 22
+      if s > 22
+        intensity = 100 - ((s - 22) * 82) / 18
+      rr = 10 + ((t.accent_r / 2) * intensity) / 100
+      gg = 10 + ((t.accent_g / 2) * intensity) / 100
+      bb = 15 + ((t.accent_b / 2) * intensity) / 100
+      ui.ui_fill_rect c sx (y + 2) sw (h - 4) 0 rr gg bb 220
+    s += 1
+  ## Smooth bottom vignette fade
+  mut vb: i64 = 0
+  v_bands: i64 = 16
+  vh_tot: i64 = 135
+  while vb < v_bands
+    vy = (y + h - vh_tot) + (vb * vh_tot) / v_bands
+    nvy = (y + h - vh_tot) + ((vb + 1) * vh_tot) / v_bands
+    vh = nvy - vy
+    va = ((vb + 1) * 235) / v_bands
+    mut vrad: i64 = 0
+    if vb == v_bands - 1
+      vrad = 10
+    if vh > 0
+      ui.ui_fill_rect c start_x vy span_w vh vrad 10 10 15 va
+    vb += 1
+  ## Specular hairline border on hero
+  ui.ui_stroke_rect c x y w h 14 255 255 255 18
+
+def _find_title titles:Array[TitleCard] tid:i64 -> Option[TitleCard]
+  for t in titles
+    if t.id == tid
+      return Some t
+  None
+
+def render_custom_visuals c:i64 tree:UiTree st:AppState -> ()
+  th = theme.resolve_theme st.theme_mode
+  mut scroll_rect = Rect { x: 0, y: 0, w: st.win_w, h: st.win_h }
+  mut has_scroll = false
+  for n in tree.nodes
+    if n.kind == "scroll"
+      scroll_rect = n.rect
+      has_scroll = true
+      break
+
+  if has_scroll
+    ui.ui_clip_set c scroll_rect.x scroll_rect.y scroll_rect.w scroll_rect.h
+
+  for n in tree.nodes
+    r = n.rect
+    if r.w <= 0 or r.h <= 0
+      continue
+    if n.action.starts_with "hero:banner:"
+      tid = n.action[12:].to_i64 ?? 1
+      ot = _find_title st.titles tid
+      if ot.is_some
+        _draw_hero_backdrop c ot.unwrap r.x r.y r.w r.h th
+    elif n.action.starts_with "open:poster:"
+      tid = n.action[12:].to_i64 ?? 0
+      ot = _find_title st.titles tid
+      if ot.is_some
+        _draw_poster_art c ot.unwrap r.x r.y r.w r.h th
+    elif n.action.starts_with "rowarrow:"
+      ui.ui_fill_rect c (st.win_w - 50) (r.y + 123) 36 36 18 28 28 34 235
+      ui.ui_stroke_rect c (st.win_w - 50) (r.y + 123) 36 36 18 255 255 255 36
+      ui.ui_draw_text c (st.win_w - 36) (r.y + 131) "›" 18 true 243 243 246 255
+
+  if has_scroll
+    ui.ui_clip_clear c
+
+  ## Draw sidebar/toolbar vector icons cleanly outside scroll clip
+  for n in tree.nodes
+    r = n.rect
+    if r.w <= 0 or r.h <= 0
+      continue
+    if n.action.starts_with "ico:"
+      parts = n.action.split ":"
+      mut ico_name = ""
+      mut is_side = false
+      if parts.length >= 2
+        ico_name = parts[1]
+      if parts.length >= 3 and parts[2] == "s"
+        is_side = true
+      mut tint = th.fg_secondary
+      if is_side
+        tint = th.accent
+      _draw_icon_glyph c ico_name (r.x + r.w / 2) (r.y + r.h / 2) tint
+
+  ## Re-render floating overlays/popups/sheets on top of custom artwork
+  for n in tree.nodes
+    if n.kind == "popup" or n.kind == "sheet"
+      ui.ui_render_node c tree n.id

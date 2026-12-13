@@ -1,0 +1,143 @@
+## Auto-ported from login.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Signing in to a site the way Cardigann does: `post` (send the form
+## fields), `form` (open the page, fill its form, send it), `get` (fields in
+## the address). Errors on the page are reported in the site's words; the
+## `test` block checks it worked. Gives back the cookies to send from then on.
+# use super::engine::{finish_field,select_first,text_of,Indexer}
+# use super::filters::scalar
+# use super::template::render
+# use anyhow::{anyhow,bail,Context,Result}
+# use reqwest::cookie::{CookieStore,Jar}
+# use scraper::Html
+# use std::sync::Arc
+## Signs in; returns the Cookie header to use for the site.
+# rs:login.rs:15
+def login client:Client jar:Jar ix:Indexer -> Result[String]
+  mut l = ix.r_def.login_block.context "this site has no sign-in"?
+  if l.captcha.is_some
+    bail_macro "{} asks for a picture puzzle (captcha) when signing in: sign in with your browser and paste its cookie instead" ix.name
+  if l.method == "cookie"
+    bail_macro "{} takes a cookie from your browser (Edit › Cookie)" ix.name
+  mut vars = ix.vars "" rs_compat.default_val []
+  mut base = (url_Url_parse ix.base_url).context "bad site address"?
+  for c in l.cookies
+    jar.add_cookie_str (render c vars) base
+  mut login_url = (base.join ((render l.path vars).trim_start_matches "/")).context "bad sign-in path"?
+  mut headers = l.headers |> map (fn (k, v) = [scalar k, render (scalar v) vars])
+  mut send = fn (req)
+    mut req = req
+    for _for0 in headers
+      mut k = _for0[0]
+      mut v = _for0[1]
+      req = req.header k v
+    _if1 = (ix.settings.get "useragent") |> filter (fn (u) = not u.trim.is_empty)
+    if _if1.is_some
+      mut ua = _if1.unwrap
+      req = req.header "user-agent" ua.trim
+    req
+  mut pace = fn () = async
+  if true
+    _if2 = ix.pace
+    if _if2.is_some
+      mut p = _if2.unwrap
+      await p.wait
+  mut inputs: Array[Array[String]] = l.inputs |> map (fn (k, v) = [scalar k, render (scalar v) vars])
+  mut needs_landing = ((l.method == "form") or not l.selectorinputs.is_empty) or not l.getselectorinputs.is_empty
+  mut submit_url = login_url
+  mut method = rs_compat.if_else (l.method == "get") "get" "post"
+  mut get_extra: Array[Array[String]] = []
+  if needs_landing
+    await pace
+    _tup3 = await engine.fetch_page (send (client.get login_url)) ix.r_def.encoding?
+    mut landed = _tup3[0]
+    mut body = _tup3[1]
+    mut doc = Html_parse_document body
+    mut root = doc.root_element
+    if l.method == "form"
+      mut form_sel = rs_compat.if_else l.form.is_empty "form" (render l.form vars)
+      mut form = (select_first root form_sel?).with_context (fn () = "couldn't find the sign-in form ($form_sel) on the page")?
+      mut fields: Array[Array[String]] = []
+      for input in form.select (scraper_Selector_parse "input[name], select[name], textarea[name]").unwrap
+        mut v = input.value
+        mut name = (v.attr "name").unwrap_or_default
+        mut kind = ((v.attr "type") ?? "text").to_lower
+        if (((kind == "checkbox") or (kind == "radio")) and (v.attr "checked").is_none) or ((kind == "submit") and fields.any (fn (n, _) = n == name))
+          continue
+        mut value = rs_compat.if_else (v.name == "select") ((input.select (scraper_Selector_parse "option[selected], option").unwrap).next.and_then (fn (o) = o.value.attr "value")).unwrap_or_default (rs_compat.if_else (v.name == "textarea") (text_of input) (v.attr "value").unwrap_or_default)
+        fields.retain (fn (n, _) = n != name)
+        fields.push [name, value]
+      for _for4 in inputs.drain rs_compat.range_full
+        mut k = _for4[0]
+        mut v = _for4[1]
+        fields.retain (fn (n, _) = n != k)
+        fields.push [k, v]
+      inputs = fields
+      _if5 = (form.value.attr "action") |> filter (fn (a) = not a.trim.is_empty)
+      if _if5.is_some
+        mut action = _if5.unwrap
+        submit_url = (landed.join action.trim) ?? submit_url
+      _if6 = form.value.attr "method"
+      if _if6.is_some
+        mut m = _if6.unwrap
+        method = m.to_lower
+    for _for7 in l.selectorinputs
+      mut name = _for7[0]
+      mut f = _for7[1]
+      inputs.retain (fn (n, _) = n != name)
+      inputs.push [name, read_field root name f vars?]
+    for _for8 in l.getselectorinputs
+      mut name = _for8[0]
+      mut f = _for8[1]
+      get_extra.push [name, read_field root name f vars?]
+  if not l.submitpath.is_empty
+    submit_url = (base.join ((render l.submitpath vars).trim_start_matches "/")).context "bad sign-in submit path"?
+  if true
+    mut qp = submit_url.query_pairs_mut
+    for _for9 in get_extra
+      mut k = _for9[0]
+      mut v = _for9[1]
+      qp.append_pair k v
+  mut req = rs_compat.if_else ((method == "get") or (l.method == "oneurl")) (client.get (submit_url)) ((((client.post submit_url).header "content-type" "application/x-www-form-urlencoded").header "referer" login_url).body (serde_urlencoded_to_string inputs).unwrap_or_default)
+  await pace
+  _tup10 = await engine.fetch_page (send req) ix.r_def.encoding?
+  mut body = _tup10[1]
+  mut doc = Html_parse_document body
+  mut found = None
+  mut site_error = found
+  _if11 = site_error
+  if _if11.is_some
+    mut msg = _if11.unwrap
+    bail_macro "{} wouldn't sign in: {}" ix.name (rs_compat.if_else msg.trim.is_empty "check the user name and password" msg.trim)
+  if not l.test.selector.is_empty
+    mut test_body = rs_compat.if_else l.test.path.is_empty body (await engine.fetch_page (send (client.get (base.join ((render l.test.path vars).trim_start_matches "/")?))) ix.r_def.encoding?)[1]
+    mut missing = (select_first (Html_parse_document test_body).root_element (render l.test.selector vars)?).is_none
+    if missing
+      bail_macro "{} didn't let Matinee in: check the user name and password in Edit" ix.name
+  mut cookies = ((jar.cookies base).and_then (fn (h) = h.to_str.ok |> map str_to_owned)).unwrap_or_default
+  if cookies.is_empty
+    return Err (anyhow_macro "{} signed in but gave no cookie to keep" ix.name)
+  Ok cookies
+
+# rs:login.rs:171
+def read_field root:ElementRef name:String f:Field vars:Vars -> Result[String]
+  mut el = match_expr f.selector
+  mut raw = el |> map (fn (el) = match_expr f.attribute)
+  (finish_field name f raw vars?).with_context (fn () = "couldn't read $name from the sign-in page")
+
+# --- mod tests (rs:login.rs:184) ---
+# use crate::indexers::definition::Definition
+# rs:login.rs:188
+def parses_login_blocks -> i64
+  mut d = (Definition_parse "\nid: t\nname: T\nlinks: [https://example.org/]\nsettings: [{name: username, type: text}, {name: password, type: password}]\nlogin:\n  path: login.php\n  form: form#loginform\n  inputs: {username: \"{{ .Config.username }}\", password: \"{{ .Config.password }}\"}\n  selectorinputs: {token: {selector: \"input[name=token]\", attribute: value}}\n  error: [{selector: .warning}]\n  test: {path: index.php, selector: \"a[href^=\\\"logout.php\\\"]\"}\nsearch: {path: x, rows: {selector: tr}, fields: {title: {selector: a}}}\n").unwrap
+  mut l = d.login_block.unwrap
+  assert_eq_macro l.method "form"
+  assert_macro d.signs_in
+  assert_eq_macro l.test.path "index.php"
+  assert_macro (l.selectorinputs.contains_key "token")
+

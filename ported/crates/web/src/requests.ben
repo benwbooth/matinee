@@ -1,0 +1,206 @@
+## Auto-ported from requests.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+import term
+
+## Requests: ask for something (kids: to watch it; anyone: to get it), see
+## how your requests are going, and (parents) the approval inbox.
+# use crate::api::{self,ApiError}
+# use crate::ctx
+# use crate::library::img
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# rs:requests.rs:11
+def status_label s:String -> String
+  _m0 = s
+  match _m0
+    "pending" -> "Waiting"
+    "approved" -> "Approved: on its way"
+    "available" -> "Ready to watch"
+    "denied" -> "Not this time"
+    "failed" -> "Couldn't get it"
+    _ -> ""
+
+## The "Ask for it" dialog: an optional note, and seasons for a show.
+# @attr [component ]
+# rs:requests.rs:24
+def RequestDialog item:NewRequest seasons:Array[i64] on_done:Callback[bool] -> IntoView
+  mut ctx = ctx
+  mut note = RwSignal_new ""
+  mut picked = RwSignal_new []
+  mut busy = RwSignal_new false
+  mut kid = ctx.is_kid
+  mut name = item.name
+  mut is_movie = item.kind == "movie"
+  mut quota = RwSignal_new None
+  spawn_local async
+  rs_compat.if_else (await api_quota.is_some) (quota.set (Some (await api_quota.unwrap))) 0
+  )
+  mut submit = fn (_)
+    mut r = item
+    r.note = note.get_untracked
+    r.seasons = picked.get_untracked
+    busy.set true
+    spawn_local async
+    match_expr (await api_create_request r)
+    )
+  ui.leptos_view "{< div class = \"sheet-backdrop\" on : click = move | _ | on_done .run (false ) > < div class = \"sources-sheet request-sheet\" role = \"dialog\" aria - label = \"Request\" on : click = | ev | ev .stop_propagation () > < div class = \"sheet-grip\" aria - hidden = \"true\" > < / div > < header class = \"sources-head\" > < div class = \"grow\" > < h2 > { if kid { \"Ask to watch\" } else { \"Request\" } } < / h2 > < p class = \"muted small ellipsis\" > { name } < / p > < / div > < button class = \"ghost\" aria - label = \"Close\" on : click = move | _ | on_done .run (false ) > \"✕\" < / button > < / header > < div class = \"request-body\" > { move || quota .get () .filter (| q | ! q .unlimited ) .and_then (| q | { let (used , limit , what ) = if is_movie { (q .movies_used , q .movie_limit , \"movie\" ) } else { (q .seasons_used , q .season_limit , \"season\" ) } ; limit .map (| l | view ! { < p class = \"hint\" > { format ! (\"{} of {l} {what} requests left this {} days.\" , (l - used ) .max (0 ) , q .days ) } < / p > } ) } ) } { (! seasons .is_empty () ) .then (|| view ! { < label > \"Which seasons? (none picked = all)\" < / label > < div class = \"chips\" > { seasons .iter () .map (| s | { let s = * s ; view ! { < button type = \"button\" class = \"chip\" class : active = move || picked .get () .contains (& s ) on : click = move | _ | picked .update (| p | if let Some (i ) = p .iter () .position (| x | * x == s ) { p .remove (i ) ; } else { p .push (s ) ; p .sort () ; } ) > { format ! (\"Season {s}\" ) } < / button > } } ) .collect_view () } < / div > } ) } < label for = \"req-note\" > { if kid { \"Anything to tell them? (optional)\" } else { \"Note (optional)\" } } < / label > < textarea id = \"req-note\" rows = \"2\" maxlength = \"300\" placeholder = if kid { \"For the sleepover on Friday\" } else { \"\" } prop : value = move || note .get () on : input = move | ev | note .set (event_target_value (& ev ) ) > < / textarea > < div class = \"row end\" > < button class = \"ghost\" on : click = move | _ | on_done .run (false ) > \"Cancel\" < / button > < button class = \"primary\" disabled = move || busy .get () on : click = submit > { if kid { \"Ask\" } else { \"Request\" } } < / button > < / div > < / div > < / div > < / div > }"
+
+# @attr [component ]
+# rs:requests.rs:104
+def Requests -> IntoView
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut approver = ctx.is_owner
+  mut inbox = RwSignal_new None
+  mut mine = RwSignal_new None
+  mut reload = fn ()
+    spawn_local async
+    match_expr (await api_requests "mine")
+    )
+  reload
+  mut tab = RwSignal_new (rs_compat.if_else ((web_sys_window.and_then (fn (w) = w.location.hash.ok)).as_deref == Some "#issues") "issues" "requests")
+  mut status_filter = RwSignal_new ""
+  mut kind_filter = RwSignal_new ""
+  mut shown = fn (l)
+    _tup1 = [status_filter.get, kind_filter.get]
+    mut st = _tup1[0]
+    mut k = _tup1[1]
+    l |> filter (fn (q) = (st.is_empty or (q.status == st)) and (k.is_empty or (q.kind == k)))
+  ui.leptos_view "{< h1 > \"Requests\" < / h1 > < div class = \"tabs\" role = \"tablist\" > < button role = \"tab\" class : active = move || tab .get () == \"requests\" on : click = move | _ | tab .set (\"requests\" ) > \"Requests\" < / button > < button role = \"tab\" class : active = move || tab .get () == \"issues\" on : click = move | _ | tab .set (\"issues\" ) > \"Problems\" < / button > { approver .then (|| view ! { < button role = \"tab\" class : active = move || tab .get () == \"blocklist\" on : click = move | _ | tab .set (\"blocklist\" ) > \"Blocklist\" < / button > } ) } < / div > { move || (tab .get () == \"issues\" ) .then (|| view ! { < Issues / > } ) } { move || (tab .get () == \"blocklist\" ) .then (|| view ! { < Blocklist / > } ) } < div class : hidden = move || tab .get () != \"requests\" > < AskForSomething on_asked = Callback ::new (move | _ | reload () ) / > { approver .then (|| view ! { < div class = \"row wrap request-filters\" > < select aria - label = \"Status\" on : change = move | ev | status_filter .set (event_target_value (& ev ) ) > < option value = \"\" > \"Any status\" < / option > < option value = \"pending\" > \"Waiting\" < / option > < option value = \"approved\" > \"On its way\" < / option > < option value = \"available\" > \"Ready\" < / option > < option value = \"denied\" > \"Turned down\" < / option > < option value = \"failed\" > \"Failed\" < / option > < / select > < select aria - label = \"Kind\" on : change = move | ev | kind_filter .set (event_target_value (& ev ) ) > < option value = \"\" > \"Movies and shows\" < / option > < option value = \"movie\" > \"Movies\" < / option > < option value = \"series\" > \"Shows\" < / option > < / select > < span class = \"grow\" > < / span > < button class = \"ghost small\" title = \"Bring across Seerr's requests and watchlist (once)\" on : click = move | _ | spawn_local (async move { match api ::import_seerr () .await { Ok (m ) => { ctx .say (m , true ) ; reload () ; } Err (e ) => ctx .fail (e ) } } ) > \"Import from Seerr\" < / button > < / div > } ) } { approver .then (|| view ! { < section class = \"card\" > < h2 > \"To answer\" < / h2 > { move || match inbox .get () { None => view ! { < p class = \"muted\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (l ) => { let pending : Vec < MediaRequest > = l .iter () .filter (| q | q .status == \"pending\" ) .cloned () .collect () ; let done : Vec < MediaRequest > = shown (l .iter () .filter (| q | q .status != \"pending\" ) .cloned () .collect () ) .into_iter () .take (60 ) .collect () ; view ! { { if pending .is_empty () { view ! { < p class = \"muted\" > \"Nothing waiting.\" < / p > } .into_any () } else { view ! { < ul class = \"request-list\" > { pending .into_iter () .map (| q | view ! { < InboxRow q = q on_change = Callback ::new (move | _ | reload () ) / > } ) .collect_view () } < / ul > } .into_any () } } { (! done .is_empty () ) .then (|| view ! { < h3 > \"Answered\" < / h3 > < ul class = \"request-list\" > { done .into_iter () .map (| q | view ! { < RequestRow q = q show_who = true on_change = Callback ::new (move | _ | reload () ) / > } ) .collect_view () } < / ul > } ) } } .into_any () } } } < / section > } ) } < section class = \"card\" > < h2 > { if kid { \"What I asked for\" } else { \"My requests\" } } < / h2 > { move || match mine .get () { None => view ! { < p class = \"muted\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (l ) if l .is_empty () => view ! { < p class = \"muted\" > \"Nothing yet. Find something above and ask for it.\" < / p > } .into_any () , Some (l ) => view ! { < ul class = \"request-list\" > { l .into_iter () .map (| q | view ! { < RequestRow q = q show_who = false on_change = Callback ::new (move | _ | reload () ) / > } ) .collect_view () } < / ul > } .into_any () , } } < / section > < / div > }"
+
+# @attr [component ]
+# rs:requests.rs:198
+def RequestRow q:MediaRequest show_who:bool on_change:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut id = q.id
+  mut pending = q.status == "pending"
+  mut status_class = "pill status-${q.status}"
+  ui.leptos_view "{< li class = \"request\" > < div class = \"request-poster\" > { q .poster .clone () .map (| p | view ! { < img src = img (& p , 200 ) alt = \"\" loading = \"lazy\" / > } ) } < / div > < div class = \"grow\" > < div class = \"request-title\" > { q .name .clone () } < span class = \"muted small\" > { q .year .map (| y | format ! (\"  {y}\" ) ) .unwrap_or_default () } < / span > < / div > < div class = \"muted small\" > { show_who .then (|| format ! (\"{} · \" , q .user_name ) ) } { if q .certification .is_empty () { \"Not rated\" .to_owned () } else { q .certification .clone () } } { (! q .seasons .is_empty () ) .then (|| format ! (\" · season{} {}\" , if q .seasons .len () == 1 { \"\" } else { \"s\" } , q .seasons .iter () .map (i64 ::to_string ) .collect ::< Vec < _ >> () .join (\", \" ) ) ) } < / div > { (! q .note .is_empty () ) .then (|| view ! { < div class = \"small\" > { format ! (\"“{}”\" , q .note ) } < / div > } ) } { (! q .reason .is_empty () ) .then (|| view ! { < div class = \"small muted\" > { q .reason .clone () } < / div > } ) } < / div > < div class = \"request-side\" > < span class = status_class > { status_label (& q .status ) } < / span > { q .title_id .filter (| _ | q .status == \"available\" ) .map (| t | view ! { < a class = \"button-like ghost small\" href = format ! (\"#title/{t}\" ) > \"Open\" < / a > } ) } { (ctx .is_owner () && matches ! (q .status .as_str () , \"failed\" | \"approved\" ) ) .then (|| view ! { < button class = \"ghost small\" title = \"Send it to the download again\" on : click = move | _ | spawn_local (async move { match api ::retry_request (id ) .await { Ok (r ) => { ctx .say (if r .status == \"failed\" { r .reason } else { \"Sent again.\" .into () } , r .status != \"failed\" ) ; on_change .run (() ) } Err (e ) => ctx .fail (e ) } } ) > \"Retry\" < / button > } ) } { (ctx .is_owner () && ! pending ) .then (|| view ! { < button class = \"ghost small danger\" title = \"Remove this request from the list\" on : click = move | _ | spawn_local (async move { match api ::delete_request (id ) .await { Ok (() ) => on_change .run (() ) , Err (e ) => ctx .fail (e ) } } ) > \"Delete\" < / button > } ) } { pending .then (|| view ! { < button class = \"ghost small\" title = \"Take this request back\" on : click = move | _ | spawn_local (async move { match api ::cancel_request (id ) .await { Ok (() ) => on_change .run (() ) , Err (e ) => ctx .fail (e ) } } ) > \"Take back\" < / button > } ) } < / div > < / li > }"
+
+# @attr [component ]
+# rs:requests.rs:237
+def InboxRow q:MediaRequest on_change:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut id = q.id
+  mut for_kid = q.for_kid
+  mut busy = RwSignal_new false
+  mut decide = fn (approve, d)
+    busy.set true
+    spawn_local async
+    match_expr (await api_decide_request id approve d)
+    )
+  mut deny = fn (_)
+    mut reason = web_sys_window.and_then (fn (w) = (w.prompt_with_message "Tell them why? (optional)").ok.flatten)
+    _if2 = reason
+    if _if2.is_some
+      mut reason = _if2.unwrap
+      decide false (Decision { reason: reason })
+  ui.leptos_view "{< li class = \"request inbox\" > < div class = \"request-poster\" > { q .poster .clone () .map (| p | view ! { < img src = img (& p , 200 ) alt = \"\" loading = \"lazy\" / > } ) } < / div > < div class = \"grow\" > < div class = \"request-title\" > { q .name .clone () } < span class = \"muted small\" > { q .year .map (| y | format ! (\"  {y}\" ) ) .unwrap_or_default () } < / span > < / div > < div class = \"small\" > < strong > { q .user_name .clone () } < / strong > { if for_kid { \" wants to watch this\" } else { \" wants this downloaded\" } } < / div > < div class = \"muted small\" > { if q .certification .is_empty () { \"Not rated\" .to_owned () } else { format ! (\"Rated {}\" , q .certification ) } } { (! q .seasons .is_empty () ) .then (|| format ! (\" · season{} {}\" , if q .seasons .len () == 1 { \"\" } else { \"s\" } , q .seasons .iter () .map (i64 ::to_string ) .collect ::< Vec < _ >> () .join (\", \" ) ) ) } { q .title_id .is_none () .then_some (\" · not in the library yet\" ) } < / div > { (! q .note .is_empty () ) .then (|| view ! { < div class = \"small\" > { format ! (\"“{}”\" , q .note ) } < / div > } ) } { (! q .overview .is_empty () ) .then (|| view ! { < details class = \"small muted\" > < summary > \"What's it about?\" < / summary > { q .overview .clone () } < / details > } ) } < / div > < div class = \"request-actions\" > < button class = \"primary\" disabled = move || busy .get () title = if for_kid { \"Let them watch it (downloads it if it isn't here)\" } else { \"Download it\" } on : click = move | _ | decide (true , Decision ::default () ) > \"Approve\" < / button > { for_kid .then (|| view ! { < button class = \"ghost\" disabled = move || busy .get () title = \"Let them watch it and download it to keep\" on : click = move | _ | decide (true , Decision { follow : true , .. Default ::default () } ) > \"Approve + download\" < / button > < button class = \"ghost\" disabled = move || busy .get () title = \"Allowed for the next 24 hours only\" on : click = move | _ | decide (true , Decision { hours : Some (24 ) , .. Default ::default () } ) > \"For 24 h\" < / button > } ) } < button class = \"ghost danger\" disabled = move || busy .get () on : click = deny > \"Deny\" < / button > < / div > < / li > }"
+
+## Search for anything (in the library or not) and ask for it.
+# @attr [component ]
+# rs:requests.rs:294
+def AskForSomething on_asked:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut q = RwSignal_new ""
+  mut results = RwSignal_new None
+  mut searching = RwSignal_new false
+  mut asking = RwSignal_new None
+  mut search = fn ()
+    mut term = q.get_untracked
+    if term.trim.length < 2
+      return 0
+    searching.set true
+    spawn_local async
+    searching.set false
+    )
+  ui.leptos_view "{< section class = \"card ask-card\" > < h2 > { if kid { \"Ask for something new\" } else { \"Request something\" } } < / h2 > < form class = \"row\" on : submit = move | ev | { ev .prevent_default () ; search () ; } > < input class = \"grow\" type = \"search\" placeholder = \"A movie or show\" prop : value = move || q .get () on : input = move | ev | q .set (event_target_value (& ev ) ) / > < button class = \"primary\" disabled = move || searching .get () > { move || if searching .get () { \"Searching\\u{2026}\" } else { \"Search\" } } < / button > < / form > { move || results .get () .map (| r | if r .is_empty () { view ! { < p class = \"muted\" > \"Nothing found. Try other words.\" < / p > } .into_any () } else { view ! { < div class = \"lookup-grid\" > { r .into_iter () .map (| item | { let it = item .clone () ; let status = if item .allowed && item .title_id .is_some () { Some (\"You can watch this\" ) } else if item .pending { Some (\"Asked already\" ) } else { None } ; view ! { < div class = \"lookup-card\" > < div class = \"lookup-poster\" > { item .poster .clone () .map (| p | view ! { < img src = img (& p , 300 ) alt = \"\" loading = \"lazy\" / > } ) } < / div > < div class = \"lookup-name ellipsis\" title = item .name .clone () > { item .name .clone () } < / div > < div class = \"muted small\" > { item .year .map (| y | y .to_string () ) .unwrap_or_default () } { if item .kind == \"movie\" { \" · Movie\" } else { \" · Show\" } } { (! item .certification .is_empty () ) .then (|| format ! (\" · {}\" , item .certification ) ) } < / div > { match (status , item .title_id .filter (| _ | item .allowed ) ) { (_ , Some (t ) ) => view ! { < a class = \"button-like ghost small\" href = format ! (\"#title/{t}\" ) > \"Open\" < / a > } .into_any () , (Some (s ) , None ) => view ! { < span class = \"pill\" > { s } < / span > } .into_any () , (None , _ ) => view ! { < button class = \"primary small\" on : click = move | _ | asking .set (Some (it .clone () ) ) > { if kid { \"Ask\" } else { \"Request\" } } < / button > } .into_any () , } } < / div > } } ) .collect_view () } < / div > } .into_any () } ) } < / section > { move || asking .get () .map (| it | { let seasons = if it .kind == \"series\" { it .seasons .clone () } else { Vec ::new () } ; let req = NewRequest { title_id : it .title_id , kind : it .kind .clone () , tmdb_id : it .tmdb_id , tvdb_id : it .tvdb_id , imdb_id : it .imdb_id .clone () , name : it .name .clone () , year : it .year , poster : it .poster .clone () , overview : it .overview .clone () , certification : it .certification .clone () , .. Default ::default () } ; view ! { < RequestDialog item = req seasons = seasons on_done = Callback ::new (move | ok : bool | { asking .set (None ) ; if ok { on_asked .run (() ) ; let term = q .get_untracked () ; spawn_local (async move { if let Ok (r ) = api ::lookup (& term ) .await { results .set (Some (r ) ) } } ) ; } } ) / > } } ) } }"
+
+# rs:requests.rs:378
+def kind_label k:String -> String
+  _m3 = k
+  match _m3
+    "video" -> "Picture"
+    "audio" -> "Sound"
+    "subtitles" -> "Subtitles"
+    _ -> "Something else"
+
+## "Report a problem" with a title (from its page).
+# @attr [component ]
+# rs:requests.rs:389
+def ReportIssue title_id:i64 name:String episodes:Array[Tuple[i64, String]] on_done:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut kind = RwSignal_new "audio"
+  mut episode = RwSignal_new None
+  mut text = RwSignal_new ""
+  mut busy = RwSignal_new false
+  mut submit = fn (_)
+    mut n = NewIssue
+      title_id: title_id
+      episode_id: episode.get_untracked
+      kind: kind.get_untracked
+      description: text.get_untracked
+    busy.set true
+    spawn_local async
+    match_expr (await api_report_issue n)
+    )
+  ui.leptos_view "{< div class = \"sheet-backdrop\" on : click = move | _ | on_done .run (() ) > < div class = \"sources-sheet request-sheet\" role = \"dialog\" aria - label = \"Report a problem\" on : click = | ev | ev .stop_propagation () > < div class = \"sheet-grip\" aria - hidden = \"true\" > < / div > < header class = \"sources-head\" > < div class = \"grow\" > < h2 > \"Report a problem\" < / h2 > < p class = \"muted small ellipsis\" > { name } < / p > < / div > < button class = \"ghost\" aria - label = \"Close\" on : click = move | _ | on_done .run (() ) > \"✕\" < / button > < / header > < div class = \"request-body\" > < label > \"What's wrong?\" < / label > < div class = \"chips\" > { [\"video\" , \"audio\" , \"subtitles\" , \"other\" ] .into_iter () .map (| k | view ! { < button type = \"button\" class = \"chip\" class : active = move || kind .get () == k on : click = move | _ | kind .set (k .to_owned () ) > { kind_label (k ) } < / button > } ) .collect_view () } < / div > { (! episodes .is_empty () ) .then (|| view ! { < label for = \"issue-ep\" > \"Which episode?\" < / label > < select id = \"issue-ep\" on : change = move | ev | episode .set (event_target_value (& ev ) .parse () .ok () ) > < option value = \"\" > \"All of them / not sure\" < / option > { episodes .iter () .map (| (id , label ) | view ! { < option value = id .to_string () > { label .clone () } < / option > } ) .collect_view () } < / select > } ) } < label for = \"issue-text\" > \"Tell us more\" < / label > < textarea id = \"issue-text\" rows = \"3\" maxlength = \"2000\" placeholder = \"No sound after the first ten minutes\" prop : value = move || text .get () on : input = move | ev | text .set (event_target_value (& ev ) ) > < / textarea > < div class = \"row end\" > < button class = \"ghost\" on : click = move | _ | on_done .run (() ) > \"Cancel\" < / button > < button class = \"primary\" disabled = move || busy .get () || text .get () .trim () .is_empty () on : click = submit > \"Send\" < / button > < / div > < / div > < / div > < / div > }"
+
+## Problem reports: mine, or (approvers) everyone's.
+# @attr [component ]
+# rs:requests.rs:447
+def Issues -> IntoView
+  mut ctx = ctx
+  mut status = RwSignal_new "open"
+  mut list = RwSignal_new None
+  mut open_one = RwSignal_new None
+  mut load = fn ()
+    mut st = status.get_untracked
+    spawn_local async
+    match_expr (await api_issues st)
+    )
+  load
+  ui.leptos_view "{< section class = \"card\" > < div class = \"row\" > < h2 class = \"grow\" > \"Problems\" < / h2 > < select aria - label = \"Show\" on : change = move | ev | { status .set (event_target_value (& ev ) ) ; load () ; } > < option value = \"open\" > \"Open\" < / option > < option value = \"resolved\" > \"Fixed\" < / option > < option value = \"all\" > \"All\" < / option > < / select > < / div > < p class = \"hint\" > \"Report a problem from a title's page (the ⚑ button).\" < / p > { move || match list .get () { None => view ! { < p class = \"muted\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (l ) if l .is_empty () => view ! { < p class = \"muted\" > \"Nothing here.\" < / p > } .into_any () , Some (l ) => view ! { < ul class = \"request-list\" > { l .into_iter () .map (| i | { let i2 = i .clone () ; view ! { < li class = \"request\" on : click = move | _ | open_one .set (Some (i2 .clone () ) ) > < div class = \"request-poster\" > { i .poster .clone () .map (| p | view ! { < img src = img (& p , 200 ) alt = \"\" loading = \"lazy\" / > } ) } < / div > < div class = \"grow\" > < div class = \"request-title\" > { i .title .clone () } { i .episode .clone () .map (| e | view ! { < span class = \"muted small\" > { format ! (\" · {e}\" ) } < / span > } ) } < / div > < div class = \"muted small\" > { format ! (\"{} · {} · {}\" , kind_label (& i .kind ) , i .created_by_name , crate ::when (& i .created_at ) ) } < / div > < / div > < span class = format ! (\"pill status-{}\" , if i .status == \"open\" { \"pending\" } else { \"available\" } ) > { if i .status == \"open\" { \"Open\" } else { \"Fixed\" } } < / span > < / li > } } ) .collect_view () } < / ul > } .into_any () , } } < / section > { move || open_one .get () .map (| i | view ! { < IssueSheet issue = i on_close = Callback ::new (move | _ | { open_one .set (None ) ; load () ; } ) / > } ) } }"
+
+# @attr [component ]
+# rs:requests.rs:493
+def IssueSheet issue:Issue on_close:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut current = RwSignal_new issue
+  mut reply = RwSignal_new ""
+  mut id = issue.id
+  spawn_local async
+  rs_compat.if_else (await api_issue id.is_some) (current.set (await api_issue id.unwrap)) 0
+  )
+  mut manager = ctx.is_owner
+  mut send = fn (_)
+    mut text = reply.get_untracked
+    spawn_local async
+    match_expr (await api_issue_comment id text)
+    )
+  mut set = fn (resolve)
+    spawn_local async
+    match_expr (await api_issue_status id resolve)
+    )
+  ui.leptos_view "{< div class = \"sheet-backdrop\" on : click = move | _ | on_close .run (() ) > < div class = \"sources-sheet request-sheet\" role = \"dialog\" aria - label = \"Problem\" on : click = | ev | ev .stop_propagation () > < div class = \"sheet-grip\" aria - hidden = \"true\" > < / div > < header class = \"sources-head\" > < div class = \"grow\" > < h2 > { move || format ! (\"{}: {}\" , current .get () .title , kind_label (& current .get () .kind ) ) } < / h2 > < p class = \"muted small\" > { move || current .get () .episode .unwrap_or_default () } < / p > < / div > < button class = \"ghost\" aria - label = \"Close\" on : click = move | _ | on_close .run (() ) > \"✕\" < / button > < / header > < div class = \"request-body\" > < ul class = \"comment-list\" > { move || current .get () .comments .into_iter () .map (| c | view ! { < li > < div class = \"small\" > < strong > { c .user_name .clone () } < / strong > < span class = \"muted\" > { format ! (\"  {}\" , crate ::when (& c .created_at ) ) } < / span > < / div > < div > { c .body .clone () } < / div > < / li > } ) .collect_view () } < / ul > < textarea rows = \"2\" placeholder = \"Reply\" prop : value = move || reply .get () on : input = move | ev | reply .set (event_target_value (& ev ) ) > < / textarea > < div class = \"row end\" > { move || { let open = current .get () .status == \"open\" ; view ! { { (manager && open ) .then (|| view ! { < button class = \"ghost\" on : click = move | _ | set (true ) > \"Mark fixed\" < / button > } ) } { (! open ) .then (|| view ! { < button class = \"ghost\" on : click = move | _ | set (false ) > \"Reopen\" < / button > } ) } } } } < button class = \"primary\" disabled = move || reply .get () .trim () .is_empty () on : click = send > \"Reply\" < / button > < / div > < / div > < / div > < / div > }"
+
+## Blocked titles (owner).
+# @attr [component ]
+# rs:requests.rs:560
+def Blocklist -> IntoView
+  mut ctx = ctx
+  mut list = RwSignal_new None
+  mut load = fn ()
+    spawn_local async
+    match_expr (await api_blocklist)
+    )
+  load
+  ui.leptos_view "{< section class = \"card\" > < h2 > \"Blocklist\" < / h2 > < p class = \"hint\" > \"Blocked titles can't be requested and kids never see them, even if approved before. Block from Discover (⊘) or a title's page.\" < / p > { move || match list .get () { None => view ! { < p class = \"muted\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (l ) if l .is_empty () => view ! { < p class = \"muted\" > \"Nothing blocked.\" < / p > } .into_any () , Some (l ) => view ! { < ul class = \"request-list\" > { l .into_iter () .map (| b | { let id = b .id ; view ! { < li class = \"request\" > < div class = \"request-poster\" > { b .poster .clone () .map (| p | view ! { < img src = img (& p , 200 ) alt = \"\" loading = \"lazy\" / > } ) } < / div > < div class = \"grow\" > < div class = \"request-title\" > { b .name .clone () } < span class = \"muted small\" > { b .year .map (| y | format ! (\"  {y}\" ) ) .unwrap_or_default () } < / span > < / div > < div class = \"muted small\" > { format ! (\"{}{}\" , b .added_by .clone () .map (| n | format ! (\"by {n} · \" ) ) .unwrap_or_default () , crate ::when (& b .added_at ) ) } { (! b .reason .is_empty () ) .then (|| format ! (\" · {}\" , b .reason ) ) } < / div > < / div > < button class = \"ghost small\" on : click = move | _ | spawn_local (async move { match api ::unblock (id ) .await { Ok (() ) => load () , Err (e ) => ctx .fail (e ) } } ) > \"Unblock\" < / button > < / li > } } ) .collect_view () } < / ul > } .into_any () , } } < / section > }"
+

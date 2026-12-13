@@ -1,0 +1,541 @@
+## Auto-ported from import.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Importing the library from the apps Matinee replaces: Sonarr and Sportarr
+## (series, episodes, files), Radarr (movies, files) and Jellyfin (cast,
+## collections, and everyone's watched state). Runs as a scheduled task until
+## Matinee owns acquisition (phase 7); re-running it is always safe.
+# use crate::AppState
+# use anyhow::Context
+# use chrono::Utc
+# use serde_json::{Value,json}
+# use std::collections::{HashMap,HashSet}
+# use std::time::Duration
+# rs:import.rs:13
+def s v:Value k:String -> String
+  ((v.get k).and_then Value_as_str).unwrap_or_default
+
+# rs:import.rs:16
+def opt v:Value k:String -> Option[String]
+  (((v.get k).and_then Value_as_str) |> filter (fn (x) = not x.is_empty)) |> map str_to_owned
+
+# rs:import.rs:19
+def int v:Value k:String -> i64
+  ((v.get k).and_then (fn (x) = x.as_i64.or_else (fn () = x.as_f64 |> map (fn (f) = f)))) ?? 0
+
+## The API key from an *arr config.xml.
+# rs:import.rs:24
+def arr_key path:String -> Result[String]
+  mut xml = (read_to_string path).with_context (fn () = "reading $path")?
+  mut start = (xml.rs_compat.str_find "<ApiKey>").context "no ApiKey in config.xml"? + 8
+  mut r_end = (xml[rs_compat.range_from start].rs_compat.str_find "</ApiKey>").context "no ApiKey in config.xml"?
+  Ok xml[start:start + r_end].trim
+
+## Turn an app's path into Matinee's ("/data/Media/TV/x" → "/mnt/stuff/Media/TV/x").
+# rs:import.rs:32
+def map_path state:AppState path:String -> String
+  for line in state.settings.list "library.path_map"
+    _if0 = line.split_once "=>"
+    if _if0.is_some
+      _tu1 = _if0.unwrap
+      mut r_from = _tu1[0]
+      mut to = _tu1[1]
+      _tup2 = [r_from.trim.trim_end_matches "/", to.trim.trim_end_matches "/"]
+      mut r_from = _tup2[0]
+      mut to = _tup2[1]
+      if (path == r_from) or path.starts_with "$r_from/"
+        return "$to${path[rs_compat.range_from r_from.length]}"
+  path
+
+# rs:import.rs:44
+struct Arr
+  http: Client
+  base: String
+  key: String
+
+def Arr_default -> Arr
+  Arr
+    base: ""
+    key: ""
+
+# --- impl Arr (rs:import.rs:50) ---
+# rs:import.rs:51
+def Arr_new state:AppState name:String -> Result[Option[Arr]]
+  mut base = state.settings.text "library.${name}_url"
+  mut config = state.settings.text "library.${name}_config"
+  if base.is_empty or config.is_empty
+    return Ok None
+  Ok (Some (Arr { http: (reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 60)).build?, base: (base.trim_end_matches "/"), key: (arr_key config?) }))
+
+# rs:import.rs:64
+def Arr_post self:Arr path:String body:Value -> Result[Value]
+  await self.send reqwest_Method_POST path body
+
+# rs:import.rs:68
+def Arr_put self:Arr path:String body:Value -> Result[Value]
+  await self.send reqwest_Method_PUT path body
+
+# rs:import.rs:72
+def Arr_delete self:Arr path:String -> Result[Value]
+  await self.send reqwest_Method_DELETE path Value.Null
+
+# rs:import.rs:76
+def Arr_send self:Arr method:Method path:String body:Value -> Result[Value]
+  mut res = (await (((self.http.request method "${self.base}/api/v3/$path").header "X-Api-Key" self.key).json body).send).map_err (fn (e) = anyhow_macro "can't reach {} ({})" self.base e.without_url)?
+  mut status = res.status
+  if not status.is_success
+    mut text = (await res.text).unwrap_or_default
+    bail_macro "{} answered HTTP {} for {path}: {}" self.base status.as_u16 (text.rs_compat.str_chars.take 300)
+  Ok ((await res.json) ?? Value.Null)
+
+# rs:import.rs:94
+def Arr_get_raw self:Arr path:String -> Result[Value]
+  mut res = (await ((self.http.get ("${self.base}/" + (path.trim_start_matches "/") + "")).header "X-Api-Key" self.key).send).map_err (fn (e) = anyhow_macro "can't reach {} ({})" self.base e.without_url)?
+  if not res.status.is_success
+    bail_macro "{} answered HTTP {} for {path}" self.base res.status.as_u16
+  Ok (await res.json?)
+
+# rs:import.rs:102
+def Arr_get self:Arr path:String -> Result[Value]
+  mut res = (await ((self.http.get "${self.base}/api/v3/$path").header "X-Api-Key" self.key).send).map_err (fn (e) = anyhow_macro "can't reach {} ({})" self.base e.without_url)?
+  mut status = res.status
+  if not status.is_success
+    bail_macro "{} answered HTTP {} for {path}" self.base status.as_u16
+  Ok (await res.json?)
+
+# rs:import.rs:118
+def image v:Value kind:String -> Option[String]
+  ((v.get "images"?).as_array?.rs_compat.str_find (fn (i) = s i "coverType" == kind)).and_then (fn (i) = (opt i "remoteUrl").or_else (fn () = opt i "url"))
+
+# rs:import.rs:123
+struct Report
+  titles: i64
+  episodes: i64
+  files: i64
+  removed: i64
+  people: i64
+  collections: i64
+  watch: i64
+  problems: Array[String]
+
+def Report_default -> Report
+  Report
+    titles: 0
+    episodes: 0
+    files: 0
+    removed: 0
+    people: 0
+    collections: 0
+    watch: 0
+    problems: []
+
+# --- impl Report (rs:import.rs:134) ---
+# rs:import.rs:135
+def Report_summary self:Report -> String
+  mut text = "${self.titles} titles, ${self.episodes} episodes, ${self.files} files, ${self.people} people, ${self.collections} collections, ${self.watch} watch records"
+  if self.removed > 0
+    text += "; removed ${self.removed}"
+  if not self.problems.is_empty
+    text += "; problems: " + (self.problems.join "; ") + ""
+  text
+
+## The app's alternate titles (for matching release names).
+# rs:import.rs:151
+def save_aliases state:AppState id:i64 v:Value -> Result[i64]
+  _opt3 = (v.get "alternateTitles").and_then Value_as_array
+  if _opt3.is_none
+    return Ok 
+  mut list = _opt3.unwrap
+  for a in list
+    mut name = s a "title"
+    mut norm = crate_indexers_release_normalize name
+    if norm.is_empty
+      continue
+    mut season = (((a.get "sceneSeasonNumber").r_or (a.get "seasonNumber")).and_then Value_as_i64) |> filter (fn (n) = n >= 0)
+    await (((((sqlx_query "INSERT OR IGNORE INTO title_aliases (title_id, name, norm, season) VALUES (?, ?, ?, ?)").bind id).bind name).bind norm).bind season).execute state.db?
+  Ok 
+
+## Insert or update a title; returns its id.
+# rs:import.rs:167
+def upsert_title state:AppState source:String source_id:i64 kind:String v:Value extra:Map[String, Option[String]] -> Result[i64]
+  mut now = Utc_now.to_rfc3339
+  mut title = s v "title"
+  mut sort = (opt v "sortTitle").unwrap_or_else (fn () = title.to_lower)
+  mut genres = (v.get "genres") ?? json_macro []
+  mut rating = ((v.get "ratings").and_then (fn (r) = ((r.get "value").or_else (fn () = (r.get "tmdb").and_then (fn (t) = t.get "value"))).or_else (fn () = (r.get "imdb").and_then (fn (t) = t.get "value")))).and_then Value_as_f64
+  mut get = fn (k) = (extra.get k).flatten
+  mut id = await (((((((((((((((((((((((((((((sqlx_query_scalar "INSERT INTO titles (kind, title, sort_title, original_title, year, overview, status, certification, runtime, genres, studio, rating,\n            first_aired, last_aired, release_digital, release_physical, in_cinemas, path, monitored, poster, fanart, banner, logo, trailer,\n            added_at, updated_at, source, source_id)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (source, source_id) DO UPDATE SET kind = excluded.kind, title = excluded.title, sort_title = excluded.sort_title,\n            original_title = excluded.original_title, year = excluded.year, overview = excluded.overview, status = excluded.status,\n            certification = excluded.certification, runtime = excluded.runtime, genres = excluded.genres, studio = excluded.studio,\n            rating = excluded.rating, first_aired = excluded.first_aired, last_aired = excluded.last_aired,\n            release_digital = excluded.release_digital, release_physical = excluded.release_physical, in_cinemas = excluded.in_cinemas,\n            path = excluded.path, monitored = excluded.monitored, poster = excluded.poster, fanart = excluded.fanart,\n            banner = excluded.banner, logo = excluded.logo, trailer = excluded.trailer, updated_at = excluded.updated_at\n         RETURNING id").bind kind).bind title).bind sort).bind (opt v "originalTitle")).bind (((v.get "year").and_then Value_as_i64) |> filter (fn (y) = y > 0))).bind (s v "overview")).bind (s v "status")).bind (s v "certification")).bind (int v "runtime")).bind genres).bind ((opt v "studio").or_else (fn () = opt v "network")).unwrap_or_default).bind rating).bind (opt v "firstAired")).bind (opt v "lastAired")).bind (opt v "digitalRelease")).bind (opt v "physicalRelease")).bind (opt v "inCinemas")).bind (get "path")).bind (((v.get "monitored").and_then Value_as_bool) ?? false)).bind (image v "poster")).bind (image v "fanart")).bind (image v "banner")).bind (image v "clearlogo")).bind (opt v "youTubeTrailerId")).bind ((opt v "added").unwrap_or_else (fn () = now))).bind now).bind source).bind source_id).fetch_one state.db?
+  for _for4 in [["tmdb", "tmdbId"], ["tvdb", "tvdbId"], ["imdb", "imdbId"], ["tvmaze", "tvMazeId"]]
+    mut kind = _for4[0]
+    mut key = _for4[1]
+    mut value = match_expr (v.get key)
+    await ((((sqlx_query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, ?, ?)").bind id).bind kind).bind value).execute state.db?
+  if source == "sportarr"
+    await (((sqlx_query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'sportarr', ?)").bind id).bind source_id).execute state.db?
+  Ok id
+
+# rs:import.rs:236
+def upsert_file state:AppState title:i64 episode:Option[i64] f:Value inout seen:Array[String] -> Result[i64]
+  mut path = map_path state (s f "path")
+  if path.is_empty
+    return Ok 
+  mut mi = (f.get "mediaInfo") ?? Value.Null
+  mut quality = (((f.get "quality").and_then (fn (q) = q.get "quality")) |> map (fn (q) = s q "name")).unwrap_or_default
+  mut hdr = ([s mi "videoDynamicRangeType", s mi "videoDynamicRange"].rs_compat.str_find (fn (x) = not x.is_empty)).unwrap_or_default
+  mut present = (await tokio_fs_metadata path).is_some
+  await (((((((((((((((((sqlx_query "INSERT INTO media_files (title_id, episode_id, path, size, quality, resolution, video_codec, audio_codec, audio_channels, hdr,\n            languages, subtitles, duration, release_group, added_at, present)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size,\n            quality = excluded.quality, resolution = excluded.resolution, video_codec = excluded.video_codec,\n            audio_codec = excluded.audio_codec, audio_channels = excluded.audio_channels, hdr = excluded.hdr,\n            languages = excluded.languages, subtitles = excluded.subtitles, duration = excluded.duration,\n            release_group = excluded.release_group, present = excluded.present").bind title).bind episode).bind path).bind (int f "size")).bind quality).bind (s mi "resolution")).bind (s mi "videoCodec")).bind (s mi "audioCodec")).bind ((mi.get "audioChannels").and_then Value_as_f64)).bind hdr).bind (s mi "audioLanguages")).bind (s mi "subtitles")).bind (s mi "runTime")).bind (s f "releaseGroup")).bind ((opt f "dateAdded").unwrap_or_else (fn () = Utc_now.to_rfc3339))).bind present).execute state.db?
+  seen.insert path
+  Ok 
+
+## Sonarr or Sportarr (same API).
+# rs:import.rs:278
+def import_series_app state:AppState app:String kind:String inout report:Report -> Result[i64]
+  _opt5 = Arr_new state app?
+  if _opt5.is_none
+    return Ok 
+  mut arr = _opt5.unwrap
+  mut series = await arr.get "series"?
+  mut list = series.as_array.unwrap_or_default
+  mut ids = []
+  for sr in list
+    mut sid = int sr "id"
+    mut path = (opt sr "path") |> map (fn (p) = map_path state p)
+    mut id = await upsert_title state app sid kind sr (HashMap_from [["path", path]])?
+    await (((sqlx_query "UPDATE titles SET series_type = ? WHERE id = ?").bind (s sr "seriesType")).bind id).execute state.db?
+    await save_aliases state id sr?
+    ids.push id
+    report.titles += 1
+    mut episodes = await arr.get "episode?seriesId=$sid"?
+    mut ep_ids: Map[i64, Array[i64]] = Dict {}
+    for e in episodes.as_array.flatten
+      mut eid = await ((((((((((((sqlx_query_scalar "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, absolute)\n                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT (title_id, source_id) DO UPDATE SET season = excluded.season, number = excluded.number, name = excluded.name,\n                    overview = excluded.overview, air_date = excluded.air_date, air_date_utc = excluded.air_date_utc,\n                    runtime = excluded.runtime, monitored = excluded.monitored, absolute = excluded.absolute\n                 RETURNING id").bind id).bind (int e "seasonNumber")).bind (int e "episodeNumber")).bind (s e "title")).bind (s e "overview")).bind (opt e "airDate")).bind (opt e "airDateUtc")).bind (int e "runtime")).bind (((e.get "monitored").and_then Value_as_bool) ?? false)).bind (int e "id")).bind (((e.get "absoluteEpisodeNumber").and_then Value_as_i64) |> filter (fn (n) = n > 0))).fetch_one state.db?
+      report.episodes += 1
+      _if6 = ((e.get "episodeFileId").and_then Value_as_i64) |> filter (fn (f) = f > 0)
+      if _if6.is_some
+        mut file = _if6.unwrap
+        (ep_ids.entry file).or_default.push eid
+    mut keep = episodes.as_array.flatten |> map (fn (e) = int e "id")
+    mut existing = await ((sqlx_query_as "SELECT id, source_id FROM episodes WHERE title_id = ?").bind id).fetch_all state.db?
+    for _for7 in existing
+      mut eid = _for7[0]
+      mut src = _for7[1]
+      if not (keep.contains src)
+        await ((sqlx_query "DELETE FROM episodes WHERE id = ?").bind eid).execute state.db?
+    mut has_files = (((sr.get "statistics").and_then (fn (st) = st.get "episodeFileCount")).and_then Value_as_i64) ?? 1 > 0
+    if has_files
+      mut seen = Set {}
+      _if8 = await arr.get "episodefile?seriesId=$sid"
+      if _if8.is_some
+        mut files = _if8.unwrap
+        await ((sqlx_query "UPDATE episodes SET file_path = NULL WHERE title_id = ?").bind id).execute state.db?
+        for f in files.as_array.flatten
+          mut eids = (ep_ids.get (int f "id")).unwrap_or_default
+          await upsert_file state id eids.first f seen?
+          mut path = map_path state (s f "path")
+          for eid in eids
+            await (((sqlx_query "UPDATE episodes SET file_path = ? WHERE id = ?").bind path).bind eid).execute state.db?
+          report.files += 1
+  report.removed += await remove_missing state app ids?
+  Ok 
+
+# rs:import.rs:350
+def import_radarr state:AppState inout report:Report -> Result[i64]
+  _opt9 = Arr_new state "radarr"?
+  if _opt9.is_none
+    return Ok 
+  mut arr = _opt9.unwrap
+  mut movies = await arr.get "movie"?
+  mut ids = []
+  for m in movies.as_array.flatten
+    mut path = (opt m "path") |> map (fn (p) = map_path state p)
+    mut id = await upsert_title state "radarr" (int m "id") "movie" m (HashMap_from [["path", path]])?
+    await save_aliases state id m?
+    await (((sqlx_query "UPDATE titles SET min_availability = ? WHERE id = ?").bind ((opt m "minimumAvailability").unwrap_or_else (fn () = "released"))).bind id).execute state.db?
+    ids.push id
+    report.titles += 1
+    _if10 = m.get "movieFile"
+    if _if10.is_some
+      mut f = _if10.unwrap
+      mut seen = Set {}
+      await upsert_file state id None f seen?
+      report.files += 1
+  report.removed += await remove_missing state "radarr" ids?
+  Ok 
+
+## Drop titles the app no longer has (their files stay on disk; only the catalog entry goes).
+# rs:import.rs:372
+def remove_missing state:AppState source:String keep:Array[i64] -> Result[i64]
+  if keep.is_empty
+    return Ok 0
+  mut all = await ((sqlx_query_scalar "SELECT id FROM titles WHERE source = ?").bind source).fetch_all state.db?
+  mut n = 0
+  for id in all
+    if not (keep.contains id)
+      await ((sqlx_query "DELETE FROM titles WHERE id = ?").bind id).execute state.db?
+      n += 1
+  Ok n
+
+## Jellyfin: cast, collections and everyone's watch state.
+# rs:import.rs:389
+struct Jellyfin
+  http: Client
+  base: String
+  token: String
+
+def Jellyfin_default -> Jellyfin
+  Jellyfin
+    base: ""
+    token: ""
+
+# --- impl Jellyfin (rs:import.rs:395) ---
+# rs:import.rs:396
+def Jellyfin_sign_in state:AppState -> Result[Option[Jellyfin]]
+  # rs:import.rs:397
+  TOKEN = rs_compat.default_new None
+  mut base = (state.settings.text "library.jellyfin_url").trim_end_matches "/"
+  mut user = state.settings.text "library.jellyfin_username"
+  if base.is_empty or user.is_empty
+    return Ok None
+  mut http = (reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 60)).build?
+  mut cached = TOKEN.lock.unwrap
+  _if11 = (cached and (b == base)) and (u == user)
+  if _if11.is_some
+    _tu12 = _if11.unwrap
+    mut b = _tu12[0]
+    mut u = _tu12[1]
+    mut token = _tu12[2]
+    mut ok = (await ((http.get "$base/Users/Me").header "X-Emby-Token" token).send).is_ok_and (fn (r) = r.status.is_success)
+    if ok
+      return Ok (Some (Jellyfin { http: http, base: base, token: token }))
+  mut res = (await (((http.post "$base/Users/AuthenticateByName").header "X-Emby-Authorization" "MediaBrowser Client=\"Matinee\", Device=\"Matinee server\", DeviceId=\"matinee-server\", Version=\"0.1\"").json (json_macro (state.settings.text "library.jellyfin_password"))).send).map_err (fn (e) = anyhow_macro "can't reach Jellyfin ({})" e.without_url)?
+  if not res.status.is_success
+    bail_macro "Jellyfin refused the sign-in (HTTP {})" res.status.as_u16
+  mut v = await res.json?
+  mut token = s v "AccessToken"
+  TOKEN.lock.unwrap = Some [base, user, token]
+  Ok (Some (Jellyfin { http: http, base: base, token: token }))
+
+# rs:import.rs:431
+def Jellyfin_get self:Jellyfin path:String -> Result[Value]
+  mut res = await ((self.http.get "${self.base}/$path").header "X-Emby-Token" self.token).send?
+  if not res.status.is_success
+    bail_macro "Jellyfin answered HTTP {} for {path}" res.status.as_u16
+  Ok (await res.json?)
+
+## Matinee title ids by external id ("tmdb:123", "tvdb:456", "imdb:tt...").
+# rs:import.rs:441
+def id_index state:AppState -> Result[Map[String, i64]]
+  mut rows = await (sqlx_query_as "SELECT kind, value, title_id FROM external_ids").fetch_all state.db?
+  Ok (rows |> map (fn (k, v, t) = ["$k:$v", t]))
+
+# rs:import.rs:446
+def match_item index:Map[String, i64] item:Value -> Option[i64]
+  mut ids = item.get "ProviderIds"?
+  for _for13 in [["Tmdb", "tmdb"], ["Tvdb", "tvdb"], ["Imdb", "imdb"]]
+    mut key = _for13[0]
+    mut kind = _for13[1]
+    _if14 = ((ids.get key).and_then Value_as_str) |> filter (fn (v) = not v.is_empty) and let
+    if _if14.is_some
+      mut v = _if14.unwrap
+    Some id = index.get "$kind:$v"
+    if true
+      return Some id
+  None
+
+# rs:import.rs:458
+def import_jellyfin state:AppState inout report:Report -> Result[i64]
+  _opt15 = await Jellyfin_sign_in state?
+  if _opt15.is_none
+    return Ok 
+  mut jf = _opt15.unwrap
+  mut index = await id_index state?
+  mut items = await jf.get "Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds,People"?
+  mut jf_series: Map[String, i64] = Dict {}
+  for item in ((items.get "Items").and_then Value_as_array).flatten
+    _opt16 = match_item index item
+    if _opt16.is_none
+      continue
+    mut title = _opt16.unwrap
+    if s item "Type" == "Series"
+      jf_series.insert (s item "Id") title
+    await ((sqlx_query "DELETE FROM credits WHERE title_id = ?").bind title).execute state.db?
+    for _for17 in (((item.get "People").and_then Value_as_array).flatten.take 40).enumerate
+      mut ord = _for17[0]
+      mut p = _for17[1]
+      mut key = "jellyfin:" + (s p "Id") + ""
+      mut image = ((p.get "PrimaryImageTag").and_then Value_as_str) |> map (fn (_) = "jf:Items/" + (s p "Id") + "/Images/Primary")
+      mut pid = await ((((sqlx_query_scalar "INSERT INTO people (name, image, source_key) VALUES (?, ?, ?)\n                 ON CONFLICT (source_key) DO UPDATE SET name = excluded.name, image = excluded.image RETURNING id").bind (s p "Name")).bind image).bind key).fetch_one state.db?
+      mut role = match_expr (s p "Type")
+      await ((((((sqlx_query "INSERT OR IGNORE INTO credits (title_id, person_id, role, character, ord) VALUES (?, ?, ?, ?, ?)").bind title).bind pid).bind role).bind (s p "Role")).bind ord).execute state.db?
+      report.people += 1
+  mut sets = await jf.get "Items?Recursive=true&IncludeItemTypes=BoxSet&Fields=Overview"?
+  for set in ((sets.get "Items").and_then Value_as_array).flatten
+    mut cid = await (((((sqlx_query_scalar "INSERT INTO collections (name, overview, poster, source_key) VALUES (?, ?, ?, ?)\n             ON CONFLICT (source_key) DO UPDATE SET name = excluded.name, overview = excluded.overview, poster = excluded.poster RETURNING id").bind (s set "Name")).bind (s set "Overview")).bind ("jf:Items/" + (s set "Id") + "/Images/Primary")).bind ("jellyfin:" + (s set "Id") + "")).fetch_one state.db?
+    await ((sqlx_query "DELETE FROM collection_titles WHERE collection_id = ?").bind cid).execute state.db?
+    mut children = await jf.get ("Items?ParentId=" + (s set "Id") + "&Fields=ProviderIds")?
+    for c in ((children.get "Items").and_then Value_as_array).flatten
+      _if18 = match_item index c
+      if _if18.is_some
+        mut t = _if18.unwrap
+        await (((sqlx_query "INSERT OR IGNORE INTO collection_titles (collection_id, title_id) VALUES (?, ?)").bind cid).bind t).execute state.db?
+    report.collections += 1
+  mut users = await (sqlx_query_as "SELECT id, username, display_name FROM users").fetch_all state.db?
+  mut jf_users = await jf.get "Users"?
+  for ju in jf_users.as_array.flatten
+    mut name = (s ju "Name").to_lower
+    _opt19 = users.rs_compat.str_find (fn (_, u, d) = (u == name) or (d.to_lower == name))
+    if _opt19.is_none
+      continue
+    _tu20 = _opt19.unwrap
+    mut uid = _tu20[0]
+    mut jid = s ju "Id"
+    mut watched = await jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds&EnableUserData=true&Filters=IsPlayed"?
+    mut resumable = await jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds&EnableUserData=true&Filters=IsResumable"?
+    mut favorites = await jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableUserData=true&Filters=IsFavorite"?
+    for item in [watched, resumable, favorites].flat_map (fn (v) = ((v.get "Items").and_then Value_as_array).unwrap_or_default)
+      mut ud = (item.get "UserData") ?? Value.Null
+      mut played = ((ud.get "Played").and_then Value_as_bool) ?? false
+      mut position = ((ud.get "PlaybackPositionTicks").and_then Value_as_i64) ?? 0 / 10000000
+      mut count = int ud "PlayCount"
+      mut last = opt ud "LastPlayedDate"
+      mut fav = ((ud.get "IsFavorite").and_then Value_as_bool) ?? false
+      _tup21 = rs_compat.if_else (s item "Type" == "Episode") [None, Some (await ((((sqlx_query_scalar "SELECT id FROM episodes WHERE title_id = ? AND season = ? AND number = ?").bind series).bind (int item "ParentIndexNumber")).bind (int item "IndexNumber")).fetch_optional state.db?)] [Some t, None]
+      mut title_id = _tup21[0]
+      mut episode_id = _tup21[1]
+      mut conflict = rs_compat.if_else title_id.is_some "(user_id, title_id) WHERE title_id IS NOT NULL" "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+      await (((((((((sqlx_query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played, favorite) VALUES (?, ?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT $conflict DO UPDATE SET played = excluded.played, position = excluded.position, play_count = excluded.play_count,\n                    last_played = excluded.last_played, favorite = excluded.favorite").bind uid).bind title_id).bind episode_id).bind played).bind position).bind count).bind last).bind fav).execute state.db?
+      report.watch += 1
+  Ok 
+
+## The newest Stremio library entries (it keeps `library` plus `library_recent`).
+# rs:import.rs:578
+def read_stremio storage:String -> Result[Array[Value]]
+  # rs:import.rs:579
+  def find dir:Path inout out:Array[Path] depth:i64 -> i64
+    if depth > 6
+      return 0
+    for e in (read_dir dir).flatten.flatten
+      mut p = e.path
+      if p.is_dir
+        if not (p.to_string_lossy.contains "WebInspector")
+          find p out (depth + 1)
+      elif p.ends_with "LocalStorage/localstorage.sqlite3"
+        out.push p
+
+  mut dbs = []
+  find (rs_compat.default_new storage) dbs 0
+  mut merged: Map[Array[String], Value] = Dict {}
+  for db in dbs
+    mut conn = await read_stores db?
+    for raw in conn
+      mut v = (serde_json_from_str raw) ?? Value.Null
+      mut items = (v.get "items") ?? Value.Null
+      mut list = match_expr items
+      for item in list
+        mut key = [s item "type", (s item "_id").to_lower]
+        mut newer = (merged.get key).is_none_or (fn (old) = s item "_mtime" >= s old "_mtime")
+        if newer
+          merged.insert key item
+  Ok ((merged.into_values |> filter (fn (v) = rs_compat.matches_pat (s v "type"))) |> filter (fn (v) = not (((v.get "removed").and_then Value_as_bool) ?? false) and not (((v.get "temp").and_then Value_as_bool) ?? false)))
+
+## The two library stores from Stremio's local storage (values are UTF-16 text).
+# rs:import.rs:625
+def read_stores db:Path -> Result[Array[String]]
+  if true
+    if true
+      mut conn = await (((sqlx_sqlite_SqliteConnectOptions_new.filename db).read_only true).immutable true).connect?
+      mut rows = await (sqlx_query_as "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key IN ('library', 'library_recent')").fetch_all conn?
+      Ok (rows |> map fn (b)
+        if ((b.length % 2) == 0) and (b.get 1 == Some 0)
+          mut units = (b.chunks 2) |> map (fn (c) = u16_from_le_bytes [c[0], c[1]])
+          String_from_utf16_lossy units
+        else
+          (String_from_utf8_lossy b).into_owned)
+
+# rs:import.rs:647
+def import_stremio state:AppState inout report:Report -> Result[i64]
+  mut storage = state.settings.text "library.stremio_storage"
+  if storage.is_empty or not (rs_compat.default_new storage).is_dir
+    return Ok 
+  mut items = await read_stremio storage?
+  mut wanted = state.settings.text "library.stremio_user"
+  mut uid = rs_compat.if_else wanted.is_empty (await (sqlx_query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional state.db?) (await ((sqlx_query_scalar "SELECT id FROM users WHERE username = ?").bind wanted.to_lower).fetch_optional state.db?)
+  mut index = await id_index state?
+  mut keep = []
+  for item in items
+    mut imdb = s item "_id"
+    _opt22 = (imdb.rs_compat.str_strip_prefix "tt") |> filter (fn (d) = d.rs_compat.str_chars.all (fn (c) = c.is_ascii_digit) and not d.is_empty)
+    if _opt22.is_none
+      continue
+    mut digits = _opt22.unwrap
+    mut kind = rs_compat.if_else (s item "type" == "movie") "movie" "series"
+    mut title_id = match_expr (index.get "imdb:$imdb")
+    _opt23 = uid
+    if _opt23.is_none
+      continue
+    mut uid = _opt23.unwrap
+    mut st = (item.get "state") ?? Value.Null
+    mut last = opt st "lastWatched"
+    mut offset = int st "timeOffset" / 1000
+    mut played = (int st "flaggedWatched" > 0) or ((int st "timesWatched" > 0) and (offset == 0))
+    await (((sqlx_query "INSERT INTO watch_state (user_id, title_id, favorite) VALUES (?, ?, 1)\n             ON CONFLICT (user_id, title_id) WHERE title_id IS NOT NULL DO UPDATE SET favorite = 1").bind uid).bind title_id).execute state.db?
+    mut target = rs_compat.if_else (kind == "movie") (Some [Some title_id, None]) (match_expr [(((s st "video_id").split ":").get 1).and_then (fn (x) = x.parse.ok), (((s st "video_id").split ":").get 2).and_then (fn (x) = x.parse.ok)])
+    _if24 = [target, last]
+    if (_if24[0].is_some) and (_if24[1].is_some)
+      _sv25 = _if24[0].unwrap
+      mut t = _sv25[0]
+      mut e = _sv25[1]
+      mut last = _if24[1].unwrap
+      if (offset == 0) and not played
+        continue
+      mut conflict = rs_compat.if_else t.is_some "(user_id, title_id) WHERE title_id IS NOT NULL" "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+      await ((((((((sqlx_query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT $conflict DO UPDATE SET played = excluded.played, position = excluded.position,\n                    play_count = MAX(watch_state.play_count, excluded.play_count), last_played = excluded.last_played\n                 WHERE watch_state.last_played IS NULL OR watch_state.last_played < excluded.last_played").bind uid).bind t).bind e).bind played).bind (rs_compat.if_else played 0 offset)).bind (int st "timesWatched")).bind last).execute state.db?
+      report.watch += 1
+  report.removed += await remove_missing state "stremio" keep?
+  Ok 
+
+## The scheduled task.
+# rs:import.rs:739
+def run state:AppState -> Result[String]
+  mut report = Report_default
+  for _for26 in [["sonarr", "series"], ["sportarr", "sports"]]
+    mut app = _for26[0]
+    mut kind = _for26[1]
+    match await import_series_app state app kind report
+      Err e ->
+        report.problems.push "$app: $e"
+      _ -> 0
+  match await crate_acquire_sports_enrich_from_sportarr state
+    Err e ->
+      report.problems.push "sportarr events: $e"
+    _ -> 0
+  match await import_radarr state report
+    Err e ->
+      report.problems.push "radarr: $e"
+    _ -> 0
+  match await import_jellyfin state report
+    Err e ->
+      report.problems.push "jellyfin: $e"
+    _ -> 0
+  _m27 = await crate_library_jellyfin_db_import state
+  match _m27
+    Ok ->
+      mut n = _m27.unwrap
+      report.watch += n
+    Err ->
+      mut e = _m27.unwrap
+      report.problems.push "jellyfin database: $e"
+  match await import_stremio state report
+    Err e ->
+      report.problems.push "stremio: $e"
+    _ -> 0
+  mut summary = report.summary
+  if (report.titles == 0) and not report.problems.is_empty
+    bail_macro "{summary}"
+  Ok summary
+

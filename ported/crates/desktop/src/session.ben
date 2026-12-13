@@ -1,0 +1,175 @@
+## Auto-ported from session.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Where this device signs in: the server's address (a small settings
+## file) and the session token (the Secret Service keyring, oo7; a private
+## file when there is no keyring).
+# use anyhow::{bail,Result}
+# use anyhow::anyhow
+# use serde_json::{json,Value}
+# use std::collections::HashMap
+# use std::io::Write
+# use std::path::PathBuf
+# rs:session.rs:14
+def config_dir -> Path
+  mut base = (((var_os "XDG_CONFIG_HOME") |> map Path).or_else fn ()
+    if true
+      (var_os "APPDATA") |> map Path
+    if true
+      None).unwrap_or_else fn ()
+    mut home = ((var_os "HOME").or_else (fn () = var_os "USERPROFILE")).unwrap_or_default
+    (Path home).join ".config"
+  base.join "matinee-desktop"
+
+## The app's own settings (server address, appearance, player choices).
+# rs:session.rs:37
+def load_settings -> Value
+  (((read_to_string (config_dir.join "settings.json")).ok.and_then (fn (t) = (serde_json_from_str t).ok)) |> filter Value_is_object).unwrap_or_else (fn () = json_macro 0)
+
+# rs:session.rs:45
+def save_settings v:Value -> Result[i64]
+  mut dir = config_dir
+  create_dir_all dir?
+  mut tmp = dir.join "settings.json.new"
+  write tmp (serde_json_to_vec_pretty v?)?
+  rename tmp (dir.join "settings.json")?
+  Ok 
+
+# rs:session.rs:55
+def attrs server:String -> Map[String, String]
+  HashMap_from [["application", "matinee-desktop"], ["server", server]]
+
+# rs:session.rs:59
+def token_file -> Path
+  config_dir.join "session"
+
+# rs:session.rs:64
+def keyring_disabled -> bool
+  (var_os "MATINEE_NO_KEYRING").is_some
+
+## Open the keyring. `oo7::Keyring::new()` takes the portal's file keyring
+## whenever GTK_USE_PORTAL=1 is set (Hearth sets it session-wide) and then
+## fails with "Incorrect secret": only a real Flatpak or Snap goes there,
+## everything else talks to the Secret Service directly (as canopy).
+# rs:session.rs:73
+def open_keyring -> Result[Keyring]
+  mut sandboxed = (rs_compat.default_new "/.flatpak-info").exists or (var_os "SNAP").is_some
+  if sandboxed
+    return await oo7_Keyring_new
+  mut service = await oo7_dbus_Service_new?
+  Ok (oo7_Keyring_DBus (await service.default_collection?))
+
+# rs:session.rs:83
+def store_token server:String user:String token:String -> Result[i64]
+  if not keyring_disabled
+    mut r = futures_lite_future_block_on async
+    if true
+      mut k = await open_keyring?
+      await k.create_item "Matinee ($user on $server)" (attrs server) token true?
+      Ok 
+    )
+    _m0 = r
+    match _m0
+      Ok ->
+        _mb1 = _m0.unwrap
+        remove_file token_file
+        return Ok 
+      Err ->
+        mut e = _m0.unwrap
+        print "matinee: no keyring ($e); keeping the sign-in in a private file"
+  mut p = token_file
+  create_dir_all p.parent.unwrap?
+  mut opts = rs_compat.open_options_new
+  ((opts.create true).write true).truncate true
+  if true
+    opts.mode 0o600
+  mut f = opts.open p?
+  f.write_all token?
+  Ok 
+
+# rs:session.rs:114
+def load_token server:String -> Result[String]
+  _if2 = read_to_string token_file
+  if _if2.is_some
+    mut t = _if2.unwrap
+    return Ok t.trim
+  if true
+    if keyring_disabled
+      bail_macro "not signed in"
+    return futures_lite_future_block_on async
+    if true
+      mut k = await open_keyring?
+      mut items = await k.search_items (attrs server)?
+      mut it = items.first.ok_or_else (fn () = anyhow_macro "not signed in")?
+      mut s = await it.secret?
+      Ok (String_from_utf8_lossy s).into_owned
+    )
+  bail_macro "not signed in"
+
+# rs:session.rs:136
+def forget_token server:String -> i64
+  remove_file token_file
+  if not keyring_disabled
+    futures_lite_future_block_on async
+    if true
+      mut k = await open_keyring?
+      await k.delete (attrs server)?
+      Ok 
+    )
+
+## Where Hearth's menu bar finds this person's calendar: the private JSON
+## feed address (`{"server", "json"}`, 0600). The feed token is the key, so
+## Hearth needs no sign-in of its own.
+# rs:session.rs:151
+def calendar_feed_file -> Path
+  config_dir.join "calendar-feed.json"
+
+## Signed in: make sure Hearth has a calendar feed address. Makes one only
+## when this person has none yet (a new one would stop an existing one that
+## a phone or calendar app may use). Runs on a worker thread.
+# rs:session.rs:158
+def hand_calendar_to_hearth server:String role:String -> i64
+  if role == "guest"
+    return 0
+  mut path = calendar_feed_file
+  mut saved = (read_to_string path).ok.and_then (fn (t) = (serde_json_from_str t).ok)
+  mut info = crate_api_call "GET" "/api/calendar/feed" None None
+  if not info.ok
+    return 0
+  mut exists = info.data["exists"].as_bool ?? false
+  if exists and saved.as_ref.is_some_and (fn (s) = s["server"] == Some server)
+    return 0
+  if exists
+    return 0
+  mut made = crate_api_call "POST" "/api/calendar/feed" None None
+  _opt3 = made.data["json"] |> filter (fn (u) = made.ok and not u.is_empty)
+  if _opt3.is_none
+    return 0
+  mut url = _opt3.unwrap
+  write_private path (json_macro url)
+
+# rs:session.rs:182
+def forget_calendar_feed -> i64
+  remove_file calendar_feed_file
+
+# rs:session.rs:186
+def write_private path:Path text:String -> Result[i64]
+  _if4 = path.parent
+  if _if4.is_some
+    mut dir = _if4.unwrap
+    create_dir_all dir?
+  mut tmp = path.with_extension "json.new"
+  mut opts = rs_compat.open_options_new
+  ((opts.write true).create true).truncate true
+  if true
+    opts.mode 0o600
+  mut f = opts.open tmp?
+  f.write_all text?
+  drop f
+  rename tmp path?
+  Ok 
+

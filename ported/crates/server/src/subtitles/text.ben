@@ -1,0 +1,221 @@
+## Auto-ported from text.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Subtitle text: any encoding in, UTF-8 SubRip out; Bazarr's clean-ups
+## (hearing-impaired tags, common fixes) and time shifts.
+# use regex::Regex
+# use std::sync::LazyLock
+## Bytes in whatever encoding the uploader used → UTF-8 text.
+# rs:text.rs:8
+def decode bytes:Array[i64] -> String
+  mut bytes = (bytes.rs_compat.str_strip_prefix "\xEF\xBB\xBF") ?? bytes
+  if bytes.starts_with "\xFF\xFE" or bytes.starts_with "\xFE\xFF"
+    _tup0 = (encoding_rs_Encoding_for_bom bytes) ?? [encoding_rs.UTF_16LE, 2]
+    mut enc = _tup0[0]
+    return (enc.decode bytes)[0].into_owned
+  _if1 = from_utf8 bytes
+  if _if1.is_some
+    mut s = _if1.unwrap
+    return s
+  mut det = chardetng_EncodingDetector_new chardetng_Iso2022JpDetection_Deny
+  det.feed bytes true
+  ((det.guess None chardetng_Utf8Detection_Deny).decode bytes)[0].into_owned
+
+# rs:text.rs:23
+struct Cue
+  start_ms: i64
+  end_ms: i64
+  text: String
+
+def Cue_default -> Cue
+  Cue
+    start_ms: 0
+    end_ms: 0
+    text: ""
+
+## srt, ass/ssa or vtt, from the contents.
+# rs:text.rs:30
+def format_of text:String -> String
+  mut t = text.trim_start
+  if t.starts_with "WEBVTT"
+    "vtt"
+  elif t.starts_with "[Script Info]" or t.contains "[Events]"
+    "ass"
+  else
+    "srt"
+
+# rs:text.rs:41
+def TIME -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "(\\d{1,2}):(\\d{2}):(\\d{2})[,.](\\d{1,3})\\s*-->\\s*(\\d{1,2}):(\\d{2}):(\\d{2})[,.](\\d{1,3})").unwrap)
+# rs:text.rs:43
+def ms h:String m:String s:String f:String -> i64
+  mut frac = "$f"[0:3].parse ?? 0
+  (((h.parse ?? 0 * 3600000) + (m.parse ?? 0 * 60000)) + (s.parse ?? 0 * 1000)) + frac
+
+## SubRip or WebVTT cues.
+# rs:text.rs:49
+def parse_srt text:String -> Array[Cue]
+  mut text = (text.replace ["\r\n", "\n"]).replace ["\r", "\n"]
+  mut out = []
+  for block in text.split "\n\n"
+    mut lines = block.lines
+    _opt2 = lines.position (fn (l) = TIME.is_match l)
+    if _opt2.is_none
+      continue
+    mut i = _opt2.unwrap
+    mut c = (TIME.captures lines[i]).unwrap
+    mut body = (lines[rs_compat.range_from (i + 1)].join "\n").trim
+    if body.is_empty
+      continue
+    out.push (Cue { start_ms: (ms c[1] c[2] c[3] c[4]), end_ms: (ms c[5] c[6] c[7] c[8]), text: body })
+  out
+
+# rs:text.rs:65
+def stamp ms:i64 sep:String -> String
+  mut ms = ms.rs_compat.max_i64 0
+  "${ms / 3600000}:${(ms / 60000) % 60}:${(ms / 1000) % 60}$sep${ms % 1000}"
+
+# rs:text.rs:70
+def write_srt cues:Array[Cue] -> String
+  mut out = ""
+  for _for3 in cues.enumerate
+    mut i = _for3[0]
+    mut c = _for3[1]
+    out += "${i + 1}\n" + (stamp c.start_ms ",") + " --> " + (stamp c.end_ms ",") + "\n${c.text}\n\n"
+  out
+
+# rs:text.rs:78
+def ASS_TIME -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "^(Dialogue:\\s*[^,]*,)(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),").unwrap)
+## Moves every line by `delta_ms` (negative = earlier). Keeps the format.
+# rs:text.rs:81
+def shift text:String delta_ms:i64 -> String
+  _m4 = format_of text
+  match _m4
+    "ass" -> (text.lines |> map (fn (l) = match_expr (ASS_TIME.captures l))).join "\n"
+    _ ->
+      mut f = _m4
+      mut sep = rs_compat.if_else (f == "vtt") "." ","
+      (TIME.replace_all text (fn (c) = "${stamp (ms c[1] c[2] c[3] c[4] + delta_ms) sep} --> ${stamp (ms c[5] c[6] c[7] c[8] + delta_ms) sep}")).into_owned
+
+# rs:text.rs:109
+def ASS_TAGS -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\{[^}]*\\}").unwrap)
+## The dialogue lines of an ASS/SSA subtitle as plain cues.
+# rs:text.rs:112
+def ass_cues text:String -> Array[Cue]
+  mut fields: Array[String] = []
+  mut out = []
+  mut in_events = false
+  for line in text.lines
+    mut l = line.trim
+    if l.starts_with "["
+      in_events = l.eq_ignore_ascii_case "[events]"
+      continue
+    if not in_events
+      continue
+    _if5 = l.rs_compat.str_strip_prefix "Format:"
+    if _if5.is_some
+      mut f = _if5.unwrap
+      fields = (f.split ",") |> map (fn (x) = x.trim.to_lower)
+      continue
+    _opt6 = l.rs_compat.str_strip_prefix "Dialogue:"
+    if _opt6.is_none
+      continue
+    mut d = _opt6.unwrap
+    if fields.is_empty
+      fields = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"] |> map (fn (s) = s)
+    mut parts = d.splitn fields.length ","
+    mut at = fn (name) = (((fields.position (fn (f) = f == name)).and_then (fn (i) = parts.get i)) |> map (fn (s) = s.trim)) ?? ""
+    mut t = fn (s)
+      mut p = s.split [":", "."]
+      if p.length < 4
+        return None
+      Some (ms p[0] p[1] p[2] "${p[3]}0")
+    _opt7 = [t (at "start"), t (at "end")]
+    if (_opt7[0].is_none) or (_opt7[1].is_none)
+      continue
+    mut a = _opt7[0].unwrap
+    mut b = _opt7[1].unwrap
+    mut body = (((ASS_TAGS.replace_all (at "text") "").replace ["\\N", "\n"]).replace ["\\n", "\n"]).replace ["\\h", " "]
+    if not body.trim.is_empty
+      out.push (Cue { start_ms: a, end_ms: b, text: body.trim })
+  out.sort_by_key (fn (c) = c.start_ms)
+  out
+
+# rs:text.rs:150
+def HI_BRACKETS -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "[\\[(][^\\])\\n]{1,60}[\\])]").unwrap)
+# rs:text.rs:151
+def HI_SPEAKER -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "(?m)^(-?\\s*)[A-Z][A-Z0-9 .'#-]{1,30}:\\s*").unwrap)
+# rs:text.rs:152
+def MUSIC -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "(?m)^[♪♫#\\s]+\$").unwrap)
+## Bazarr's "remove hearing-impaired tags": [door slams], (laughs), JOHN:.
+# rs:text.rs:155
+def remove_hi cues:Array[Cue] -> Array[Cue]
+  cues |> filter_map fn (c_in)
+    mut c = c_in
+    mut t = HI_BRACKETS.replace_all c.text ""
+    mut t = HI_SPEAKER.replace_all t "\$1"
+    mut t = MUSIC.replace_all t ""
+    mut lines = (t.lines |> map str_trim) |> filter (fn (l) = not l.is_empty and (l != "-"))
+    if lines.is_empty
+      return None
+    c.text = lines.join "\n"
+    Some c
+
+# rs:text.rs:171
+def SPACES -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "[ \\t]{2,}").unwrap)
+# rs:text.rs:172
+def SPACE_PUNCT -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new " +([,.!?:;])").unwrap)
+## Bazarr's "common fixes": stray spaces, empty lines, ads at the edges,
+## overlapping or backwards times.
+# rs:text.rs:176
+def common_fixes cues:Array[Cue] -> Array[Cue]
+  mut ad = fn (t)
+    mut l = t.to_lower
+    ["opensubtitles", "subscene", "addic7ed", "sync & corrections", "synced and corrected", "subtitles by", "www.", "advertise your product"].any (fn (a) = l.contains a)
+  mut n = cues.length
+  mut out: Array[Cue] = ((cues.enumerate |> filter (fn (i, c) = not (((i < 3) or ((i + 3) >= n)) and ad c.text))) |> map fn (_, c)
+    mut t = SPACES.replace_all c.text " "
+    mut t = SPACE_PUNCT.replace_all t "\$1"
+    c.text = ((t.lines |> map str_trim) |> filter (fn (l) = not l.is_empty)).join "\n"
+    if c.end_ms <= c.start_ms
+      c.end_ms = c.start_ms + 1000
+    c) |> filter (fn (c) = not c.text.is_empty)
+  out.sort_by_key (fn (c) = c.start_ms)
+  out
+
+# --- mod tests (rs:text.rs:202) ---
+# use super::*
+# rs:text.rs:205
+def SRT -> String
+  "1\r\n00:00:01,000 --> 00:00:02,500\r\n[DOOR SLAMS]\r\nJOHN: Hello  there .\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n(laughs)\r\n\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\nSubtitles by www.example.org\r\n"
+# rs:text.rs:208
+def decodes_legacy_text -> i64
+  assert_eq_macro (decode "caf\xe9 au lait, tr\xe8s bien") "café au lait, très bien"
+  assert_eq_macro (decode "\u{feff}plain") "plain"
+
+# rs:text.rs:215
+def cleans_and_shifts -> i64
+  mut cues = parse_srt SRT
+  assert_eq_macro cues.length 3
+  mut cleaned = common_fixes (remove_hi cues)
+  assert_eq_macro cleaned.length 1 "{cleaned:?}"
+  assert_eq_macro cleaned[0].text "Hello there."
+  mut out = write_srt cleaned
+  assert_macro (out.starts_with "1\n00:00:01,000 --> 00:00:02,500\nHello there.\n")
+  assert_macro ((shift out -1500).contains "00:00:00,000 --> 00:00:01,000")
+  mut ass = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Hi"
+  assert_eq_macro ((shift ass 1000).lines.nth 1).unwrap "Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,Hi"
+  mut a = ass_cues "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hi\\Nthere, you"
+  assert_eq_macro a [Cue { start_ms: 1000, end_ms: 2500, text: "Hi\nthere, you" }]
+

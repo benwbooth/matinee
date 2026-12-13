@@ -1,0 +1,72 @@
+## Auto-ported from tags.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Tags: one set of labels for the whole app. Later phases attach them to
+## titles, indexers, profiles, download routes, notifications and retention
+## rules; the janitor's `keep` tag becomes Keep mode.
+# use crate::AppState
+# use crate::auth::{Owner,User}
+# use crate::error::{AppError,AppResult,bad}
+# use crate::events::EventInput
+# use axum::extract::{Path,State}
+# use axum::http::StatusCode
+# use axum::routing::{get,patch}
+# use axum::{Json,Router}
+# use chrono::Utc
+# use matinee_core::{Level,Tag,TagInput}
+# rs:tags.rs:16
+def routes -> Router[AppState]
+  (Router_new.route "/api/tags" ((get list).post create)).route "/api/tags/{id}" ((patch rename).delete remove)
+
+# rs:tags.rs:20
+def clean input:TagInput -> AppResult[Array[String]]
+  mut name = input.name.trim
+  if name.is_empty or (name.rs_compat.str_chars.count > 40)
+    return Err (bad "A tag name is 1 to 40 characters.")
+  mut color = input.color.trim
+  mut hex = (color.rs_compat.str_strip_prefix "#") ?? ""
+  if not color.is_empty and not ((hex.length == 6) and hex.rs_compat.str_chars.all (fn (c) = c.is_ascii_hexdigit))
+    return Err (bad "Colors look like #f2a93b.")
+  Ok [name, color]
+
+# rs:tags.rs:33
+def list State(state):State[AppState] _user:User -> AppResult[Json[Array[Tag]]]
+  mut rows = await (sqlx_query_as "SELECT id, name, color FROM tags ORDER BY name COLLATE NOCASE").fetch_all state.db?
+  Ok (Json (rows |> map (fn (id, name, color) = Tag { id: id, name: name, color: color })))
+
+# rs:tags.rs:39
+def create State(state):State[AppState] Owner(owner):Owner Json(input):Json[TagInput] -> AppResult[Json[Tag]]
+  _tup0 = clean input?
+  mut name = _tup0[0]
+  mut color = _tup0[1]
+  mut done = await ((((sqlx_query "INSERT INTO tags (name, color, created_at) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING").bind name).bind color).bind Utc_now.to_rfc3339).execute state.db?
+  if done.rows_affected == 0
+    return Err (bad "There's already a tag called $name.")
+  await state.events.emit ((EventInput_new "tag.created" Level.Info "tags" "Added tag $name").by owner.id)
+  Ok (Json (Tag { id: done.last_insert_rowid, name: name, color: color }))
+
+# rs:tags.rs:57
+def rename State(state):State[AppState] Owner(owner):Owner Path(id):Path[i64] Json(input):Json[TagInput] -> AppResult[Json[Tag]]
+  _tup1 = clean input?
+  mut name = _tup1[0]
+  mut color = _tup1[1]
+  mut clash = await (((sqlx_query_scalar "SELECT id FROM tags WHERE name = ? AND id != ?").bind name).bind id).fetch_optional state.db?
+  if clash.is_some
+    return Err (bad "There's already a tag called $name.")
+  mut done = await ((((sqlx_query "UPDATE tags SET name = ?, color = ? WHERE id = ?").bind name).bind color).bind id).execute state.db?
+  if done.rows_affected == 0
+    return Err AppError.NotFound
+  await state.events.emit ((EventInput_new "tag.changed" Level.Info "tags" "Changed tag $name").by owner.id)
+  Ok (Json (Tag { id: id, name: name, color: color }))
+
+# rs:tags.rs:88
+def remove State(state):State[AppState] Owner(owner):Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  mut name = await ((sqlx_query_scalar "DELETE FROM tags WHERE id = ? RETURNING name").bind id).fetch_optional state.db?
+  mut name = name.ok_or AppError.NotFound?
+  await state.events.emit ((EventInput_new "tag.deleted" Level.Info "tags" "Deleted tag $name").by owner.id)
+  Ok StatusCode.NO_CONTENT
+

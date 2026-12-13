@@ -1,0 +1,50 @@
+## Auto-ported from config.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+# use std::path::PathBuf
+## Settings from `MATINEE_*` environment variables.
+# rs:config.rs:5
+struct Config
+  listen: String
+  db_url: String
+  data_dir: Path
+  web_dir: Option[Path]
+  ram_dir: Path
+
+def Config_default -> Config
+  Config
+    listen: ""
+    db_url: ""
+    data_dir: ""
+    web_dir: None
+    ram_dir: ""
+
+# --- impl Config (rs:config.rs:19) ---
+# rs:config.rs:20
+def Config_from_env -> Config
+  mut var = fn (name) = (var name).ok |> filter (fn (v) = not v.is_empty)
+  mut web_dir = ((var "MATINEE_WEB_DIR") |> map Path).or_else fn ()
+    mut exe = current_exe.ok?
+    mut dir = exe.parent?.parent?.join "share/matinee/web"
+    (dir.join "index.html").exists.then_some dir
+  mut db_url = (var "MATINEE_DB").unwrap_or_else (fn () = "sqlite://matinee.db")
+  mut data_dir = ((var "MATINEE_DATA_DIR") |> map Path).unwrap_or_else (fn () = (((db_file db_url).and_then (fn (f) = f.parent |> map Path)) |> filter (fn (p) = not p.as_os_str.is_empty)).unwrap_or_else (fn () = "."))
+  mut ram_dir = ((var "MATINEE_RAM_DIR") |> map Path).unwrap_or_else (fn () = Path "/dev/shm/matinee")
+  Config
+    listen: ((var "MATINEE_LISTEN").unwrap_or_else (fn () = "0.0.0.0:8797"))
+    db_url: db_url
+    data_dir: data_dir
+    web_dir: web_dir
+    ram_dir: ram_dir
+
+## The database file in a `sqlite://path?options` URL.
+# rs:config.rs:37
+def db_file url:String -> Option[Path]
+  mut rest = (url.rs_compat.str_strip_prefix "sqlite://").or_else (fn () = url.rs_compat.str_strip_prefix "sqlite:")?
+  mut path = (rest.split "?").next?
+  (not path.is_empty and (path != ":memory:")).then (fn () = Path path)
+

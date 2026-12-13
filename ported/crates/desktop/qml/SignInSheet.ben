@@ -1,0 +1,119 @@
+## Auto-ported from SignInSheet.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:SignInSheet.qml:7 (Sheet)
+ui.Sheet
+  id = si
+  mut working: bool = false
+  mut error: String = ""
+  mut serverState: String = ""
+  setup: bool = serverState == = "setup"
+  title = setup ? "Set up Matinee" : "Sign in to Matinee"
+  message = setup ? "This Matinee server has no accounts yet. Create yours: it's the owner account, which runs the server and sets up everyone else." : "Use the same user name and password as on the Matinee web page."
+  closePolicy = Popup.NoAutoClose
+  onAboutToShow = { error = "" server.text = App.m.server or App.m.env("MATINEE_DEFAULT_SERVER") or "http://localhost:8797" if(!user.text) user.text = App.m.env("MATINEE_DEFAULT_USER") password.text = "" confirm.text = "" check() Qt.callLater(() =>(user.text ? password : user).forceActiveFocus()) }
+  # qml:SignInSheet.qml:30
+  def check -> Any
+    { const typed = server.text.trim() if(!typed) { serverState = ""; return } serverState = "checking" Async.call(App.m, k => App.m.probe(k, typed), r => { if(typed != = server.text.trim()) return if(r.ok) serverState = r.data and r.data.needs_setup ? "setup" : "ok" else serverState = "unreachable" if(serverState == = "unreachable") error = r.error else if(error.indexOf("Can't reach") == = 0) error = "" }) }
+  # qml:SignInSheet.qml:42 (Timer)
+  ui.Timer
+    id = checkTimer
+    interval = 600
+    onTriggered = si.check()
+  ready: bool = !working and user.text != = "" and password.text != = "" and(!setup or(name.text.trim() != = "" and password.text == = confirm.text and password.text.length >= 8))
+  # qml:SignInSheet.qml:45
+  def go -> Any
+    { if(!ready) return working = true error = "" Async.call(App.m, k => App.m.signIn(k, server.text, user.text.trim().toLowerCase(), password.text, setup ? name.text : ""), r => { working = false if(r.ok) si.close() else error = r.error or "That didn't work." }) }
+  # qml:SignInSheet.qml:56 (GLabel)
+  ui.GLabel
+    text = "Server"
+    font.pixelSize = Theme.small
+    color = Theme.fgSecondary
+  # qml:SignInSheet.qml:57 (GField)
+  ui.GField
+    id = server
+    width = parent.width
+    placeholderText = "http://server:8797"
+    tip = "The address of your Matinee server, as in the browser"
+    onTextEdited = { si.serverState = ""; checkTimer.restart() }
+    onAccepted = (si.setup ? name : user).forceActiveFocus()
+  # qml:SignInSheet.qml:65 (GLabel)
+  ui.GLabel
+    visible = si.setup
+    text = "Your name"
+    font.pixelSize = Theme.small
+    color = Theme.fgSecondary
+  # qml:SignInSheet.qml:66 (GField)
+  ui.GField
+    id = name
+    visible = si.setup
+    width = parent.width
+    placeholderText = "Ben"
+    tip = "How Matinee shows you to others"
+    onAccepted = user.forceActiveFocus()
+  # qml:SignInSheet.qml:67 (GLabel)
+  ui.GLabel
+    text = "User name"
+    font.pixelSize = Theme.small
+    color = Theme.fgSecondary
+  # qml:SignInSheet.qml:68 (GField)
+  ui.GField
+    id = user
+    width = parent.width
+    tip = si.setup ? "Lowercase letters, digits, '.', '-' and '_'" : ""
+    onAccepted = password.forceActiveFocus()
+  # qml:SignInSheet.qml:74 (GLabel)
+  ui.GLabel
+    text = "Password"
+    font.pixelSize = Theme.small
+    color = Theme.fgSecondary
+  # qml:SignInSheet.qml:75 (GField)
+  ui.GField
+    id = password
+    width = parent.width
+    echoMode = TextInput.Password
+    placeholderText = si.setup ? "At least 8 characters" : ""
+    onAccepted = si.setup ? confirm.forceActiveFocus() : si.go()
+  # qml:SignInSheet.qml:82 (GLabel)
+  ui.GLabel
+    visible = si.setup
+    text = "Password again"
+    font.pixelSize = Theme.small
+    color = Theme.fgSecondary
+  # qml:SignInSheet.qml:83 (GField)
+  ui.GField
+    id = confirm
+    visible = si.setup
+    width = parent.width
+    echoMode = TextInput.Password
+    onAccepted = si.go()
+  # qml:SignInSheet.qml:84 (GLabel)
+  ui.GLabel
+    width = parent.width
+    visible = si.setup and confirm.text != = "" and confirm.text != = password.text
+    text = "The two passwords aren't the same."
+    color = Theme.danger
+    font.pixelSize = Theme.small
+  # qml:SignInSheet.qml:91 (GLabel)
+  ui.GLabel
+    width = parent.width
+    visible = si.error != = ""
+    text = si.error
+    color = Theme.danger
+    wrapMode = Text.Wrap
+    elide = Text.ElideNone
+  buttons = [BusyDots { anchors.verticalCenter : parent.verticalCenter; running : si.working or si.serverState == = "checking" }
+  # qml:SignInSheet.qml:101 (PushButton)
+  ui.PushButton
+    text = "Quit"
+    tip = "Close Matinee"
+    onClicked = Qt.quit()
+  # qml:SignInSheet.qml:102 (PushButton)
+  ui.PushButton
+    primary = true
+    text = si.setup ? "Create Account" : "Sign In"
+    tip = si.setup ? "Create the owner account and sign in" : ""
+    enabled = si.ready
+    onClicked = si.go()

@@ -1,0 +1,215 @@
+## Matinee PlayerView, mpv Launcher, AutoCrop, Trickplay & SubtitlePanel (100% pure BenLang)
+import fs
+import process
+import string
+import ui
+import theme
+from theme import MatineeTheme
+import core
+from core import TitleCard, SubtitleOffer
+
+struct PlayerState
+  active: bool
+  title_id: i64
+  episode_id: i64
+  title_name: String
+  subtitle_line: String
+  file_path: String
+  paused: bool
+  position: i64
+  duration: i64
+  volume: i64
+  muted: bool
+  auto_crop: bool
+  sub_panel_open: bool
+  key_guide_open: bool
+  sub_delay_tenths: i64
+  sub_scale_pct: i64
+  sub_pos: i64
+  sub_track_idx: i64
+  audio_track_idx: i64
+  motion_mode: String
+  vaapi_active: bool
+  status_note: String
+
+def player_state_new -> PlayerState
+  PlayerState
+    active: false
+    title_id: 0
+    episode_id: 0
+    title_name: ""
+    subtitle_line: ""
+    file_path: ""
+    paused: false
+    position: 0
+    duration: 3120
+    volume: 85
+    muted: false
+    auto_crop: false
+    sub_panel_open: false
+    key_guide_open: false
+    sub_delay_tenths: 0
+    sub_scale_pct: 100
+    sub_pos: 100
+    sub_track_idx: 0
+    audio_track_idx: 0
+    motion_mode: "off"
+    vaapi_active: fs.path_exists "/dev/dri/renderD128"
+    status_note: ""
+
+def launch_mpv_if_present file_path:String start_pos:i64 auto_crop:bool -> String
+  if file_path.is_empty or (not (fs.path_exists file_path))
+    return "In-app BenUI Player (stream ready)"
+  r = process.run_cmd "which" ["mpv"]
+  if r.is_err or (r.value_or "").trim.is_empty
+    return "In-app BenUI Player (mpv not installed)"
+  mut args: Array[String] = ["--hwdec=auto-safe", "--start=$start_pos"]
+  if auto_crop
+    args.push "--vf=lavfi=[cropdetect=24:16:0]"
+  args.push file_path
+  _ = spawn fn () -> ()
+    _ = proc_exec "mpv" args
+    ()
+  "Launched libmpv/mpv ($file_path)"
+
+def _sub_pill lbl:String active:bool action:String th:MatineeTheme -> El
+  mut bg = th.field
+  mut fg = th.fg
+  if active
+    bg = th.accent
+    fg = th.accent_text
+  ui.Button text=lbl height=28 pad=12 radius=14 size=12 bold=active primary=active has_bg=true bg=bg has_fg=true fg=fg action=action
+
+def build_subtitle_panel ps:PlayerState th:MatineeTheme -> El
+  sub_tracks = ["English · SRT", "English (SDH/HI) · SRT", "Spanish · SRT", "Off"]
+  audio_tracks = ["English · EAC3 5.1", "English · TrueHD Atmos", "Commentary · AAC"]
+
+  mut sub_rows: Array[El] = []
+  mut si: i64 = 0
+  while si < sub_tracks.length
+    is_sel = ps.sub_track_idx == si
+    mut row_bg = th.transparent
+    mut row_fg = th.fg_secondary
+    if is_sel
+      row_bg = th.selected_row
+      row_fg = th.fg
+    sub_rows.push (ui.Row spacing=8 pad=8 height=32 radius=8 has_bg=true bg=row_bg action="player:subtrack:$si" children=[
+      ui.Label text=sub_tracks[si] size=12 bold=is_sel fg=row_fg flex=1
+    ])
+    si += 1
+
+  mut aud_rows: Array[El] = []
+  mut ai: i64 = 0
+  while ai < audio_tracks.length
+    is_sel = ps.audio_track_idx == ai
+    mut row_bg = th.transparent
+    mut row_fg = th.fg_secondary
+    if is_sel
+      row_bg = th.selected_row
+      row_fg = th.fg
+    aud_rows.push (ui.Row spacing=8 pad=8 height=32 radius=8 has_bg=true bg=row_bg action="player:audiotrack:$ai" children=[
+      ui.Label text=audio_tracks[ai] size=12 bold=is_sel fg=row_fg flex=1
+    ])
+    ai += 1
+
+  mut sign = "+"
+  if ps.sub_delay_tenths < 0
+    sign = "-"
+  mut abs_d = ps.sub_delay_tenths
+  if abs_d < 0
+    abs_d = 0 - abs_d
+  delay_str = "$sign${abs_d / 10}.${abs_d % 10} s"
+
+  ui.Card pad=16 spacing=10 width=360 radius=14 bg=th.glass border=th.glass_rim children=[
+    ui.Row spacing=8 height=26 children=[
+      ui.Label text="Audio & Subtitles" size=15 bold=true fg=th.fg flex=1,
+      ui.Button text="✕" width=26 height=26 pad=0 radius=13 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:subpanel:toggle"
+    ],
+    ui.Label text="SUBTITLES" size=11 bold=true fg=th.fg_secondary height=16,
+    ui.Column spacing=2 children=sub_rows,
+    ui.Divider,
+    ui.Row spacing=8 height=28 children=[
+      ui.Label text="Timing ($delay_str)" size=12 fg=th.fg flex=1,
+      _sub_pill "-0.5s" false "player:subdelay:-5" th,
+      _sub_pill "+0.5s" false "player:subdelay:5" th,
+      _sub_pill "Whisper Sync" true "player:subsync" th
+    ],
+    ui.Row spacing=8 height=28 children=[
+      ui.Label text="Size (${ps.sub_scale_pct}%)" size=12 fg=th.fg flex=1,
+      _sub_pill "Smaller" false "player:subscale:-10" th,
+      _sub_pill "Larger" false "player:subscale:10" th
+    ],
+    ui.Divider,
+    ui.Label text="AUDIO" size=11 bold=true fg=th.fg_secondary height=16,
+    ui.Column spacing=2 children=aud_rows
+  ]
+
+def build_player_view ps:PlayerState win_w:i64 win_h:i64 th:MatineeTheme -> El
+  mut pct: i64 = 0
+  if ps.duration > 0
+    pct = (ps.position * 100) / ps.duration
+  pos_str = theme.fmt_clock ps.position
+  dur_str = theme.fmt_clock ps.duration
+  mut play_lbl = "⏸ Pause"
+  if ps.paused
+    play_lbl = "▶ Play"
+  mut crop_lbl = "Auto Crop: Off"
+  if ps.auto_crop
+    crop_lbl = "Auto Crop: On"
+  mut hw_badge = "Software"
+  if ps.vaapi_active
+    hw_badge = "VAAPI · libmpv"
+
+  mut mid_kids: Array[El] = [
+    ui.Column spacing=8 flex=1 children=[
+      ui.Spacer flex=1,
+      ui.Row spacing=10 children=[
+        ui.Spacer flex=1,
+        ui.Card pad=24 spacing=10 width=520 radius=16 bg=(ui.rgba 18 18 24 235) border=th.glass_rim children=[
+          ui.Label text="NOW PLAYING  ·  $hw_badge" size=11 bold=true fg=th.blue height=16 align=1,
+          ui.Label text=ps.title_name size=22 bold=true fg=th.fg height=28 align=1,
+          ui.Label text=ps.subtitle_line size=13 fg=th.fg_secondary height=20 align=1,
+          ui.Label text=ps.status_note size=12 fg=th.good height=18 align=1
+        ],
+        ui.Spacer flex=1
+      ],
+      ui.Spacer flex=1
+    ]
+  ]
+  if ps.sub_panel_open
+    mid_kids.push (build_subtitle_panel ps th)
+
+  mut root_kids: Array[El] = [
+    ## Top bar
+    ui.Row spacing=10 pad=14 height=56 has_bg=true bg=(ui.rgba 10 10 14 230) children=[
+      ui.Button text="← Back" height=30 pad=14 radius=15 size=13 bold=true has_bg=true bg=th.field has_fg=true fg=th.fg action="player:close",
+      ui.Column spacing=2 flex=1 children=[
+        ui.Label text=ps.title_name size=15 bold=true fg=th.fg height=20,
+        ui.Label text=ps.subtitle_line size=11 fg=th.fg_secondary height=16
+      ],
+      ui.Button text="Skip Intro" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:skip_intro",
+      ui.ChromeButtons
+    ],
+    ## Video stage + optional SubtitlePanel
+    ui.Row spacing=16 pad=20 flex=1 children=mid_kids,
+    ## Bottom transport OSD
+    ui.Column spacing=8 pad=18 has_bg=true bg=(ui.rgba 12 12 16 240) children=[
+      ui.Row spacing=12 height=20 children=[
+        ui.Label text=pos_str size=12 mono=true fg=th.fg_secondary width=56,
+        ui.Column flex=1 children=[ui.Progress value=pct height=8],
+        ui.Label text=dur_str size=12 mono=true fg=th.fg_secondary width=56 align=2
+      ],
+      ui.Row spacing=10 height=34 children=[
+        ui.Button text="-10s" height=30 pad=12 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:-10",
+        ui.Button text=play_lbl height=32 pad=18 radius=16 size=13 bold=true primary=true has_bg=true bg=th.accent has_fg=true fg=th.accent_text action="player:toggle_pause",
+        ui.Button text="+10s" height=30 pad=12 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:10",
+        ui.Spacer flex=1,
+        _sub_pill crop_lbl ps.auto_crop "player:autocrop" th,
+        _sub_pill "Subtitles" ps.sub_panel_open "player:subpanel:toggle" th,
+        _sub_pill "Audio" false "player:audiotrack:next" th,
+        _sub_pill "Keys" ps.key_guide_open "player:keyguide" th
+      ]
+    ]
+  ]
+
+  ui.Column spacing=0 pad=0 width=win_w height=win_h has_bg=true bg=(ui.rgb 6 6 9) children=root_kids

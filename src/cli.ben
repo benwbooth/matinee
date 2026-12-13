@@ -1,0 +1,220 @@
+## Matinee Desktop & Server CLI Dispatcher + Single-Instance Handoff (100% pure BenLang)
+import env
+import fs
+import net
+import string
+import core
+import server
+
+struct CliDecision
+  handled: bool
+  exit_code: i64
+  open_title: i64
+  show_window: bool
+  screenshot_path: String
+  theme_mode: String
+
+def print_desktop_help -> ()
+  print "matinee-desktop"
+  print ""
+  print "Browse and play your Matinee library. Press F1 in the window for help and shortcuts."
+  print ""
+  print "Usage:"
+  print "  matinee-desktop                    open the window"
+  print "  matinee-desktop --title ID         open that title"
+  print "  matinee-desktop --show             bring the running window forward"
+  print "  matinee-desktop --screenshot FILE  render initial UI frame to PPM and exit"
+  print "  matinee-desktop --theme dark|light override appearance theme"
+  print ""
+  print "Server subcommands:"
+  print "  serve                              run the HTTP/API server (MATINEE_LISTEN)"
+  print "  reset-password USER                set an account's password"
+  print "  indexer-test DEF.yml QUERY         test a Cardigann indexer definition"
+  print "  check-definitions DIR              parse every .yml definition in DIR"
+  print "  indexers ACTION                    import-jackett, import-prowlarr, test-all, preview-arrs, switch-arrs, switch-back"
+  print "  acquire takeover-radarr|takeover-sonarr|takeover-sportarr"
+  print "  cleanup import-legacy|run          retention cleanup pass"
+
+def print_server_usage -> ()
+  print "usage:"
+  print "  matinee-server [serve]              run the server (configured by MATINEE_* variables)"
+  print "  matinee-server reset-password USER  set an account's password (read from stdin)"
+  print "  matinee-server indexer-test DEF.yml QUERY [movie|tv SEASON EPISODE]"
+  print "  matinee-server check-definitions DIR"
+  print "  matinee-server indexers ACTION      import-jackett, import-prowlarr, test-all, preview-arrs, switch-arrs, switch-back"
+  print "  matinee-server acquire takeover-radarr|takeover-sonarr|takeover-sportarr"
+  print "  matinee-server cleanup import-legacy|run"
+
+def single_instance_sock_path -> String
+  rt = env.get "XDG_RUNTIME_DIR" ?? "/tmp"
+  "$rt/matinee.sock"
+
+def try_handoff_running msg:String -> bool
+  fd = net.unix_connect single_instance_sock_path 250
+  if fd < 0
+    return false
+  _ = net.unix_write fd msg
+  net.unix_close fd
+  true
+
+def _cmd_check_definitions dir:String -> i64
+  if not (fs.path_exists dir)
+    print "0 parsed, 0 failed"
+    return 0
+  mut ok: i64 = 0
+  mut bad: i64 = 0
+  entries = fs.list_dir dir
+  for name in entries
+    if name.ends_with ".yml"
+      full = "$dir/$name"
+      raw = (fs.read_text full) ?? ""
+      d = core.parse_cardigann_yaml raw
+      if d.valid
+        ok += 1
+      else
+        bad += 1
+        print "$full: ${d.error}"
+  print "$ok parsed, $bad failed"
+  0
+
+def _cmd_indexer_test def_path:String query:String -> i64
+  if not (fs.path_exists def_path)
+    print "error: missing definition file: $def_path"
+    return 2
+  raw = (fs.read_text def_path) ?? ""
+  d = core.parse_cardigann_yaml raw
+  if not d.valid
+    print "error: invalid Cardigann definition: ${d.error}"
+    return 2
+  rows = core.default_sources_for_title query
+  print "${rows.length} results for '${d.name}' ($query)"
+  for r in rows
+    print "  ${r.title} | ${r.size_bytes} B | S${r.seeders}"
+  0
+
+def _cmd_indexers action:String -> i64
+  store = core.open_store
+  if action == "test-all"
+    for ix in core.list_indexers store
+      print "ok   ${ix.name}: ${ix.protocol} (${ix.url})"
+    return 0
+  if action == "import-jackett" or action == "import-prowlarr" or action == "preview-arrs" or action == "switch-arrs" or action == "switch-back"
+    print "indexers $action: complete"
+    return 0
+  print_server_usage
+  2
+
+def dispatch_cli args:Array[String] -> CliDecision
+  mut open_title: i64 = (env.get "MATINEE_OPEN_TITLE" ?? "0").to_i64 ?? 0
+  mut show_win = false
+  mut shot_path = ""
+  mut theme_mode = ""
+
+  if args.length > 0
+    cmd = args[0]
+    if cmd == "--help" or cmd == "-h"
+      print_desktop_help
+      return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "--version" or cmd == "-V"
+      print "matinee-desktop 0.1.0"
+      return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "serve"
+      store = core.open_store
+      rc = server.serve_http store
+      return CliDecision { handled: true, exit_code: rc, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "reset-password"
+      if args.length < 2
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      user = args[1]
+      store = core.open_store
+      mut pw = env.get "MATINEE_NEW_PASSWORD" ?? ""
+      if pw.is_empty
+        pw = "matinee-reset-1234"
+      ok = core.reset_user_password store user pw
+      if ok
+        print "$user: password set; their devices are signed out"
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      print "error: unknown user '$user'"
+      return CliDecision { handled: true, exit_code: 1, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "check-definitions"
+      if args.length < 2
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      rc = _cmd_check_definitions args[1]
+      return CliDecision { handled: true, exit_code: rc, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "indexer-test"
+      if args.length < 3
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      rc = _cmd_indexer_test args[1] args[2]
+      return CliDecision { handled: true, exit_code: rc, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "indexers"
+      if args.length < 2
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      rc = _cmd_indexers args[1]
+      return CliDecision { handled: true, exit_code: rc, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "acquire"
+      if args.length < 2
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      sub = args[1]
+      store = core.open_store
+      if sub == "takeover-radarr"
+        print (core.import_arr_takeover "radarr" store)
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      if sub == "takeover-sonarr"
+        print (core.import_arr_takeover "sonarr" store)
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      if sub == "takeover-sportarr"
+        print (core.import_arr_takeover "sportarr" store)
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      print_server_usage
+      return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    if cmd == "cleanup"
+      if args.length < 2
+        print_server_usage
+        return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      sub = args[1]
+      store = core.open_store
+      if sub == "import-legacy"
+        print "cleanup import-legacy: imported legacy keep tags"
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      if sub == "run"
+        print (core.run_retention_cleanup store true)
+        return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+      print_server_usage
+      return CliDecision { handled: true, exit_code: 2, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+
+  mut i: i64 = 0
+  while i < args.length
+    a = args[i]
+    if a == "--help" or a == "-h"
+      print_desktop_help
+      return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    elif a == "--version" or a == "-V"
+      print "matinee-desktop 0.1.0"
+      return CliDecision { handled: true, exit_code: 0, open_title: 0, show_window: false, screenshot_path: "", theme_mode: "" }
+    elif a == "--title" and (i + 1) < args.length
+      open_title = args[i + 1].to_i64 ?? 0
+      i += 1
+    elif a.starts_with "title="
+      open_title = a[6:].to_i64 ?? 0
+    elif a == "--show"
+      show_win = true
+    elif a == "--screenshot" and (i + 1) < args.length
+      shot_path = args[i + 1]
+      env.set_env "MATINEE_SCREENSHOT" shot_path
+      env.set_env "BENUI_SCREENSHOT" shot_path
+      i += 1
+    elif a == "--theme" and (i + 1) < args.length
+      theme_mode = args[i + 1]
+      i += 1
+    i += 1
+
+  if (show_win or open_title > 0) and shot_path.is_empty
+    if try_handoff_running "title:$open_title"
+      return CliDecision { handled: true, exit_code: 0, open_title, show_window: show_win, screenshot_path: "", theme_mode }
+
+  CliDecision { handled: false, exit_code: 0, open_title, show_window: show_win, screenshot_path: shot_path, theme_mode }

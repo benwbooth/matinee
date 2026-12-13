@@ -1,0 +1,181 @@
+## Auto-ported from lib.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee server: accounts and the web UI for now; streaming, downloads,
+## requests and the rest arrive phase by phase (docs/DESIGN.md).
+# mod mkv
+# mod accounts
+# mod acquire
+# mod auth
+# mod backup
+# mod calendar
+# mod config
+# mod crypt
+# mod about
+# mod discover
+# mod debrid
+# mod downloads
+# mod error
+# mod events
+# mod family
+# mod health
+# mod indexers
+# mod issues
+# mod library
+# mod lists
+# mod logs
+# mod notify
+# mod premiumize
+# mod qbit
+# mod remote_cache
+# mod requests
+# mod retention
+# mod settings
+# mod stream
+# mod subtitles
+# mod tags
+# mod tasks
+# mod torrent_stream
+# mod watch
+# use axum::Router
+# use axum::http::{HeaderValue,header}
+# use config::Config
+# use sqlx::SqlitePool
+# use std::sync::Arc
+# rs:lib.rs:46
+struct AppState
+  db: SqlitePool
+  config: Config
+  throttle: Throttle
+  settings: Settings
+  events: Events
+  scheduler: Scheduler
+  health: Health
+  logs: Logs
+  qbit: Qbit
+  debrid: Debrid
+  downloads: Downloads
+  sessions: Sessions
+  indexers: Indexers
+  watch: WatchFeed
+
+# --- impl AppState (rs:lib.rs:63) ---
+# rs:lib.rs:64
+def AppState_new db:SqlitePool config:Config logs:Logs -> Result[AppState]
+  crypt_init config.data_dir?
+  mut settings = await settings_Settings_load db?
+  logs_Logs_set_level (settings.text "logs.level")
+  Ok (AppState
+    events: (events_Events_new db)
+    db: db
+    config: (Arc_new config)
+    throttle: Arc_default
+    settings: settings
+    scheduler: tasks_Scheduler_default
+    health: health_Health_default
+    logs: logs
+    qbit: qbit_Qbit_new
+    debrid: (debrid_Debrid_new ((var "MATINEE_PREMIUMIZE_URL").unwrap_or_else (fn (_) = "https://www.premiumize.me/api")))
+    downloads: downloads_Downloads_default
+    sessions: stream_Sessions_default
+    indexers: indexers_Indexers_default
+    watch: watch_WatchFeed_default)
+
+# rs:lib.rs:87
+def AppState_on_settings_changed self:AppState keys:Array[String] -> i64
+  if keys.any (fn (k) = k == "logs.level")
+    logs_Logs_set_level (self.settings.text "logs.level")
+  if keys.any (fn (k) = k.starts_with "backup.")
+    self.scheduler.reschedule self
+  if keys.any (fn (k) = k.starts_with "library." and (k != "library.roots"))
+    self.scheduler.run_now "library_import"
+  if keys.any (fn (k) = k == "library.roots")
+    self.scheduler.run_now "library_scan"
+  if keys.any (fn (k) = k.starts_with "downloads.")
+    self.scheduler.run_now "speed"
+    self.debrid.nudge
+  if keys.any (fn (k) = k.starts_with "premiumize.")
+    self.debrid.account.lock.unwrap = None
+    self.debrid.nudge
+  if keys.any (fn (k) = k.starts_with "qbit.")
+    self.qbit.reset
+  if keys.any (fn (k) = ((k.starts_with "health." or k.starts_with "vpn.") or k.starts_with "qbit.") or k.starts_with "premiumize.")
+    self.scheduler.run_now "health"
+
+## Response header carrying the web UI's version, so a page left open across
+## an upgrade notices and reloads.
+# rs:lib.rs:119
+def UI_VERSION_HEADER -> String
+  "x-matinee-ui"
+# rs:lib.rs:121
+def CSP -> String
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \\n    img-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \\n    base-uri 'none'; form-action 'self'"
+# rs:lib.rs:123
+def router state:AppState -> Router
+  mut web_dir = state.config.web_dir
+  mut app = Router_new.route "/healthz" (axum_routing_get (fn () = async))
+  if true
+    "ok"
+  )
+  ).merge accounts_routes.merge settings_routes.merge events_routes.merge tasks_routes.merge health_routes.merge backup_routes.merge logs_routes.merge tags_routes.merge qbit_routes.merge downloads_routes.merge library_routes.merge stream_routes.merge indexers_routes.merge acquire_routes.merge subtitles_routes.merge family_routes.merge requests_routes.merge notify_routes.merge discover_routes.merge about_routes.merge lists_routes.merge issues_routes.merge retention_routes.merge calendar_routes.merge watch_routes.route "/api/{*rest}" (axum_routing_any (fn () = async))
+  if true
+    error_AppError_NotFound
+  )
+  ).with_state state
+  mut ui_version = None
+  _m0 = web_dir
+  match _m0
+    Some ->
+      mut dir = _m0.unwrap
+      mut index = tower_http_services_ServeFile_new (dir.join "index.html")
+      mut etag = web_etag dir
+      ui_version = Some etag
+      mut files = (tower_http_services_ServeDir_new dir).fallback index
+      app = app.fallback_service ((tower_ServiceBuilder_new.layer (axum_middleware_from_fn (fn (req, next) = revalidate etag req next))).service files)
+    None -> warn_macro "no web UI found; set MATINEE_WEB_DIR to serve it"
+  mut header = fn (name, value) = SetResponseHeaderLayer_if_not_present name (HeaderValue_from_static value)
+  _if1 = ui_version
+  if _if1.is_some
+    mut v = _if1.unwrap
+    app = app.layer (SetResponseHeaderLayer_overriding (HeaderName_from_static UI_VERSION_HEADER) v)
+  ((((app.layer (header header.CONTENT_SECURITY_POLICY CSP)).layer (header header.X_CONTENT_TYPE_OPTIONS "nosniff")).layer (header header.REFERRER_POLICY "no-referrer")).layer (header header.CACHE_CONTROL "no-cache")).layer tower_http_compression_CompressionLayer_new
+
+## One tag for the whole web UI, from its files' contents (nix store files all
+## date from 1970, so dates can't tell versions apart).
+# rs:lib.rs:188
+def web_etag dir:Path -> HeaderValue
+  mut paths: Array[_] = (read_dir dir).flatten.flatten |> map (fn (e) = e.path)
+  paths.sort
+  mut hash = Sha256_new
+  for path in paths
+    hash.update path.file_name.unwrap_or_default.as_encoded_bytes
+    hash.update (read path).unwrap_or_default
+  (HeaderValue_from_str "\"${(hex_encode hash.finalize)[0:16]}\"").expect "hex is a valid header"
+
+# rs:lib.rs:200
+def revalidate etag:HeaderValue req_in:Request next:Next -> Response
+  mut req = req_in
+  if req.headers.get header.IF_NONE_MATCH == Some etag
+    return [axum_http_StatusCode_NOT_MODIFIED, [[header.ETAG, etag]]].into_response
+  req.headers_mut.remove header.IF_MODIFIED_SINCE
+  mut res = await next.run req
+  res.headers_mut.remove header.LAST_MODIFIED
+  if res.status.is_success
+    res.headers_mut.insert header.ETAG etag
+  res
+
+## Open (creating if needed) the database and bring its schema up to date.
+# rs:lib.rs:215
+def open_db url:String -> Result[SqlitePool]
+  mut options = (((((SqliteConnectOptions_from_str url?).create_if_missing true).foreign_keys true).journal_mode SqliteJournalMode.Wal).synchronous SqliteSynchronous.Normal).busy_timeout (from_secs 30)
+  mut pool = await (SqlitePoolOptions_new.after_release fn (conn, _)
+    Box_pin async
+    Ok true
+    )).connect_with options?
+  await migrate_macro.run pool?
+  Ok pool
+

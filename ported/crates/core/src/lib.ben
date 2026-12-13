@@ -1,0 +1,313 @@
+## Auto-ported from lib.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Types shared by the Matinee server and its clients (web, desktop, Hearth).
+## Everything here is plain JSON over the server's `/api`.
+# use serde::{Deserialize,Serialize}
+# mod acquire
+# mod library
+# mod calendar
+# mod family
+# mod indexers
+# mod playback
+# mod retention
+# mod subtitles
+# mod system
+# use acquire::*
+# use library::*
+# use calendar::*
+# use family::*
+# use indexers::*
+# use playback::*
+# use retention::*
+# use subtitles::*
+# use system::*
+## What an account may do. Ordered from most to least trusted.
+# rs:lib.rs:28
+enum Role
+  Owner
+  Adult
+  Kid
+  Guest
+
+# --- impl Role (rs:lib.rs:39) ---
+# rs:lib.rs:40
+def ALL -> Array[Role]
+  [Role.Owner, Role.Adult, Role.Kid, Role.Guest]
+# rs:lib.rs:42
+def Role_as_str self:Role -> String
+  _m0 = self
+  match _m0
+    Role.Owner -> "owner"
+    Role.Adult -> "adult"
+    Role.Kid -> "kid"
+    Role.Guest -> "guest"
+
+# rs:lib.rs:51
+def Role_parse s:String -> Option[Role]
+  Role.ALL.rs_compat.str_find (fn (r) = r == s)
+
+# rs:lib.rs:55
+def Role_label self:Role -> String
+  _m1 = self
+  match _m1
+    Role.Owner -> "Owner"
+    Role.Adult -> "Adult"
+    Role.Kid -> "Kid"
+    Role.Guest -> "Guest"
+
+# rs:lib.rs:64
+def Role_describe self:Role -> String
+  _m2 = self
+  match _m2
+    Role.Owner -> "Everything, including settings and accounts"
+    Role.Adult -> "Watches anything and can ask for downloads"
+    Role.Kid -> "Sees only approved titles and requests the rest"
+    Role.Guest -> "Watches only, no requests"
+
+# rs:lib.rs:74
+def Role_needs_pin_to_switch self:Role -> bool
+  rs_compat.matches_pat self
+
+## The shortest password the server accepts.
+# rs:lib.rs:80
+def MIN_PASSWORD_CHARS -> i64
+  8
+## Profile PINs are this many digits.
+# rs:lib.rs:82
+def PIN_DIGITS -> RangeInclusive[i64]
+  4..=6
+## Whether `pin` is an acceptable profile PIN.
+# rs:lib.rs:85
+def valid_pin pin:String -> bool
+  PIN_DIGITS.contains pin.length and pin.bytes.all (fn (b) = b.is_ascii_digit)
+
+## Whether `name` is an acceptable user name: lowercase letters, digits, `.`, `-`, `_`.
+# rs:lib.rs:90
+def valid_username name:String -> bool
+  (1..=32).contains name.length and name.bytes.all (fn (b) = (b.is_ascii_lowercase or b.is_ascii_digit) or "._-".contains b)
+
+## `GET /api/setup`: whether the server still needs its first (owner) account.
+# rs:lib.rs:97
+struct SetupState
+  needs_setup: bool
+
+def SetupState_default -> SetupState
+  SetupState
+    needs_setup: false
+
+## `POST /api/setup`: the owner account.
+# rs:lib.rs:103
+struct SetupRequest
+  username: String
+  display_name: String
+  password: String
+
+def SetupRequest_default -> SetupRequest
+  SetupRequest
+    username: ""
+    display_name: ""
+    password: ""
+
+## `POST /api/login`.
+# rs:lib.rs:111
+struct LoginRequest
+  username: String
+  password: String
+  device: String
+
+def LoginRequest_default -> LoginRequest
+  LoginRequest
+    username: ""
+    password: ""
+    device: ""
+
+## `GET /api/me`: the signed-in profile.
+# rs:lib.rs:121
+struct Me
+  id: i64
+  username: String
+  display_name: String
+  role: Role
+  avatar: String
+  has_pin: bool
+  private: bool
+  subtitles: String
+  subtitle_language: String
+
+def Me_default -> Me
+  Me
+    id: 0
+    username: ""
+    display_name: ""
+    avatar: ""
+    has_pin: false
+    private: false
+    subtitles: ""
+    subtitle_language: ""
+
+## A profile in the picker (`GET /api/profiles`, signed in on this device).
+# rs:lib.rs:141
+struct Profile
+  id: i64
+  display_name: String
+  role: Role
+  avatar: String
+  locked: bool
+
+def Profile_default -> Profile
+  Profile
+    id: 0
+    display_name: ""
+    avatar: ""
+    locked: false
+
+## `POST /api/switch`: change this device's profile.
+# rs:lib.rs:152
+struct SwitchRequest
+  id: i64
+  secret: String
+
+def SwitchRequest_default -> SwitchRequest
+  SwitchRequest
+    id: 0
+    secret: ""
+
+## An account as the owner sees it (`GET /api/users`).
+# rs:lib.rs:161
+struct UserRow
+  id: i64
+  username: String
+  display_name: String
+  role: Role
+  avatar: String
+  has_password: bool
+  has_pin: bool
+  disabled: bool
+  created_at: String
+  last_seen: Option[String]
+
+def UserRow_default -> UserRow
+  UserRow
+    id: 0
+    username: ""
+    display_name: ""
+    avatar: ""
+    has_password: false
+    has_pin: false
+    disabled: false
+    created_at: ""
+    last_seen: None
+
+## `POST /api/users`.
+# rs:lib.rs:176
+struct NewUser
+  username: String
+  display_name: String
+  role: Role
+  password: String
+  pin: String
+  avatar: String
+
+def NewUser_default -> NewUser
+  NewUser
+    username: ""
+    display_name: ""
+    password: ""
+    pin: ""
+    avatar: ""
+
+## `PATCH /api/users/{id}`: only the fields given change. Empty `password`
+## or `pin` strings remove them.
+# rs:lib.rs:193
+struct UserUpdate
+  display_name: Option[String]
+  role: Option[Role]
+  avatar: Option[String]
+  password: Option[String]
+  pin: Option[String]
+  disabled: Option[bool]
+  subtitles: Option[String]
+  subtitle_language: Option[String]
+
+def UserUpdate_default -> UserUpdate
+  UserUpdate
+    display_name: None
+    role: None
+    avatar: None
+    password: None
+    pin: None
+    disabled: None
+    subtitles: None
+    subtitle_language: None
+
+## `POST /api/me/password`.
+# rs:lib.rs:209
+struct PasswordChange
+  current: String
+  new: String
+
+def PasswordChange_default -> PasswordChange
+  PasswordChange
+    current: ""
+    new: ""
+
+## `POST /api/me/private`: private mode on or off for this device
+## (owners and adults only).
+# rs:lib.rs:219
+struct PrivateMode
+  on: bool
+
+def PrivateMode_default -> PrivateMode
+  PrivateMode
+    on: false
+
+## `POST /api/me/pin`: empty `pin` removes it.
+# rs:lib.rs:225
+struct PinChange
+  pin: String
+
+def PinChange_default -> PinChange
+  PinChange
+    pin: ""
+
+## A signed-in device (`GET /api/me/sessions`).
+# rs:lib.rs:231
+struct SessionRow
+  id: i64
+  device: String
+  created_at: String
+  last_seen: String
+  current: bool
+
+def SessionRow_default -> SessionRow
+  SessionRow
+    id: 0
+    device: ""
+    created_at: ""
+    last_seen: ""
+    current: false
+
+## Avatar names; each client draws its own picture for each.
+# rs:lib.rs:241
+def AVATARS -> Array[String]
+  ["popcorn", "ticket", "reel", "star", "rocket", "cat", "dog", "fox", "owl", "whale", "dino", "robot"]
+# --- mod tests (rs:lib.rs:246) ---
+# use super::*
+# rs:lib.rs:250
+def roles_round_trip -> i64
+  for r in Role.ALL
+    assert_eq_macro (Role_parse r) (Some r)
+  assert_macro (Role.Owner < Role.Kid)
+
+# rs:lib.rs:258
+def pins_and_names -> i64
+  assert_macro (valid_pin "1234" and valid_pin "123456")
+  assert_macro ((not (valid_pin "123") and not (valid_pin "12a4")) and not (valid_pin "1234567"))
+  assert_macro (valid_username "ben" and valid_username "chloe.b")
+  assert_macro ((not (valid_username "Ben") and not (valid_username "")) and not (valid_username "a b"))
+

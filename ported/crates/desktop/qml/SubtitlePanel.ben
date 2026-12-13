@@ -1,0 +1,453 @@
+## Auto-ported from SubtitlePanel.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:SubtitlePanel.qml:8 (Rectangle)
+ui.Rect
+  id = sp
+  mut player: Any = null
+  mut info: Any = null
+  mut tracks: Any = []
+  mut trackLabelFn: String = ""
+  mut delay: i64 = 0
+  mut busy: bool = false
+  mut note: String = ""
+  mut offers: Any = null
+  mut lang: String = ""
+  # signal closeRequested()
+  width = Math.round(380 * Theme.pt)
+  color = Qt.rgba(0.05, 0.05, 0.07, 0.96)
+  border.width = 1
+  border.color = Qt.rgba(1, 1, 1, 0.08)
+  radius = 14
+  subs: Any = tracks.filter(t => t.type == = "sub")
+  audios: Any = tracks.filter(t => t.type == = "audio")
+  sid: i64 = player ? player.sid : 0
+  aid: i64 = player ? player.aid : 0
+  current: Any = subs.find(t => t.id == = sid) or null
+  savedId: i64 = { if(!current or !current["external-filename"]) return 0 const m = String(current["external-filename"]).match(/ \ / api \ / subtitles \ / saved \ /(\ d +) \ return m ? parseInt(m[1]) : 0 }
+  onDrive: bool = info != = null and info.method != = undefined and(info.url or "").indexOf("/api/stream/file/") >= 0
+  grownUp: bool = App.role == = "owner" or App.role == = "adult"
+  # qml:SubtitlePanel.qml:40
+  def label t:Any -> Any
+    { const parts =[t.title, t.lang ? t.lang.toUpperCase() : ""].filter(x => x) let s = parts.length ? parts.join(" · ") :(t.type == = "sub" ? "Subtitles " : "Track ") + t.id if(t.forced) s += " (forced)" if(t.type == = "audio" and t["demux-channel-count"]) s += " · " + t["demux-channel-count"] + " ch" return s }
+  saved: Any = JSON.parse(App.m ? App.m.settingsJson or "{}" : "{}")
+  subScale: i64 = saved.sub_scale != = undefined ? saved.sub_scale : 1
+  subPos: i64 = saved.sub_pos != = undefined ? saved.sub_pos : 100
+  # qml:SubtitlePanel.qml:52
+  def putStyle k:Any v:Any -> Any
+    { const n = Object.assign({ }, saved); n[k] = v App.m.saveSettings(JSON.stringify(n)) }
+  # qml:SubtitlePanel.qml:56
+  def applyStyle -> Any
+    { if(!player) return player.setProp("sub-scale", String(subScale)) player.setProp("sub-pos", String(subPos)) }
+  # qml:SubtitlePanel.qml:61
+  def setScale v:Any -> Any
+    { v = Math.max(0.1, Math.min(3, Math.round(v * 100) / 100)) player.setProp("sub-scale", String(v)) putStyle("sub_scale", v) return v }
+  # qml:SubtitlePanel.qml:67
+  def setPos v:Any -> Any
+    { v = Math.max(0, Math.min(100, Math.round(v))) player.setProp("sub-pos", String(v)) putStyle("sub_pos", v) }
+  onSubScaleChanged = applyStyle()
+  onSubPosChanged = applyStyle()
+  # qml:SubtitlePanel.qml:75
+  def setDelay d:Any -> Any
+    { delay = Math.round(d * 10) / 10 player.setProp("sub-delay", String(delay)) }
+  # qml:SubtitlePanel.qml:79
+  def saveTiming -> Any
+    { if(!savedId or delay == = 0) return busy = true Async.send(App.m, "POST", "/api/subtitles/saved/" + savedId + "/shift", { ms : Math.round(delay * 1000) }, msg => { busy = false player.setProp("sub-delay", "0") delay = 0 player.command(JSON.stringify(["sub-reload", String(sid)])) note = "Timing saved to the file. " + msg }, e => { busy = false; note = e }) }
+  embeddedIndex: i64 = { if(!current or !info or !(info.file_id > 0)) return - 1 if(current.external) { const m =(info.subtitles or[]).find(t => t.url and App.m.url(t.url) == = current["external-filename"]) return m and !m.image and m.codec != = "saved" ? m.index : - 1 } if(["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].indexOf(current.codec) >= 0) return - 1 return subs.filter(t => !t.external).indexOf(current) }
+  canSync: bool = savedId > 0 or embeddedIndex >= 0
+  # qml:SubtitlePanel.qml:104
+  def autoSync -> Any
+    { if(savedId) { syncSaved(savedId, false); return } if(embeddedIndex < 0 or !info) return busy = true note = "Saving the track beside the file…" const file = info.file_id, title = info.title_id, lang = String(current.lang or "").toLowerCase() Async.send(App.m, "POST", "/api/subtitles/file/" + file + "/extract", { track : embeddedIndex },() => { Async.get(App.m, "/api/subtitles/title/" + title, files => { const f =(files or[]).find(x => x.file_id == = file) const have =((f and f.have) or[]).filter(h => h.id > 0 and !h.embedded and(!lang or String(h.language).toLowerCase() == = lang)) const pick = have.filter(h => h.provider == = "extracted").sort((a, b) => b.id - a.id)[0] or have.sort((a, b) => b.id - a.id)[0] if(!pick) { busy = false; note = "Couldn't find the saved copy to sync."; return } syncSaved(pick.id, true) }, e => { busy = false; note = e }) }, e => { busy = false; note = e }) }
+  # qml:SubtitlePanel.qml:121
+  def syncSaved id:Any add:Any -> Any
+    { busy = true note = "Syncing to the speech… (a minute or two the first time)" Async.send(App.m, "POST", "/api/subtitles/saved/" + id + "/sync", null, msg => { busy = false player.setProp("sub-delay", "0") delay = 0 if(add) player.command(JSON.stringify(["sub-add", App.m.url("/api/subtitles/saved/" + id + "/vtt"), "select", "Synced", ""])) else player.command(JSON.stringify(["sub-reload", String(sid)])) note = msg }, e => { busy = false; note = e }) }
+  # qml:SubtitlePanel.qml:133
+  def search -> Any
+    { offers =[] busy = true note = "" if(onDrive) { Async.get(App.m, "/api/subtitles/file/" + info.file_id + "/offers?lang=" + encodeURIComponent(lang), r => { busy = false; offers = r or[] }, e => { busy = false; offers = null; note = e }) } else { Async.get(App.m, "/api/subtitles/search?session=" + info.session, r => { busy = false offers =(r or[]).filter(t => !lang or t.language == = lang).map(t =>({ key : "", url : t.url, provider : "OpenSubtitles", language : t.language, release : t.title, score : - 1 })) }, e => { busy = false; offers = null; note = e }) } }
+  # qml:SubtitlePanel.qml:147
+  def use o:Any -> Any
+    { if(o.url) { player.command(JSON.stringify(["sub-add", App.m.url(o.url), "select", o.release or "Online", o.language or ""])) offers = null note = "Added." return } busy = true Async.send(App.m, "POST", "/api/subtitles/file/" + info.file_id + "/download", { key : o.key }, msg => { Async.get(App.m, "/api/subtitles/title/" + info.title_id, files => { busy = false const f =(files or[]).find(x => x.file_id == = info.file_id) const known = sp.subs.map(t => String(t["external-filename"] or "")) const fresh = f ? f.have.filter(h => h.id and !known.some(k => k.indexOf("/saved/" + h.id + "/") >= 0)) :[] const pick = fresh.find(h => h.language == = o.language) or fresh[0] if(pick) player.command(JSON.stringify(["sub-add", App.m.url("/api/subtitles/saved/" + pick.id + "/vtt"), "select", o.provider + " · " +(o.release or ""), pick.language])) offers = null note = msg }, e => { busy = false; note = e }) }, e => { busy = false; note = e }) }
+  # qml:SubtitlePanel.qml:170 (Flickable)
+  ui.Scroll
+    id = flick
+    anchors.fill = parent
+    anchors.margins = 16
+    contentHeight = col.height
+    clip = true
+    boundsBehavior = Flickable.StopAtBounds
+    # qml:SubtitlePanel.qml:177 (Column)
+    ui.Column
+      id = col
+      width = flick.width
+      spacing = 10
+      # qml:SubtitlePanel.qml:181 (Row)
+      ui.Row
+        width = parent.width
+        # qml:SubtitlePanel.qml:183 (GLabel)
+        ui.GLabel
+          width = parent.width - 30
+          text = "Audio & Subtitles"
+          font.pixelSize = Theme.title
+          font.bold = true
+          color = "white"
+        # qml:SubtitlePanel.qml:184 (GButton)
+        ui.GButton
+          iconName = "window-close"
+          tint = "white"
+          tip = "Close"
+          onClicked = sp.closeRequested()
+      # qml:SubtitlePanel.qml:188 (GLabel)
+      ui.GLabel
+        visible = sp.audios.length > 1
+        text = "AUDIO"
+        color = Theme.fgSecondary
+        font.pixelSize = Theme.caption
+        font.bold = true
+        font.letterSpacing = 1
+      # qml:SubtitlePanel.qml:189 (Repeater)
+      ui.List
+        model = sp.audios.length > 1 ? sp.audios :[]
+        delegate:
+          # qml:SubtitlePanel.qml:191 (Choice)
+          ui.Choice
+            mut modelData: Any = None
+            text = sp.label(modelData)
+            on = modelData.id == = sp.aid
+            onClicked = sp.player.setProp("aid", String(modelData.id))
+      # qml:SubtitlePanel.qml:195 (GLabel)
+      ui.GLabel
+        text = "SUBTITLES"
+        color = Theme.fgSecondary
+        font.pixelSize = Theme.caption
+        font.bold = true
+        font.letterSpacing = 1
+        topPadding = 4
+      # qml:SubtitlePanel.qml:196 (Choice)
+      ui.Choice
+        text = "Off"
+        on = sp.sid <= 0
+        onClicked = sp.player.setProp("sid", "no")
+      # qml:SubtitlePanel.qml:197 (Repeater)
+      ui.List
+        model = sp.subs
+        delegate:
+          # qml:SubtitlePanel.qml:199 (Choice)
+          ui.Choice
+            mut modelData: Any = None
+            text = sp.label(modelData) +(modelData.external ? "  ·  saved" : "")
+            on = modelData.id == = sp.sid
+            onClicked = sp.player.setProp("sid", String(modelData.id))
+      # qml:SubtitlePanel.qml:203 (Column)
+      ui.Column
+        width = parent.width
+        spacing = 6
+        # qml:SubtitlePanel.qml:206 (GLabel)
+        ui.GLabel
+          text = "SIZE"
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.caption
+          font.bold = true
+          font.letterSpacing = 1
+          topPadding = 6
+        # qml:SubtitlePanel.qml:207 (Row)
+        ui.Row
+          width = parent.width
+          spacing = 6
+          # qml:SubtitlePanel.qml:210 (TimeButton)
+          ui.TimeButton
+            text = "A−"
+            tip = "Smaller  ([)"
+            onClicked = sp.setScale(sp.subScale -(sp.subScale > 0.5 ? 0.1 : 0.05))
+          # qml:SubtitlePanel.qml:211 (GSlider)
+          ui.GSlider
+            id = sizeSlider
+            width = parent.width - 2 * Math.round(46 * Theme.pt) - sizeText.width - 18
+            anchors.verticalCenter = parent.verticalCenter
+            from = 0.1
+            to = 2.5
+            stepSize = 0.05
+            value = sp.subScale
+            fill = Theme.accent
+            tip = "Subtitle size, for every video"
+            onMoved = sp.setScale(value)
+          # qml:SubtitlePanel.qml:221 (TimeButton)
+          ui.TimeButton
+            text = "A+"
+            tip = "Bigger  (])"
+            onClicked = sp.setScale(sp.subScale +(sp.subScale >= 0.5 ? 0.1 : 0.05))
+          # qml:SubtitlePanel.qml:222 (GLabel)
+          ui.GLabel
+            id = sizeText
+            width = Math.round(44 * Theme.pt)
+            anchors.verticalCenter = parent.verticalCenter
+            horizontalAlignment = Text.AlignRight
+            text = Math.round(sp.subScale * 100) + "%"
+            color = sp.subScale == = 1 ? Theme.fgSecondary : "white"
+            font.bold = true
+        # qml:SubtitlePanel.qml:232 (GLabel)
+        ui.GLabel
+          text = "HEIGHT"
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.caption
+          font.bold = true
+          font.letterSpacing = 1
+          topPadding = 4
+        # qml:SubtitlePanel.qml:233 (Row)
+        ui.Row
+          width = parent.width
+          spacing = 6
+          # qml:SubtitlePanel.qml:236 (TimeButton)
+          ui.TimeButton
+            text = "↑"
+            tip = "Higher up the screen"
+            onClicked = sp.setPos(sp.subPos - 2)
+          # qml:SubtitlePanel.qml:237 (GSlider)
+          ui.GSlider
+            width = parent.width - 2 * Math.round(46 * Theme.pt) - sizeText.width - 18
+            anchors.verticalCenter = parent.verticalCenter
+            from = 0
+            to = 100
+            stepSize = 1
+            value = sp.subPos
+            fill = Theme.accent
+            tip = "Where the subtitles sit: left is the top of the screen, right the bottom"
+            onMoved = sp.setPos(value)
+          # qml:SubtitlePanel.qml:247 (TimeButton)
+          ui.TimeButton
+            text = "↓"
+            tip = "Lower down the screen"
+            onClicked = sp.setPos(sp.subPos + 2)
+          # qml:SubtitlePanel.qml:248 (GLabel)
+          ui.GLabel
+            width = sizeText.width
+            anchors.verticalCenter = parent.verticalCenter
+            horizontalAlignment = Text.AlignRight
+            text = sp.subPos == = 100 ? "Bottom" : sp.subPos + "%"
+            color = sp.subPos == = 100 ? Theme.fgSecondary : "white"
+            font.bold = true
+            font.pixelSize = Theme.small
+        # qml:SubtitlePanel.qml:258 (PushButton)
+        ui.PushButton
+          text = "Reset Size and Height"
+          enabled = sp.subScale != = 1 or sp.subPos != = 100
+          onClicked = { sp.setScale(1); sp.setPos(100) }
+      # qml:SubtitlePanel.qml:266 (Column)
+      ui.Column
+        width = parent.width
+        spacing = 8
+        visible = sp.sid > 0
+        # qml:SubtitlePanel.qml:270 (GLabel)
+        ui.GLabel
+          text = "TIMING"
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.caption
+          font.bold = true
+          font.letterSpacing = 1
+          topPadding = 6
+        # qml:SubtitlePanel.qml:271 (Row)
+        ui.Row
+          spacing = 6
+          # qml:SubtitlePanel.qml:273 (TimeButton)
+          ui.TimeButton
+            text = "−0.5"
+            tip = "Show them half a second earlier"
+            onClicked = sp.setDelay(sp.delay - 0.5)
+          # qml:SubtitlePanel.qml:274 (TimeButton)
+          ui.TimeButton
+            text = "−0.1"
+            tip = "A tenth of a second earlier"
+            onClicked = sp.setDelay(sp.delay - 0.1)
+          # qml:SubtitlePanel.qml:275 (GLabel)
+          ui.GLabel
+            width = Math.round(70 * Theme.pt)
+            anchors.verticalCenter = parent.verticalCenter
+            horizontalAlignment = Text.AlignHCenter
+            text = (sp.delay > 0 ? "+" : "") + sp.delay.toFixed(1) + " s"
+            color = sp.delay == = 0 ? Theme.fgSecondary : "white"
+            font.bold = true
+          # qml:SubtitlePanel.qml:283 (TimeButton)
+          ui.TimeButton
+            text = "+0.1"
+            tip = "A tenth of a second later"
+            onClicked = sp.setDelay(sp.delay + 0.1)
+          # qml:SubtitlePanel.qml:284 (TimeButton)
+          ui.TimeButton
+            text = "+0.5"
+            tip = "Half a second later"
+            onClicked = sp.setDelay(sp.delay + 0.5)
+        # qml:SubtitlePanel.qml:286 (Flow)
+        ui.Flow
+          width = parent.width
+          spacing = 8
+          # qml:SubtitlePanel.qml:289 (PushButton)
+          ui.PushButton
+            text = "Reset"
+            enabled = sp.delay != = 0
+            onClicked = sp.setDelay(0)
+          # qml:SubtitlePanel.qml:290 (PushButton)
+          ui.PushButton
+            text = "Save Timing"
+            visible = sp.grownUp
+            enabled = sp.savedId > 0 and sp.delay != = 0 and !sp.busy
+            tip = sp.savedId > 0 ? "Write this timing into the subtitle file, for every device" : "Only for subtitles saved next to the file"
+            onClicked = sp.saveTiming()
+          # qml:SubtitlePanel.qml:297 (PushButton)
+          ui.PushButton
+            primary = true
+            text = "Auto Sync"
+            visible = sp.grownUp
+            enabled = sp.canSync and !sp.busy
+            tip = sp.canSync ? "Line the subtitles up with the speech (and the words spoken) automatically" : "For text subtitles from the drive, or ones found online and saved (Find More)"
+            onClicked = sp.autoSync()
+      # qml:SubtitlePanel.qml:309 (Column)
+      ui.Column
+        width = parent.width
+        spacing = 8
+        visible = sp.grownUp and sp.info != = null
+        # qml:SubtitlePanel.qml:313 (GLabel)
+        ui.GLabel
+          text = "FIND MORE"
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.caption
+          font.bold = true
+          font.letterSpacing = 1
+          topPadding = 6
+        # qml:SubtitlePanel.qml:314 (Row)
+        ui.Row
+          spacing = 8
+          # qml:SubtitlePanel.qml:316 (GCombo)
+          ui.GCombo
+            id = langPick
+            width = Math.round(170 * Theme.pt)
+            tip = "Which language to look for"
+            codes: Any = ["", "eng", "spa", "fre", "ger", "ita", "por", "dut", "jpn", "kor", "chi"]
+            model = ["My languages", "English", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch", "Japanese", "Korean", "Chinese"]
+            onActivated = i => sp.lang = codes[i]
+          # qml:SubtitlePanel.qml:324 (PushButton)
+          ui.PushButton
+            primary = true
+            text = "Search"
+            enabled = !sp.busy
+            onClicked = sp.search()
+        # qml:SubtitlePanel.qml:326 (BusyDots)
+        ui.BusyDots
+          running = sp.busy
+        # qml:SubtitlePanel.qml:327 (GLabel)
+        ui.GLabel
+          width = parent.width
+          visible = sp.note != = ""
+          text = sp.note
+          color = Theme.fgSecondary
+          font.pixelSize = Theme.small
+          wrapMode = Text.Wrap
+          elide = Text.ElideNone
+        # qml:SubtitlePanel.qml:328 (GLabel)
+        ui.GLabel
+          visible = sp.offers != = null and sp.offers.length == = 0 and !sp.busy
+          text = "Nothing found."
+          color = Theme.fgSecondary
+        # qml:SubtitlePanel.qml:329 (Repeater)
+        ui.List
+          model = sp.offers or[]
+          delegate:
+            # qml:SubtitlePanel.qml:331 (Rectangle)
+            ui.Rect
+              mut modelData: Any = None
+              width = col.width
+              height = offerCol.implicitHeight + 14
+              radius = 8
+              color = offerHover.hovered ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
+              # qml:SubtitlePanel.qml:337 (HoverHandler)
+              ui.HoverHandler
+                id = offerHover
+                cursorShape = Qt.PointingHandCursor
+              # qml:SubtitlePanel.qml:338 (TapHandler)
+              ui.MouseArea
+                onTapped = sp.use(parent.modelData)
+              # qml:SubtitlePanel.qml:339 (Column)
+              ui.Column
+                id = offerCol
+                x = 10
+                anchors.verticalCenter = parent.verticalCenter
+                width = parent.width - 20
+                spacing = 2
+                # qml:SubtitlePanel.qml:345 (GLabel)
+                ui.GLabel
+                  text = [String(modelData.language or "").toUpperCase(), modelData.score >= 0 ? modelData.score + "%" : "", modelData.provider, modelData.hi ? "SDH" : "", modelData.forced ? "forced" : ""].filter(x => x).join(" · ")
+                  color = modelData.below_minimum ? Theme.fgSecondary : "white"
+                  font.weight = Font.DemiBold
+                  font.pixelSize = Theme.small
+                # qml:SubtitlePanel.qml:351 (GLabel)
+                ui.GLabel
+                  width = parent.width
+                  text = modelData.release or ""
+                  color = Theme.fgSecondary
+                  font.pixelSize = Theme.caption
+                  elide = Text.ElideMiddle
+              # qml:SubtitlePanel.qml:353 (GTip)
+              ui.GTip
+                visible = offerHover.hovered
+                text = "Use these" +(modelData.matches and modelData.matches.length ? " (matches " + modelData.matches.join(", ") + ")" : "")
+  # qml:SubtitlePanel.qml:359 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = flick
+    flickable = flick
+    notch = 80
+  Choice:
+    # qml:SubtitlePanel.qml:361 (AbstractButton)
+    ui.AbstractButton
+      id = ch
+      mut on: bool = false
+      width = col.width
+      height = Math.round(32 * Theme.pt)
+      hoverEnabled = true
+      background:
+        # qml:SubtitlePanel.qml:367 (Rectangle)
+        ui.Rect
+          radius = 8
+          color = ch.on ? Qt.rgba(0.75, 0.09, 0.18, 0.35) : ch.hovered ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
+      contentItem:
+        # qml:SubtitlePanel.qml:368 (Row)
+        ui.Row
+          spacing = 8
+          leftPadding = 8
+          # qml:SubtitlePanel.qml:371 (GLabel)
+          ui.GLabel
+            anchors.verticalCenter = parent.verticalCenter
+            width = 14
+            text = ch.on ? "✓" : ""
+            color = Theme.accentBright
+            font.bold = true
+          # qml:SubtitlePanel.qml:372 (GLabel)
+          ui.GLabel
+            anchors.verticalCenter = parent.verticalCenter
+            width = col.width - 40
+            text = ch.text
+            color = "white"
+  TimeButton:
+    # qml:SubtitlePanel.qml:375 (AbstractButton)
+    ui.AbstractButton
+      id = tb
+      mut tip: String = ""
+      width = Math.round(46 * Theme.pt)
+      height = Math.round(30 * Theme.pt)
+      hoverEnabled = true
+      background:
+        # qml:SubtitlePanel.qml:381 (Rectangle)
+        ui.Rect
+          radius = 8
+          color = tb.down ? Theme.accent : tb.hovered ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
+      contentItem:
+        # qml:SubtitlePanel.qml:382 (GLabel)
+        ui.GLabel
+          text = tb.text
+          color = "white"
+          horizontalAlignment = Text.AlignHCenter
+          font.pixelSize = Theme.small
+          font.bold = true
+      # qml:SubtitlePanel.qml:383 (GTip)
+      ui.GTip
+        visible = tb.hovered
+        text = tb.tip

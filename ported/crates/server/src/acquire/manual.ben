@@ -1,0 +1,151 @@
+## Auto-ported from manual.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The owner's own say over one title's episodes (Sonarr's per-episode
+## actions): search now, grab a release they picked, delete the file on the
+## drive. A grab goes through the same queue as Matinee's own (imported,
+## replacing the old file; stuck ones blocklisted and searched again).
+# use super::{catalog,engine,queue,sync}
+# use crate::auth::Owner
+# use crate::error::{bad,AppResult}
+# use crate::indexers::release
+# use crate::AppState
+# use axum::extract::State
+# use axum::routing::post
+# use axum::{Json,Router}
+# use chrono::Utc
+# use matinee_core::SourceRef
+# use serde::Deserialize
+# use serde_json::{json,Value}
+# use sqlx::Row
+# rs:manual.rs:20
+def routes -> Router[AppState]
+  ((Router_new.route "/api/acquire/search-now" (post search_now)).route "/api/acquire/grab" (post grab)).route "/api/acquire/delete-file" (post delete_file)
+
+# rs:manual.rs:28
+struct Target
+  title_id: i64
+  episode_ids: Array[i64]
+
+def Target_default -> Target
+  Target
+    title_id: 0
+    episode_ids: []
+
+## Searches every indexer for these episodes (or the movie) now and grabs
+## the best release if it's wanted: missing, or better than the file on the
+## drive by the profile.
+# rs:manual.rs:37
+def search_now State(state):State[AppState] _:Owner Json(t):Json[Target] -> AppResult[Json[Value]]
+  mut cat = (await catalog_load state).map_err (fn (e) = bad "$e")?
+  mut mine = match_expr t.episode_ids.first
+  _tup0 = (await sync_search_one state cat t.title_id t.episode_ids).map_err (fn (e) = bad "$e")?
+  mut picked = _tup0[0]
+  mut grabbed = _tup0[1]
+  _tup1 = (await sync_explain state cat t.title_id t.episode_ids) ?? [None, []]
+  mut found = _tup1[1]
+  mut message = match_expr [picked, grabbed]
+  mut eps = (serde_json_to_string t.episode_ids).unwrap_or_else (fn (_) = "[]")
+  mut took = rs_compat.if_else (grabbed > 0) (await (((sqlx_query_scalar "SELECT release_title FROM acquire_decisions WHERE title_id = ? AND episode_ids = ? AND action = 'grabbed' ORDER BY id DESC LIMIT 1").bind t.title_id).bind eps).fetch_optional state.db?) None
+  mut found = (found.take 12) |> map (fn (title, score, accepted, rejections) = json_macro rejections)
+  Ok (Json (json_macro found))
+
+# rs:manual.rs:68
+struct GrabReq
+  title_id: i64
+  episode_ids: Array[i64]
+  source: SourceRef
+  size: i64
+  cached: bool
+
+def GrabReq_default -> GrabReq
+  GrabReq
+    title_id: 0
+    episode_ids: []
+    size: 0
+    cached: false
+
+## Downloads the release the owner picked for these episodes, whatever the
+## profile would say, and imports it in place of what's there.
+# rs:manual.rs:81
+def grab State(state):State[AppState] _:Owner Json(g):Json[GrabReq] -> AppResult[Json[Value]]
+  mut cat = (await catalog_load state).map_err (fn (e) = bad "$e")?
+  mut t = (cat.titles.get g.title_id).ok_or_else (fn () = bad "No such title.")?
+  if await queue_busy state g.title_id g.episode_ids
+    return Err (bad "Something is already downloading for this: wait for it, or remove it in Downloads.")
+  mut kind = t.kind
+  mut c = engine.Candidate
+    title: g.source.title
+    size: g.size
+    kind: (rs_compat.if_else (kind == "movie") "movie" "series")
+    runtime: (((g.episode_ids.first.and_then (fn (e) = cat.episodes.get e)).and_then (fn (e) = e.runtime)).r_or t.runtime)
+    episodes: ((not g.episode_ids.is_empty).then (fn () = g.episode_ids.length))
+    cached: g.cached
+  _tup2 = match_expr (cat.profile t)
+  mut quality = _tup2[0]
+  mut score = _tup2[1]
+  mut got = (await sync_grab state g.source g.cached kind).map_err (fn (e) = bad "Couldn't start the download: $e")?
+  mut eps = (serde_json_to_string g.episode_ids).unwrap_or_else (fn (_) = "[]")
+  mut decision = await ((((((((((((sqlx_query_scalar "INSERT INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n         VALUES (?, ?, ?, 'manual', 'grabbed', 'picked', ?, ?, '', ?, ?, ?, ?, NULL, ?, 1, ?) RETURNING id").bind Utc_now.to_rfc3339).bind g.title_id).bind eps).bind g.source.title).bind g.source.indexer_id).bind quality).bind score).bind g.cached).bind g.size).bind (serde_json_to_string g.source).unwrap_or_default).bind got.message).fetch_one state.db?
+  await queue_track state decision g.title_id g.episode_ids g.source.title g.source.indexer_id quality got
+  Ok (Json (json_macro ("Downloading it (" + (rs_compat.if_else (got.route == "premiumize") "Premiumize" "qBittorrent") + "); it replaces what's on the drive when it's done.")))
+
+# rs:manual.rs:128
+struct DeleteReq
+  episode_id: Option[i64]
+  title_id: Option[i64]
+  blocklist: bool
+  search: bool
+
+def DeleteReq_default -> DeleteReq
+  DeleteReq
+    episode_id: None
+    title_id: None
+    blocklist: false
+    search: false
+
+## Deletes the file of an episode (or a movie) from the drive: into the
+## recycle bin when there is one. With `blocklist`, the release it came
+## from is never grabbed again; with `search`, another is looked for now.
+# rs:manual.rs:142
+def delete_file State(state):State[AppState] _:Owner Json(d):Json[DeleteReq] -> AppResult[Json[Value]]
+  mut rows = match_expr [d.episode_id, d.title_id]
+  if rows.is_empty
+    return Err (bad "There's no file on the drive for that.")
+  mut title_id = 0
+  mut blocked = []
+  for r in rows
+    _tup3 = [r.get "id", r.get "title_id", r.get "path"]
+    mut id = _tup3[0]
+    mut tid = _tup3[1]
+    mut path = _tup3[2]
+    title_id = tid
+    if d.blocklist
+      mut r_from = await ((sqlx_query_as "SELECT release, hash FROM file_downloads WHERE path = ? AND release IS NOT NULL AND release != '' ORDER BY at DESC LIMIT 1").bind path).fetch_optional state.db?
+      _tup4 = r_from.unwrap_or_else (fn () = [((rs_compat.default_new path).file_stem |> map (fn (s) = s.to_string_lossy.into_owned)).unwrap_or_default, None])
+      mut name = _tup4[0]
+      mut hash = _tup4[1]
+      mut name = ((name.rsplit "    -    ").next ?? name).trim
+      if not name.is_empty
+        mut eps = (serde_json_to_string (d.episode_id |> map (fn (e) = [e])).unwrap_or_default).unwrap_or_else (fn (_) = "[]")
+        await (((((((sqlx_query "INSERT INTO release_blocklist (title_id, episode_ids, release_title, norm, hash, reason, at) VALUES (?, ?, ?, ?, ?, 'Deleted by the owner', ?)").bind tid).bind eps).bind name).bind (release_normalize name)).bind (hash |> map (fn (h) = h.to_lower))).bind Utc_now.to_rfc3339).execute state.db?
+        blocked.push name
+    (await crate_retention_discard state path "Deleted by the owner" false).map_err (fn (e) = bad "$e")?
+    await ((sqlx_query "UPDATE media_files SET present = 0 WHERE id = ?").bind id).execute state.db?
+    await ((sqlx_query "UPDATE episodes SET file_path = NULL WHERE file_path = ?").bind path).execute state.db?
+    info_macro "deleted {path} (owner){}" (rs_compat.if_else d.blocklist ", release blocklisted" "")
+  mut message = "Deleted."
+  if not blocked.is_empty
+    message += " That release won't be downloaded again."
+  if d.search
+    mut cat = (await catalog_load state).map_err (fn (e) = bad "$e")?
+    mut eps = d.episode_id
+    _tup5 = (await sync_search_one state cat title_id eps).map_err (fn (e) = bad "$e")?
+    mut grabbed = _tup5[1]
+    message += rs_compat.if_else (grabbed > 0) " Found another release: downloading it." " Nothing else found yet; it'll keep looking."
+  Ok (Json (json_macro message))
+

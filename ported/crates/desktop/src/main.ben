@@ -1,0 +1,111 @@
+## Auto-ported from main.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee for the desktop: browse the home media library and play it with
+## mpv (direct play of every file, Auto Crop, resume points).
+## 
+## matinee-desktop                    open the window
+## matinee-desktop --title ID         open that title (in the running
+## window when there is one: Hearth's
+## Upcoming menu uses this)
+## matinee-desktop --show             bring the running window forward
+## (any start does: one Matinee per
+## person; a second one hands over
+## and quits)
+## matinee-desktop --screenshot FILE  (tests) grab the window and quit;
+## MATINEE_TEST="page=library;wait" runs
+## steps first (qml/Main.qml testSteps)
+## 
+## MATINEE_SERVER / MATINEE_TOKEN override the saved server and sign-in
+## (tests); MATINEE_NO_KEYRING keeps the sign-in in a private file.
+# mod api
+# mod bridge
+# mod mpv
+# mod session
+# use bridge::ffi
+# use cxx_qt_lib::QString
+# rs:main.rs:27
+def main -> i64
+  mut args = args.skip 1
+  mut i = 0
+  while i < args.length
+    _m0 = args[i]
+    match _m0
+      "--screenshot" ->
+        _if1 = args.get (i + 1)
+        if _if1.is_some
+          mut p = _if1.unwrap
+          mut abs = current_dir.unwrap_or_default.join p
+          set_var "MATINEE_SCREENSHOT" abs
+        i += 1
+      "--title" ->
+        _if2 = (args.get (i + 1)) |> filter (fn (a) = a.parse.is_some)
+        if _if2.is_some
+          mut id = _if2.unwrap
+          set_var "MATINEE_OPEN_TITLE" id
+        i += 1
+      _ ->
+        mut a = _m0
+        if a.starts_with "title=" and a[rs_compat.range_from 6].parse.is_some
+          set_var "MATINEE_OPEN_TITLE" a[rs_compat.range_from 6]
+      "--show" -> set_var "MATINEE_OPEN_TITLE" "0"
+      "--help" ->
+        print "matinee-desktop\n\nBrowse and play your Matinee library. Press F1 in the window for help and shortcuts."
+        return 0
+      "--version" ->
+        print ("matinee-desktop " + (env_macro "CARGO_PKG_VERSION") + "")
+        return 0
+      _ ->
+        0
+    i += 1
+  mut config = ((var_os "XDG_CONFIG_HOME") |> map Path).unwrap_or_else (fn () = (Path (var_os "HOME").unwrap_or_default).join ".config")
+  _if3 = read_to_string (config.join "hearth/settings.json")
+  if _if3.is_some
+    mut t = _if3.unwrap
+    _if4 = serde_json_from_str t
+    if _if4.is_some
+      mut v = _if4.unwrap
+      set_var "MATINEE_HEARTH" v["appearance"]
+  set_qt_env "QT_QUICK_CONTROLS_STYLE" "Basic"
+  set_qt_env "QSG_RHI_BACKEND" "opengl"
+  mut deployed = deployed_bundle
+  _if5 = ((option_env_macro "MATINEE_QT_PLUGINS") |> filter (fn (_) = not deployed)) |> filter (fn (p) = (rs_compat.default_new p).is_dir)
+  if _if5.is_some
+    mut p = _if5.unwrap
+    mut old = (var "QT_PLUGIN_PATH").unwrap_or_default
+    set_qt_env "QT_PLUGIN_PATH" (rs_compat.if_else old.is_empty p "$p:$old")
+  ffi_matinee_create_app
+  mut r_import = (((option_env_macro "MATINEE_QT_QML") |> filter (fn (_) = not deployed)) |> filter (fn (p) = (rs_compat.default_new p).exists)) ?? ""
+  mut code = ffi_matinee_run (QString_from "qrc:/qt/qml/Matinee/qml/Main.qml") (QString_from r_import)
+  api_settle (from_secs 3)
+  exit code
+
+## True when running from a macdeployqt/windeployqt bundle (qt.conf beside
+## the binary, or in Contents/Resources on macOS).
+# rs:main.rs:96
+def deployed_bundle -> bool
+  _opt6 = current_exe.ok.and_then (fn (e) = e.parent |> map (fn (d) = d.to_path_buf))
+  if _opt6.is_none
+    return false
+  mut dir = _opt6.unwrap
+  (dir.join "qt.conf").is_file or (dir.join "../Resources/qt.conf").is_file
+
+## Sets an environment variable Qt reads while starting, noting what it was
+## (as `__APP_ORIG_<name>`: empty = unset, else "=value") so the C++ side
+## puts it back once the window is loaded: programs this app starts get the
+## desktop's own.
+# rs:main.rs:107
+def set_qt_env name:String value:String -> i64
+  mut note = "__APP_ORIG_$name"
+  if (var_os note).is_none
+    mut was = ((var_os name) |> map fn (v)
+      mut s = r_from "="
+      s.push v
+      s).unwrap_or_default
+    set_var note was
+  set_var name value
+

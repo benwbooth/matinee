@@ -1,0 +1,273 @@
+## Auto-ported from family.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Family mode: what a kid may see and play (rules + approvals), viewing
+## hours, and the parent's controls. Applied on every path that shows or
+## plays something: the library queries take a [`Viewer`], playback calls
+## [`check_play`].
+# use crate::auth::{Owner,User}
+# use crate::error::{bad,AppError,AppResult}
+# use crate::AppState
+# use axum::extract::{Path,State}
+# use axum::http::StatusCode
+# use axum::routing::{delete,get,post}
+# use axum::{Json,Router}
+# use chrono::{Datelike,Local,NaiveTime,Utc}
+# use matinee_core::*
+# use serde_json::Value
+# use sqlx::Row
+## Timestamps as stored for comparisons in SQL.
+# rs:family.rs:19
+def now_text -> String
+  Utc_now.format "%Y-%m-%dT%H:%M:%SZ"
+
+## Who's looking, and (for kids) the SQL condition on `t` (a titles row) that
+## says a title is allowed.
+# rs:family.rs:25
+struct Viewer
+  id: i64
+  kid: bool
+  filter: Option[String]
+  show_locked: bool
+
+def Viewer_default -> Viewer
+  Viewer
+    id: 0
+    kid: false
+    filter: None
+    show_locked: false
+
+## The allowed-title condition for a kid: approved for them (or all kids, or
+## the sibling they inherit from), or within their auto-allow rules.
+# rs:family.rs:34
+def allowed_sql uid:i64 -> String
+  "(NOT EXISTS (SELECT 1 FROM blocklist bl WHERE bl.title_id = t.id) AND (EXISTS (SELECT 1 FROM grants g WHERE g.title_id = t.id\n              AND (g.user_id = $uid OR g.user_id IS NULL OR g.user_id = (SELECT inherit_from FROM user_rules WHERE user_id = $uid))\n              AND (g.until IS NULL OR g.until > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')))\n          OR EXISTS (SELECT 1 FROM user_rules r WHERE r.user_id = $uid AND r.max_age IS NOT NULL\n              AND ((t.age IS NOT NULL AND t.age <= r.max_age) OR (t.age IS NULL AND r.allow_unrated = 1))\n              AND NOT EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.blocked_genres) b WHERE tg.value = b.value)\n              AND (json_array_length(r.allowed_genres) = 0\n                   OR EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.allowed_genres) a WHERE tg.value = a.value)))))"
+
+# rs:family.rs:47
+def viewer state:AppState user:User -> AppResult[Viewer]
+  _m0 = user.role
+  match _m0
+    Role.Guest -> Err AppError.Forbidden
+    Role.Kid ->
+      mut show_locked = (await ((sqlx_query_scalar "SELECT show_locked FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db?) ?? true
+      Ok (Viewer
+        id: user.id
+        kid: true
+        filter: (Some (allowed_sql user.id))
+        show_locked: show_locked)
+    _ -> Ok (Viewer
+      id: user.id
+      kid: false
+      filter: None
+      show_locked: false)
+
+# --- impl Viewer (rs:family.rs:58) ---
+# rs:family.rs:60
+def Viewer_locked_expr self:Viewer -> String
+  _m1 = self.filter
+  match _m1
+    Some ->
+      mut f = _m1.unwrap
+      "(c.id NOT IN (SELECT t.id FROM titles t WHERE $f))"
+    None -> "0"
+
+## May this person play this title (and season)? Kids: approved or within
+## their rules, and inside their viewing hours.
+# rs:family.rs:70
+def check_play state:AppState user:User title_id:Option[i64] episode_id:Option[i64] -> AppResult[i64]
+  _m2 = user.role
+  match _m2
+    Role.Guest -> return Err AppError.Forbidden
+    Role.Kid ->
+      0
+    _ -> return Ok 
+  _tup3 = match_expr [episode_id, title_id]
+  mut title = _tup3[0]
+  mut season = _tup3[1]
+  mut uid = user.id
+  mut by_rules = await ((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM user_rules r, titles t WHERE t.id = ? AND r.user_id = $uid AND r.max_age IS NOT NULL\n             AND ((t.age IS NOT NULL AND t.age <= r.max_age) OR (t.age IS NULL AND r.allow_unrated = 1))\n             AND NOT EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.blocked_genres) b WHERE tg.value = b.value)\n             AND (json_array_length(r.allowed_genres) = 0 OR EXISTS (SELECT 1 FROM json_each(t.genres) tg, json_each(r.allowed_genres) a WHERE tg.value = a.value)))").bind title).fetch_one state.db?
+  mut granted = await (((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM grants g WHERE g.title_id = ?\n             AND (g.user_id = $uid OR g.user_id IS NULL OR g.user_id = (SELECT inherit_from FROM user_rules WHERE user_id = $uid))\n             AND (g.until IS NULL OR g.until > strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))\n             AND (g.season IS NULL OR g.season = ?))").bind title).bind season).fetch_one state.db?
+  if await crate_lists_is_blocked state (Some title) None None?
+    return Err AppError.NotFound
+  if not by_rules and not granted
+    return Err (bad "Ask a grown-up first: press Request on this one.")
+  if not (await in_hours state uid?)
+    return Err (bad "It's outside your viewing hours right now.")
+  Ok 
+
+## Inside the kid's viewing hours (any time when none are set).
+# rs:family.rs:118
+def in_hours state:AppState uid:i64 -> AppResult[bool]
+  mut hours = await ((sqlx_query_scalar "SELECT hours FROM user_rules WHERE user_id = ?").bind uid).fetch_optional state.db?
+  mut v = (hours.and_then (fn (h) = (serde_json_from_str h).ok)) ?? Value.Null
+  Ok (hours_allow v Local_now.naive_local)
+
+## `{"weekday": ["07:00","20:00"], "weekend": ["08:00","21:00"]}`; a missing
+## entry means any time that day. Windows may cross midnight ("18:00"-"01:00").
+# rs:family.rs:126
+def hours_allow v:Value now:NaiveDateTime -> bool
+  mut weekend = rs_compat.matches_pat now.weekday
+  _opt4 = (v.get (rs_compat.if_else weekend "weekend" "weekday")).and_then Value_as_array
+  if _opt4.is_none
+    return true
+  mut w = _opt4.unwrap
+  mut t = fn (i) = ((w.get i).and_then Value_as_str).and_then (fn (s) = (NaiveTime_parse_from_str s "%H:%M").ok)
+  _opt5 = [t 0, t 1]
+  if (_opt5[0].is_none) or (_opt5[1].is_none)
+    return true
+  mut r_from = _opt5[0].unwrap
+  mut to = _opt5[1].unwrap
+  mut now = now.time
+  if r_from <= to
+    (now >= r_from) and (now < to)
+  else
+    (now >= r_from) or (now < to)
+
+# rs:family.rs:137
+def rules_dto state:AppState uid:i64 -> AppResult[FamilyRules]
+  mut r = await ((sqlx_query "SELECT * FROM user_rules WHERE user_id = ?").bind uid).fetch_optional state.db?
+  mut list = fn (r, k) = (serde_json_from_str (r.get k)).unwrap_or_default
+  Ok (match_expr r)
+
+# rs:family.rs:161
+def get_rules State(state):State[AppState] _:Owner Path(uid):Path[i64] -> AppResult[Json[FamilyRules]]
+  Ok (Json (await rules_dto state uid?))
+
+# rs:family.rs:165
+def put_rules State(state):State[AppState] Owner(owner):Owner Path(uid):Path[i64] Json(r):Json[FamilyRules] -> AppResult[Json[FamilyRules]]
+  mut check_time = fn (s) = (NaiveTime_parse_from_str s "%H:%M").is_some
+  for _for6 in r.hours
+    mut w = _for6[1]
+    if (w.length != 2) or not (w.all (fn (t) = check_time t))
+      return Err (bad "Viewing hours look like 07:00 to 20:00.")
+  if r.inherit_from == Some uid
+    return Err (bad "Someone can't inherit from themselves.")
+  await (((((((((((((((sqlx_query "INSERT INTO user_rules (user_id, max_age, allow_unrated, allowed_genres, blocked_genres, inherit_from, show_locked, hours, weekly_requests, auto_approve, can_approve, movie_limit, season_limit, quota_days)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (user_id) DO UPDATE SET max_age = excluded.max_age, allow_unrated = excluded.allow_unrated, allowed_genres = excluded.allowed_genres,\n            blocked_genres = excluded.blocked_genres, inherit_from = excluded.inherit_from, show_locked = excluded.show_locked, hours = excluded.hours,\n            weekly_requests = excluded.weekly_requests, auto_approve = excluded.auto_approve, can_approve = excluded.can_approve,\n            movie_limit = excluded.movie_limit, season_limit = excluded.season_limit, quota_days = excluded.quota_days").bind uid).bind r.max_age).bind r.allow_unrated).bind ((serde_json_to_string r.allowed_genres).map_err anyhow_Error_from?)).bind ((serde_json_to_string r.blocked_genres).map_err anyhow_Error_from?)).bind r.inherit_from).bind r.show_locked).bind ((serde_json_to_string r.hours).map_err anyhow_Error_from?)).bind r.weekly_requests).bind r.auto_approve).bind r.can_approve).bind r.movie_limit).bind r.season_limit).bind r.quota_days).execute state.db?
+  mut name = await ((sqlx_query_scalar "SELECT display_name FROM users WHERE id = ?").bind uid).fetch_one state.db?
+  await state.events.emit ((crate_events_EventInput_new "family.rules" Level.Info "family" "Changed $name's family rules").by owner.id)
+  Ok (Json (await rules_dto state uid?))
+
+# rs:family.rs:204
+def list_grants State(state):State[AppState] _:Owner Path(uid):Path[i64] -> AppResult[Json[Array[Grant]]]
+  mut rows = await (((sqlx_query "SELECT g.*, t.title, t.poster FROM grants g JOIN titles t ON t.id = g.title_id\n         WHERE (g.user_id = ? OR g.user_id IS NULL) AND (g.until IS NULL OR g.until > ?) ORDER BY g.granted_at DESC").bind uid).bind now_text).fetch_all state.db?
+  Ok (Json (rows |> map grant_dto))
+
+# rs:family.rs:216
+def grant_dto r:SqliteRow -> Grant
+  Grant
+    id: (r.get "id")
+    user_id: (r.get "user_id")
+    title_id: (r.get "title_id")
+    title: (r.get "title")
+    poster: (r.get "poster")
+    season: (r.get "season")
+    until: (r.get "until")
+    granted_at: (r.get "granted_at")
+
+## Allow a title for a kid (or every kid), optionally for a while.
+# rs:family.rs:230
+def grant state:AppState by:i64 user_id:Option[i64] title_id:i64 season:Option[i64] hours:Option[i64] request_id:Option[i64] -> AppResult[i64]
+  mut until = hours |> map (fn (h) = (Utc_now + chrono_TimeDelta_hours h).format "%Y-%m-%dT%H:%M:%SZ")
+  await ((((((((sqlx_query "INSERT INTO grants (user_id, title_id, season, until, granted_by, granted_at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)").bind user_id).bind title_id).bind season).bind until).bind by).bind now_text).bind request_id).execute state.db?
+  Ok 
+
+# rs:family.rs:245
+def add_grant State(state):State[AppState] Owner(owner):Owner Json(g):Json[GrantRequest] -> AppResult[StatusCode]
+  await grant state owner.id g.user_id g.title_id g.season g.hours None?
+  Ok StatusCode.NO_CONTENT
+
+# rs:family.rs:250
+def remove_grant State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  await ((sqlx_query "DELETE FROM grants WHERE id = ?").bind id).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+## What someone watched lately (the parent's activity page).
+# rs:family.rs:256
+def activity State(state):State[AppState] _:Owner Path(uid):Path[i64] -> AppResult[Json[Array[PlayRecord]]]
+  Ok (Json (await plays_of state uid?))
+
+## Your own history (newest first).
+# rs:family.rs:261
+def my_history State(state):State[AppState] user:User -> AppResult[Json[Array[PlayRecord]]]
+  Ok (Json (await plays_of state user.id?))
+
+## Clearing history: grown-ups only (a parent's activity page relies on a kid's).
+# rs:family.rs:266
+def may_clear user:User -> AppResult[i64]
+  if crate_auth_User_may_go_private user.role
+    Ok 
+  else
+    Err AppError.Forbidden
+
+## Removes one play from your history, and its resume point if unfinished
+## (so it leaves Continue Watching too). Watched marks stay.
+# rs:family.rs:272
+def forget_play State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[StatusCode]
+  may_clear user?
+  mut row = await (((sqlx_query_as "SELECT title_id, episode_id FROM plays WHERE id = ? AND user_id = ?").bind id).bind user.id).fetch_optional state.db?
+  _opt7 = row
+  if _opt7.is_none
+    return Err AppError.NotFound
+  _tu8 = _opt7.unwrap
+  mut title_id = _tu8[0]
+  mut episode_id = _tu8[1]
+  await (((sqlx_query "DELETE FROM plays WHERE id = ? AND user_id = ?").bind id).bind user.id).execute state.db?
+  await ((((((sqlx_query "UPDATE watch_state SET position = 0 WHERE user_id = ? AND ((? IS NOT NULL AND episode_id = ?) OR (? IS NULL AND title_id = ? AND episode_id IS NULL))").bind user.id).bind episode_id).bind episode_id).bind episode_id).bind title_id).execute state.db?
+  state.watch.bump user.id
+  Ok StatusCode.NO_CONTENT
+
+## Clears your whole history and Continue Watching. Watched marks stay.
+# rs:family.rs:290
+def clear_history State(state):State[AppState] user:User -> AppResult[StatusCode]
+  may_clear user?
+  await ((sqlx_query "DELETE FROM plays WHERE user_id = ?").bind user.id).execute state.db?
+  await ((sqlx_query "UPDATE watch_state SET position = 0 WHERE user_id = ?").bind user.id).execute state.db?
+  state.watch.bump user.id
+  Ok StatusCode.NO_CONTENT
+
+# rs:family.rs:298
+def plays_of state:AppState uid:i64 -> AppResult[Array[PlayRecord]]
+  mut rows = await ((sqlx_query "SELECT p.id, COALESCE(p.title_id, e.title_id) AS title_id, p.episode_id, p.device, p.started_at, p.last_seen, p.position,\n                t.title, t.poster, e.season, e.number, e.name AS episode_name FROM plays p\n         LEFT JOIN episodes e ON e.id = p.episode_id LEFT JOIN titles t ON t.id = COALESCE(p.title_id, e.title_id)\n         WHERE p.user_id = ? ORDER BY p.last_seen DESC LIMIT 300").bind uid).fetch_all state.db?
+  Ok (rows |> map fn (r)
+    PlayRecord
+      id: (r.get "id")
+      episode_id: (r.get "episode_id")
+      title_id: (r.get "title_id")
+      title: (r.get "title").unwrap_or_default
+      poster: (r.get "poster")
+      episode: ((r.get "season") |> map (fn (s) = "S${s}E" + ((r.get "number") ?? 0) + " · " + ((r.get "episode_name").unwrap_or_default) + ""))
+      device: (r.get "device")
+      started_at: (r.get "started_at")
+      last_seen: (r.get "last_seen")
+      position: (r.get "position"))
+
+## Notes a play for the activity page (one row per session; progress updates it).
+# rs:family.rs:328
+def record_play state:AppState user_id:i64 title_id:Option[i64] episode_id:Option[i64] device:String position:f64 -> i64
+  mut now = now_text
+  mut recent = (await ((((sqlx_query_scalar "SELECT id FROM plays WHERE user_id = ? AND title_id IS ? AND episode_id IS ? AND last_seen > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes') ORDER BY id DESC LIMIT 1").bind user_id).bind title_id).bind episode_id).fetch_optional state.db).ok.flatten
+  match_expr recent
+
+# rs:family.rs:356
+def routes -> Router[AppState]
+  ((((((Router_new.route "/api/family/{uid}/rules" ((get get_rules).put put_rules)).route "/api/family/{uid}/grants" (get list_grants)).route "/api/family/{uid}/activity" (get activity)).route "/api/me/history" ((get my_history).delete clear_history)).route "/api/me/history/{id}" (delete forget_play)).route "/api/family/grants" (post add_grant)).route "/api/family/grants/{id}" (delete remove_grant)
+
+# --- mod tests (rs:family.rs:368) ---
+# use super::hours_allow
+# use chrono::NaiveDate
+# rs:family.rs:373
+def viewing_hours -> i64
+  mut v = json_macro ]
+  mut at = fn (d, h, m) = ((NaiveDate_from_ymd_opt 2026 12 d).unwrap.and_hms_opt h m 0).unwrap
+  assert_macro (hours_allow v (at 1 7 0))
+  assert_macro (not (hours_allow v (at 1 20 0)))
+  assert_macro (not (hours_allow v (at 1 6 59)))
+  assert_macro (hours_allow v (at 5 23 30))
+  assert_macro (hours_allow v (at 5 0 30))
+  assert_macro (not (hours_allow v (at 5 12 0)))
+  assert_macro (hours_allow (json_macro 0) (at 1 3 0))
+

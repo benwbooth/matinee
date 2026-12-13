@@ -1,0 +1,436 @@
+## Auto-ported from family.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Family mode and requests.
+# use serde::{Deserialize,Serialize}
+# use std::collections::BTreeMap
+## A person's family rules (kids), quota and approving rights (anyone).
+# rs:family.rs:9
+struct FamilyRules
+  user_id: i64
+  max_age: Option[i64]
+  allow_unrated: bool
+  allowed_genres: Array[String]
+  blocked_genres: Array[String]
+  inherit_from: Option[i64]
+  show_locked: bool
+  hours: Map[String, Array[String]]
+  weekly_requests: Option[i64]
+  auto_approve: bool
+  can_approve: bool
+  movie_limit: Option[i64]
+  season_limit: Option[i64]
+  quota_days: Option[i64]
+
+def FamilyRules_default -> FamilyRules
+  FamilyRules
+    user_id: 0
+    max_age: None
+    allow_unrated: false
+    allowed_genres: []
+    blocked_genres: []
+    inherit_from: None
+    show_locked: false
+    weekly_requests: None
+    auto_approve: false
+    can_approve: false
+    movie_limit: None
+    season_limit: None
+    quota_days: None
+
+## A title a parent allowed (for one kid, or every kid when user_id is None).
+# rs:family.rs:33
+struct Grant
+  id: i64
+  user_id: Option[i64]
+  title_id: i64
+  title: String
+  poster: Option[String]
+  season: Option[i64]
+  until: Option[String]
+  granted_at: String
+
+def Grant_default -> Grant
+  Grant
+    id: 0
+    user_id: None
+    title_id: 0
+    title: ""
+    poster: None
+    season: None
+    until: None
+    granted_at: ""
+
+# rs:family.rs:46
+struct GrantRequest
+  user_id: Option[i64]
+  title_id: i64
+  season: Option[i64]
+  hours: Option[i64]
+
+def GrantRequest_default -> GrantRequest
+  GrantRequest
+    user_id: None
+    title_id: 0
+    season: None
+    hours: None
+
+## One viewing session, for the parent's activity page.
+# rs:family.rs:57
+struct PlayRecord
+  id: i64
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  title: String
+  poster: Option[String]
+  episode: Option[String]
+  device: String
+  started_at: String
+  last_seen: String
+  position: f64
+
+def PlayRecord_default -> PlayRecord
+  PlayRecord
+    id: 0
+    title_id: None
+    episode_id: None
+    title: ""
+    poster: None
+    episode: None
+    device: ""
+    started_at: ""
+    last_seen: ""
+    position: 0.0
+
+## A request to watch (kids) or to get (anyone) a title.
+# rs:family.rs:74
+struct MediaRequest
+  id: i64
+  user_id: i64
+  user_name: String
+  user_avatar: String
+  title_id: Option[i64]
+  kind: String
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  overview: String
+  certification: String
+  seasons: Array[i64]
+  note: String
+  status: String
+  follow: bool
+  reason: String
+  decided_by_name: Option[String]
+  decided_at: Option[String]
+  created_at: String
+  for_kid: bool
+
+def MediaRequest_default -> MediaRequest
+  MediaRequest
+    id: 0
+    user_id: 0
+    user_name: ""
+    user_avatar: ""
+    title_id: None
+    kind: ""
+    name: ""
+    year: None
+    poster: None
+    overview: ""
+    certification: ""
+    seasons: []
+    note: ""
+    status: ""
+    follow: false
+    reason: ""
+    decided_by_name: None
+    decided_at: None
+    created_at: ""
+    for_kid: false
+
+## Something to request: a title in the catalog, or one the lookup found.
+# rs:family.rs:102
+struct NewRequest
+  title_id: Option[i64]
+  kind: String
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  overview: String
+  certification: String
+  seasons: Array[i64]
+  note: String
+
+def NewRequest_default -> NewRequest
+  NewRequest
+    title_id: None
+    kind: ""
+    tmdb_id: None
+    tvdb_id: None
+    imdb_id: None
+    name: ""
+    year: None
+    poster: None
+    overview: ""
+    certification: ""
+    seasons: []
+    note: ""
+
+# rs:family.rs:119
+struct Decision
+  follow: bool
+  hours: Option[i64]
+  reason: String
+
+def Decision_default -> Decision
+  Decision
+    follow: false
+    hours: None
+    reason: ""
+
+## A lookup result (title not necessarily in the catalog).
+# rs:family.rs:130
+struct LookupResult
+  kind: String
+  name: String
+  year: Option[i64]
+  overview: String
+  poster: Option[String]
+  certification: String
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  seasons: Array[i64]
+  title_id: Option[i64]
+  allowed: bool
+  pending: bool
+
+def LookupResult_default -> LookupResult
+  LookupResult
+    kind: ""
+    name: ""
+    year: None
+    overview: ""
+    poster: None
+    certification: ""
+    tmdb_id: None
+    tvdb_id: None
+    imdb_id: None
+    seasons: []
+    title_id: None
+    allowed: false
+    pending: false
+
+## Something from Discover (or search), with how it stands here.
+# rs:family.rs:152
+struct DiscoverItem
+  kind: String
+  name: String
+  year: Option[i64]
+  overview: String
+  poster: Option[String]
+  backdrop: Option[String]
+  rating: Option[f64]
+  genres: Array[String]
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  title_id: Option[i64]
+  status: String
+  allowed: bool
+  on_watchlist: bool
+  on_video: bool
+  video_date: Option[String]
+  release_date: Option[String]
+
+def DiscoverItem_default -> DiscoverItem
+  DiscoverItem
+    kind: ""
+    name: ""
+    year: None
+    overview: ""
+    poster: None
+    backdrop: None
+    rating: None
+    genres: []
+    tmdb_id: None
+    tvdb_id: None
+    imdb_id: None
+    title_id: None
+    status: ""
+    allowed: false
+    on_watchlist: false
+    on_video: false
+    video_date: None
+    release_date: None
+
+# rs:family.rs:180
+struct DiscoverRow
+  key: String
+  title: String
+  items: Array[DiscoverItem]
+
+def DiscoverRow_default -> DiscoverRow
+  DiscoverRow
+    key: ""
+    title: ""
+    items: []
+
+## A watchlist or blocklist entry.
+# rs:family.rs:189
+struct ListEntry
+  id: i64
+  kind: String
+  title_id: Option[i64]
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  reason: String
+  added_by: Option[String]
+  added_at: String
+
+def ListEntry_default -> ListEntry
+  ListEntry
+    id: 0
+    kind: ""
+    title_id: None
+    tmdb_id: None
+    tvdb_id: None
+    imdb_id: None
+    name: ""
+    year: None
+    poster: None
+    reason: ""
+    added_by: None
+    added_at: ""
+
+## A reported problem with a title.
+# rs:family.rs:207
+struct Issue
+  id: i64
+  title_id: i64
+  title: String
+  poster: Option[String]
+  episode_id: Option[i64]
+  episode: Option[String]
+  season: Option[i64]
+  kind: String
+  status: String
+  created_by: i64
+  created_by_name: String
+  created_at: String
+  updated_at: String
+  comments: Array[IssueComment]
+
+def Issue_default -> Issue
+  Issue
+    id: 0
+    title_id: 0
+    title: ""
+    poster: None
+    episode_id: None
+    episode: None
+    season: None
+    kind: ""
+    status: ""
+    created_by: 0
+    created_by_name: ""
+    created_at: ""
+    updated_at: ""
+    comments: []
+
+# rs:family.rs:227
+struct IssueComment
+  id: i64
+  user_name: String
+  body: String
+  created_at: String
+
+def IssueComment_default -> IssueComment
+  IssueComment
+    id: 0
+    user_name: ""
+    body: ""
+    created_at: ""
+
+# rs:family.rs:236
+struct NewIssue
+  title_id: i64
+  episode_id: Option[i64]
+  season: Option[i64]
+  kind: String
+  description: String
+
+def NewIssue_default -> NewIssue
+  NewIssue
+    title_id: 0
+    episode_id: None
+    season: None
+    kind: ""
+    description: ""
+
+## How much someone has left to request.
+# rs:family.rs:246
+struct Quota
+  days: i64
+  movies_used: i64
+  movie_limit: Option[i64]
+  seasons_used: i64
+  season_limit: Option[i64]
+  unlimited: bool
+
+def Quota_default -> Quota
+  Quota
+    days: 0
+    movies_used: 0
+    movie_limit: None
+    seasons_used: 0
+    season_limit: None
+    unlimited: false
+
+## Counts for the sidebar badges.
+# rs:family.rs:258
+struct Badges
+  pending_requests: i64
+  open_issues: i64
+
+def Badges_default -> Badges
+  Badges
+    pending_requests: 0
+    open_issues: 0
+
+## Which events someone gets notified about.
+# rs:family.rs:264
+def NOTIFY_EVENTS -> Array[Array[String]]
+  [["request_pending", "Someone asks for something (approvers)"], ["request_approved", "Your request was approved"], ["request_denied", "Your request was turned down"], ["request_available", "Something you asked for is ready"], ["request_failed", "A download couldn't start (approvers)"], ["issue_created", "Someone reported a problem (approvers)"], ["issue_comment", "A reply on a problem report"], ["issue_resolved", "A problem you reported was fixed"], ["health", "Something on the server stopped (or started) working (owner)"]]
+# rs:family.rs:277
+struct NotifyPrefs
+  events: Array[String]
+
+def NotifyPrefs_default -> NotifyPrefs
+  NotifyPrefs
+    events: []
+
+# rs:family.rs:282
+struct PushDevice
+  id: i64
+  label: String
+  created_at: String
+
+def PushDevice_default -> PushDevice
+  PushDevice
+    id: 0
+    label: ""
+    created_at: ""
+

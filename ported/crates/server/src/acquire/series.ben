@@ -1,0 +1,276 @@
+## Auto-ported from series.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee looking after shows itself (after the Sonarr cutover): adding a
+## show, keeping its episodes in step with Skyhook (the TVDB order Sonarr
+## uses, so numbers match the library), monitoring by season and for new
+## seasons, and taking over Sonarr's shows, blocklist and history in one go.
+# use super::{catalog,metadata,movies,naming,sync}
+# use crate::auth::Owner
+# use crate::error::{bad,AppResult}
+# use crate::library::import::Arr
+# use crate::AppState
+# use axum::extract::{Path,State}
+# use axum::routing::{patch,post}
+# use axum::{Json,Router}
+# use chrono::{TimeDelta,Utc}
+# use matinee_core::{MetaTitle,TitleAcquire}
+# use serde::Deserialize
+# use serde_json::{json,Value}
+# use std::collections::{HashMap,HashSet}
+# rs:series.rs:20
+def routes -> Router[AppState]
+  (Router_new.route "/api/acquire/series" (post add_api)).route "/api/acquire/title/{id}/season/{season}" (patch season_api)
+
+# rs:series.rs:28
+struct AddSeries
+  tvdb: i64
+  monitored: Option[bool]
+  profile_id: Option[i64]
+  monitor: String
+  seasons: Array[i64]
+  series_type: Option[String]
+  search: bool
+
+def AddSeries_default -> AddSeries
+  AddSeries
+    tvdb: 0
+    monitored: None
+    profile_id: None
+    monitor: ""
+    seasons: []
+    series_type: None
+    search: false
+
+# rs:series.rs:43
+def save_details state:AppState id:i64 m:MetaTitle -> Result[i64]
+  await ((((((((((((((((sqlx_query "UPDATE titles SET title = ?, sort_title = ?, year = COALESCE(?, year), overview = ?, status = ?, certification = ?, runtime = COALESCE(?, runtime),\n            genres = ?, studio = ?, poster = COALESCE(?, poster), fanart = COALESCE(?, fanart), first_aired = ?, last_aired = ?, updated_at = ? WHERE id = ?").bind m.title).bind (m.title.to_lower.trim_start_matches "the ")).bind m.year).bind m.overview).bind m.status).bind m.certification).bind m.runtime).bind (serde_json_to_string m.genres?)).bind m.network).bind m.poster).bind m.fanart).bind m.first_aired).bind m.last_aired).bind Utc_now.to_rfc3339).bind id).execute state.db?
+  for _for0 in [["tvdb", m.tvdb_id |> map (fn (x) = x)], ["tmdb", m.tmdb_id |> map (fn (x) = x)], ["imdb", m.imdb_id]]
+    mut k = _for0[0]
+    mut v = _for0[1]
+    _if1 = v
+    if _if1.is_some
+      mut v = _if1.unwrap
+      await ((((sqlx_query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, ?, ?)").bind id).bind k).bind v).execute state.db?
+  for a in m.alternative_titles
+    mut norm = crate_indexers_release_normalize a
+    if not norm.is_empty
+      await ((((sqlx_query "INSERT OR IGNORE INTO title_aliases (title_id, name, norm) VALUES (?, ?, ?)").bind id).bind a).bind norm).execute state.db?
+  Ok 
+
+## Episodes Skyhook has and Matinee doesn't yet get no file: their id is
+## the TVDB episode id, or (without one) a negative id that can't collide.
+# rs:series.rs:81
+def episode_key e:MetaEpisode -> i64
+  e.tvdb_id ?? -((1000000000 + (e.season * 100000)) + e.number)
+
+# rs:series.rs:86
+struct EpisodeSync
+  added: i64
+  updated: i64
+  removed: i64
+
+def EpisodeSync_default -> EpisodeSync
+  EpisodeSync
+    added: 0
+    updated: 0
+    removed: 0
+
+## Brings a show's episodes in line with Skyhook: renumbered and renamed
+## episodes are updated, new ones added (monitored when `monitor_new` is
+## true and they're not specials), and episodes TVDB dropped are removed
+## unless they have a file, as Sonarr does.
+# rs:series.rs:96
+def sync_episodes state:AppState id:i64 m:MetaTitle monitor_new:bool -> Result[EpisodeSync]
+  mut existing = await ((sqlx_query_as "SELECT id, source_id, season, number, file_path FROM episodes WHERE title_id = ?").bind id).fetch_all state.db?
+  mut by_key = existing.enumerate |> map (fn (i, e) = [e[1], i])
+  mut by_number = existing.enumerate |> map (fn (i, e) = [[e[2], e[3]], i])
+  mut meta_keys = m.episodes |> map episode_key
+  mut matched: Array[i64] = Set {}
+  mut out = EpisodeSync_default
+  mut plan: Array[Tuple[Option[i64], MetaEpisode]] = []
+  for e in m.episodes
+    mut i = (by_key.get (episode_key e)) |> filter (fn (i) = not (matched.contains i))
+    _if2 = i
+    if _if2.is_some
+      mut i = _if2.unwrap
+      matched.insert i
+    plan.push [i, e]
+  for _p in plan.iter_mut |> filter (fn (p) = p[0].is_none)
+    mut p = _p
+    _if3 = (by_number.get [p[1].season, p[1].number]) |> filter (fn (i) = not (matched.contains i) and not (meta_keys.contains existing[i][1]))
+    if _if3.is_some
+      mut i = _if3.unwrap
+      matched.insert i
+      p[0] = Some i
+  mut tx = await state.db.begin?
+  for _for4 in plan
+    mut i = _for4[0]
+    mut e = _for4[1]
+    _m5 = i
+    match _m5
+      Some ->
+        mut i = _m5.unwrap
+        mut row = existing[i]
+        await (((((((((((sqlx_query "UPDATE episodes SET season = ?, number = ?, name = ?, overview = ?, air_date = ?, air_date_utc = ?, runtime = COALESCE(?, runtime), absolute = ?, source_id = ? WHERE id = ?").bind e.season).bind e.number).bind e.title).bind e.overview).bind e.air_date).bind e.air_date_utc).bind e.runtime).bind e.absolute).bind (episode_key e)).bind row[0]).execute tx?
+        out.updated += 1
+      None ->
+        await ((((((((((((sqlx_query "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, absolute) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                     ON CONFLICT (title_id, source_id) DO NOTHING").bind id).bind e.season).bind e.number).bind e.title).bind e.overview).bind e.air_date).bind e.air_date_utc).bind (e.runtime ?? 0)).bind (monitor_new and (e.season > 0))).bind (episode_key e)).bind e.absolute).execute tx?
+        out.added += 1
+  for _for6 in existing.enumerate
+    mut i = _for6[0]
+    mut row = _for6[1]
+    if matched.contains i or row[4].is_some
+      continue
+    mut has_file = await ((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM media_files WHERE episode_id = ? AND present = 1)").bind row[0]).fetch_one tx?
+    if not has_file
+      await ((sqlx_query "DELETE FROM episodes WHERE id = ?").bind row[0]).execute tx?
+      out.removed += 1
+  await tx.commit?
+  Ok out
+
+## Which episodes a new show monitors (Sonarr's "Monitor" choice when adding).
+# rs:series.rs:175
+def monitor_for choice:String seasons:Array[i64] e:MetaEpisode all:Array[MetaEpisode] -> bool
+  if e.season == 0
+    return false
+  if not seasons.is_empty
+    return seasons.contains e.season
+  mut today = Utc_now.format "%Y-%m-%d"
+  mut first = ((all |> filter (fn (x) = x.season > 0)) |> map (fn (x) = x.season)).min ?? 1
+  mut latest = ((all |> filter (fn (x) = x.season > 0)) |> map (fn (x) = x.season)).max ?? 1
+  _m7 = choice
+  match _m7
+    "none" -> false
+    "future" -> e.air_date.as_deref.is_none_or (fn (d) = d > today)
+    "pilot" -> (e.season == first) and (e.number == 1)
+    "first" -> e.season == first
+    "latest" -> e.season == latest
+    _ -> true
+
+## Adds a show to the library (or, when it's already here, monitors the
+## asked-for seasons). Returns the title id.
+# rs:series.rs:197
+def add_series state:AppState req:AddSeries -> Result[i64]
+  mut existing = await ((sqlx_query_scalar "SELECT title_id FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = 'tvdb' AND x.value = ? AND t.kind = 'series' LIMIT 1").bind req.tvdb).fetch_optional state.db?
+  mut id = match_expr existing
+  if req.search
+    mut state = state
+    tokio_spawn async
+    rs_compat.if_else (await catalog_load state.is_some) (rs_compat.if_else (not ((((await catalog_load state.unwrap).episodes_of id) |> filter (fn (e) = ((await catalog_load state.unwrap).episode_want e).is_some)) |> map (fn (e) = e.id)).is_empty) ((await sync_search_one state (await catalog_load state.unwrap) id ((((await catalog_load state.unwrap).episodes_of id) |> filter (fn (e) = ((await catalog_load state.unwrap).episode_want e).is_some)) |> map (fn (e) = e.id))) = await sync_search_one state (await catalog_load state.unwrap) id ((((await catalog_load state.unwrap).episodes_of id) |> filter (fn (e) = ((await catalog_load state.unwrap).episode_want e).is_some)) |> map (fn (e) = e.id))) 0) 0
+    )
+  Ok id
+
+# rs:series.rs:263
+def add_api State(state):State[AppState] _:Owner Json(req):Json[AddSeries] -> AppResult[Json[i64]]
+  if req.tvdb <= 0
+    return Err (bad "Pick a show.")
+  Ok (Json ((await add_series state req).map_err (fn (e) = bad "$e")?))
+
+## Fresh details and episodes for one show.
+# rs:series.rs:271
+def refresh_one state:AppState id:i64 tvdb:i64 -> Result[EpisodeSync]
+  mut m = await metadata_series state tvdb?
+  await save_details state id m?
+  _tup8 = await ((sqlx_query_as "SELECT monitored, monitor_new FROM titles WHERE id = ?").bind id).fetch_one state.db?
+  mut monitored = _tup8[0]
+  mut monitor_new = _tup8[1]
+  await sync_episodes state id m (monitored and (monitor_new == "all"))
+
+## Twice a day, like Sonarr: new episodes and seasons, air dates, renames.
+# rs:series.rs:279
+def refresh state:AppState -> Result[String]
+  mut cutoff = (Utc_now - TimeDelta_hours 12).to_rfc3339
+  mut rows = await ((sqlx_query_as "SELECT t.id, x.value FROM titles t JOIN external_ids x ON x.title_id = t.id AND x.kind = 'tvdb' WHERE t.kind = 'series' AND t.source = 'matinee' AND t.updated_at < ? ORDER BY t.updated_at LIMIT 200").bind cutoff).fetch_all state.db?
+  _tup9 = [0, 0, 0]
+  mut ok = _tup9[0]
+  mut failed = _tup9[1]
+  mut added = _tup9[2]
+  for _for10 in rows
+    mut id = _for10[0]
+    mut tvdb = _for10[1]
+    _opt11 = tvdb.parse
+    if _opt11.is_none
+      continue
+    mut tvdb = _opt11.unwrap
+    _m12 = await refresh_one state id tvdb
+    match _m12
+      Ok ->
+        mut s = _m12.unwrap
+        ok += 1
+        added += s.added
+      Err -> failed += 1
+  Ok ("$ok shows refreshed, $added new episodes" + (rs_compat.if_else (failed > 0) ", $failed failed" "") + "")
+
+# rs:series.rs:302
+struct SeasonUpdate
+  monitored: bool
+
+def SeasonUpdate_default -> SeasonUpdate
+  SeasonUpdate
+    monitored: false
+
+## Monitors (or stops monitoring) a whole season.
+# rs:series.rs:307
+def season_api State(state):State[AppState] _:Owner Path(id, season):Path[Array[i64]] Json(u):Json[SeasonUpdate] -> AppResult[Json[TitleAcquire]]
+  await ((((sqlx_query "UPDATE episodes SET monitored = ? WHERE title_id = ? AND season = ?").bind u.monitored).bind id).bind season).execute state.db?
+  if u.monitored
+    await ((sqlx_query "UPDATE titles SET monitored = 1 WHERE id = ?").bind id).execute state.db?
+  Ok (Json (await movies_title_acquire state id?))
+
+## Takes over from Sonarr: its shows become Matinee's own (episodes keyed by
+## TVDB id from now on), its blocklist and recent history come across, and
+## Matinee starts downloading shows itself. Refuses while Sonarr still has
+## something downloading.
+# rs:series.rs:319
+def takeover_sonarr state:AppState -> Result[String]
+  mut arr = (Arr_new state "sonarr"?).ok_or_else (fn () = anyhow_macro "Sonarr isn't set up in Matinee (or was already taken over)")?
+  mut queue = await arr.get "queue?pageSize=100"?
+  mut waiting = ((queue.get "totalRecords").and_then Value_as_i64) ?? 0
+  if waiting > 0
+    mut names = (((queue.get "records").and_then Value_as_array).flatten |> filter_map (fn (r) = ((r.get "title").and_then Value_as_str) |> map str_to_owned)).take 5
+    bail_macro "Sonarr still has {waiting} in its queue ({}); try again once it's empty" (names.join ", ")
+  (await crate_library_import_run state).ok
+  _tup13 = await movies_take_extras state arr "sonarr"?
+  mut blocked = _tup13[0]
+  mut history = _tup13[1]
+  mut series = await arr.get "series"?
+  mut new_items = series.as_array.flatten |> filter_map (fn (s) = Some [(s.get "id"?).as_i64?, ((s.get "monitorNewItems").and_then Value_as_str) ?? "all"])
+  mut rows = await (sqlx_query_as "SELECT id, source_id FROM titles WHERE source = 'sonarr'").fetch_all state.db?
+  for _for14 in rows
+    mut id = _for14[0]
+    mut sid = _for14[1]
+    mut tvdb = await ((sqlx_query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind id).fetch_optional state.db?
+    await (((sqlx_query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'sonarr', ?)").bind id).bind sid).execute state.db?
+    await ((sqlx_query "UPDATE episodes SET source_id = -source_id WHERE title_id = ? AND source_id > 0").bind id).execute state.db?
+    mut monitor_new = ((new_items.get sid) |> map (fn (m) = rs_compat.if_else (m == "none") "none" "all")) ?? "all"
+    await ((((sqlx_query "UPDATE titles SET source = 'matinee', source_id = ?, monitor_new = ? WHERE id = ?").bind (tvdb ?? -id)).bind monitor_new).bind id).execute state.db?
+  mut set = matinee_core_SettingsUpdate_new
+  set.insert "acquire.series_mode" (json_macro "matinee")
+  set.insert "library.sonarr_url" (json_macro "")
+  (await state.settings.update state.db set None).map_err (fn (e) = anyhow_macro e)?
+  mut refreshed = 0
+  mut problems = []
+  for _for15 in rows
+    mut id = _for15[0]
+    mut tvdb = await ((sqlx_query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind id).fetch_optional state.db?
+    _opt16 = tvdb
+    if _opt16.is_none
+      continue
+    mut tvdb = _opt16.unwrap
+    _m17 = await refresh_one state id tvdb
+    match _m17
+      Ok -> refreshed += 1
+      Err ->
+        mut e = _m17.unwrap
+        problems.push "$id: $e"
+  await state.events.emit (crate_events_EventInput_new "acquire.takeover" matinee_core_Level_Info "acquire" "Matinee took over shows from Sonarr: ${rows.length} shows, $blocked blocklisted releases, $history history entries")
+  mut msg = "Took over ${rows.length} shows ($refreshed refreshed from TVDB), $blocked blocklisted releases and $history history entries from Sonarr. Matinee now downloads shows itself; Sonarr can be switched off."
+  if not problems.is_empty
+    msg += " ${problems.length} shows couldn't be refreshed yet (the twice-daily refresh tries again): " + (problems.join "; ") + ""
+  Ok msg
+

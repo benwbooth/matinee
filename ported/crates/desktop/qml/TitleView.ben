@@ -1,0 +1,534 @@
+## Auto-ported from TitleView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:TitleView.qml:6 (Item)
+ui.Box
+  id = tv
+  mut titleId: i64 = 0
+  mut detail: Any = null
+  mut about: Any = null
+  mut season: i64 = - 1
+  # signal play(var req)
+  # signal back()
+  # signal sources(var target)
+  mut autoStream: bool = false
+  grownUp: bool = App.role == = "owner" or App.role == = "adult"
+  sidePanel: bool = grownUp and width >= 940
+  panelWidth: i64 = sidePanel ? Math.round(Math.min(420, width * 0.36)) : 0
+  mut streamEpisode: Any = null
+  streamNext: Any = { if(!detail) return null const today = new Date().toISOString().slice(0, 10) const aired =(detail.episodes or[]).filter(e => e.season > 0 and(!e.air_date or e.air_date <= today)) return aired.find(e => e.position > 0) or aired.find(e => !e.played) or aired[aired.length - 1] or null }
+  upNextEpisode: Any = { if(!detail or !isShow) return null const eps =(detail.episodes or[]).filter(e => e.season > 0) const inProg = eps.find(e => e.position > 0 and !e.played) if(inProg) return inProg let lastWatched = - 1 for(let i = 0; i < eps.length; i + +) if(eps[i].played) lastWatched = i for(let i = lastWatched + 1; i < eps.length; i + +) if(!eps[i].played) return eps[i] return eps.find(e => !e.played) or null }
+  streamTarget: Any = { if(!detail or !grownUp) return null if(!isShow) return { title_id : titleId, label : card.title +(card.year ? " (" + card.year + ")" : ""), onDrive : hasFile, file :(detail and(detail.files or[]).find(f => f.present)) or null } const onDrive = nextEpisode and(nextEpisode.position > 0 or !nextEpisode.played) ? nextEpisode : null const e = streamEpisode or onDrive or streamNext if(!e) return null return { title_id : titleId, episode_id : e.id, label : App.episodeCode(e.season, e.number) +(e.name ? " · " + e.name : ""), onDrive : !!e.file and e.file.present != = false, file : e.file and e.file.present != = false ? e.file : null } }
+  mut restoreSeason: i64 = - 1
+  # qml:TitleView.qml:56
+  def load -> Any
+    { detail = null about = null if(titleId) { const aid = titleId; Async.get(App.m, "/api/titles/" + aid + "/about", a => { if(aid == = tv.titleId) tv.about = a },() => { }) } streamEpisode = null if(!titleId) return const id = titleId Async.get(App.m, "/api/titles/" + id, d => { if(id != = titleId) return detail = d const eps = d.episodes or[] const there = eps.filter(e => e.file and e.file.present != = false and e.season > 0) const next = there.find(e => !e.played) or there[there.length - 1] if(restoreSeason != = - 1 and seasons.indexOf(restoreSeason) >= 0) season = restoreSeason else season = next ? next.season :(seasons.length ? seasons[0] : - 1) restoreSeason = - 1 if(autoStream and d.card.kind == = "movie" and grownUp) { autoStream = false; streamMovie() } }) }
+  onTitleIdChanged = load()
+  # qml:TitleView.qml:80
+  def refresh -> Any
+    { if(!titleId or !detail) return const id = titleId Async.get(App.m, "/api/titles/" + id, d => { if(id == = titleId) detail = d },() => { }) }
+  # qml:TitleView.qml:85 (Connections)
+  ui.Connections
+    target = App
+    # qml:TitleView.qml:85
+    def onWatchRevChanged -> Any
+      { tv.refresh() }
+  # qml:TitleView.qml:90
+  def manageEpisode e:Any action:Any -> Any
+    { const code = e ? App.episodeCode(e.season, e.number) :(card.title or "") if(action == = "search") { App.toast("Searching for " + code + "…") Async.send(App.m, "POST", "/api/acquire/search-now", { title_id : titleId, episode_ids : e ?[e.id] :[] }, r => { if(r.took) { App.toast(code + ": downloading " + r.took); App.downloadsOpen() } else App.toast(code + ": " + r.message) tv.refresh() }, err => App.toast(code + ": the search failed: " + err, true)) return } deleteSheet.ep = e deleteSheet.replace = action == = "replace" deleteSheet.open() }
+  # qml:TitleView.qml:106 (Sheet)
+  ui.Sheet
+    id = deleteSheet
+    mut ep: Any = null
+    mut replace: bool = false
+    name: String = ep ? App.episodeCode(ep.season, ep.number) :(tv.card.title or "")
+    title = (replace ? "Replace " : "Delete ") + name + "?"
+    message = replace ?
+    Its file is deleted from the drive, that release is never downloaded again, and Matinee looks for another one now. = "Its file is deleted from the drive. Matinee will download it again on its own unless you stop following " +(ep ? "this episode." : "this movie.")
+    buttons = [PushButton { text : "Cancel"; onClicked : deleteSheet.close() }
+    # qml:TitleView.qml:117 (PushButton)
+    ui.PushButton
+      primary = true
+      text = deleteSheet.replace ? "Delete and Find Another" : "Delete"
+      onClicked = { const e = deleteSheet.ep, replace = deleteSheet.replace, code = deleteSheet.name deleteSheet.close() const body = e ? { episode_id : e.id, blocklist : replace, search : replace } : { title_id : tv.titleId, blocklist : replace, search : replace } Async.send(App.m, "POST", "/api/acquire/delete-file", body, r => { App.toast(code + ": " + r.message); if(replace) App.downloadsOpen(); tv.refresh() }, err => App.toast(err, true)) }
+  # qml:TitleView.qml:130
+  def mark body:Any -> Any
+    { Async.send(App.m, "POST", "/api/watched", body,() => tv.refresh()) }
+  allWatched: bool = { if(!detail) return false if(!isShow) return detail.played == = true const eps =(detail.episodes or[]).filter(e => e.season > 0) return eps.length > 0 and eps.every(e => e.played) }
+  seasonWatched: bool = episodes.length > 0 and episodes.every(e => e.played)
+  card: Any = detail ? detail.card :({ }
+  isShow: bool = detail != = null and(detail.episodes or[]).length > 0
+  seasons: Any = { if(!detail) return[] const s =[] for(const e of detail.episodes or[]) if(s.indexOf(e.season) < 0) s.push(e.season) s.sort((a, b) =>(a == = 0) -(b == = 0) or a - b) return s }
+  episodes: Any = detail ?(detail.episodes or[]).filter(e => e.season == = season) :[]
+  nextEpisode: Any = { if(!detail) return null const eps =(detail.episodes or[]).filter(e => e.file and e.file.present != = false and e.season > 0) return eps.find(e => e.position > 0) or eps.find(e => !e.played) or eps[eps.length - 1] or null }
+  hasFile: bool = (detail and(detail.files or[]).some(f => f.present)) or nextEpisode != = null
+  playText: String = { if(isShow) { if(!nextEpisode) return "Play" const code = App.episodeCode(nextEpisode.season, nextEpisode.number) return(nextEpisode.position > 0 ? "Resume " : "Play ") + code } return detail and detail.position > 0 ? "Resume" : "Play" }
+  # qml:TitleView.qml:169
+  def streamMovie -> Any
+    { if(!detail or sidePanel) return sources({ title_id : titleId, label : card.title +(card.year ? " (" + card.year + ")" : ""), onDrive : hasFile, file :(detail and(detail.files or[]).find(f => f.present)) or null }) }
+  # qml:TitleView.qml:173
+  def add -> Any
+    { Async.send(App.m, "POST", "/api/requests", { title_id : titleId },() => { App.toast(App.role == = "owner" ? "Added: Matinee is looking for it." : "Asked.") load() }) }
+  # qml:TitleView.qml:179
+  def playMain -> Any
+    { if(isShow and nextEpisode) play({ episode_id : nextEpisode.id, title_id : titleId }) else if(!isShow) play({ title_id : titleId }) }
+  # qml:TitleView.qml:185 (Image)
+  ui.Image
+    id = backdrop
+    anchors.left = parent.left
+    anchors.right = parent.right
+    height = Math.min(parent.height * 0.62, width * 0.5625)
+    source = App.img(tv.card.fanart, 1280)
+    sourceSize.width = 1280
+    fillMode = Image.PreserveAspectCrop
+    asynchronous = true
+    opacity = status == = Image.Ready ? 0.55 : 0 Behavior on
+    opacity:
+      duration = 240
+  # qml:TitleView.qml:196 (Rectangle)
+  ui.Rect
+    anchors.fill = parent
+    gradient:
+      # qml:TitleView.qml:198 (Gradient)
+      ui.Gradient
+        # qml:TitleView.qml:199 (GradientStop)
+        ui.GradientStop
+          position = 0.0
+          color = Qt.rgba(Theme.window.r, Theme.window.g, Theme.window.b, 0.1)
+        # qml:TitleView.qml:200 (GradientStop)
+        ui.GradientStop
+          position = 1.0
+          color = Theme.window
+# qml:TitleView.qml:205 (Flickable)
+ui.Scroll
+  id = flick
+  anchors.left = parent.left
+  anchors.top = parent.top
+  anchors.bottom = parent.bottom
+  width = parent.width - tv.panelWidth
+  contentHeight = body.y + body.height + 40
+  clip = true
+  boundsBehavior = Flickable.StopAtBounds
+  ScrollBar.vertical:
+    # qml:TitleView.qml:214 (ScrollBar)
+    ui.ScrollBar
+      policy = ScrollBar.AsNeeded
+  # qml:TitleView.qml:216 (Column)
+  ui.Column
+    id = body
+    x = 32
+    y = Math.max(40, backdrop.height * 0.45)
+    width = flick.width - 64
+    spacing = 22
+    # qml:TitleView.qml:223 (Row)
+    ui.Row
+      width = parent.width
+      spacing = 26
+      # qml:TitleView.qml:226 (Rectangle)
+      ui.Rect
+        width = Math.round(190 * Theme.pt)
+        height = Math.round(width * 1.5)
+        radius = Theme.radius + 2
+        color = Theme.field
+        clip = true
+        layer.enabled = true
+        # qml:TitleView.qml:233 (Image)
+        ui.Image
+          anchors.fill = parent
+          source = App.img(tv.card.poster, 400)
+          sourceSize.width = 400
+          fillMode = Image.PreserveAspectCrop
+          asynchronous = true
+      # qml:TitleView.qml:241 (Column)
+      ui.Column
+        width = parent.width - Math.round(190 * Theme.pt) - 26
+        spacing = 10
+        anchors.bottom = parent.bottom
+        # qml:TitleView.qml:245 (GLabel)
+        ui.GLabel
+          width = parent.width
+          text = tv.card.title or ""
+          font.pixelSize = Math.round(Theme.large * 1.5)
+          font.bold = true
+          wrapMode = Text.Wrap
+          elide = Text.ElideNone
+        # qml:TitleView.qml:253 (GLabel)
+        ui.GLabel
+          width = parent.width
+          color = Theme.fgSecondary
+          text = tv.detail ?[tv.card.year, tv.card.certification, App.duration(tv.detail.runtime), tv.card.rating ? "★ " + Number(tv.card.rating).toFixed(1) : "",(tv.detail.genres or[]).slice(0, 3).join(", ")].filter(x => x).join("  ·  ") : ""
+        # qml:TitleView.qml:260 (Row)
+        ui.Row
+          spacing = 10
+          # qml:TitleView.qml:262 (PushButton)
+          ui.PushButton
+            primary = true
+            visible = tv.hasFile
+            text = "▶  " + tv.playText
+            tip = tv.isShow ? "Play the next episode you haven't watched" : "Play from where you left off"
+            onClicked = tv.playMain()
+          # qml:TitleView.qml:269 (PushButton)
+          ui.PushButton
+            visible = !tv.isShow and tv.detail != = null and tv.detail.position > 0
+            text = "From the Start"
+            tip = "Play from the beginning"
+            onClicked = tv.play({ title_id : tv.titleId, start : 0 }
+          # qml:TitleView.qml:275 (PushButton)
+          ui.PushButton
+            visible = tv.detail != = null and !tv.isShow and tv.grownUp and !tv.sidePanel
+            primary = !tv.hasFile
+            text = tv.hasFile ? "Other Releases" : "▶ Stream"
+            tip = "Releases from your indexers: stream one now or download it"
+            onClicked = tv.streamMovie()
+          # qml:TitleView.qml:282 (PushButton)
+          ui.PushButton
+            visible = tv.detail != = null and !tv.card.locked and(!tv.isShow ? tv.card.kind == = "movie" : true)
+            text = tv.allWatched ? "✓ Watched" : "Mark Watched"
+            tip = tv.allWatched ?(tv.isShow ? "All watched: click to mark every episode not watched" : "Watched: click to mark it not watched (its resume point goes too)") :(tv.isShow ? "Mark every episode watched (not the specials)" : "Mark the movie watched (on all your devices)")
+            onClicked = tv.mark({ title_id : tv.titleId, played : !tv.allWatched }
+          # qml:TitleView.qml:289 (PushButton)
+          ui.PushButton
+            visible = tv.detail != = null and !tv.detail.monitored and tv.grownUp and tv.card.kind != = "sports"
+            text = App.role == = "owner" ? "＋ Add" : "Request"
+            tip = App.role == = "owner" ? "Add it to the library: Matinee watches for it and downloads it (new episodes too)" : "Ask for it to be added"
+            onClicked = tv.add()
+          # qml:TitleView.qml:295 (PushButton)
+          ui.PushButton
+            visible = tv.isShow and App.role == = "owner" and tv.upNextEpisode != = null and(!tv.upNextEpisode.file or tv.upNextEpisode.file.present == = false)
+            text = "Search " +(tv.upNextEpisode ? App.episodeCode(tv.upNextEpisode.season, tv.upNextEpisode.number) : "")
+            tip = "Search indexers and download the next episode now"
+            onClicked = tv.manageEpisode(tv.upNextEpisode, "search")
+          # qml:TitleView.qml:301 (PushButton)
+          ui.PushButton
+            visible = tv.detail != = null and !tv.isShow and !tv.hasFile and tv.card.kind == = "movie" and App.role == = "owner"
+            text = "Search Now"
+            tip = "Search indexers and download this movie now"
+            onClicked = tv.manageEpisode(null, "search")
+          # qml:TitleView.qml:309 (GButton)
+          ui.GButton
+            id = movieMore
+            visible = tv.detail != = null and !tv.isShow and tv.hasFile and tv.card.kind == = "movie" and App.role == = "owner"
+            anchors.verticalCenter = parent.verticalCenter
+            flat = false
+            iconName = "view-more-horizontal|application-menu"
+            tip = "Search for a better copy, replace or delete the movie's file"
+            onClicked = movieMenu.openBelow(movieMore)
+          # qml:TitleView.qml:318 (GLabel)
+          ui.GLabel
+            visible = tv.detail != = null and !tv.hasFile and !tv.grownUp
+            anchors.verticalCenter = parent.verticalCenter
+            text = "Not on the drive yet."
+            color = Theme.fgSecondary
+    # qml:TitleView.qml:328 (GLabel)
+    ui.GLabel
+      width = Math.min(parent.width, Math.round(760 * Theme.pt))
+      visible = text != = ""
+      text = tv.detail ? tv.detail.overview : ""
+      wrapMode = Text.Wrap
+      elide = Text.ElideNone
+      lineHeight = 1.2
+    # qml:TitleView.qml:338 (Flow)
+    ui.Flow
+      width = parent.width
+      spacing = 8
+      visible = tv.about != = null and tv.about.ratings.length > 0
+      # qml:TitleView.qml:342 (Repeater)
+      ui.List
+        model = tv.about ? tv.about.ratings :[]
+        delegate:
+          # qml:TitleView.qml:344 (AbstractButton)
+          ui.AbstractButton
+            mut modelData: Any = None
+            height = Math.round(30 * Theme.pt)
+            width = ratingRow.implicitWidth + 20
+            hoverEnabled = true
+            tone: String = ({ imdb : "#f5c518", rotten_tomatoes : parseInt(modelData.value) >= 60 ? "#fa320a" : "#3fb83f", metacritic : parseInt(modelData.value) >= 61 ? "#66cc33" : parseInt(modelData.value) >= 40 ? "#ffcc33" : "#ff0000", tmdb : "#01b4e4" }
+            background:
+              # qml:TitleView.qml:350 (Rectangle)
+              ui.Rect
+                radius = 8
+                color = Qt.rgba(1, 1, 1, parent.hovered ? 0.12 : 0.07)
+                border.width = 1
+                border.color = Qt.rgba(1, 1, 1, 0.1)
+            contentItem:
+              # qml:TitleView.qml:351 (Row)
+              ui.Row
+                id = ratingRow
+                spacing = 7
+                # qml:TitleView.qml:354 (Rectangle)
+                ui.Rect
+                  width = 8
+                  height = 8
+                  radius = 4
+                  color = parent.parent.tone
+                  anchors.verticalCenter = parent.verticalCenter
+                # qml:TitleView.qml:355 (GLabel)
+                ui.GLabel
+                  text = modelData.label
+                  color = Theme.fgSecondary
+                  font.pixelSize = Theme.small
+                  anchors.verticalCenter = parent.verticalCenter
+                # qml:TitleView.qml:356 (GLabel)
+                ui.GLabel
+                  text = modelData.value
+                  font.bold = true
+                  anchors.verticalCenter = parent.verticalCenter
+            onClicked = if(modelData.url) Qt.openUrlExternally(modelData.url)
+            # qml:TitleView.qml:359 (GTip)
+            ui.GTip
+              visible = parent.hovered and !!modelData.url
+              text = "Open on " + modelData.label
+    # qml:TitleView.qml:364 (GLabel)
+    ui.GLabel
+      width = Math.min(parent.width, Math.round(760 * Theme.pt))
+      visible = text != = ""
+      color = Theme.fgSecondary
+      wrapMode = Text.Wrap
+      elide = Text.ElideNone
+      text = { if(!tv.about) return "" const parts =[] if(tv.about.network) parts.push((tv.isShow ? "On " : "") + tv.about.network) const makers = tv.about.makers.map(p => p.name) if(makers.length) parts.push((tv.about.makers[0].role == = "Creator" ? "Created by " : "Directed by ") + makers.join(", ")) if(tv.about.writers.length) parts.push("Written by " + tv.about.writers.slice(0, 4).join(", ")) if(tv.about.awards) parts.push(tv.about.awards) return parts.join("   ·   ") }
+    # qml:TitleView.qml:382 (Column)
+    ui.Column
+      width = parent.width
+      spacing = 8
+      visible = tv.about != = null and tv.about.providers.length > 0
+      # qml:TitleView.qml:386 (Row)
+      ui.Row
+        spacing = 10
+        # qml:TitleView.qml:388 (GLabel)
+        ui.GLabel
+          text = "Where to watch"
+          font.bold = true
+          font.pixelSize = Theme.title
+        # qml:TitleView.qml:389 (GButton)
+        ui.GButton
+          visible = tv.about != = null and !!tv.about.providers_link
+          text = "JustWatch ›"
+          tint = Theme.blue
+          tip = "Every service, with prices, on JustWatch"
+          onClicked = Qt.openUrlExternally(tv.about.providers_link)
+      # qml:TitleView.qml:397 (Flow)
+      ui.Flow
+        width = parent.width
+        spacing = 10
+        # qml:TitleView.qml:400 (Repeater)
+        ui.List
+          model = tv.about ? tv.about.providers :[]
+          delegate:
+            # qml:TitleView.qml:402 (Column)
+            ui.Column
+              mut modelData: Any = None
+              spacing = 4
+              width = Math.round(64 * Theme.pt)
+              # qml:TitleView.qml:406 (Rectangle)
+              ui.Rect
+                width = Math.round(46 * Theme.pt)
+                height = width
+                radius = 10
+                anchors.horizontalCenter = parent.horizontalCenter
+                color = Theme.card
+                clip = true
+                layer.enabled = true
+                # qml:TitleView.qml:412 (Image)
+                ui.Image
+                  anchors.fill = parent
+                  source = App.img(modelData.logo, 92)
+                  fillMode = Image.PreserveAspectFit
+                  asynchronous = true
+                # qml:TitleView.qml:413 (HoverHandler)
+                ui.HoverHandler
+                  id = provHover
+                # qml:TitleView.qml:414 (GTip)
+                ui.GTip
+                  visible = provHover.hovered
+                  text = modelData.name + " · " +({ stream : "with a subscription", free : "free", ads : "free with ads", rent : "to rent", buy : "to buy" }
+              # qml:TitleView.qml:416 (GLabel)
+              ui.GLabel
+                width = parent.width
+                text = ({ stream : "Stream", free : "Free", ads : "Ads", rent : "Rent", buy : "Buy" }
+                color = Theme.fgTertiary
+                font.pixelSize = Theme.caption
+                horizontalAlignment = Text.AlignHCenter
+    # qml:TitleView.qml:422 (Column)
+    ui.Column
+      width = parent.width
+      spacing = 10
+      people: Any = tv.about and tv.about.cast.length ? tv.about.cast :(tv.detail ?(tv.detail.credits or[]).map(c =>({ name : c.name, role : c.character or c.role, image : c.image }
+      ) = []) visible : people.length > 0 GLabel { text : "Cast"; font.bold : true; font.pixelSize : Theme.title }
+      # qml:TitleView.qml:429 (Item)
+      ui.Box
+        width = parent.width
+        height = Math.round(84 * Theme.pt) + 12 + 4 * Math.ceil(Theme.small * 1.35)
+        # qml:TitleView.qml:433 (ListView)
+        ui.List
+          id = castList
+          anchors.fill = parent
+          orientation = ListView.Horizontal
+          spacing = 14
+          clip = true
+          model = parent.parent.people
+          delegate:
+            # qml:TitleView.qml:440 (Column)
+            ui.Column
+              mut modelData: Any = None
+              width = Math.round(96 * Theme.pt)
+              spacing = 6
+              # qml:TitleView.qml:444 (Rectangle)
+              ui.Rect
+                width = Math.round(84 * Theme.pt)
+                height = width
+                radius = width / 2
+                anchors.horizontalCenter = parent.horizontalCenter
+                color = Theme.card
+                border.width = 1
+                border.color = Qt.rgba(1, 1, 1, 0.1)
+                clip = true
+                layer.enabled = true
+                # qml:TitleView.qml:452 (GLabel)
+                ui.GLabel
+                  anchors.centerIn = parent
+                  visible = face.status != = Image.Ready
+                  text = (modelData.name or "").split(" ").map(w => w.charAt(0)).join("").slice(0, 2)
+                  color = Theme.fgSecondary
+                  font.bold = true
+                  font.pixelSize = Theme.title
+                # qml:TitleView.qml:458 (Image)
+                ui.Image
+                  id = face
+                  anchors.fill = parent
+                  source = modelData.image ? App.img(modelData.image, 185) : ""
+                  fillMode = Image.PreserveAspectCrop
+                  asynchronous = true
+              # qml:TitleView.qml:460 (GLabel)
+              ui.GLabel
+                width = parent.width
+                text = modelData.name
+                font.weight = Font.DemiBold
+                horizontalAlignment = Text.AlignHCenter
+                font.pixelSize = Theme.small
+                wrapMode = Text.Wrap
+                maximumLineCount = 2
+              # qml:TitleView.qml:461 (GLabel)
+              ui.GLabel
+                width = parent.width
+                text = modelData.role or ""
+                color = Theme.fgSecondary
+                horizontalAlignment = Text.AlignHCenter
+                font.pixelSize = Theme.caption
+                wrapMode = Text.Wrap
+                maximumLineCount = 2
+        # qml:TitleView.qml:464 (KineticWheel)
+        ui.KineticWheel
+          anchors.fill = castList
+          flickable = castList
+          horizontal = true
+          notch = 140
+        # qml:TitleView.qml:465 (RowArrows)
+        ui.RowArrows
+          flickable = castList
+          buttonSize = Math.round(34 * Theme.pt)
+    # qml:TitleView.qml:468 (GLabel)
+    ui.GLabel
+      width = parent.width
+      visible = App.role == = "owner" and tv.about != = null and tv.about.missing_keys.length > 0
+      text = (tv.about and tv.about.missing_keys.indexOf("tmdb") >= 0 ? "A free TMDB key adds every service it streams on (Netflix, Prime Video…). " : "") +(tv.about and tv.about.missing_keys.indexOf("omdb") >= 0 ? "A free OMDb key adds Rotten Tomatoes and Metacritic for shows. " : "") + "Click to get one; it takes a few minutes and is free."
+      color = Theme.fgTertiary
+      font.pixelSize = Theme.caption
+      wrapMode = Text.Wrap
+      elide = Text.ElideNone
+      font.underline = keyHint.hovered
+      # qml:TitleView.qml:479 (HoverHandler)
+      ui.HoverHandler
+        id = keyHint
+        cursorShape = Qt.PointingHandCursor
+      # qml:TitleView.qml:480 (TapHandler)
+      ui.MouseArea
+        onTapped = App.keyGuide(tv.about.missing_keys.indexOf("tmdb") >= 0 ? "tmdb" : "omdb",() => tv.load())
+    # qml:TitleView.qml:484 (Row)
+    ui.Row
+      visible = tv.isShow and tv.seasons.length > 0
+      spacing = 12
+      # qml:TitleView.qml:487 (GLabel)
+      ui.GLabel
+        anchors.verticalCenter = parent.verticalCenter
+        text = "Season"
+        font.bold = true
+        font.pixelSize = Theme.title
+      # qml:TitleView.qml:488 (GCombo)
+      ui.GCombo
+        width = Math.round(150 * Theme.pt)
+        model = tv.seasons.map(s => s == = 0 ? "Specials" : "Season " + s)
+        currentIndex = tv.seasons.indexOf(tv.season)
+        tip = "Pick a season"
+        onActivated = i => tv.season = tv.seasons[i]
+      # qml:TitleView.qml:495 (PushButton)
+      ui.PushButton
+        visible = !tv.card.locked and tv.episodes.length > 0
+        text = tv.seasonWatched ? "✓ Watched" : "Mark Season Watched"
+        tip = tv.seasonWatched ? "Mark every episode of this season not watched" : "Mark every episode of this season watched"
+        onClicked = tv.mark({ title_id : tv.titleId, season : tv.season, played : !tv.seasonWatched }
+    # qml:TitleView.qml:502 (Column)
+    ui.Column
+      width = parent.width
+      visible = tv.isShow
+      spacing = 2
+      # qml:TitleView.qml:506 (Repeater)
+      ui.List
+        model = tv.episodes
+        delegate:
+          # qml:TitleView.qml:508 (EpisodeRow)
+          ui.EpisodeRow
+            mut modelData: Any = None
+            width = parent.width
+            ep = modelData
+            onPlay = e => tv.play({ episode_id : e.id, title_id : tv.titleId }
+            onPlayFromStart = e => tv.play({ episode_id : e.id, title_id : tv.titleId, start : 0 }
+            canStream = tv.grownUp
+            canMark = !tv.card.locked
+            canManage = App.role == = "owner"
+            isUpNext = tv.upNextEpisode != = null and tv.upNextEpisode.id == = modelData.id
+            onManage = (e, action) => tv.manageEpisode(e, action)
+            onMark = (e, played, upTo) => tv.mark({ episode_id : e.id, played : played, up_to : upTo }
+            selected = tv.sidePanel and tv.streamTarget != = null and tv.streamTarget.episode_id == = modelData.id
+            onPicked = e => { if(tv.sidePanel) tv.streamEpisode = e; else if(e.file and e.file.present != = false) tv.play({ episode_id : e.id, title_id : tv.titleId }) }
+            onStream = e => tv.sidePanel ?(tv.streamEpisode = e) : tv.sources({ episode_id : e.id, title_id : tv.titleId, file : e.file and e.file.present != = false ? e.file : null, label : tv.card.title + " " + App.episodeCode(e.season, e.number) +(e.name ? " · " + e.name : "") }
+# qml:TitleView.qml:528 (KineticWheel)
+ui.KineticWheel
+  anchors.fill = flick
+  flickable = flick
+  notch = 120
+# qml:TitleView.qml:530 (Rectangle)
+ui.Rect
+  visible = tv.sidePanel
+  anchors.right = parent.right
+  anchors.top = parent.top
+  anchors.bottom = parent.bottom
+  width = tv.panelWidth
+  color = Qt.rgba(0.05, 0.05, 0.07, 0.94)
+  # qml:TitleView.qml:537 (Rectangle)
+  ui.Rect
+    width = 1
+    height = parent.height
+    color = Theme.separator
+  # qml:TitleView.qml:538 (StreamsPanel)
+  ui.StreamsPanel
+    anchors.fill = parent
+    anchors.margins = 16
+    target = tv.sidePanel ? tv.streamTarget : null
+    onStream = req => tv.play(req)
+    onPlayFile = req => tv.play({ title_id : req.title_id, episode_id : req.episode_id }
+# qml:TitleView.qml:546 (GButton)
+ui.GButton
+  x = 16
+  y = 14
+  flat = false
+  iconName = "go-previous"
+  tip = "Back  (Esc)"
+  onClicked = tv.back()
+# qml:TitleView.qml:553 (BusyDots)
+ui.BusyDots
+  anchors.centerIn = parent
+  running = tv.detail == = null and tv.titleId != = 0
+# qml:TitleView.qml:554 (})
+ui.}

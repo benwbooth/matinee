@@ -1,0 +1,72 @@
+## Auto-ported from qapi.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Calls to qBittorrent's API through Matinee's owner-only pass-through
+## (`/api/qbit/<path>` = qBittorrent's `/api/v2/<path>`).
+# use crate::api::{ApiError,ApiResult}
+# use gloo_net::http::{Request,Response}
+# use serde_json::Value
+# rs:qapi.rs:8
+def check resp:Result[Response, Error] -> ApiResult[Response]
+  mut resp = resp.map_err (fn (e) = ApiError.Message "Can't reach Matinee ($e).")?
+  _m0 = resp.status
+  match _m0
+    _ ->
+      if (_m0 >= 200 and _m0 <= 299)
+        Ok resp
+    401 -> Err ApiError.Unauthorized
+    _ ->
+      mut text = (await resp.text).unwrap_or_default
+      Err (ApiError.Message (rs_compat.if_else text.trim.is_empty "qBittorrent said no (HTTP ${resp.status})" text.trim))
+
+# rs:qapi.rs:24
+def enc s:String -> String
+  (js_sys_encode_uri_component s).as_string.unwrap_or_default
+
+## `GET` returning JSON.
+# rs:qapi.rs:29
+def get path:String -> ApiResult[Value]
+  mut resp = await check (await (Request_get "/api/qbit/$path").send)?
+  mut text = (await resp.text).map_err (fn (e) = ApiError.Message e)?
+  if text.trim.is_empty
+    return Ok Value.Null
+  (serde_json_from_str text).r_or (Ok (Value.String text))
+
+## `GET` returning plain text.
+# rs:qapi.rs:39
+def get_text path:String -> ApiResult[String]
+  mut resp = await check (await (Request_get "/api/qbit/$path").send)?
+  (await resp.text).map_err (fn (e) = ApiError.Message e)
+
+## `POST` a form; returns the reply text.
+# rs:qapi.rs:45
+def post path:String form:Array[Array[String]] -> ApiResult[String]
+  mut body = (form |> map (fn (k, v) = "${enc k}=${enc v}")).join "&"
+  mut req = (((Request_post "/api/qbit/$path").header "content-type" "application/x-www-form-urlencoded").body body).map_err (fn (e) = ApiError.Message e)?
+  mut resp = await check (await req.send)?
+  (await resp.text).map_err (fn (e) = ApiError.Message e)
+
+## `POST` a form for torrents: `hashes` joined with `|`.
+# rs:qapi.rs:56
+def act path:String hashes:Array[String] extra:Array[Array[String]] -> ApiResult[String]
+  mut joined = hashes.join "|"
+  mut form = [["hashes", joined]]
+  form.extend_from_slice extra
+  await post path form
+
+## `POST` multipart (file uploads).
+# rs:qapi.rs:64
+def post_multipart path:String form:FormData -> ApiResult[String]
+  mut req = ((Request_post "/api/qbit/$path").body form).map_err (fn (e) = ApiError.Message e)?
+  mut resp = await check (await req.send)?
+  (await resp.text).map_err (fn (e) = ApiError.Message e)
+
+# rs:qapi.rs:70
+def set_prefs prefs:Value -> ApiResult[i64]
+  (await post "app/setPreferences" [["json", prefs]]) |> map drop
+

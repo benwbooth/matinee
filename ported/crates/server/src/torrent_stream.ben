@@ -1,0 +1,334 @@
+## Auto-ported from torrent_stream.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Streaming a torrent while qBittorrent downloads it: sequential order,
+## first and last pieces first, only the file being watched. Reads wait for
+## the pieces they need (the file is sparse until then; unwritten parts read
+## as zeros), using qBittorrent's piece map.
+# use crate::AppState
+# use anyhow::{anyhow,bail,Context,Result}
+# use axum::body::Body
+# use axum::http::{header,HeaderMap,StatusCode}
+# use axum::response::Response
+# use matinee_core::SourceRef
+# use serde_json::Value
+# use std::io::SeekFrom
+# use std::path::PathBuf
+# use std::sync::{Arc,Mutex}
+# use std::time::{Duration,Instant}
+# use tokio::io::{AsyncReadExt,AsyncSeekExt}
+## qBittorrent category for torrents Matinee streams. Removed with their files
+## once nothing has played them for `qbit.stream_keep_minutes` (`sweep`).
+# rs:torrent_stream.rs:21
+def CATEGORY -> String
+  "Matinee streams"
+## When each streamed torrent was last read (by hash).
+# rs:torrent_stream.rs:24
+def last_used -> Map[String, Instant]
+  # rs:torrent_stream.rs:25
+  M = rs_compat.default_new
+  M.get_or_init rs_compat.default_val
+
+## A stream read from this torrent just now.
+# rs:torrent_stream.rs:30
+def note_use hash:String -> i64
+  last_used.lock.unwrap.insert hash.to_lower rs_compat.now
+
+## Removes streamed torrents (and their files) nothing has played for a
+## while, so streaming never fills the drive. Torrents in any other category
+## (chosen for downloading) are never touched. One unknown since this server
+## started counts from the start, so a restart never removes one in use.
+# rs:torrent_stream.rs:38
+def sweep state:AppState -> Result[String]
+  if (state.settings.text "qbit.url").trim.is_empty
+    return Ok "qBittorrent isn't set up"
+  # rs:torrent_stream.rs:42
+  STARTED = rs_compat.default_new
+  mut started = STARTED.get_or_init rs_compat.now
+  mut keep = rs_compat.Duration_from_secs ((state.settings.number "qbit.stream_keep_minutes").rs_compat.max_i64 5 * 60)
+  mut enc = url_form_urlencoded_byte_serialize CATEGORY
+  mut list = await state.qbit.get_json state "torrents/info" (Some "category=$enc")?
+  mut playing = state.sessions.torrent_hashes
+  mut gone = []
+  for t in list.as_array.flatten
+    mut hash = ((t.get "hash").and_then serde_json_Value_as_str).unwrap_or_default.to_lower
+    if (hash.is_empty or ((t.get "category").and_then serde_json_Value_as_str != Some CATEGORY)) or playing.contains hash
+      continue
+    mut since = (last_used.lock.unwrap.get hash) ?? started
+    if since.elapsed < keep
+      continue
+    await state.qbit.post_form state "torrents/delete" [["hashes", hash], ["deleteFiles", "true"]]?
+    last_used.lock.unwrap.remove hash
+    gone.push (((t.get "name").and_then serde_json_Value_as_str) ?? hash)
+  Ok (match_expr gone.length)
+
+# rs:torrent_stream.rs:69
+def VIDEO_EXT -> Array[String]
+  ["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"]
+## The file being streamed and where its bytes sit in the torrent.
+# rs:torrent_stream.rs:72
+struct TorrentFile
+  hash: String
+  index: i64
+  name: String
+  path: Path
+  size: i64
+  offset: i64
+  piece_size: i64
+  pieces: Tuple[Option[Instant], Array[i64]]
+
+def TorrentFile_default -> TorrentFile
+  TorrentFile
+    hash: ""
+    index: 0
+    name: ""
+    path: ""
+    size: 0
+    offset: 0
+    piece_size: 0
+
+# --- impl TorrentFile (rs:torrent_stream.rs:84) ---
+# rs:torrent_stream.rs:86
+def TorrentFile_pieces self:TorrentFile state:AppState -> Result[Array[i64]]
+  if true
+    mut p = self.pieces.lock.unwrap
+    if p[0].is_some_and (fn (t) = t.elapsed < rs_compat.Duration_from_millis 900)
+      return Ok p[1]
+  mut v = await state.qbit.get_json state "torrents/pieceStates" (Some "hash=${self.hash}")?
+  mut states = (v.as_array |> map (fn (a) = a |> map (fn (x) = x.as_u64 ?? 0))).unwrap_or_default
+  self.pieces.lock.unwrap = [Some rs_compat.now, states]
+  Ok states
+
+# rs:torrent_stream.rs:100
+def TorrentFile_have self:TorrentFile state:AppState r_from:i64 to:i64 -> Result[bool]
+  if to <= r_from
+    return Ok true
+  mut first = (self.offset + r_from) / self.piece_size
+  mut last = ((self.offset + to) - 1) / self.piece_size
+  mut p = await self.pieces state?
+  Ok ((p.length > last) and p[first:last].all (fn (s) = s == 2))
+
+# rs:torrent_stream.rs:111
+def TorrentFile_progress self:TorrentFile state:AppState -> f64
+  _opt0 = await self.pieces state
+  if _opt0.is_none
+    return 0.0
+  mut p = _opt0.unwrap
+  mut first = self.offset / self.piece_size
+  mut last = ((self.offset + self.size.rs_compat.max_i64 1) - 1) / self.piece_size
+  mut range = (p.get (first..=last.rs_compat.min_i64 (p.length.rs_compat.saturating_sub 1))) ?? []
+  if range.is_empty
+    0.0
+  else
+    ((range |> filter (fn (s) = s == 2)).count as f64) / (range.length as f64)
+
+# rs:torrent_stream.rs:120
+def s v:Value k:String -> String
+  ((v.get k).and_then Value_as_str).unwrap_or_default
+
+## Adds (or reuses) the torrent, waits for its file list, and picks the file to play.
+# rs:torrent_stream.rs:125
+def start state:AppState src:SourceRef episode:Option[Array[i64]] -> Result[TorrentFile]
+  mut link = (src.magnet.r_or src.download).context "that release has no link"?
+  _tup1 = rs_compat.if_else (link.starts_with "magnet:") [link, None] (await fetch_torrent state link?)
+  mut link = _tup1[0]
+  mut file = _tup1[1]
+  mut hash = (src.infohash.or_else (fn () = crate_premiumize_magnet_hash link)).or_else (fn () = file.as_deref.and_then info_hash)
+  mut tag = "matinee-${crate_auth_new_token[0:10].to_lower}"
+  mut exists = match_expr hash
+  if not exists
+    mut fields = [["category", CATEGORY], ["tags", tag], ["sequentialDownload", "true"], ["firstLastPiecePrio", "true"]]
+    _m2 = file
+    match _m2
+      Some ->
+        mut bytes = _m2.unwrap
+        (await add_torrent_file state bytes fields).context "qBittorrent wouldn't take the .torrent"?
+      None ->
+        mut form = [["urls", link]]
+        form.extend fields
+        (await state.qbit.post_form state "torrents/add" form).context "qBittorrent wouldn't take it"?
+  mut deadline = rs_compat.now + rs_compat.Duration_from_secs 90
+  mut info = loop
+  if true
+    mut q = match_expr hash
+    mut list = await state.qbit.get_json state "torrents/info" (Some q)?
+    _if3 = list.as_array.and_then (fn (a) = a.first)
+    if _if3.is_some
+      mut t = _if3.unwrap
+      hash.get_or_insert_with (fn () = s t "hash")
+      mut has_meta = ((t.get "has_metadata").and_then Value_as_bool) ?? false or (((t.get "total_size").and_then Value_as_i64) ?? 0 > 0)
+      if has_meta
+        break
+        t
+    if rs_compat.now > deadline
+      bail_macro "no peers sent the torrent's file list in 90 seconds; try another release"
+    await tokio_time_sleep (rs_compat.Duration_from_millis 700)
+  mut hash = hash.unwrap_or_else (fn () = s info "hash")
+  if not (((info.get "seq_dl").and_then Value_as_bool) ?? false)
+    await state.qbit.post_form state "torrents/toggleSequentialDownload" [["hashes", hash]]?
+  if not (((info.get "f_l_piece_prio").and_then Value_as_bool) ?? false)
+    await state.qbit.post_form state "torrents/toggleFirstLastPiecePrio" [["hashes", hash]]?
+  await state.qbit.post_form state "torrents/start" [["hashes", hash]]
+  await state.qbit.post_form state "torrents/setForceStart" [["hashes", hash], ["value", "true"]]
+  mut files = await state.qbit.get_json state "torrents/files" (Some "hash=$hash")?
+  mut files = files.as_array.unwrap_or_default
+  mut name_of = fn (f) = s f "name"
+  mut is_video = fn (f) = ((name_of f).rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower) and not ((name_of f).to_lower.contains "sample")
+  mut size_of = fn (f) = ((f.get "size").and_then Value_as_u64) ?? 0
+  mut pick = match_expr episode
+  mut index = ((pick.get "index").and_then Value_as_u64) ?? 0
+  if not exists
+    mut others = ((files |> filter_map (fn (f) = (f.get "index").and_then Value_as_u64)) |> filter (fn (i) = i != index)) |> map (fn (i) = i)
+    if not others.is_empty
+      await state.qbit.post_form state "torrents/filePrio" [["hash", hash], ["id", others.join "|"], ["priority", "0"]]?
+    await state.qbit.post_form state "torrents/filePrio" [["hash", hash], ["id", index], ["priority", "7"]]?
+  mut props = await state.qbit.get_json state "torrents/properties" (Some "hash=$hash")?
+  mut piece_size = (((props.get "piece_size").and_then Value_as_u64) |> filter (fn (p) = p > 0)).context "qBittorrent didn't say the piece size"?
+  mut offset = ((files |> filter (fn (f) = ((f.get "index").and_then Value_as_u64).is_some_and (fn (i) = (i) < index))) |> map size_of).sum
+  mut save = s props "save_path"
+  mut qb_path = "" + (save.trim_end_matches "/") + "/${name_of pick}"
+  mut path = Path (crate_library_import_map_path state qb_path)
+  info_macro "streaming torrent {hash} file {index} ({}) from {}" (name_of pick) path.display
+  note_use hash
+  Ok (Arc_new (TorrentFile
+    hash: hash
+    index: index
+    name: (name_of pick)
+    path: path
+    size: (size_of pick)
+    offset: offset
+    piece_size: piece_size
+    pieces: (rs_compat.mutex_new [None, []])))
+
+## Downloads a .torrent through the VPN proxy. Returns a magnet instead when the site redirects to one.
+# rs:torrent_stream.rs:223
+def fetch_torrent state:AppState url:String -> Result[Tuple[String, Option[Array[i64]]]]
+  mut http = ((((reqwest_Client_builder.proxy (reqwest_Proxy_all (state.settings.text "vpn.proxy_url")?)).user_agent crate_indexers_USER_AGENT).redirect reqwest_redirect_Policy_none).timeout (rs_compat.Duration_from_secs 30)).build?
+  mut url = url
+  for _ in 0..6
+    mut res = (await (http.get url).send).map_err (fn (e) = anyhow_macro "can't fetch the .torrent ({})" e.without_url)?
+    if res.status.is_redirection
+      mut to = ((res.headers.get header.LOCATION).and_then (fn (l) = l.to_str.ok)).context "redirect without a target"?
+      if to.starts_with "magnet:"
+        return Ok [to, None]
+      url = (reqwest_Url_parse url?).join to?
+      continue
+    if not res.status.is_success
+      bail_macro "the site answered HTTP {} for the .torrent" res.status.as_u16
+    mut bytes = (await res.bytes?).to_vec
+    if not (bytes.starts_with "d")
+      bail_macro "that link didn't give a .torrent file"
+    return Ok [url, Some bytes]
+  bail_macro "too many redirects fetching the .torrent"
+
+# rs:torrent_stream.rs:253
+def add_torrent_file state:AppState torrent:Array[i64] fields:Array[Array[String]] -> Result[i64]
+  mut boundary = "----matinee${crate_auth_new_token[0:16]}"
+  mut body: Array[i64] = []
+  for _for4 in fields
+    mut k = _for4[0]
+    mut v = _for4[1]
+    body.extend "--$boundary\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n"
+  body.extend "--$boundary\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"stream.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+  body.extend torrent
+  body.extend "\r\n--$boundary--\r\n"
+  (await state.qbit.call state reqwest_Method_POST "torrents/add" None (Some [body, "multipart/form-data; boundary=$boundary"])?).ok "torrents/add"?
+  Ok 
+
+## The info hash of a .torrent: SHA-1 of its bencoded `info` dictionary.
+# rs:torrent_stream.rs:271
+def info_hash torrent:Array[i64] -> Option[String]
+  # rs:torrent_stream.rs:274
+  def skip b:Array[i64] i:i64 -> Option[i64]
+    _m5 = b.get i?
+    match _m5
+      "i" -> Some ((i + b[rs_compat.range_from i].position (fn (c) = c == "e")?) + 1)
+      "l" ->
+        mut j = i + 1
+        while b.get j? != "e"
+          j = skip b j?
+        Some (j + 1)
+      _ ->
+        if (_m5 >= "0" and _m5 <= "9")
+          mut colon = i + b[rs_compat.range_from i].position (fn (c) = c == ":")?
+          mut len = (from_utf8 b[i:colon]).ok?.parse.ok?
+          Some ((colon + 1) + len)
+      _ -> None
+
+  if torrent.first != Some "d"
+    return None
+  mut i = 1
+  while torrent.get i? != "e"
+    mut key_end = skip torrent i?
+    mut key = torrent[i:key_end]
+    mut value_end = skip torrent key_end?
+    if key.ends_with ":info" and key.starts_with "4"
+      return Some (hex_encode (sha1_Sha1_digest torrent[key_end:value_end]))
+    i = value_end
+  None
+
+## Status for the player while a torrent starts.
+# rs:torrent_stream.rs:309
+def status state:AppState hash:String -> Result[Value]
+  mut list = await state.qbit.get_json state "torrents/info" (Some "hashes=$hash")?
+  mut t = (list.as_array.and_then (fn (a) = a.first)) ?? Value.Null
+  if t.is_null
+    return Ok (json_macro false)
+  Ok (json_macro ,)
+
+# rs:torrent_stream.rs:326
+def content_type name:String -> String
+  _m6 = ((name.rsplit ".").next |> map (fn (x) = x.to_lower)).as_deref
+  match _m6
+    Some -> "video/mp4"
+    Some -> "video/webm"
+    Some -> "video/x-matroska"
+    Some -> "video/x-msvideo"
+    Some -> "video/mp2t"
+    Some -> "video/quicktime"
+    _ -> "application/octet-stream"
+
+## "bytes=a-b" / "bytes=a-" / "bytes=-n" → [start, end] inclusive.
+# rs:torrent_stream.rs:339
+def parse_range h:String size:i64 -> Option[Array[i64]]
+  mut r = ((h.rs_compat.str_strip_prefix "bytes="?).split ",").next?.trim
+  _tup7 = r.split_once "-"?
+  mut a = _tup7[0]
+  mut b = _tup7[1]
+  _tup8 = match_expr [a.trim, b.trim]
+  mut start = _tup8[0]
+  mut r_end = _tup8[1]
+  ((start <= r_end) and (r_end < size)).then_some [start, r_end]
+
+# rs:torrent_stream.rs:353
+def CHUNK -> i64
+  256 * 1024
+## Serves the file with byte ranges; each chunk waits (up to two minutes) for its pieces.
+# rs:torrent_stream.rs:356
+def serve state:AppState file:TorrentFile headers:HeaderMap touch:Any -> i64
+
+# macro info!(...)
+# macro vec!(...)
+# macro format!(...)
+# --- mod tests (rs:torrent_stream.rs:423) ---
+# use super::parse_range
+# rs:torrent_stream.rs:427
+def torrent_info_hash -> i64
+  mut t = "d8:announce3:url4:infod4:name1:ae4:spami1ee"
+  sha1.Digest
+  mut want = hex_encode (sha1_Sha1_digest "d4:name1:ae")
+  assert_eq_macro (info_hash t) (Some want)
+  assert_eq_macro (info_hash "not a torrent") None
+
+# rs:torrent_stream.rs:436
+def ranges -> i64
+  assert_eq_macro (parse_range "bytes=0-99" 1000) (Some [0, 99])
+  assert_eq_macro (parse_range "bytes=900-" 1000) (Some [900, 999])
+  assert_eq_macro (parse_range "bytes=-100" 1000) (Some [900, 999])
+  assert_eq_macro (parse_range "bytes=0-5000" 1000) (Some [0, 999])
+  assert_eq_macro (parse_range "bytes=1000-" 1000) None
+

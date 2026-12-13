@@ -1,0 +1,401 @@
+## Auto-ported from bridge.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import libc
+
+## The Rust <-> C++/QML boundary: the `Matinee` controller QML talks to.
+## 
+## Nothing here waits on the network or the disk on the UI thread: every
+## call goes to a worker thread and answers through `asyncReply(key, json)`
+## (qml/Async.qml matches the key to its callback) or a property change.
+# @attr [cxx_qt ::bridge ]
+# --- mod ffi (rs:bridge.rs:8) ---
+# macro include!(...)
+# type QString = String
+# macro include!(...)
+# rs:bridge.rs:16
+def matinee_create_app -> i64
+  0
+
+# rs:bridge.rs:17
+def matinee_run url:String import_path:String -> i64
+  0
+
+# rs:bridge.rs:18
+def matinee_set_icon_theme dark:bool -> i64
+  0
+
+# rs:bridge.rs:19
+def matinee_grab_windows path:String -> i64
+  0
+
+## Artwork requests to `server` carry this session cookie.
+# rs:bridge.rs:21
+def matinee_set_auth server:String cookie:String -> i64
+  0
+
+## Keep the screen on while playing (idle inhibit), or let it sleep.
+# rs:bridge.rs:23
+def matinee_inhibit_idle on:bool -> i64
+  0
+
+# @attr [qobject ]
+# type Matinee = MatineeRust
+# --- impl Matinee (rs:bridge.rs:42) ---
+## The answer to a background call: key and {ok, status, data, error}.
+# @attr [qsignal ]
+# rs:bridge.rs:48
+def async_reply self:Any key:String json:String -> i64
+  0
+
+## Something to tell the user in plain words. level: info, error.
+# @attr [qsignal ]
+# rs:bridge.rs:51
+def notify self:Any level:String message:String -> i64
+  0
+
+## Read the saved server and sign-in and check them.
+# @attr [qinvokable ]
+# rs:bridge.rs:55
+def start self:Any -> i64
+  0
+
+## Sign in; the answer comes as asyncReply(key, ...). With a
+## display name: set the server up (its first account, the owner).
+# @attr [qinvokable ]
+# rs:bridge.rs:59
+def sign_in self:Any key:String server:String user:String password:String display_name:String -> i64
+  0
+
+## Whether a server answers and still needs its first account
+## (GET /api/setup there): asyncReply(key, {ok, data: {needs_setup}}).
+# @attr [qinvokable ]
+# rs:bridge.rs:63
+def probe self:Any key:String server:String -> i64
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:65
+def sign_out self:Any -> i64
+  0
+
+## Any API call: method, path ("/api/library/home"), JSON body ("" none).
+# @attr [qinvokable ]
+# rs:bridge.rs:68
+def request self:Any key:String method:String path:String body:String -> i64
+  0
+
+## A form post (qBittorrent actions through /api/qbit/...): fields is a JSON object.
+# @attr [qinvokable ]
+# rs:bridge.rs:71
+def post_form self:Any key:String path:String fields:String -> i64
+  0
+
+## The signed-in profile changed (incognito switched): its new JSON.
+# @attr [qinvokable ]
+# rs:bridge.rs:74
+def set_me self:Any json:String -> i64
+  0
+
+## A server address for a path ("/api/stream/file/3").
+# @attr [qinvokable ]
+# rs:bridge.rs:77
+def url self:Any path:String -> String
+  0
+
+## Artwork through the server's resizing cache (image source URL, width).
+# @attr [qinvokable ]
+# rs:bridge.rs:80
+def img self:Any src:String width:i64 -> String
+  0
+
+## The header mpv sends with every request ("Cookie: ...").
+# @attr [qinvokable ]
+# rs:bridge.rs:83
+def auth_header self:Any -> String
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:85
+def save_settings self:Any json:String -> i64
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:87
+def env self:Any name:String -> String
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:89
+def set_icon_theme self:Any dark:bool -> i64
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:91
+def grab_windows self:Any path:String -> i64
+  0
+
+# @attr [qinvokable ]
+# rs:bridge.rs:93
+def inhibit_idle self:Any on:bool -> i64
+  0
+
+## This computer's name, for the device list on the server.
+# @attr [qinvokable ]
+# rs:bridge.rs:96
+def host_name self:Any -> String
+  0
+
+# use crate::{api,session}
+# use cxx_qt::Threading
+# use cxx_qt_lib::QString
+# use serde_json::{json,Value}
+# use std::pin::Pin
+# rs:bridge.rs:107
+struct MatineeRust
+  server: String
+  signed_in: bool
+  starting: bool
+  me_json: String
+  settings_json: String
+
+def MatineeRust_default -> MatineeRust
+  MatineeRust
+    server: ""
+    signed_in: false
+    starting: false
+    me_json: ""
+    settings_json: ""
+
+# rs:bridge.rs:115
+def qs s:String -> String
+  QString_from s
+
+# rs:bridge.rs:119
+def host_name -> String
+  if true
+    mut buf = array_repeat 0 256
+    if libc.gethostname buf.as_mut_ptr buf.length == 0
+      mut len = (buf.position (fn (b) = b == 0)) ?? buf.length
+      mut name = (String_from_utf8_lossy buf[0:len]).trim
+      if not name.is_empty
+        return name
+  _if0 = var "COMPUTERNAME"
+  if _if0.is_some
+    mut name = _if0.unwrap
+    mut name = name.trim
+    if not name.is_empty
+      return name
+  if cfg_macro (target_os = "macos")
+    "macOS"
+  elif cfg_macro (target_os = "windows")
+    "Windows"
+  else
+    "Linux"
+
+# --- impl Matinee (rs:bridge.rs:147) ---
+# rs:bridge.rs:148
+def Matinee_set_session inout self:Matinee server:String token:String me:Option[Value] -> i64
+  _if1 = api_auth.write
+  if _if1.is_some
+    mut a = _if1.unwrap
+    a.server = server
+    a.token = token
+  mut cookie = rs_compat.if_else token.is_empty "" "${api.COOKIE}=$token"
+  ffi_matinee_set_auth (qs server) (qs cookie)
+  self.as_mut.set_server (qs server)
+  _m2 = me
+  match _m2
+    Some ->
+      mut me = _m2.unwrap
+      self.as_mut.set_me_json (qs me)
+      self.as_mut.set_signed_in true
+      _tup3 = [server, me["role"].unwrap_or_default]
+      mut server = _tup3[0]
+      mut role = _tup3[1]
+      spawn (fn () = session_hand_calendar_to_hearth server role)
+    None ->
+      self.as_mut.set_signed_in false
+      self.as_mut.set_me_json (qs "{}")
+
+# rs:bridge.rs:171
+def Matinee_start inout self:Matinee -> i64
+  mut settings = session_load_settings
+  self.as_mut.set_settings_json (qs settings)
+  mut server = api_normalize_server ((var "MATINEE_SERVER").ok.or_else (fn () = settings["server"] |> map str_to_string)).unwrap_or_default
+  self.as_mut.set_server (qs server)
+  if server.is_empty
+    return 0
+  self.as_mut.set_starting true
+  mut qt = self.qt_thread
+  api_spawn fn ()
+    mut token = (var "MATINEE_TOKEN").ok.or_else (fn () = (session_load_token server).ok)
+    _opt4 = token |> filter (fn (t) = not t.is_empty)
+    if _opt4.is_none
+      return [server, "", None, ""]
+    mut token = _opt4.unwrap
+    _if5 = api_auth.write
+    if _if5.is_some
+      mut a = _if5.unwrap
+      a.server = server
+      a.token = token
+    mut r = api_call "GET" "/api/me" None None
+    mut error = rs_compat.if_else (r.ok or (r.status == 401)) "" r.error
+    mut me = r.ok.then_some r.data
+    [server, token, me, error] fn (server, token, me, error)
+    qt.queue fn (m_in)
+      mut m = m_in
+      mut keep = me.is_some or not error.is_empty
+      m.as_mut.set_session server (rs_compat.if_else keep token "") me.as_ref
+      m.as_mut.set_starting false
+      if not error.is_empty
+        m.as_mut.notify (qs "error") (qs error)
+
+# rs:bridge.rs:210
+def Matinee_probe self:Matinee key:String server:String -> i64
+  mut server = api_normalize_server server
+  mut key = key
+  mut qt = self.qt_thread
+  api_spawn (fn () = api_call_as "GET" "/api/setup" None server "") (fn (r) = qt.queue (fn (m) = m.as_mut.async_reply (qs key) (qs r.to_json)))
+
+# rs:bridge.rs:222
+def Matinee_sign_in self:Matinee key:String server:String user:String password:String display_name:String -> i64
+  mut server = api_normalize_server server
+  _tup6 = [user, password, key, display_name]
+  mut user = _tup6[0]
+  mut password = _tup6[1]
+  mut key = _tup6[2]
+  mut display = _tup6[3]
+  mut qt = self.qt_thread
+  api_spawn fn ()
+    _if7 = api_auth.write
+    if _if7.is_some
+      mut a = _if7.unwrap
+      a.token.clear
+    mut r = rs_compat.if_else display.trim.is_empty (api_call "POST" "/api/login" (Some (json_macro ("Matinee for $os on $host_name"))) (Some server)) (api_call "POST" "/api/setup" (Some (json_macro password)) (Some server))
+    _if8 = [r.ok, r.cookie.as_deref]
+    if (_if8[1].is_some)
+      mut true = _if8[0]
+      mut token = _if8[1].unwrap
+      match session_store_token server user token
+        Err e ->
+          print "matinee: couldn't keep the sign-in: $e"
+        _ -> 0
+      mut s = session_load_settings
+      s["server"] = json_macro server
+      session_save_settings s
+    [server, r] fn (server, r)
+    qt.queue fn (m_in)
+      mut m = m_in
+      _if9 = [r.ok, r.cookie.as_deref]
+      if (_if9[1].is_some)
+        mut true = _if9[0]
+        mut token = _if9[1].unwrap
+        m.as_mut.set_session server token (Some r.data)
+        mut s: Value = (serde_json_from_str m.settings_json) ?? json_macro 0
+        s["server"] = json_macro server
+        m.as_mut.set_settings_json (qs s)
+      mut reply = r
+      if reply.ok and reply.cookie.is_none
+        reply.status = 500
+        reply.error = "The server didn't start a session."
+      m.as_mut.async_reply (qs key) (qs reply.to_json)
+
+# rs:bridge.rs:275
+def Matinee_sign_out inout self:Matinee -> i64
+  mut server = self.server
+  mut token = (api_auth.read |> map (fn (a) = a.token)).unwrap_or_default
+  self.as_mut.set_session server "" None
+  spawn fn ()
+    if not token.is_empty
+      if session_calendar_feed_file.exists
+        api_call_as "DELETE" "/api/calendar/feed" None server token
+      api_call_as "POST" "/api/logout" None server token
+    session_forget_token server
+    session_forget_calendar_feed
+
+# rs:bridge.rs:294
+def Matinee_request self:Matinee key:String method:String path:String body:String -> i64
+  _tup10 = [key, method.to_upper, path, body]
+  mut key = _tup10[0]
+  mut method = _tup10[1]
+  mut path = _tup10[2]
+  mut body = _tup10[3]
+  mut qt = self.qt_thread
+  api_spawn fn ()
+    mut body = rs_compat.if_else body.trim.is_empty None (serde_json_from_str body).ok
+    api_call method path body.as_ref None fn (r)
+    qt.queue fn (m_in)
+      mut m = m_in
+      if (r.status == 401) and m.signed_in
+        mut server = m.server
+        m.as_mut.set_session server "" None
+        m.as_mut.notify (qs "error") (qs "You were signed out. Sign in again to carry on.")
+      m.as_mut.async_reply (qs key) (qs r.to_json)
+
+# rs:bridge.rs:315
+def Matinee_post_form self:Matinee key:String path:String fields:String -> i64
+  _tup11 = [key, path]
+  mut key = _tup11[0]
+  mut path = _tup11[1]
+  mut fields = (serde_json_from_str fields) ?? json_macro 0
+  mut qt = self.qt_thread
+  api_spawn (fn () = api_call_form path fields) (fn (r) = qt.queue (fn (m) = m.as_mut.async_reply (qs key) (qs r.to_json)))
+
+# rs:bridge.rs:327
+def Matinee_set_me self:Matinee json:String -> i64
+  self.set_me_json json
+
+# rs:bridge.rs:331
+def Matinee_url self:Matinee path:String -> String
+  mut p = path
+  if p.contains "://"
+    return qs p
+  qs "${self.server}$p"
+
+# rs:bridge.rs:339
+def Matinee_img self:Matinee src:String width:i64 -> String
+  mut src = src
+  if src.is_empty
+    return QString_default
+  mut enc = src.bytes |> map (fn (b) = match_expr b)
+  qs "${self.server}/api/img?src=$enc&w=${width.rs_compat.max_i64 1}"
+
+# rs:bridge.rs:351
+def Matinee_auth_header self:Matinee -> String
+  mut token = (api_auth.read |> map (fn (a) = a.token)).unwrap_or_default
+  qs "Cookie: ${api.COOKIE}=$token"
+
+# rs:bridge.rs:356
+def Matinee_save_settings inout self:Matinee json:String -> i64
+  mut v = (serde_json_from_str json) ?? json_macro 0
+  self.as_mut.set_settings_json (qs v)
+  spawn fn ()
+    match session_save_settings v
+      Err e ->
+        print "matinee: couldn't save settings: $e"
+      _ -> 0
+
+# rs:bridge.rs:366
+def Matinee_env self:Matinee name:String -> String
+  qs (var name).unwrap_or_default
+
+# rs:bridge.rs:370
+def Matinee_set_icon_theme self:Matinee dark:bool -> i64
+  ffi_matinee_set_icon_theme dark
+
+# rs:bridge.rs:374
+def Matinee_grab_windows self:Matinee path:String -> i64
+  ffi_matinee_grab_windows path
+
+# rs:bridge.rs:378
+def Matinee_inhibit_idle self:Matinee on:bool -> i64
+  ffi_matinee_inhibit_idle on
+
+# rs:bridge.rs:382
+def Matinee_host_name self:Matinee -> String
+  qs host_name
+

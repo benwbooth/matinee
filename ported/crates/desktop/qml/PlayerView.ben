@@ -1,0 +1,716 @@
+## Auto-ported from PlayerView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml_import QtQuick . Window
+# qml_import MatineeMpv
+# qml_import Matinee
+# qml:PlayerView.qml:13 (Item)
+ui.Box
+  id = pv
+  mut info: Any = null
+  mut request: Any = null
+  mut asking: i64 = 0
+  mut startPaused: bool = false
+  mut pauseOnPicture: bool = false
+  # qml:PlayerView.qml:24
+  def snapshot -> Any
+    { if(!request or !info) return null return { request : request, position : position } }
+  mut requestKey: String = ""
+  mut offset: i64 = 0
+  mut fetching: Any = null
+  mut starting: bool = false
+  mut failure: String = ""
+  mut active: bool = info != = null or fetching != = null or starting or failure != = ""
+  mut cropped: bool = cropBox != = null
+  mut cropBox: Any = null
+  videoAspect: i64 = mp.videoWidth > 0 and mp.videoHeight > 0 ? mp.videoWidth / mp.videoHeight : 16 / 9
+  mut autoCrop: bool = false
+  mut lastReport: i64 = - 1
+  mut ending: bool = false
+  mut position: i64 = 0
+  total: i64 = info and info.duration > 0 ? info.duration : offset + mp.duration
+  tracks: Any = { try { return JSON.parse(mp.tracks or "[]") } catch(e) { return[] } }
+  subTracks: Any = tracks.filter(t => t.type == = "sub")
+  audioTracks: Any = tracks.filter(t => t.type == = "audio")
+  motionMode: String = { try { const m =(JSON.parse(App.m ? App.m.settingsJson or "{}" : "{}") or { }).motion or "off" return(m == = "smooth" or m == = "framegen") ? m : "off" } catch(e) { return "off" } }
+  framegenAvailable: bool = App.m ?(App.m.env("MATINEE_FRAMEGEN_SCRIPT") != = "" and App.m.env("MATINEE_RIFE_DIR") != = "") : false
+  effectiveMotion: String = motionMode == = "framegen" and !framegenAvailable ? "smooth" : motionMode
+  onEffectiveMotionChanged = if(info) applyMotion()
+  # qml:PlayerView.qml:66
+  def applyMotion -> Any
+    { const hz = Screen.refreshRate if(hz > 0) mp.setProp("display-fps-override", String(Math.round(hz * 1000) / 1000)) const envHwdec = App.m ? App.m.env("MATINEE_PLAYER_HWDEC") : "" if(effectiveMotion == = "framegen") { mp.setProp("hwdec", envHwdec or "auto-copy") mp.setProp("interpolation", "no") mp.setProp("video-sync", "audio") mp.setProp("vf", "vapoursynth=" + App.m.env("MATINEE_FRAMEGEN_SCRIPT") + ":buffered-frames=20:concurrent-frames=16") } else if(effectiveMotion == = "smooth") { mp.setProp("vf", "") mp.setProp("hwdec", envHwdec or "auto-safe") mp.setProp("video-sync", "display-resample") mp.setProp("interpolation", "yes") mp.setProp("tscale", "oversample") } else { mp.setProp("vf", "") mp.setProp("hwdec", envHwdec or "auto-safe") mp.setProp("interpolation", "no") mp.setProp("video-sync", "audio") } }
+  # qml:PlayerView.qml:91
+  def setMotion mode:Any -> Any
+    { if(!App.m) return let s = { } try { s = JSON.parse(App.m.settingsJson or "{}") or { } } catch(e) { } s.motion = mode App.m.saveSettings(JSON.stringify(s)) if(info) applyMotion() const label = mode == = "framegen" ? "Frame generation (RIFE)" : mode == = "smooth" ? "Smooth motion" : "Off" toast.show("Motion: " + label) }
+  # signal closed()
+  # signal titleOpened(int id)
+  # qml:PlayerView.qml:105
+  def caps -> Any
+    { const h = Screen.height * Screen.devicePixelRatio return { h264 : true, hevc : true, av1 : true, vp9 : true, aac : true, ac3 : true, eac3 : true, opus : true, flac : true, hdr : true, mkv : true, max_height : h >= 2000 ? 0 : Math.max(1080, h), max_bitrate : 0 } }
+  # qml:PlayerView.qml:111
+  def play req:Any -> Any
+    { if(info) stop(false) const key = JSON.stringify(req) if(key != = requestKey) fetching = null requestKey = key request = req const n = + + asking upNext.visible = false failure = "" if(!fetching) starting = true startWatch.restart() const body = Object.assign({ caps : caps() }, req) console.warn("matinee play: asking", JSON.stringify(req)) Async.send(App.m, "POST", "/api/play", body, i => { if(n != = asking) { console.warn("matinee play: answer for an older request, ignored"); return } startWatch.stop() starting = false if(i and i.fetching) { fetching = i; fetchRetry.restart(); return } fetching = null start(i) }, e => { console.warn("matinee play: failed:", e) if(n != = asking) return startWatch.stop() fail(e) }) }
+  # qml:PlayerView.qml:140
+  def fail e:Any -> Any
+    { starting = false fetching = null fetchRetry.stop() failure = e or "Something went wrong." }
+  # qml:PlayerView.qml:147 (Timer)
+  ui.Timer
+    id = startWatch
+    interval = 60000
+    onTriggered = if(pv.starting and !pv.info) { console.warn("matinee play: no answer in 60 s"); pv.fail("Matinee didn't answer in a minute. Try again, or pick another stream.") }
+  # qml:PlayerView.qml:148 (Timer)
+  ui.Timer
+    id = fetchRetry
+    interval = 4000
+    onTriggered = if(pv.fetching and pv.request) pv.play(pv.request)
+  # qml:PlayerView.qml:149
+  def start i:Any -> Any
+    { console.warn("matinee play: got", i ? i.method : "nothing", i ? i.url : "", "start", i ? i.start : "", "resume", i ? i.resume : "") if(!i or !i.url) { fail("The server's answer had nothing to play."); return } info = i offset = i.hls ? i.start : 0 cropBox = null subPanel.delay = 0 subPanel.offers = null subPanel.note = "" cropTimer.stop() autoCrop = false lastReport = - 1 ending = false position = 0 const resume = request and request.start != = undefined and request.start != = null ? request.start :(i.resume or 0) mp.setProp("http-header-fields", App.m.authHeader()) mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume))) mp.setProp("sid", String(embeddedSid(i))) pauseOnPicture = startPaused startPaused = false mp.setProp("pause", "no") applyMotion() subPanel.applyStyle() liftSubtitles() App.m.inhibitIdle(true) if(view.ready) load() }
+  # qml:PlayerView.qml:180
+  def load -> Any
+    { if(!info) return console.warn("matinee play: loading", App.m.url(info.url)) mp.command(JSON.stringify(["loadfile", App.m.url(info.url), "replace"])) }
+  # qml:PlayerView.qml:185
+  def hasPick i:Any -> Any
+    { return i and i.subtitle_pick != = null and i.subtitle_pick != = undefined }
+  # qml:PlayerView.qml:188
+  def embeddedSid i:Any -> Any
+    { if(!hasPick(i) or i.method != = "direct") return "no" const own =(i.subtitles or[]).filter(s => s.codec != = "saved" and s.index < 1000).map(s => s.index).sort((a, b) => a - b) const n = own.indexOf(i.subtitle_pick) return n >= 0 ? n + 1 : "no" }
+  # qml:PlayerView.qml:197
+  def addSubtitles -> Any
+    { let picked = hasPick(info) and embeddedSid(info) != = "no" for(const s of info.subtitles or[]) { if(!s.url or s.image) continue if(info.method == = "direct" and s.codec != = "saved") continue const mine = hasPick(info) and s.index == = info.subtitle_pick if(mine) picked = true mp.command(JSON.stringify(["sub-add", App.m.url(s.url), mine ? "select" : "auto", s.title or s.language or "Subtitles", s.language or ""])) } const want = info.subtitle_language or "" if(picked or !want) return const i = info const q = i.method == = "direct" and !(request and request.source) ? "file_id=" + i.file_id : "session=" + i.session Async.get(App.m, "/api/subtitles/search?" + q, list => { if(pv.info != = i or mp.sid > 0) return const best =(list or[]).find(o => o.language == = want and o.url) if(!best) return const off = i.start > 0 and i.hls ? "?offset=" + i.start.toFixed(3) : "" mp.command(JSON.stringify(["sub-add", App.m.url(best.url + off), "select", best.title or "Online", best.language])) toast.show("Subtitles: " +(best.title or "found online")) },() => { }) }
+  # qml:PlayerView.qml:219
+  def report ended:Any -> Any
+    { if(!info or total <= 0 or(position <= 0 and !ended)) return lastReport = position Async.send(App.m, "POST", "/api/progress", { file_id : info.file_id, position : position, duration : total, ended : ended == = true, session : info.session }, null,() => { }) }
+  # qml:PlayerView.qml:224
+  def stop leave:Any -> Any
+    { if(!info and(fetching or starting or failure)) { fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop(); request = null; requestKey = ""; asking + + if(leave != = false) closed() return } if(!info) return const at = !ending and total > 0 and position > 0 and Math.abs(position - lastReport) >= 1 ? "?file_id=" + info.file_id + "&position=" + position + "&duration=" + total : "" const s = info.session Async.send(App.m, "DELETE", "/api/play/" + s + at, null, null,() => { }) mp.command(JSON.stringify(["stop"])) App.m.inhibitIdle(false) info = null if(leave != = false) closed() }
+  # qml:PlayerView.qml:242
+  def setMpv name:Any value:Any -> Any
+    { mp.setProp(name, value) }
+  # qml:PlayerView.qml:243
+  def setSubScale v:Any -> Any
+    { subPanel.setScale(v) }
+  # qml:PlayerView.qml:244
+  def showSubtitles -> Any
+    { subPanel.visible = true; poke() }
+  # qml:PlayerView.qml:245
+  def showInfo -> Any
+    { infoPanel.visible = true; poke() }
+  # qml:PlayerView.qml:246
+  def seekBy s:Any -> Any
+    { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
+  # qml:PlayerView.qml:247
+  def seekTo abs:Any -> Any
+    { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
+  # qml:PlayerView.qml:250
+  def togglePause -> Any
+    { mp.command(JSON.stringify(["cycle", "pause"])); poke() }
+  # qml:PlayerView.qml:251
+  def playNext -> Any
+    { if(!info or !info.next_episode) return const next = info.next_episode report(true) ending = true const req = { episode_id : next, title_id : info.title_id } if(info.next_source) req.source = info.next_source play(req) }
+  mut cropAcc: Any = null
+  mut cropSamples: i64 = 0
+  # qml:PlayerView.qml:272
+  def detectCrop -> Any
+    { if(!info or cropped) return cropSamples = 0 cropAcc = null cropTimer.restart() }
+  # qml:PlayerView.qml:279
+  def toggleAutoCrop -> Any
+    { if(autoCrop) { cropTimer.stop() autoCrop = false cropBox = null toast.show("Showing the whole picture.") return } if(!info) return autoCrop = true toast.show("Auto Crop: looking for black bars…") detectCrop() }
+  # qml:PlayerView.qml:292 (Timer)
+  ui.Timer
+    id = cropTimer
+    interval = 350
+    onTriggered = mp.detectBars("crop")
+  # qml:PlayerView.qml:297 (Connections)
+  ui.Connections
+    target = mp
+    # qml:PlayerView.qml:299
+    def onPropertyReply key:Any json:Any -> Any
+      { if(key != = "crop" or !pv.info or pv.cropped or !pv.autoCrop) return let md = { } try { md = JSON.parse(json) or { } } catch(e) { } const w = Number(md["lavfi.cropdetect.w"]), h = Number(md["lavfi.cropdetect.h"]) const x = Number(md["lavfi.cropdetect.x"]), y = Number(md["lavfi.cropdetect.y"]) if(w > 0 and h > 0) { const a = pv.cropAcc pv.cropAcc = a ? { x0 : Math.min(a.x0, x), y0 : Math.min(a.y0, y), x1 : Math.max(a.x1, x + w), y1 : Math.max(a.y1, y + h), vw : a.vw, vh : a.vh } : { x0 : x, y0 : y, x1 : x + w, y1 : y + h, vw : Number(md.frame_w) or 0, vh : Number(md.frame_h) or 0 } } if(+ + pv.cropSamples < 3) { cropTimer.restart(); return } const c = pv.cropAcc const none =() => { pv.autoCrop = false; toast.show("No black bars to trim.") } if(!c) { none(); return } const vw = c.vw or(pv.info.width or mp.videoWidth), vh = c.vh or(pv.info.height or mp.videoHeight) const cx = c.x0, cy = c.y0, cw = c.x1 - c.x0, ch = c.y1 - c.y0 if(vw <= 0 or vh <= 0 or cw < vw / 2 or ch < vh / 2 or(cw >= vw - 2 and ch >= vh - 2)) { none(); return } if(Math.abs(cy -(vh - ch - cy)) > vh * 0.01 and ch < vh - 2) { none(); return } if(Math.abs(cx -(vw - cw - cx)) > vw * 0.01 and cw < vw - 2) { none(); return } pv.cropBox = { x : cx / vw, y : cy / vh, w : cw / vw, h : ch / vh } toast.show("Cropped: black bars trimmed.") }
+    # qml:PlayerView.qml:324
+    def onMpvEvent name:Any data:Any -> Any
+      { if(name == = "file-loaded") { pv.liftSubtitles() pv.addSubtitles() } else if(name == = "end-file") { const d = JSON.parse(data) if(d.reason == = "error" and pv.info) { Async.onError("Playback stopped: " +(d.error or "the file couldn't be read")); pv.stop() } } }
+    # qml:PlayerView.qml:333
+    def onEofChanged -> Any
+      { if(!mp.eof or !pv.info or pv.ending) return pv.ending = true pv.report(true) if(pv.info.next_episode) upNext.start() else pv.stop() }
+    # qml:PlayerView.qml:340
+    def onPositionChanged -> Any
+      { if(!pv.info or mp.idle or mp.duration <= 0) return pv.position = pv.offset + mp.position if(pv.pauseOnPicture and mp.position > 0) { pv.pauseOnPicture = false; mp.setProp("pause", "yes"); pv.poke() } if(Math.abs(pv.position - pv.lastReport) >= 10) pv.report(false) }
+    # qml:PlayerView.qml:346
+    def onPausedChanged -> Any
+      { if(pv.info and mp.paused) pv.report(false); App.m.inhibitIdle(pv.info != = null and !mp.paused) }
+  # qml:PlayerView.qml:350 (Rectangle)
+  ui.Rect
+    anchors.fill = parent
+    color = "black"
+  # qml:PlayerView.qml:351 (MpvPlayer)
+  ui.MpvPlayer
+    id = mp
+    onLogMessage = (level, text) => console.warn("matinee mpv " + level + ": " + text)
+  # qml:PlayerView.qml:360 (Item)
+  ui.Box
+    id = frame
+    anchors.fill = parent
+    clip = true
+    # qml:PlayerView.qml:364 (MpvGlView)
+    ui.MpvGlView
+      id = view
+      handle = mp.handle
+      onReadyChanged = { console.warn("matinee play: picture ready", ready); if(ready) pv.load() }
+      c: Any = pv.cropBox
+      k: i64 = c ? Math.min(frame.width /(c.w * pv.videoAspect), frame.height / c.h) : 1
+      width = c ? pv.videoAspect * k : frame.width
+      height = c ? k : frame.height
+      x = c ?(frame.width - c.w * width) / 2 - c.x * width : 0
+      y = c ?(frame.height - c.h * height) / 2 - c.y * height : 0
+  # qml:PlayerView.qml:377 (BusyDots)
+  ui.BusyDots
+    anchors.centerIn = parent
+    color = "white"
+    running = pv.failure == = "" and(pv.starting or pv.fetching != = null or(pv.info != = null and(mp.buffering or mp.idle)))
+  # qml:PlayerView.qml:378 (GLabel)
+  ui.GLabel
+    anchors.centerIn = parent
+    anchors.verticalCenterOffset = 40
+    visible = pv.starting and pv.fetching == = null
+    color = Qt.rgba(1, 1, 1, 0.8)
+    text = "Starting…"
+    font.pixelSize = Theme.title
+  # qml:PlayerView.qml:386 (Column)
+  ui.Column
+    anchors.centerIn = parent
+    width = Math.min(parent.width - 80, Math.round(560 * Theme.pt))
+    spacing = 12
+    visible = pv.failure != = ""
+    z = 5
+    # qml:PlayerView.qml:392 (GLabel)
+    ui.GLabel
+      anchors.horizontalCenter = parent.horizontalCenter
+      text = "Can't play this"
+      color = "white"
+      font.pixelSize = Theme.title
+      font.bold = true
+    # qml:PlayerView.qml:393 (GLabel)
+    ui.GLabel
+      width = parent.width
+      horizontalAlignment = Text.AlignHCenter
+      text = pv.failure
+      color = Qt.rgba(1, 1, 1, 0.75)
+      wrapMode = Text.Wrap
+      elide = Text.ElideNone
+      maximumLineCount = 6
+    # qml:PlayerView.qml:394 (Row)
+    ui.Row
+      anchors.horizontalCenter = parent.horizontalCenter
+      spacing = 10
+      # qml:PlayerView.qml:397 (PushButton)
+      ui.PushButton
+        text = "Back"
+        onClicked = pv.stop()
+      # qml:PlayerView.qml:398 (PushButton)
+      ui.PushButton
+        primary = true
+        text = "Try Again"
+        visible = pv.request != = null
+        onClicked = { const r = pv.request; pv.request = null; pv.play(r) }
+  # qml:PlayerView.qml:401 (Column)
+  ui.Column
+    anchors.centerIn = parent
+    anchors.verticalCenterOffset = 40
+    spacing = 6
+    visible = pv.fetching != = null
+    # qml:PlayerView.qml:406 (GLabel)
+    ui.GLabel
+      anchors.horizontalCenter = parent.horizontalCenter
+      color = "white"
+      text = pv.fetching ? "Premiumize is fetching it (" + Math.round((pv.fetching.progress or 0) * 100) + "%)" : ""
+      font.pixelSize = Theme.title
+    # qml:PlayerView.qml:412 (GLabel)
+    ui.GLabel
+      anchors.horizontalCenter = parent.horizontalCenter
+      color = Qt.rgba(1, 1, 1, 0.7)
+      text = "It plays as soon as it's there. Nothing is saved on the drive."
+  mut controlsShown: bool = true
+  subLiftPx: i64 = (controlsShown ? bottom.height + 8 : Math.max(24, Math.round(frame.height * 0.045))) + Math.max(0, view.y + view.height - frame.height)
+  # qml:PlayerView.qml:432
+  def liftSubtitles -> Any
+    { if(view.height <= 0) return const scale = Math.max(0.1, subPanel.subScale) mp.setProp("sub-margin-y", String(Math.min(600, Math.max(22, Math.round(subLiftPx / view.height * 720 / scale))))) }
+  onSubLiftPxChanged = liftSubtitles()
+  # qml:PlayerView.qml:438 (Connections)
+  ui.Connections
+    target = subPanel
+    # qml:PlayerView.qml:440
+    def onSubScaleChanged -> Any
+      { pv.liftSubtitles() }
+  # qml:PlayerView.qml:442 (Connections)
+  ui.Connections
+    target = view
+    # qml:PlayerView.qml:444
+    def onHeightChanged -> Any
+      { pv.liftSubtitles() }
+  # qml:PlayerView.qml:446
+  def poke -> Any
+    { controlsShown = true; hideTimer.restart() }
+  # qml:PlayerView.qml:447 (Timer)
+  ui.Timer
+    id = hideTimer
+    interval = 3000
+    onTriggered = if(!mp.paused and !anyMenu) pv.controlsShown = false
+  anyMenu: bool = subMenu.visible or audioMenu.visible or subPanel.visible
+  # qml:PlayerView.qml:449 (MouseArea)
+  ui.MouseArea
+    anchors.fill = parent
+    hoverEnabled = true
+    cursorShape = pv.controlsShown ? Qt.ArrowCursor : Qt.BlankCursor
+    acceptedButtons = Qt.LeftButton
+    onPositionChanged = pv.poke()
+    onPressed = pv.forceActiveFocus()
+    onClicked = pv.togglePause()
+    onDoubleClicked = { pv.togglePause(); pv.toggleFullScreen() }
+  # qml:PlayerView.qml:461
+  def toggleFullScreen -> Any
+    { const w = pv.Window.window if(!w) return if(w.visibility == = Window.FullScreen) w.showNormal(); else w.showFullScreen() }
+  # qml:PlayerView.qml:468 (Rectangle)
+  ui.Rect
+    anchors.top = parent.top
+    width = parent.width
+    height = 90
+    opacity = pv.controlsShown ? 1 : 0
+    visible = opacity > 0 Behavior on
+    opacity:
+      duration = 200
+  gradient:
+    # qml:PlayerView.qml:475 (Gradient)
+    ui.Gradient
+      # qml:PlayerView.qml:476 (GradientStop)
+      ui.GradientStop
+        position = 0
+        color = Qt.rgba(0, 0, 0, 0.7)
+      # qml:PlayerView.qml:477 (GradientStop)
+      ui.GradientStop
+        position = 1
+        color = "transparent"
+  # qml:PlayerView.qml:479 (GButton)
+  ui.GButton
+    x = 16
+    y = 16
+    iconName = "go-previous"
+    tint = "white"
+    tip = "Back to the library  (Esc)"
+    onClicked = pv.stop()
+  # qml:PlayerView.qml:486 (Column)
+  ui.Column
+    x = 60
+    y = 14
+    # qml:PlayerView.qml:488 (GLabel)
+    ui.GLabel
+      text = pv.info ? pv.info.title : ""
+      color = "white"
+      font.pixelSize = Theme.title
+      font.bold = true
+    # qml:PlayerView.qml:489 (GLabel)
+    ui.GLabel
+      text = pv.info and pv.info.subtitle ? pv.info.subtitle : ""
+      color = Qt.rgba(1, 1, 1, 0.75)
+      visible = text != = ""
+# qml:PlayerView.qml:494 (Rectangle)
+ui.Rect
+  id = bottom
+  anchors.bottom = parent.bottom
+  width = parent.width
+  height = Math.round((16 + 24 + 22 + 48 + 16) * Theme.pt)
+  opacity = pv.controlsShown ? 1 : 0
+  visible = opacity > 0 Behavior on
+  opacity:
+    duration = 200
+# qml:PlayerView.qml:503 (gradient)
+ui.gradient
+# qml:PlayerView.qml:503 (:)
+ui.:
+# qml:PlayerView.qml:503 (Gradient)
+ui.Gradient
+  # qml:PlayerView.qml:504 (GradientStop)
+  ui.GradientStop
+    position = 0
+    color = "transparent"
+  # qml:PlayerView.qml:505 (GradientStop)
+  ui.GradientStop
+    position = 1
+    color = Qt.rgba(0, 0, 0, 0.75)
+# qml:PlayerView.qml:507 (Row)
+ui.Row
+  id = seekRow
+  x = 20
+  y = Math.round(16 * Theme.pt)
+  height = Math.round(24 * Theme.pt)
+  width = parent.width - 40
+  spacing = 12
+  # qml:PlayerView.qml:514 (GLabel)
+  ui.GLabel
+    id = elapsed
+    anchors.verticalCenter = parent.verticalCenter
+    text = App.clock(pv.position)
+    color = "white"
+    font.features = { "tnum" : 1 }
+    elide = Text.ElideNone
+  # qml:PlayerView.qml:515 (GSlider)
+  ui.GSlider
+    focusPolicy = Qt.NoFocus
+    id = seek
+    width = parent.width - elapsed.implicitWidth - remaining.implicitWidth - 2 * parent.spacing
+    anchors.verticalCenter = parent.verticalCenter
+    from = 0
+    to = Math.max(1, pv.total)
+    value = pressed ? value : pv.position
+    tip = "Drag to jump"
+    fill = Theme.accent
+    onMoved = pv.poke()
+    onPressedChanged = if(!pressed) pv.seekTo(value)
+  # qml:PlayerView.qml:531 (GLabel)
+  ui.GLabel
+    id = remaining
+    anchors.verticalCenter = parent.verticalCenter
+    text = "−" + App.clock(pv.total - pv.position)
+    color = "white"
+    font.features = { "tnum" : 1 }
+    elide = Text.ElideNone
+# qml:PlayerView.qml:533 (Row)
+ui.Row
+  x = 16
+  anchors.bottom = parent.bottom
+  anchors.bottomMargin = Math.round(16 * Theme.pt)
+  spacing = 6
+  # qml:PlayerView.qml:538 (PlayerButton)
+  ui.PlayerButton
+    kind = "back"
+    anchors.verticalCenter = parent.verticalCenter
+    tip = "Back 10 seconds  (←)"
+    onClicked = pv.seekBy(- 10)
+  # qml:PlayerView.qml:539 (PlayerButton)
+  ui.PlayerButton
+    kind = mp.paused ? "play" : "pause"
+    big = true
+    anchors.verticalCenter = parent.verticalCenter
+    tip = mp.paused ? "Play  (Space)" : "Pause  (Space)"
+    onClicked = pv.togglePause()
+  # qml:PlayerView.qml:540 (PlayerButton)
+  ui.PlayerButton
+    kind = "forward"
+    anchors.verticalCenter = parent.verticalCenter
+    tip = "On 10 seconds  (→)"
+    onClicked = pv.seekBy(10)
+  # qml:PlayerView.qml:541 (PlayerButton)
+  ui.PlayerButton
+    visible = pv.info != = null and !!pv.info.next_episode
+    kind = "next"
+    anchors.verticalCenter = parent.verticalCenter
+    tip = "Next episode  (N)"
+    onClicked = pv.playNext()
+  # qml:PlayerView.qml:542 (Item)
+  ui.Box
+    width = 10
+    height = 1
+  # qml:PlayerView.qml:543 (PlayerButton)
+  ui.PlayerButton
+    kind = mp.muted or mp.volume == = 0 ? "muted" : "volume"
+    anchors.verticalCenter = parent.verticalCenter
+    tip = mp.muted ? "Sound on  (M)" : "Mute  (M)"
+    onClicked = mp.setProp("mute", mp.muted ? "no" : "yes")
+  # qml:PlayerView.qml:544 (GSlider)
+  ui.GSlider
+    focusPolicy = Qt.NoFocus
+    width = 100
+    anchors.verticalCenter = parent.verticalCenter
+    from = 0
+    to = 100
+    value = mp.volume
+    tip = "Volume  (↑ ↓)"
+    onMoved = { mp.setProp("volume", String(Math.round(value))); pv.poke() }
+# qml:PlayerView.qml:556 (Row)
+ui.Row
+  anchors.right = parent.right
+  anchors.rightMargin = 16
+  anchors.bottom = parent.bottom
+  anchors.bottomMargin = Math.round(16 * Theme.pt)
+  spacing = 6
+  # qml:PlayerView.qml:562 (PlayerButton)
+  ui.PlayerButton
+    id = subButton
+    kind = "subtitles"
+    on = mp.sid > 0
+    tip = "Audio & subtitles: languages, timing, sync, find more"
+    onClicked = subPanel.visible = !subPanel.visible
+  # qml:PlayerView.qml:569 (PlayerButton)
+  ui.PlayerButton
+    id = audioButton
+    visible = pv.audioTracks.length > 1
+    kind = "audio"
+    tip = "Audio  (A)"
+    onClicked = subPanel.visible = !subPanel.visible
+  # qml:PlayerView.qml:576 (PlayerButton)
+  ui.PlayerButton
+    kind = "info"
+    on = infoPanel.visible
+    tip = "File and codec info  (I)"
+    onClicked = infoPanel.visible = !infoPanel.visible
+  # qml:PlayerView.qml:582 (PlayerButton)
+  ui.PlayerButton
+    kind = "crop"
+    on = pv.autoCrop
+    tip = pv.cropped ? "Cropped: click to show the whole picture  (C)" : "Auto Crop: trim the black bars now  (C)"
+    onClicked = pv.toggleAutoCrop()
+  # qml:PlayerView.qml:588 (PlayerButton)
+  ui.PlayerButton
+    id = motionButton
+    kind = "motion"
+    on = pv.effectiveMotion != = "off"
+    tip = pv.effectiveMotion == = "framegen" ? "Motion: Frame generation (RIFE)" : pv.effectiveMotion == = "smooth" ?
+    Motion: Smooth motion = "Motion: Off"
+    onClicked = motionMenu.openAt(motionButton, motionButton.width - motionMenu.implicitWidth, - motionMenu.implicitHeight - 6)
+  # qml:PlayerView.qml:597 (PlayerButton)
+  ui.PlayerButton
+    kind = pv.Window.window and pv.Window.window.visibility == = Window.FullScreen ? "restore" : "fullscreen"
+    tip = "Full screen  (F)"
+    onClicked = pv.toggleFullScreen()
+# qml:PlayerView.qml:603 (})
+ui.}
+# qml:PlayerView.qml:606 (function)
+ui.function
+# qml:PlayerView.qml:606 (trackLabel)
+ui.trackLabel
+# qml:PlayerView.qml:606 (()
+ui.(
+# qml:PlayerView.qml:606 (t)
+ui.t
+# qml:PlayerView.qml:606 ())
+ui.)
+  ) = ""].filter(x => x) let s = parts.length ? parts.join(" · ") :(t.type == = "sub" ? "Subtitles " : "Track ") + t.id if(t.forced) s += " (forced)" if(t.external) s += " · saved" if(t.type == = "audio" and t["demux-channel-count"]) s += " · " + t["demux-channel-count"] + " ch" return s
+# qml:PlayerView.qml:614 (function)
+ui.function
+# qml:PlayerView.qml:614 (trackMenu)
+ui.trackMenu
+# qml:PlayerView.qml:614 (()
+ui.(
+# qml:PlayerView.qml:614 (type)
+ui.type
+# qml:PlayerView.qml:614 ())
+ui.)
+  subTracks = audioTracks const cur = type == = "sub" ?
+  mp.sid = mp.aid const items =[] if(type == = "sub") items.push
+  (:
+    id = "sub:no", text : "Off", checkable : true, checked : cur <= 0
+  (:
+    id = type + ":" + t.id, text : trackLabel(t), checkable : true, checked : t.id == = cur
+  [:
+    title = type == = "sub" ? "Subtitles" : "Audio", items : items
+# qml:PlayerView.qml:622 (function)
+ui.function
+# qml:PlayerView.qml:622 (cycle)
+ui.cycle
+# qml:PlayerView.qml:622 (()
+ui.(
+# qml:PlayerView.qml:622 (type)
+ui.type
+# qml:PlayerView.qml:622 ())
+ui.)
+  subTracks = audioTracks if(!list.length) return const cur = type == = "sub" ?
+  mp.sid = mp.aid const i = list.findIndex(t => t.id == = cur) if(type == = "sub" and i == = list.length - 1) { mp.setProp("sid", "no"); toast.show("Subtitles off"); return }
+  sid = "aid", String(t.id)) toast.show((type == = "sub" ? "Subtitles: " : "Audio: ") + trackLabel(t))
+# qml:PlayerView.qml:632 (AppMenu)
+ui.AppMenu
+  id = subMenu
+  flat = true
+  dark = true
+  accent = Theme.accent
+  popupType = Popup.Item
+  onTriggered = id => mp.setProp("sid", id.split(":")[1])
+# qml:PlayerView.qml:640 (AppMenu)
+ui.AppMenu
+  id = audioMenu
+  flat = true
+  dark = true
+  accent = Theme.accent
+  popupType = Popup.Item
+  onTriggered = id => mp.setProp("aid", id.split(":")[1])
+# qml:PlayerView.qml:648 (AppMenu)
+ui.AppMenu
+  id = motionMenu
+  flat = true
+  dark = true
+  accent = Theme.accent
+  popupType = Popup.Item
+  model = { const items =[{ id : "off", text : "Off (original frame rate)", checkable : true, checked : pv.effectiveMotion == = "off" }, { id : "smooth", text : "Smooth motion", checkable : true, checked : pv.effectiveMotion == = "smooth" }] if(pv.framegenAvailable) items.push({ id : "framegen", text : "Frame generation (RIFE)", checkable : true, checked : pv.effectiveMotion == = "framegen" }) return[{ title : "Motion", items : items }] }
+  onTriggered = id => pv.setMotion(id)
+# qml:PlayerView.qml:668 (Rectangle)
+ui.Rect
+  id = infoPanel
+  visible = false
+  z = 20
+  anchors.right = parent.right
+  anchors.top = parent.top
+  anchors.rightMargin = 16
+  anchors.topMargin = Math.round(60 * Theme.pt)
+  width = Math.round(440 * Theme.pt)
+  height = infoCol.implicitHeight + 28
+  radius = 12
+  color = Qt.rgba(0.06, 0.06, 0.08, 0.92)
+  border.width = 1
+  border.color = Qt.rgba(1, 1, 1, 0.1)
+  m: Any = { try { return JSON.parse(mp.info or "{}") or { } } catch(e) { return { } } }
+  # qml:PlayerView.qml:683
+  def fps v:Any -> Any
+    { return v > 0 ?(Math.round(v * 1000) / 1000) + " fps" : "" }
+  # qml:PlayerView.qml:684
+  def rate b:Any -> Any
+    { return b > 0 ?(b >= 1e6 ?(b / 1e6).toFixed(1) + " Mbit/s" : Math.round(b / 1000) + " kbit/s") : "" }
+  # qml:PlayerView.qml:685
+  def join a:Any -> Any
+    { return a.filter(x => x != = undefined and x != = null and x != = "").join("  ·  ") }
+  rows: Any = { const m = infoPanel.m, i = pv.info or { }, vp = m.video_params or { }, ap = m.audio_params or { } const how =({ direct : "Direct (the file as it is)", remux : "Repackaged", transcode : "Converted" })[i.method] or i.method or "" return[["Playing", i.method == = "direct" ? how : infoPanel.join([how, i.reason or ""])],["Picture", infoPanel.join([m.hwdec_current and m.hwdec_current != = "no" ? "GPU decoding (" + m.hwdec_current + ")" : "CPU decoding", m.current_vo or ""])],["File", infoPanel.join([m.file_format or "", m.file_size > 0 ? App.size(m.file_size) : "", pv.total > 0 ? App.clock(pv.total) : ""])],["Video", infoPanel.join([m.video_format or m.video_codec or "", vp.w ? vp.w + "×" + vp.h : "", vp.pixelformat or "", vp["hw-pixelformat"] ? "(" + vp["hw-pixelformat"] + ")" : ""])],["Colour", infoPanel.join([vp.colormatrix or "", vp.primaries or "", vp.gamma or "", vp["sig-peak"] > 1 ? "peak " + Math.round(vp["sig-peak"] * 203) + " nits" : ""])],["Frames", infoPanel.join([infoPanel.fps(m.container_fps), m.estimated_vf_fps > 0 ? "shown at " + infoPanel.fps(m.estimated_vf_fps) : "", pv.effectiveMotion == = "framegen" ? "Frame gen (RIFE)" : pv.effectiveMotion == = "smooth" ? "Smooth motion" : "", infoPanel.rate(m.video_bitrate)])],["Audio", infoPanel.join([m.audio_codec_name or m.audio_codec or "", ap["hr-channels"] or ap.channels or "", ap.samplerate ?(ap.samplerate / 1000) + " kHz" : "", ap.format or "", infoPanel.rate(m.audio_bitrate)])],["Buffer", m.demuxer_cache_duration > 0 ? Math.round(m.demuxer_cache_duration) + " s ahead" : ""]].filter(r => r[1] != = "") }
+  # qml:PlayerView.qml:705 (Column)
+  ui.Column
+    id = infoCol
+    x = 14
+    y = 14
+    width = parent.width - 28
+    spacing = 6
+    # qml:PlayerView.qml:710 (GLabel)
+    ui.GLabel
+      text = "Playing now"
+      color = "white"
+      font.bold = true
+    # qml:PlayerView.qml:711 (Repeater)
+    ui.List
+      model = infoPanel.rows
+      delegate:
+        # qml:PlayerView.qml:713 (Row)
+        ui.Row
+          mut modelData: Any = None
+          width = infoCol.width
+          spacing = 10
+          # qml:PlayerView.qml:717 (GLabel)
+          ui.GLabel
+            width = Math.round(64 * Theme.pt)
+            text = modelData[0]
+            color = Qt.rgba(1, 1, 1, 0.55)
+            font.pixelSize = Theme.small
+          # qml:PlayerView.qml:718 (GLabel)
+          ui.GLabel
+            width = parent.width - Math.round(64 * Theme.pt) - 10
+            text = modelData[1]
+            color = "white"
+            font.pixelSize = Theme.small
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+# qml:PlayerView.qml:723 (SubtitlePanel)
+ui.SubtitlePanel
+  id = subPanel
+  visible = false
+  anchors.right = parent.right
+  anchors.rightMargin = 16
+  anchors.top = parent.top
+  anchors.topMargin = 70
+  anchors.bottom = parent.bottom
+  anchors.bottomMargin = bottom.height
+  player = mp
+  info = pv.info
+  tracks = pv.tracks
+  onCloseRequested = visible = false
+  onVisibleChanged = pv.poke()
+# qml:PlayerView.qml:740 (Rectangle)
+ui.Rect
+  id = upNext
+  visible = false
+  mut secs: i64 = 10
+  # qml:PlayerView.qml:744
+  def start -> Any
+    { secs = 10; visible = true; countdown.start() }
+  anchors.right = parent.right
+  anchors.bottom = parent.bottom
+  anchors.margins = 40
+  width = 320
+  height = col.implicitHeight + 32
+  radius = Theme.glassRadius
+  color = Qt.rgba(0.1, 0.1, 0.11, 0.92)
+  # qml:PlayerView.qml:752 (Timer)
+  ui.Timer
+    id = countdown
+    interval = 1000
+    repeat = true
+    onTriggered = { if(- - upNext.secs <= 0) { stop(); upNext.visible = false; pv.ending = false; pv.playNext() } }
+  # qml:PlayerView.qml:758 (Column)
+  ui.Column
+    id = col
+    x = 16
+    y = 16
+    width = parent.width - 32
+    spacing = 10
+    # qml:PlayerView.qml:763 (GLabel)
+    ui.GLabel
+      text = "Up next in " + upNext.secs + " s"
+      color = "white"
+      font.bold = true
+      font.pixelSize = Theme.title
+    # qml:PlayerView.qml:764 (Row)
+    ui.Row
+      spacing = 10
+      # qml:PlayerView.qml:766 (PushButton)
+      ui.PushButton
+        primary = true
+        text = "Play Now"
+        onClicked = { countdown.stop(); upNext.visible = false; pv.ending = false; pv.playNext() }
+      # qml:PlayerView.qml:767 (PushButton)
+      ui.PushButton
+        text = "Stop"
+        tip = "Back to the library"
+        onClicked = { countdown.stop(); upNext.visible = false; pv.stop() }
+# qml:PlayerView.qml:772 (Toast)
+ui.Toast
+  id = toast
+  anchors.horizontalCenter = parent.horizontalCenter
+  anchors.top = parent.top
+  anchors.topMargin = 80
+# qml:PlayerView.qml:780 (focus)
+ui.focus
+# qml:PlayerView.qml:780 (:)
+ui.:
+# qml:PlayerView.qml:780 (active)
+ui.active
+# qml:PlayerView.qml:783 (onActiveChanged)
+ui.onActiveChanged
+# qml:PlayerView.qml:783 (:)
+ui.:
+# qml:PlayerView.qml:783 (if)
+ui.if
+# qml:PlayerView.qml:783 (()
+ui.(
+# qml:PlayerView.qml:783 (active)
+ui.active
+# qml:PlayerView.qml:783 ())
+ui.)
+# qml:PlayerView.qml:783 (forceActiveFocus)
+ui.forceActiveFocus
+# qml:PlayerView.qml:783 (()
+ui.(
+# qml:PlayerView.qml:783 ())
+ui.)
+# qml:PlayerView.qml:784 (Keys.onPressed)
+ui.Keys.onPressed
+# qml:PlayerView.qml:784 (:)
+ui.:
+# qml:PlayerView.qml:784 (e)
+ui.e
+# qml:PlayerView.qml:784 (=>)
+ui.=>
+  ):
+  ):
+  ):
+  no = "yes") else if(k == = Qt.Key_F) toggleFullScreen() else if(k == = Qt.Key_C) toggleAutoCrop() else if(k == = Qt.Key_I) infoPanel.visible = !infoPanel.visible else if(k == = Qt.Key_S) cycle("sub") else if(k == = Qt.Key_BracketLeft or k == = Qt.Key_BracketRight
+  ):
+    1 = - 1) *(subPanel.subScale > 0.5 or(k == = Qt.Key_BracketRight and subPanel.subScale >= 0.5) ? 0.1 : 0.05)) toast.show("Subtitle size " + Math.round(s * 100) + "%")
+  ):
+  ):
+# qml:PlayerView.qml:813 (})
+ui.}

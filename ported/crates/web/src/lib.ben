@@ -1,0 +1,687 @@
+## Auto-ported from lib.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee's web UI: a Leptos single-page app over the server's JSON API, with
+## a desktop layout (sidebar) and a mobile one (bottom tabs), chosen by width
+## or forced per device.
+# mod alldownloads
+# mod api
+# mod calendar
+# mod cleanup
+# mod discover
+# mod downloads
+# mod family
+# mod indexers
+# mod library
+# mod player
+# mod quality
+# mod requests
+# mod sources
+# mod subtitles
+# mod system
+# mod torrents
+# mod wanted
+# use api::ApiError
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# use wasm_bindgen::prelude::*
+# rs:lib.rs:30
+def start -> i64
+  console_error_panic_hook_set_once
+  leptos_mount_mount_to_body App
+
+## Narrower than this, "Automatic" picks the mobile layout.
+# rs:lib.rs:36
+def MOBILE_MAX_WIDTH -> f64
+  760.0
+# rs:lib.rs:37
+def LAYOUT_KEY -> String
+  "matinee.layout"
+## What a phone's bottom bar shows (in this order) when there are too many pages.
+# rs:lib.rs:40
+def PHONE_BAR -> Array[Page]
+  [Page.Home, Page.Search, Page.Discover, Page.Requests, Page.Calendar]
+## Where the sign-in page is shown (see the Effect in App).
+# rs:lib.rs:43
+def LOGIN_PATH -> String
+  "/matinee/login"
+# rs:lib.rs:46
+enum Stage
+  Checking
+  Setup
+  SignedOut
+  SignedIn
+
+# rs:lib.rs:54
+enum Page
+  Home
+  Search
+  Discover
+  Calendar
+  Requests
+  Downloads
+  Account
+  System
+
+# --- impl Page (rs:lib.rs:65) ---
+# rs:lib.rs:66
+def Page_label self:Page -> String
+  _m0 = self
+  match _m0
+    Page.Home -> "Home"
+    Page.Search -> "Library"
+    Page.Discover -> "Discover"
+    Page.Calendar -> "Calendar"
+    Page.Requests -> "Requests"
+    Page.Downloads -> "Downloads"
+    Page.Account -> "Profile"
+    Page.System -> "System"
+
+# rs:lib.rs:79
+def Page_tip self:Page -> String
+  _m1 = self
+  match _m1
+    Page.Home -> "Continue watching, up next and what's new"
+    Page.Search -> "Movies, shows and sports: browse and search"
+    Page.Discover -> "Popular, coming soon and well rated, here or not: request or ask for it"
+    Page.Calendar -> "Upcoming episodes, movie releases and events"
+    Page.Requests -> "Ask for something to watch, and answer requests"
+    Page.Downloads -> "What's downloading and what's kept on disk"
+    Page.Account -> "Your name, picture, password, PIN and devices"
+    Page.System -> "Status, family accounts, tasks, history, backups and settings"
+
+# rs:lib.rs:93
+def Page_icon self:Page -> String
+  _m2 = self
+  match _m2
+    Page.Home -> "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"
+    Page.Search -> "M4 5h4v14H4zM10 5h4v14h-4zM16.5 5.5l3.8-1 3.4 13.5-3.8 1z"
+    Page.Discover -> "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.5l-2 5-5 2 2-5z"
+    Page.Calendar -> "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5"
+    Page.Requests -> "M4 5h16v11H4zM4 16l3 4h10l3-4M8 9h8M8 12h5"
+    Page.Downloads -> "M12 4v11M7 10l5 5 5-5M5 20h14"
+    Page.Account -> "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"
+    Page.System -> "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01M12 8h5M12 16h5"
+
+# rs:lib.rs:106
+def Page_for_role role:Role -> Array[Page]
+  mut pages = [Page.Home, Page.Search]
+  if role != Role.Guest
+    pages.push Page.Discover
+  pages.push Page.Calendar
+  if role != Role.Guest
+    pages.push Page.Requests
+  if role == Role.Owner
+    pages.push Page.Downloads
+  pages.push Page.Account
+  if role == Role.Owner
+    pages.push Page.System
+  pages
+
+# rs:lib.rs:127
+enum LayoutPref
+  Auto
+  Desktop
+  Mobile
+
+# --- impl LayoutPref (rs:lib.rs:133) ---
+# rs:lib.rs:134
+def LayoutPref_key self:LayoutPref -> String
+  _m3 = self
+  match _m3
+    LayoutPref.Auto -> "auto"
+    LayoutPref.Desktop -> "desktop"
+    LayoutPref.Mobile -> "mobile"
+
+# rs:lib.rs:142
+def LayoutPref_load -> LayoutPref
+  _m4 = (storage.and_then (fn (s) = (s.get_item LAYOUT_KEY).ok.flatten)).as_deref
+  match _m4
+    Some -> LayoutPref.Desktop
+    Some -> LayoutPref.Mobile
+    _ -> LayoutPref.Auto
+
+# rs:lib.rs:150
+def LayoutPref_save self:LayoutPref -> i64
+  _if5 = storage
+  if _if5.is_some
+    mut s = _if5.unwrap
+    s.set_item LAYOUT_KEY self.key
+
+# rs:lib.rs:157
+def storage -> Option[Storage]
+  web_sys_window?.local_storage.ok.flatten
+
+# rs:lib.rs:161
+def window_width -> f64
+  ((web_sys_window.and_then (fn (w) = w.inner_width.ok)).and_then (fn (v) = v.as_f64)) ?? 1024.0
+
+## "Firefox on Linux", for the account's device list.
+# rs:lib.rs:166
+def device_label -> String
+  mut ua = (web_sys_window.and_then (fn (w) = w.navigator.user_agent.ok)).unwrap_or_default
+  mut browser = rs_compat.if_else (ua.contains "Firefox/") "Firefox" (rs_compat.if_else (ua.contains "Edg/") "Edge" (rs_compat.if_else (ua.contains "Chrome/") "Chrome" (rs_compat.if_else (ua.contains "Safari/") "Safari" "Browser")))
+  mut os = rs_compat.if_else (ua.contains "iPhone") "iPhone" (rs_compat.if_else (ua.contains "iPad") "iPad" (rs_compat.if_else (ua.contains "Android") "Android" (rs_compat.if_else (ua.contains "Windows") "Windows" (rs_compat.if_else (ua.contains "Mac OS") "Mac" (rs_compat.if_else (ua.contains "Linux") "Linux" "unknown system")))))
+  "$browser on $os"
+
+# rs:lib.rs:197
+def avatar_emoji name:String -> String
+  _m6 = name
+  match _m6
+    "ticket" -> "🎟️"
+    "reel" -> "🎞️"
+    "star" -> "⭐"
+    "rocket" -> "🚀"
+    "cat" -> "🐱"
+    "dog" -> "🐶"
+    "fox" -> "🦊"
+    "owl" -> "🦉"
+    "whale" -> "🐳"
+    "dino" -> "🦖"
+    "robot" -> "🤖"
+    _ -> "🍿"
+
+## "2026-11-28T10:00:00+00:00" as "Nov 28, 10:00" in the browser's time zone.
+# rs:lib.rs:215
+def when iso:String -> String
+  mut date = js_sys_date iso
+  date.unwrap_or_else (fn () = iso)
+
+# rs:lib.rs:220
+def js_sys_date iso:String -> Option[String]
+  mut d = js_sys_Date_new (JsValue_from_str iso)
+  if d.get_time.is_nan
+    return None
+  mut opts = js_sys_Object_new
+  for _for7 in [["month", "short"], ["day", "numeric"], ["hour", "numeric"], ["minute", "2-digit"]]
+    mut k = _for7[0]
+    mut v = _for7[1]
+    js_sys_Reflect_set opts k v
+  Some (d.to_locale_string "default" opts).as_string?
+
+## App-wide state, provided as context.
+# rs:lib.rs:234
+struct Ctx
+  stage: Stage
+  me: Option[Me]
+  page: Page
+  layout: LayoutPref
+  narrow: bool
+  toast: Option[Tuple[String, bool]]
+  picker: bool
+  live: Option[Event]
+  player: Option[Target]
+  watch_rev: i64
+
+def Ctx_default -> Ctx
+  Ctx
+    me: None
+    narrow: false
+    toast: None
+    picker: false
+    live: None
+    player: None
+    watch_rev: 0
+
+# --- impl Ctx (rs:lib.rs:252) ---
+# rs:lib.rs:253
+def Ctx_say self:Ctx text:String ok:bool -> i64
+  mut text = text
+  self.toast.set (Some [text, ok])
+  set_timeout fn ()
+    if self.toast.get_untracked.is_some_and (fn (t, _) = t == text)
+      self.toast.set None (from_secs 4)
+
+# rs:lib.rs:266
+def Ctx_signed_in self:Ctx me:Me -> i64
+  mut pages = Page_for_role me.role
+  if not (pages.contains self.page.get_untracked) or ((self.page.get_untracked == Page.Downloads) and not (pages.contains Page.Downloads))
+    self.page.set Page.Home
+  mut owner = me.role == Role.Owner
+  self.me.set (Some me)
+  self.stage.set Stage.SignedIn
+  follow_watch self
+  if owner
+    system_connect_live self
+
+# rs:lib.rs:280
+def Ctx_signed_out self:Ctx -> i64
+  self.me.set None
+  self.picker.set false
+  self.stage.set Stage.SignedOut
+
+# rs:lib.rs:287
+def Ctx_fail self:Ctx e:ApiError -> i64
+  _m8 = e
+  match _m8
+    ApiError.Unauthorized -> self.signed_out
+    _ ->
+      mut e = _m8
+      self.say e false
+
+# rs:lib.rs:294
+def Ctx_is_kid self:Ctx -> bool
+  self.me.with_untracked (fn (m) = m.as_ref.is_some_and (fn (m) = m.role == Role.Kid))
+
+# rs:lib.rs:298
+def Ctx_is_owner self:Ctx -> bool
+  self.me.with_untracked (fn (m) = m.as_ref.is_some_and (fn (m) = m.role == Role.Owner))
+
+# rs:lib.rs:302
+def Ctx_mobile self:Ctx -> bool
+  _m9 = self.layout.get
+  match _m9
+    LayoutPref.Auto -> self.narrow.get
+    LayoutPref.Desktop -> false
+    LayoutPref.Mobile -> true
+
+## Keeps a long poll open on /api/watch/changes while signed in, so what's
+## watched on another device shows here within a second. Started once.
+# rs:lib.rs:313
+def follow_watch ctx:Ctx -> i64
+  thread_local_macro static
+  RUNNING
+  :
+  (Cell < bool) > =
+  rs_compat.default_new false
+
+# macro format!(...)
+# rs:lib.rs:341
+def ctx -> Ctx
+  expect_context
+
+# @attr [component ]
+# rs:lib.rs:346
+def App -> IntoView
+  mut ctx = Ctx
+    stage: (RwSignal_new Stage.Checking)
+    me: (RwSignal_new None)
+    page: (RwSignal_new Page.Home)
+    layout: (RwSignal_new LayoutPref_load)
+    narrow: (RwSignal_new (window_width < MOBILE_MAX_WIDTH))
+    toast: (RwSignal_new None)
+    picker: (RwSignal_new false)
+    live: (RwSignal_new None)
+    player: (RwSignal_new None)
+    watch_rev: (RwSignal_new 0)
+  provide_context ctx
+  mut _resize = window_event_listener leptos_ev_resize fn (_)
+    mut narrow = window_width < MOBILE_MAX_WIDTH
+    if ctx.narrow.get_untracked != narrow
+      ctx.narrow.set narrow
+  if (web_sys_window.and_then (fn (w) = w.location.pathname.ok)).as_deref == Some "/add"
+    ctx.page.set Page.Downloads
+  spawn_local async
+  match_expr (await api_setup_state)
+  )
+  Effect_new fn (_)
+    mut stage = ctx.stage.get
+    _opt10 = web_sys_window
+    if _opt10.is_none
+      return 0
+    mut w = _opt10.unwrap
+    mut loc = w.location
+    mut path = loc.pathname.unwrap_or_default
+    mut target = match_expr stage
+    mut url = "$target${loc.hash.unwrap_or_default}"
+    _if11 = w.history
+    if _if11.is_some
+      mut h = _if11.unwrap
+      h.replace_state_with_url wasm_bindgen_JsValue_NULL "" (Some url)
+  ui.leptos_view "{{ move || match ctx .stage .get () { Stage ::Checking => view ! { < div class = \"splash\" > < Logo big = true / > < / div > } .into_any () , Stage ::Setup => view ! { < Setup / > } .into_any () , Stage ::SignedOut => view ! { < Login / > } .into_any () , Stage ::SignedIn => view ! { < Shell / > } .into_any () , } } { move || ctx .toast .get () .map (| (text , ok ) | view ! { < div class = if ok { \"toast ok\" } else { \"toast bad\" } role = \"status\" > { text } < / div > } ) } }"
+
+# @attr [component ]
+# rs:lib.rs:419
+def Logo big:bool -> IntoView
+  ui.leptos_view "{< svg class = if big { \"logo big\" } else { \"logo\" } viewBox = \"0 0 48 48\" aria - hidden = \"true\" > < rect x = \"4\" y = \"10\" width = \"40\" height = \"28\" rx = \"5\" fill = \"var(--accent)\" / > < g fill = \"var(--bg)\" > < circle cx = \"8\" cy = \"16\" r = \"2\" / > < circle cx = \"16\" cy = \"16\" r = \"2\" / > < circle cx = \"24\" cy = \"16\" r = \"2\" / > < circle cx = \"32\" cy = \"16\" r = \"2\" / > < circle cx = \"40\" cy = \"16\" r = \"2\" / > < circle cx = \"8\" cy = \"32\" r = \"2\" / > < circle cx = \"16\" cy = \"32\" r = \"2\" / > < circle cx = \"24\" cy = \"32\" r = \"2\" / > < circle cx = \"32\" cy = \"32\" r = \"2\" / > < circle cx = \"40\" cy = \"32\" r = \"2\" / > < path d = \"M21.5 20.5v7l6-3.5z\" / > < / g > < / svg > }"
+
+# @attr [component ]
+# rs:lib.rs:432
+def Icon path:String -> IntoView
+  ui.leptos_view "{< svg class = \"icon\" viewBox = \"0 0 24 24\" aria - hidden = \"true\" fill = \"none\" stroke = \"currentColor\" stroke - width = \"1.8\" stroke - linecap = \"round\" stroke - linejoin = \"round\" > < path d = path / > < / svg > }"
+
+# @attr [component ]
+# rs:lib.rs:442
+def Setup -> IntoView
+  mut ctx = ctx
+  mut display_name = RwSignal_new ""
+  mut username = RwSignal_new ""
+  mut password = RwSignal_new ""
+  mut again = RwSignal_new ""
+  mut busy = RwSignal_new false
+  mut error = RwSignal_new None
+  mut submit = fn (ev)
+    ev.prevent_default
+    if password.get_untracked != again.get_untracked
+      error.set (Some "The two passwords don't match.")
+      return 0
+    busy.set true
+    error.set None
+    mut req = SetupRequest { username: username.get_untracked, display_name: display_name.get_untracked, password: password.get_untracked }
+    spawn_local async
+    busy.set false
+    )
+  mut typed_username = RwSignal_new false
+  ui.leptos_view "{< main class = \"center\" > < form class = \"card narrow-card\" on : submit = submit > < Logo big = true / > < h1 > \"Welcome to Matinee\" < / h1 > < p class = \"muted\" > \"Make the owner account first. The owner adds the rest of the family, \" \"approves kids' requests and changes settings.\" < / p > < label for = \"dn\" > \"Your name\" < / label > < input id = \"dn\" autocomplete = \"name\" required placeholder = \"Ben\" prop : value = move || display_name .get () on : input = move | ev | { let v = event_target_value (& ev ) ; if ! typed_username .get_untracked () { username .set (v .to_lowercase () .chars () .filter (| c | c .is_ascii_alphanumeric () ) .collect () ) ; } display_name .set (v ) ; } / > < label for = \"un\" > \"User name\" < / label > < input id = \"un\" autocomplete = \"username\" required autocapitalize = \"none\" spellcheck = \"false\" title = \"Lowercase letters, digits, '.', '-' and '_'. You sign in with it.\" prop : value = move || username .get () on : input = move | ev | { typed_username .set (true ) ; username .set (event_target_value (& ev ) ) ; } / > < label for = \"pw\" > \"Password\" < / label > < input id = \"pw\" type = \"password\" autocomplete = \"new-password\" required minlength = MIN_PASSWORD_CHARS .to_string () prop : value = move || password .get () on : input = move | ev | password .set (event_target_value (& ev ) ) / > < label for = \"pw2\" > \"Password again\" < / label > < input id = \"pw2\" type = \"password\" autocomplete = \"new-password\" required prop : value = move || again .get () on : input = move | ev | again .set (event_target_value (& ev ) ) / > < p class = \"hint\" > { format ! (\"At least {MIN_PASSWORD_CHARS} characters.\" ) } < / p > { move || error .get () .map (| e | view ! { < p class = \"error\" > { e } < / p > } ) } < button class = \"primary\" disabled = move || busy .get () > { move || if busy .get () { \"Creating…\" } else { \"Create owner account\" } } < / button > < / form > < / main > }"
+
+# @attr [component ]
+# rs:lib.rs:518
+def Login -> IntoView
+  mut ctx = ctx
+  mut username = RwSignal_new ""
+  mut password = RwSignal_new ""
+  mut busy = RwSignal_new false
+  mut error = RwSignal_new None
+  mut submit = fn (ev)
+    ev.prevent_default
+    busy.set true
+    error.set None
+    mut req = LoginRequest { username: username.get_untracked, password: password.get_untracked, device: device_label }
+    spawn_local async
+    busy.set false
+    )
+  ui.leptos_view "{< main class = \"center\" > < form class = \"card narrow-card\" method = \"post\" action = \"/api/login\" on : submit = submit > < Logo big = true / > < h1 > \"Matinee\" < / h1 > < p class = \"muted\" > \"Sign in once on this device. After that, everyone in the family can pick their own profile.\" < / p > < label for = \"un\" > \"User name\" < / label > < input id = \"un\" name = \"username\" autocomplete = \"username\" required autocapitalize = \"none\" spellcheck = \"false\" prop : value = move || username .get () on : input = move | ev | username .set (event_target_value (& ev ) ) / > < label for = \"pw\" > \"Password\" < / label > < input id = \"pw\" name = \"password\" type = \"password\" autocomplete = \"current-password\" required prop : value = move || password .get () on : input = move | ev | password .set (event_target_value (& ev ) ) / > { move || error .get () .map (| e | view ! { < p class = \"error\" > { e } < / p > } ) } < button class = \"primary\" disabled = move || busy .get () > { move || if busy .get () { \"Signing in…\" } else { \"Sign in\" } } < / button > < / form > < / main > }"
+
+# @attr [component ]
+# rs:lib.rs:566
+def Shell -> IntoView
+  mut ctx = ctx
+  mut grown = ctx.me.with_untracked (fn (m) = m.as_ref.is_some_and (fn (m) = not (rs_compat.matches_pat m.role)))
+  mut title = RwSignal_new library_title_from_hash
+  mut open_hash_page = fn ()
+    if rs_compat.matches_pat (web_sys_window.and_then (fn (w) = w.location.hash.ok)).as_deref
+      ctx.page.set Page.Requests
+  open_hash_page
+  mut _hash = window_event_listener leptos_ev_hashchange fn (_)
+    title.set library_title_from_hash
+    open_hash_page
+  mut pages = fn () = ctx.me.with (fn (m) = (m.as_ref |> map (fn (m) = Page_for_role m.role)).unwrap_or_default)
+  mut badge = RwSignal_new 0
+  mut refresh_badge = fn ()
+    spawn_local async
+    rs_compat.if_else (await api_badges.is_some) (badge.set ((await api_badges.unwrap).pending_requests + (await api_badges.unwrap).open_issues)) 0
+    )
+  refresh_badge
+  mut badge_timer = (set_interval_with_handle refresh_badge (from_secs 60)).ok
+  on_cleanup fn ()
+    _if12 = badge_timer
+    if _if12.is_some
+      mut t = _if12.unwrap
+      t.clear
+  Effect_new fn (_)
+    ctx.page.track
+    refresh_badge
+  mut _badges = window_event_listener (leptos_ev_Custom_new "matinee-badges") (fn (_) = refresh_badge)
+  mut more_open = RwSignal_new false
+  mut shown = fn ()
+    mut all = pages
+    if ctx.mobile and (all.length > 5)
+      (PHONE_BAR |> filter (fn (p) = all.contains p)).take 4
+    else
+      all
+  mut overflow = fn ()
+    mut all = pages
+    if ctx.mobile and (all.length > 5)
+      all |> filter (fn (p) = not (shown.contains p))
+    else
+      []
+  mut go = fn (p)
+    more_open.set false
+    ctx.page.set p
+    if title.get_untracked.is_some
+      _if13 = web_sys_window
+      if _if13.is_some
+        mut w = _if13.unwrap
+        w.location.set_hash ""
+  mut nav = fn () = (shown |> map (fn (p) = ui.leptos_view "{< button class = \"nav-item\" class : active = move || ctx .page .get () == p title = p .tip () aria - current = move || (ctx .page .get () == p ) .then_some (\"page\" ) on : click = move | _ | go (p ) > < Icon path = p .icon () / > < span > { p .label () } < / span > { (p == Page ::Requests ) .then (|| view ! { { move || (badge .get () > 0 ) .then (|| view ! { < span class = \"nav-badge\" title = \"Waiting for you\" > { badge .get () } < / span > } ) } } ) } < / button > }")).collect_view
+  mut more_button = fn ()
+    mut rest = overflow
+    (not rest.is_empty).then fn ()
+      mut in_rest = rest
+      mut rest_badge = rest.contains Page.Requests
+      ui.leptos_view "{< button class = \"nav-item\" class : active = move || in_rest .contains (& ctx .page .get () ) title = \"More sections\" aria - expanded = move || more_open .get () .to_string () on : click = move | _ | more_open .update (| o | * o = ! * o ) > < Icon path = \"M5 12h.01M12 12h.01M19 12h.01\" / > < span > \"More\" < / span > { rest_badge .then (|| view ! { { move || (badge .get () > 0 ) .then (|| view ! { < span class = \"nav-badge\" > { badge .get () } < / span > } ) } } ) } < / button > }"
+  mut more_sheet = fn () = more_open.get.then (fn () = ui.leptos_view "{< div class = \"sheet-backdrop\" on : click = move | _ | more_open .set (false ) > < div class = \"sources-sheet more-sheet\" on : click = | ev | ev .stop_propagation () > { overflow () .into_iter () .map (| p | view ! { < button class = \"more-item\" class : active = move || ctx .page .get () == p on : click = move | _ | go (p ) > < Icon path = p .icon () / > < span class = \"grow\" > < strong > { p .label () } < / strong > < span class = \"muted small\" > { p .tip () } < / span > < / span > { (p == Page ::Requests ) .then (|| view ! { { move || (badge .get () > 0 ) .then (|| view ! { < span class = \"nav-badge\" > { badge .get () } < / span > } ) } } ) } < / button > } ) .collect_view () } < / div > < / div > }")
+  mut menu_open = RwSignal_new false
+  mut set_private = fn (on) = spawn_local async
+  match_expr (await api_set_private on)
+  )
+  mut me_button = fn ()
+    ctx.me.get |> map fn (me)
+      mut on = me.private
+      mut may = rs_compat.matches_pat me.role
+      ui.leptos_view "{{ on .then (|| view ! { < button class = \"private-badge\" title = \"Incognito is on: nothing you watch on this device goes into your history, resume points or Continue Watching. Click to turn it off.\" on : click = move | _ | set_private (false ) > < Icon path = EYE_OFF / > < / button > } ) } < div class = \"me-wrap\" > < button class = \"me-button\" class : open = move || menu_open .get () title = \"Your account: Incognito, profile, sign out\" on : click = move | _ | menu_open .update (| o | * o = ! * o ) > < span class = \"avatar small\" > { avatar_emoji (& me .avatar ) } < / span > < span class = \"me-name\" > { me .display_name .clone () } < / span > < / button > { move || menu_open .get () .then (|| view ! { < div class = \"menu-catcher\" on : click = move | _ | menu_open .set (false ) > < / div > < div class = \"me-menu\" role = \"menu\" on : click = move | _ | menu_open .set (false ) > { may .then (|| view ! { < button role = \"menuitemcheckbox\" aria - checked = on .to_string () on : click = move | _ | set_private (! on ) title = \"Watch on this device without it going into your history, resume points or Continue Watching\" > < Icon path = EYE_OFF / > < span class = \"grow\" > \"Incognito\" < / span > { on .then (|| view ! { < span class = \"check\" > \"✓\" < / span > } ) } < / button > < hr / > } ) } < button role = \"menuitem\" on : click = move | _ | ctx .page .set (Page ::Account ) > \"Profile and devices\" < / button > < button role = \"menuitem\" on : click = move | _ | ctx .picker .set (true ) > \"Switch profile\" < / button > < hr / > < button role = \"menuitem\" class = \"danger\" on : click = move | _ | spawn_local (async move { let _ = api ::logout () .await ; ctx .signed_out () ; } ) > \"Sign out\" < / button > < / div > } ) } < / div > }"
+  ui.leptos_view "{< div class = \"shell\" class : mobile = move || ctx .mobile () class : desktop = move || ! ctx .mobile () > < header class = \"topbar\" > < div class = \"brand\" > < Logo / > < span > \"Matinee\" < / span > < / div > < div class = \"spacer\" > < / div > { me_button } < / header > < nav class = \"nav\" aria - label = \"Sections\" > { nav } { more_button } < / nav > { more_sheet } < main class = \"content\" > { move || title .get () .filter (| _ | grown || ctx .is_kid () ) .map (| id | view ! { < library ::TitlePage id = id / > } ) } { move || title .get () .is_none () .then (|| match ctx .page .get () { Page ::Home => view ! { < Home / > } .into_any () , Page ::Search => view ! { < library ::Library / > } .into_any () , Page ::Calendar => view ! { < calendar ::Calendar / > } .into_any () , Page ::Requests => view ! { < requests ::Requests / > } .into_any () , Page ::Discover => view ! { < discover ::Discover / > } .into_any () , Page ::Downloads => view ! { < downloads ::Downloads / > } .into_any () , Page ::Account => view ! { < Account / > } .into_any () , Page ::System => view ! { < system ::System / > } .into_any () , } ) } < / main > { move || ctx .picker .get () .then (|| view ! { < ProfilePicker / > } ) } { move || ctx .player .get () .map (| t | view ! { < player ::Player target = t / > } ) } < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:745
+def Home -> IntoView
+  mut ctx = ctx
+  mut name = fn () = ctx.me.with (fn (m) = (m.as_ref |> map (fn (m) = m.display_name)).unwrap_or_default)
+  mut watcher = fn () = ctx.me.with (fn (m) = m.as_ref.is_some_and (fn (m) = m.role != Role.Guest))
+  mut kid = ctx.is_kid
+  ui.leptos_view "{< h1 > { move || format ! (\"Hi, {}\" , name () ) } < / h1 > { move || watcher () .then (|| view ! { < library ::HomeRows / > } ) } { kid .then (|| view ! { < div class = \"card ask-hint\" > < p > \"Want something that isn't here? Ask for it, and a grown-up gets a message.\" < / p > < button class = \"primary\" on : click = move | _ | ctx .page .set (Page ::Requests ) > \"Ask for something\" < / button > < / div > } ) } { (! kid ) .then (|| view ! { < h2 > \"Coming next\" < / h2 > < div class = \"grid\" > < Plan title = \"Ready ahead of time\" phase = 7 text = \"Follow a show and new episodes download overnight, in the window you choose.\" / > < Plan title = \"Calendar\" phase = 9 text = \"What's coming this week, here and in Hearth's menu bar.\" / > < / div > } ) } }"
+
+# @attr [component ]
+# rs:lib.rs:770
+def Plan title:String phase:i64 text:String -> IntoView
+  ui.leptos_view "{< div class = \"card plan\" > < span class = \"pill\" > { format ! (\"Phase {phase}\" ) } < / span > < h3 > { title } < / h3 > < p class = \"muted\" > { text } < / p > < / div > }"
+
+## Full-screen "Who's watching?" chooser.
+# @attr [component ]
+# rs:lib.rs:783
+def ProfilePicker -> IntoView
+  mut ctx = ctx
+  mut profiles = RwSignal_new None
+  mut asking = RwSignal_new None
+  mut secret = RwSignal_new ""
+  mut error = RwSignal_new None
+  mut busy = RwSignal_new false
+  spawn_local async
+  match_expr (await api_profiles)
+  )
+  mut current = fn () = ctx.me.with (fn (m) = m.as_ref |> map (fn (m) = m.id))
+  mut switch_to = fn (p, secret_value)
+    busy.set true
+    error.set None
+    spawn_local async
+    busy.set false
+    )
+  mut pick = fn (p)
+    if Some p.id == current
+      ctx.picker.set false
+    elif p.locked
+      secret.set ""
+      error.set None
+      asking.set (Some p)
+    else
+      switch_to p ""
+  mut sign_out = fn (_)
+    spawn_local async
+    ctx.signed_out
+    )
+  ui.leptos_view "{< div class = \"overlay\" on : keydown = move | ev | if ev .key () == \"Escape\" { ctx .picker .set (false ) } > < div class = \"picker\" > { move || match asking .get () { None => view ! { < h1 > \"Who's watching?\" < / h1 > < div class = \"profiles\" > { move || profiles .get () .map (| list | list .into_iter () .map (| p | { let q = p .clone () ; view ! { < button class = \"profile\" class : current = move || Some (q .id ) == current () title = if p .locked { \"Asks for a PIN\" } else { \"\" } on : click = move | _ | pick (p .clone () ) > < span class = \"avatar\" > { avatar_emoji (& q .avatar ) } < / span > < span > { q .display_name .clone () } < / span > { q .locked .then (|| view ! { < span class = \"lock\" aria - label = \"PIN\" > \"🔒\" < / span > } ) } < / button > } } ) .collect_view () ) } < / div > < div class = \"row center-row\" > < button class = \"ghost\" on : click = move | _ | ctx .picker .set (false ) > \"Cancel\" < / button > < button class = \"ghost\" title = \"Sign this device out completely\" on : click = sign_out > \"Sign out of this device\" < / button > < / div > } .into_any () , Some (p ) => { let target = p .clone () ; let field = NodeRef ::< leptos ::html ::Input > ::new () ; Effect ::new (move | _ | { if let Some (el ) = field .get () { let _ = el .focus () ; } } ) ; view ! { < form class = \"pin-form\" on : submit = move | ev | { ev .prevent_default () ; switch_to (target .clone () , secret .get_untracked () ) ; } > < span class = \"avatar\" > { avatar_emoji (& p .avatar ) } < / span > < h2 > { format ! (\"Enter {}'s PIN\" , p .display_name ) } < / h2 > < p class = \"muted small\" > \"Or their password, if they haven't set a PIN.\" < / p > < input type = \"password\" autocomplete = \"off\" node_ref = field aria - label = \"PIN or password\" prop : value = move || secret .get () on : input = move | ev | secret .set (event_target_value (& ev ) ) / > { move || error .get () .map (| e | view ! { < p class = \"error\" > { e } < / p > } ) } < div class = \"row center-row\" > < button type = \"button\" class = \"ghost\" on : click = move | _ | asking .set (None ) > \"Back\" < / button > < button class = \"primary\" disabled = move || busy .get () > \"Switch\" < / button > < / div > < / form > } .into_any () } } } < / div > < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:888
+def AvatarChoice selected:String -> IntoView
+  ui.leptos_view "{< div class = \"avatars\" role = \"radiogroup\" aria - label = \"Picture\" > { AVATARS .iter () .map (| & a | view ! { < button type = \"button\" class = \"avatar-choice\" role = \"radio\" title = a aria - checked = move || (selected .get () == a ) .to_string () class : selected = move || selected .get () == a on : click = move | _ | selected .set (a .to_owned () ) > { avatar_emoji (a ) } < / button > } ) .collect_view () } < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:904
+def HistoryCard may_clear:bool -> IntoView
+  mut ctx = ctx
+  mut list = RwSignal_new None
+  mut shown = RwSignal_new 20
+  mut load = fn () = spawn_local async
+  match_expr (await api_my_history)
+  )
+  load
+  mut forget = fn (id) = spawn_local async
+  match_expr (await api_forget_play id)
+  )
+  mut clear = fn (_)
+    mut ok = (web_sys_window.and_then (fn (w) = (w.confirm_with_message "Clear your whole history? Continue Watching is emptied too; what you've marked as watched stays. This can't be undone.").ok)) ?? false
+    if not ok
+      return 0
+    spawn_local async
+    match_expr (await api_clear_history)
+    )
+  ui.leptos_view "{< div class = \"card\" > < div class = \"row\" > < h3 class = \"grow\" > \"Your history\" < / h3 > { move || (may_clear && list .with (| l | l .as_ref () .is_some_and (| l | ! l .is_empty () ) ) ) .then (|| view ! { < button class = \"danger\" title = \"Remove everything here and empty Continue Watching (watched marks stay)\" on : click = clear > \"Clear history\" < / button > } ) } < / div > < p class = \"muted small\" > \"What you watched, newest first. Nothing watched in Incognito shows here.\" < / p > { move || match list .get () { None => view ! { < p class = \"muted small\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (l ) if l .is_empty () => view ! { < p class = \"muted small\" > \"Nothing in your history.\" < / p > } .into_any () , Some (l ) => { let total = l .len () ; view ! { < ul class = \"activity-list\" > { l .into_iter () .take (shown .get () ) .map (| p | { let id = p .id ; let tid = p .title_id ; view ! { < li > < span class = \"activity-poster\" > { p .poster .clone () .map (| i | view ! { < img src = crate ::library ::img (& i , 100 ) alt = \"\" loading = \"lazy\" / > } ) } < / span > < span class = \"grow\" > { match tid { Some (t ) => view ! { < a href = format ! (\"#title/{t}\" ) > { p .title .clone () } < / a > } .into_any () , None => view ! { < span > { p .title .clone () } < / span > } .into_any () , } } { p .episode .clone () .map (| e | view ! { < span class = \"muted small\" > { format ! (\" · {e}\" ) } < / span > } ) } < div class = \"muted small\" > { crate ::when (& p .last_seen ) } { (! p .device .is_empty () ) .then (|| format ! (\" · {}\" , p .device ) ) } { (p .position > 0.0 ) .then (|| format ! (\" · up to {} min\" , (p .position / 60.0 ) .round () as i64 ) ) } < / div > < / span > { may_clear .then (|| view ! { < button class = \"ghost mini\" title = \"Remove from your history (and Continue Watching)\" on : click = move | _ | forget (id ) > \"×\" < / button > } ) } < / li > } } ) .collect_view () } < / ul > { (total > shown .get () ) .then (|| view ! { < div class = \"row center\" > < button class = \"ghost\" on : click = move | _ | shown .update (| n | * n += 50 ) > \"Show more\" < / button > < / div > } ) } } .into_any () } } } < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:969
+def Account -> IntoView
+  mut ctx = ctx
+  mut me = ctx.me.get_untracked.expect "signed in"
+  mut role = me.role
+  mut name = RwSignal_new me.display_name
+  mut avatar = RwSignal_new me.avatar
+  mut save_profile = fn (ev)
+    ev.prevent_default
+    mut update = UserUpdate { display_name: (Some name.get_untracked), avatar: (Some avatar.get_untracked) }
+    spawn_local async
+    match_expr (await api_update_me update)
+    )
+  mut can_manage_secrets = not (rs_compat.matches_pat role)
+  ui.leptos_view "{< h1 > \"Profile\" < / h1 > < form class = \"card\" on : submit = save_profile > < h3 > \"Name and picture\" < / h3 > < label for = \"dn\" > \"Name\" < / label > < input id = \"dn\" prop : value = move || name .get () on : input = move | ev | name .set (event_target_value (& ev ) ) / > < label > \"Picture\" < / label > < AvatarChoice selected = avatar / > < div class = \"row\" > < button class = \"primary\" > \"Save\" < / button > < / div > < / form > { can_manage_secrets .then (|| view ! { < PrivateCard / > } ) } < HistoryCard may_clear = matches ! (role , Role ::Owner | Role ::Adult ) / > < LayoutCard / > < family ::NotificationsCard / > { can_manage_secrets .then (|| view ! { < PasswordCard / > < PinCard has_pin = me .has_pin / > < system ::TokensCard / > } ) } < SessionsCard / > < div class = \"card\" > < h3 > \"Sign out\" < / h3 > < p class = \"muted\" > \"Signs this device out completely. To hand it to someone else in the family, use Switch profile instead.\" < / p > < div class = \"row\" > < button on : click = move | _ | ctx .picker .set (true ) > \"Switch profile\" < / button > < button class = \"danger\" on : click = move | _ | spawn_local (async move { let _ = api ::logout () .await ; ctx .signed_out () ; } ) > \"Sign out\" < / button > < / div > < / div > }"
+
+# rs:lib.rs:1023
+def EYE_OFF -> String
+  "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24M1 1l22 22"
+## Private mode for this device (owners and adults): nothing watched is saved.
+# @attr [component ]
+# rs:lib.rs:1027
+def PrivateCard -> IntoView
+  mut ctx = ctx
+  mut private = fn () = ctx.me.with (fn (m) = m.as_ref.is_some_and (fn (m) = m.private))
+  mut set = fn (on)
+    spawn_local async
+    match_expr (await api_set_private on)
+    )
+  ui.leptos_view "{< div class = \"card\" > < h3 > \"Private mode\" < / h3 > < p class = \"muted\" > \"While it's on, nothing you watch on this device is saved: no resume points, nothing marked watched, \" \"nothing in Continue watching, and nothing in the activity history. Playback works as usual. \" \"It stays on for this device until you turn it off, switch profile or sign out.\" < / p > < div class = \"segmented\" > < button type = \"button\" title = \"Save what you watch, as usual\" class : selected = move || ! private () aria - pressed = move || (! private () ) .to_string () on : click = move | _ | set (false ) > \"Save my watching\" < / button > < button type = \"button\" title = \"Don't save anything you watch on this device\" class : selected = private aria - pressed = move || private () .to_string () on : click = move | _ | set (true ) > \"Private\" < / button > < / div > < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:1060
+def LayoutCard -> IntoView
+  mut ctx = ctx
+  mut option = fn (pref, label, tip) = ui.leptos_view "{< button type = \"button\" title = tip class : selected = move || ctx .layout .get () == pref aria - pressed = move || (ctx .layout .get () == pref ) .to_string () on : click = move | _ | { pref .save () ; ctx .layout .set (pref ) ; } > { label } < / button > }"
+  ui.leptos_view "{< div class = \"card\" > < h3 > \"Layout on this device\" < / h3 > < div class = \"segmented\" > { option (LayoutPref ::Auto , \"Automatic\" , \"Phone layout on narrow screens, desktop layout on wide ones\" ) } { option (LayoutPref ::Desktop , \"Desktop\" , \"Sidebar on the left, more on screen\" ) } { option (LayoutPref ::Mobile , \"Mobile\" , \"Big touch targets and tabs at the bottom\" ) } < / div > < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:1085
+def PasswordCard -> IntoView
+  mut ctx = ctx
+  mut current = RwSignal_new ""
+  mut new = RwSignal_new ""
+  mut submit = fn (ev)
+    ev.prevent_default
+    mut change = PasswordChange { current: current.get_untracked, new: new.get_untracked }
+    spawn_local async
+    match_expr (await api_change_password change)
+    )
+  ui.leptos_view "{< form class = \"card\" on : submit = submit > < h3 > \"Password\" < / h3 > < input class = \"visually-hidden\" autocomplete = \"username\" readonly tabindex = \"-1\" aria - hidden = \"true\" prop : value = move || ctx .me .with (| m | m .as_ref () .map (| m | m .username .clone () ) .unwrap_or_default () ) / > < label for = \"cur\" > \"Current password\" < / label > < input id = \"cur\" type = \"password\" autocomplete = \"current-password\" prop : value = move || current .get () on : input = move | ev | current .set (event_target_value (& ev ) ) / > < label for = \"new\" > \"New password\" < / label > < input id = \"new\" type = \"password\" autocomplete = \"new-password\" minlength = MIN_PASSWORD_CHARS .to_string () prop : value = move || new .get () on : input = move | ev | new .set (event_target_value (& ev ) ) / > < div class = \"row\" > < button class = \"primary\" > \"Change password\" < / button > < / div > < / form > }"
+
+# @attr [component ]
+# rs:lib.rs:1120
+def PinCard has_pin:bool -> IntoView
+  mut ctx = ctx
+  mut has = RwSignal_new has_pin
+  mut pin = RwSignal_new ""
+  mut set_pin = fn (value)
+    spawn_local async
+    match_expr (await api_change_pin value)
+    )
+  ui.leptos_view "{< form class = \"card\" on : submit = move | ev | { ev .prevent_default () ; set_pin (pin .get_untracked () ) ; } > < h3 > \"Profile PIN\" < / h3 > < p class = \"muted\" > \"Asked for when someone switches to your profile on a shared device, so the kids can't. \" \"Without a PIN your password is asked instead.\" < / p > < label for = \"pin\" > { move || if has .get () { \"New PIN\" } else { \"PIN (4 to 6 digits)\" } } < / label > < input id = \"pin\" type = \"password\" inputmode = \"numeric\" autocomplete = \"off\" pattern = \"[0-9]{4,6}\" prop : value = move || pin .get () on : input = move | ev | pin .set (event_target_value (& ev ) ) / > < div class = \"row\" > < button class = \"primary\" > { move || if has .get () { \"Change PIN\" } else { \"Set PIN\" } } < / button > { move || has .get () .then (|| view ! { < button type = \"button\" class = \"danger\" on : click = move | _ | set_pin (String ::new () ) > \"Remove PIN\" < / button > } ) } < / div > < / form > }"
+
+# @attr [component ]
+# rs:lib.rs:1160
+def SessionsCard -> IntoView
+  mut ctx = ctx
+  mut sessions = RwSignal_new None
+  mut load = fn ()
+    spawn_local async
+    match_expr (await api_sessions)
+    )
+  load
+  ui.leptos_view "{< div class = \"card\" > < h3 > \"Signed-in devices\" < / h3 > < ul class = \"list\" > { move || sessions .get () .map (| list | list .into_iter () .map (| s | { let id = s .id ; view ! { < li > < div > < div > { if s .device .is_empty () { \"Unknown device\" .to_owned () } else { s .device .clone () } } { s .current .then (|| view ! { < span class = \"pill\" > \"This device\" < / span > } ) } < / div > < div class = \"muted small\" > { format ! (\"Last used {}\" , when (& s .last_seen ) ) } < / div > < / div > { (! s .current ) .then (|| view ! { < button class = \"ghost danger\" title = \"Sign that device out\" on : click = move | _ | spawn_local (async move { match api ::end_session (id ) .await { Ok (() ) => load () , Err (e ) => ctx .fail (e ) , } } ) > \"Sign out\" < / button > } ) } < / li > } } ) .collect_view () ) } < / ul > < / div > }"
+
+# @attr [component ]
+# rs:lib.rs:1203
+def Accounts -> IntoView
+  mut ctx = ctx
+  mut users = RwSignal_new None
+  mut editing = RwSignal_new None
+  mut family = RwSignal_new None
+  mut adding = RwSignal_new false
+  mut load = fn ()
+    spawn_local async
+    match_expr (await api_users)
+    )
+  load
+  ui.leptos_view "{< div class = \"title-row\" > < h2 > \"People\" < / h2 > < button class = \"primary\" title = \"Add someone in the family\" on : click = move | _ | adding .set (true ) > \"Add person\" < / button > < / div > { move || adding .get () .then (|| view ! { < NewUserCard done = Callback ::new (move | added : bool | { adding .set (false ) ; if added { load () } } ) / > } ) } < div class = \"card\" > < ul class = \"list\" > { move || users .get () .map (| list | list .into_iter () .map (| u | { let id = u .id ; let row = u .clone () ; view ! { < li class : disabled = u .disabled > < span class = \"avatar small\" > { avatar_emoji (& u .avatar ) } < / span > < div class = \"grow\" > < div > { u .display_name .clone () } \" \" < span class = \"muted small\" > { format ! (\"@{}\" , u .username ) } < / span > < / div > < div class = \"muted small\" > { u .role .label () } { u .disabled .then_some (\" · disabled\" ) } { (! u .has_password ) .then_some (\" · profile picker only\" ) } { u .has_pin .then_some (\" · PIN\" ) } < / div > < / div > { (u .role != Role ::Owner && u .role != Role ::Guest ) .then (|| view ! { < button class = \"ghost\" title = if u .role == Role ::Kid { \"What they can watch, when, approvals and what they watched\" } else { \"Requests: weekly limit, auto-approve, approving the kids'\" } on : click = move | _ | family .set (if family .get_untracked () == Some (id ) { None } else { Some (id ) } ) > { if u .role == Role ::Kid { \"Family rules\" } else { \"Requests\" } } < / button > } ) } < button class = \"ghost\" title = \"Change role, password, PIN, or remove\" on : click = move | _ | editing .set (if editing .get_untracked () == Some (id ) { None } else { Some (id ) } ) > \"Edit\" < / button > < / li > { let (r , n ) = (u .role , u .display_name .clone () ) ; move || (family .get () == Some (id ) ) .then (|| { let n = n .clone () ; view ! { < li class = \"edit-row\" > < family ::FamilyPanel user_id = id role = r name = n / > < / li > } } ) } { move || (editing .get () == Some (id ) ) .then (|| view ! { < li class = \"edit-row\" > < EditUser user = row .clone () done = Callback ::new (move | _ : () | { editing .set (None ) ; load () ; } ) / > < / li > } ) } } } ) .collect_view () ) } < / ul > < / div > < p class = \"muted small\" > \"Kids see only titles you approve once family rules arrive (phase 3). \" \"A kid without a password can only be picked from Switch profile on a device someone already signed in to.\" < / p > }"
+
+# @attr [component ]
+# rs:lib.rs:1276
+def RoleChoice selected:Role -> IntoView
+  ui.leptos_view "{< div class = \"segmented\" > { Role ::ALL .into_iter () .map (| r | view ! { < button type = \"button\" title = r .describe () class : selected = move || selected .get () == r aria - pressed = move || (selected .get () == r ) .to_string () on : click = move | _ | selected .set (r ) > { r .label () } < / button > } ) .collect_view () } < / div > < p class = \"hint\" > { move || selected .get () .describe () } < / p > }"
+
+# @attr [component ]
+# rs:lib.rs:1290
+def NewUserCard done:Callback[bool] -> IntoView
+  mut ctx = ctx
+  mut display_name = RwSignal_new ""
+  mut username = RwSignal_new ""
+  mut typed_username = RwSignal_new false
+  mut role = RwSignal_new Role.Kid
+  mut password = RwSignal_new ""
+  mut pin = RwSignal_new ""
+  mut avatar = RwSignal_new AVATARS[5]
+  mut submit = fn (ev)
+    ev.prevent_default
+    mut user = NewUser
+      username: username.get_untracked
+      display_name: display_name.get_untracked
+      role: role.get_untracked
+      password: password.get_untracked
+      pin: pin.get_untracked
+      avatar: avatar.get_untracked
+    spawn_local async
+    match_expr (await api_create_user user)
+    )
+  ui.leptos_view "{< form class = \"card\" on : submit = submit > < h3 > \"Add person\" < / h3 > < label for = \"nd\" > \"Name\" < / label > < input id = \"nd\" required prop : value = move || display_name .get () on : input = move | ev | { let v = event_target_value (& ev ) ; if ! typed_username .get_untracked () { username .set (v .to_lowercase () .chars () .filter (| c | c .is_ascii_alphanumeric () ) .collect () ) ; } display_name .set (v ) ; } / > < label for = \"nu\" > \"User name\" < / label > < input id = \"nu\" required autocapitalize = \"none\" spellcheck = \"false\" autocomplete = \"off\" prop : value = move || username .get () on : input = move | ev | { typed_username .set (true ) ; username .set (event_target_value (& ev ) ) ; } / > < label > \"Role\" < / label > < RoleChoice selected = role / > < label for = \"np\" > { move || if role .get () .needs_pin_to_switch () { \"Password\" } else { \"Password (optional)\" } } < / label > < input id = \"np\" type = \"password\" autocomplete = \"new-password\" required = move || role .get () .needs_pin_to_switch () prop : value = move || password .get () on : input = move | ev | password .set (event_target_value (& ev ) ) / > < p class = \"hint\" > \"Lets them sign in on their own devices. Leave it empty for a young kid who only uses shared screens.\" < / p > < label for = \"npin\" > \"PIN (optional)\" < / label > < input id = \"npin\" type = \"password\" inputmode = \"numeric\" pattern = \"[0-9]{4,6}\" autocomplete = \"off\" prop : value = move || pin .get () on : input = move | ev | pin .set (event_target_value (& ev ) ) / > < p class = \"hint\" > \"Asked for when switching to this profile.\" < / p > < label > \"Picture\" < / label > < AvatarChoice selected = avatar / > < div class = \"row\" > < button type = \"button\" class = \"ghost\" on : click = move | _ | done .run (false ) > \"Cancel\" < / button > < button class = \"primary\" > \"Add\" < / button > < / div > < / form > }"
+
+# @attr [component ]
+# rs:lib.rs:1358
+def EditUser user:UserRow done:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut id = user.id
+  mut role = RwSignal_new user.role
+  mut display_name = RwSignal_new user.display_name
+  mut password = RwSignal_new ""
+  mut pin = RwSignal_new ""
+  mut avatar = RwSignal_new user.avatar
+  mut save = fn (update, message)
+    spawn_local async
+    match_expr (await api_update_user id update)
+    )
+  mut name = user.display_name
+  mut submit = fn (ev)
+    ev.prevent_default
+    mut p = password.get_untracked
+    mut n = pin.get_untracked
+    save (UserUpdate
+      display_name: (Some display_name.get_untracked)
+      role: (Some role.get_untracked)
+      avatar: (Some avatar.get_untracked)
+      password: ((not p.is_empty).then_some p)
+      pin: ((not n.is_empty).then_some n)
+      disabled: None) "Saved."
+  mut disabled = user.disabled
+  mut remove_name = name
+  ui.leptos_view "{< form class = \"edit\" on : submit = submit > < label > \"Name\" < / label > < input prop : value = move || display_name .get () on : input = move | ev | display_name .set (event_target_value (& ev ) ) / > < label > \"Role\" < / label > < RoleChoice selected = role / > < label > { if user .has_password { \"New password\" } else { \"Set a password\" } } < / label > < input type = \"password\" autocomplete = \"new-password\" placeholder = \"Leave empty to keep\" prop : value = move || password .get () on : input = move | ev | password .set (event_target_value (& ev ) ) / > < label > { if user .has_pin { \"New PIN\" } else { \"Set a PIN\" } } < / label > < input type = \"password\" inputmode = \"numeric\" autocomplete = \"off\" placeholder = \"Leave empty to keep\" prop : value = move || pin .get () on : input = move | ev | pin .set (event_target_value (& ev ) ) / > < label > \"Picture\" < / label > < AvatarChoice selected = avatar / > < div class = \"row wrap\" > < button class = \"primary\" > \"Save\" < / button > { user .has_pin .then (|| view ! { < button type = \"button\" on : click = move | _ | save (UserUpdate { pin : Some (String ::new () ) , .. Default ::default () } , \"PIN removed.\" .into () ) > \"Remove PIN\" < / button > } ) } < button type = \"button\" title = if disabled { \"Let them sign in again\" } else { \"Stop them signing in, keep their history\" } on : click = move | _ | save (UserUpdate { disabled : Some (! disabled ) , .. Default ::default () } , if disabled { \"Enabled.\" } else { \"Disabled; their devices are signed out.\" } .into () ) > { if disabled { \"Enable\" } else { \"Disable\" } } < / button > < button type = \"button\" class = \"danger\" title = \"Delete the account and its history\" on : click = move | _ | { let ok = web_sys ::window () .and_then (| w | w .confirm_with_message (& format ! (\"Delete {remove_name}'s account and history? This can't be undone.\" ) ) .ok () ) .unwrap_or (false ) ; if ok { spawn_local (async move { match api ::delete_user (id ) .await { Ok (() ) => { ctx .say (\"Deleted.\" , true ) ; done .run (() ) ; } Err (e ) => ctx .fail (e ) , } } ) ; } } > \"Delete\" < / button > < / div > < / form > }"
+

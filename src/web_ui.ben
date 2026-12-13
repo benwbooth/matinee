@@ -1,0 +1,66 @@
+## Matinee Web PWA (Leptos-style SSR + Hydration SPA via stdlib/web.ben)
+import json
+import string
+import web
+import core
+from core import MatineeStore
+
+def phone_bar_pages -> Array[String]
+  ["home", "search", "discover", "requests", "calendar"]
+
+def render_spa_index store:MatineeStore -> String
+  mut app = web.web_app_new
+  sig_page = web.web_signal app "home"
+  root = web.web_el app "div" ""
+  web.web_attr app root "id" "matinee-app"
+  web.web_attr app root "class" "matinee-shell"
+
+  ## Desktop Sidebar
+  sidebar = web.web_el app "aside" ""
+  web.web_attr app sidebar "class" "sidebar"
+  brand = web.web_el app "div" "Matinee"
+  web.web_attr app brand "class" "brand"
+  web.web_append app sidebar brand
+
+  nav_pages = ["home", "search", "discover", "calendar", "requests", "downloads", "system"]
+  nav_labels = ["Home", "Library", "Discover", "Calendar", "Requests", "Downloads", "System"]
+  mut i: i64 = 0
+  while i < nav_pages.length
+    p = nav_pages[i]
+    lbl = nav_labels[i]
+    btn = web.web_el app "button" lbl
+    web.web_attr app btn "class" "nav-btn"
+    web.web_on_click app btn "nav:$p"
+    web.web_append app sidebar btn
+    i += 1
+  web.web_append app root sidebar
+
+  ## Main Content
+  main = web.web_el app "main" ""
+  web.web_attr app main "class" "content"
+  hdr = web.web_text_bound app "h1" sig_page
+  web.web_append app main hdr
+
+  titles = core.list_titles store "" "" false "title"
+  grid = web.web_el app "div" ""
+  web.web_attr app grid "class" "poster-grid"
+  for t in titles
+    card = web.web_el app "article" "${t.title} (${t.year})"
+    web.web_attr app card "class" "poster-card"
+    web.web_on_click app card "open:${t.id}"
+    web.web_append app grid card
+  web.web_append app main grid
+  web.web_append app root main
+
+  ## Mobile Bottom Bar (PHONE_BAR)
+  pbar = web.web_el app "nav" ""
+  web.web_attr app pbar "class" "phone-bar"
+  for pb in phone_bar_pages
+    b = web.web_el app "button" pb
+    web.web_on_click app b "nav:$pb"
+    web.web_append app pbar b
+  web.web_append app root pbar
+
+  raw = web.web_render_page app root "Matinee"
+  css = "<style>:root{color-scheme:dark;background:#0b0b0f;color:#f3f3f6;font-family:system-ui,sans-serif}body{margin:0}.matinee-shell{display:flex;min-height:100vh}.sidebar{width:220px;background:#101016;padding:16px;display:flex;flex-direction:column;gap:6px;border-right:1px solid rgba(255,255,255,.07)}.brand{font-weight:700;font-size:18px;color:#c0172f;margin-bottom:12px}.nav-btn{background:transparent;border:0;color:#f3f3f6;text-align:left;padding:8px 12px;border-radius:8px;cursor:pointer}.nav-btn:hover{background:rgba(255,255,255,.06)}.content{flex:1;padding:24px}.poster-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:16px}.poster-card{background:#15151c;border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:14px;min-height:180px;cursor:pointer}.phone-bar{display:none}@media(max-width:760px){.sidebar{display:none}.phone-bar{display:flex;position:fixed;bottom:0;left:0;right:0;background:#101016;border-top:1px solid rgba(255,255,255,.08);justify-content:space-around;padding:8px}}</style>"
+  string.replace raw "</head>" "$css</head>"

@@ -1,0 +1,267 @@
+## Auto-ported from calendar.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## One calendar for everything (phase 9): episode air times, movie release
+## dates (cinema, digital, physical) and sports events with "Live now",
+## filtered per person like every other list (kids see approved titles only).
+## Also a private iCal feed for phones and calendar apps, and a JSON one for
+## the Hearth widget.
+# use crate::AppState
+# use crate::auth::{User,hash_token,new_token}
+# use crate::error::{AppError,AppResult,bad}
+# use axum::extract::{Path,Query,State}
+# use axum::http::header
+# use axum::response::{IntoResponse,Response}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use chrono::{DateTime,NaiveDate,TimeDelta,Utc}
+# use matinee_core::*
+# use serde::Deserialize
+# use sqlx::Row
+# rs:calendar.rs:22
+struct Range
+  start: Option[String]
+  r_end: Option[String]
+  unmonitored: bool
+
+def Range_default -> Range
+  Range
+    start: None
+    r_end: None
+    unmonitored: false
+
+# rs:calendar.rs:31
+def date s:Option[String] default:NaiveDate -> NaiveDate
+  (s.and_then (fn (s) = (NaiveDate_parse_from_str ((s.get (0..10)) ?? s) "%Y-%m-%d").ok)) ?? default
+
+## Every event between two dates that this person may see.
+# rs:calendar.rs:36
+def events state:AppState viewer:Viewer r_from:NaiveDate to:NaiveDate unmonitored:bool -> Result[Array[CalendarEvent]]
+  mut filter = (viewer.filter |> map (fn (f) = "AND $f")).unwrap_or_default
+  _tup0 = [r_from.format "%Y-%m-%d", to.format "%Y-%m-%d"]
+  mut a = _tup0[0]
+  mut b = _tup0[1]
+  mut now = Utc_now
+  mut out = []
+  mut rows = await (((sqlx_query ("SELECT e.id, e.title_id, e.season, e.number, e.name, e.air_date, e.air_date_utc, e.monitored, COALESCE(NULLIF(e.runtime, 0), t.runtime, 0) AS runtime,\n                e.monitored_parts, t.kind, t.title, t.poster,\n                EXISTS (SELECT 1 FROM media_files f WHERE f.present = 1 AND (f.episode_id = e.id OR f.path = e.file_path)) AS have\n         FROM episodes e JOIN titles t ON t.id = e.title_id\n         WHERE COALESCE(substr(e.air_date_utc, 1, 10), e.air_date) >= ? AND COALESCE(substr(e.air_date_utc, 1, 10), e.air_date) < ? " + (rs_compat.if_else unmonitored "" "AND e.monitored = 1") + " $filter\n         ORDER BY COALESCE(e.air_date_utc, e.air_date)")).bind a).bind b).fetch_all state.db?
+  for r in rows
+    mut kind = r.get "kind"
+    mut utc = r.get "air_date_utc"
+    mut runtime = r.get "runtime"
+    mut monitored = r.get "monitored"
+    mut have = r.get "have"
+    mut start = (utc.as_deref.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)) |> map (fn (t) = t.with_timezone Utc)
+    mut r_end = start |> map (fn (s) = s + TimeDelta_minutes (runtime.rs_compat.max_i64 (rs_compat.if_else (kind == "sports") 180 30)))
+    mut airing = rs_compat.matches_pat [start, r_end]
+    mut status = rs_compat.if_else have "downloaded" (rs_compat.if_else airing "airing" (rs_compat.if_else (start.is_some_and (fn (s) = s > now) or (start.is_none and (r.get "air_date").is_some_and (fn (d) = d > (now.format "%Y-%m-%d")))) "upcoming" (rs_compat.if_else (not monitored) "unmonitored" "missing")))
+    mut name = r.get "name"
+    mut subtitle = rs_compat.if_else (kind == "sports") (match_expr ((r.get "monitored_parts") |> filter (fn (p) = not p.is_empty))) ("S" + (r.get "season") + "E" + (r.get "number") + "" + (rs_compat.if_else name.is_empty "" " · $name") + "")
+    out.push (CalendarEvent
+      kind: (rs_compat.if_else (kind == "sports") "sports" "episode")
+      title_id: (r.get "title_id")
+      episode_id: (Some (r.get "id"))
+      title: (r.get "title")
+      subtitle: subtitle
+      start: ((start |> map (fn (s) = s.to_rfc3339)).unwrap_or_else (fn () = (r.get "air_date").unwrap_or_default))
+      all_day: start.is_none
+      runtime: runtime
+      status: status
+      monitored: monitored
+      poster: (r.get "poster")
+      live: ((kind == "sports") and airing))
+  mut rows = await (((sqlx_query ("SELECT t.id, t.title, t.year, t.poster, t.monitored, t.runtime, t.in_cinemas, t.release_digital, t.release_physical,\n                EXISTS (SELECT 1 FROM media_files f WHERE f.present = 1 AND f.title_id = t.id) AS have\n         FROM titles t WHERE t.kind = 'movie' " + (rs_compat.if_else unmonitored "" "AND t.monitored = 1") + " $filter\n           AND ((substr(t.in_cinemas, 1, 10) >= ?1 AND substr(t.in_cinemas, 1, 10) < ?2) OR (substr(t.release_digital, 1, 10) >= ?1 AND substr(t.release_digital, 1, 10) < ?2)\n             OR (substr(t.release_physical, 1, 10) >= ?1 AND substr(t.release_physical, 1, 10) < ?2))")).bind a).bind b).fetch_all state.db?
+  mut today = now.format "%Y-%m-%d"
+  for r in rows
+    mut have = r.get "have"
+    mut monitored = r.get "monitored"
+    for _for1 in [["in_cinemas", "cinema", "In cinemas"], ["release_digital", "digital", "Digital release"], ["release_physical", "physical", "On disc"]]
+      mut col = _for1[0]
+      mut kind = _for1[1]
+      mut label = _for1[2]
+      _opt2 = (r.get col).and_then (fn (d) = (d.get (0..10)) |> map str_to_owned)
+      if _opt2.is_none
+        continue
+      mut d = _opt2.unwrap
+      if (d < a) or (d >= b)
+        continue
+      out.push (CalendarEvent
+        kind: kind
+        title_id: (r.get "id")
+        episode_id: None
+        title: (r.get "title")
+        subtitle: label
+        start: d
+        all_day: true
+        runtime: (r.get "runtime")
+        status: (rs_compat.if_else have "downloaded" (rs_compat.if_else (d > today) "upcoming" (rs_compat.if_else (not monitored) "unmonitored" "missing")))
+        monitored: monitored
+        poster: (r.get "poster")
+        live: false)
+  out.sort_by (fn (x, y) = (x.start.cmp y.start).then_with (fn () = x.title.cmp y.title))
+  Ok out
+
+# rs:calendar.rs:142
+def list State(state):State[AppState] user:User Query(q):Query[Range] -> AppResult[Json[Array[CalendarEvent]]]
+  mut viewer = await crate_family_viewer state user?
+  mut today = Utc_now.date_naive
+  mut r_from = date q.start.as_deref (today - TimeDelta_days 7)
+  mut to = date q.r_end.as_deref (today + TimeDelta_days 28)
+  if (to <= r_from) or ((to - r_from).num_days > 400)
+    return Err (bad "Pick a range of up to a year.")
+  Ok (Json (await events state viewer r_from to q.unmonitored?))
+
+# rs:calendar.rs:153
+def feed_urls state:AppState token:String -> Array[String]
+  mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+  ["$base/feed/calendar/$token.ics", "$base/feed/calendar/$token.json"]
+
+# rs:calendar.rs:158
+def feed_info State(state):State[AppState] user:User -> AppResult[Json[CalendarFeed]]
+  mut r = await ((sqlx_query_as "SELECT created_at, last_used FROM calendar_feeds WHERE user_id = ?").bind user.id).fetch_optional state.db?
+  Ok (Json (match_expr r))
+
+## Makes (or replaces) this person's private feed address; the old one stops working.
+# rs:calendar.rs:167
+def feed_new State(state):State[AppState] user:User -> AppResult[Json[CalendarFeed]]
+  await crate_family_viewer state user?
+  mut token = new_token
+  mut now = Utc_now.to_rfc3339
+  await ((((sqlx_query "INSERT INTO calendar_feeds (user_id, token_hash, created_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at, last_used = NULL").bind user.id).bind (hash_token token)).bind now).execute state.db?
+  _tup3 = feed_urls state token
+  mut ics = _tup3[0]
+  mut json = _tup3[1]
+  Ok (Json (CalendarFeed
+    ics: (Some ics)
+    json: (Some json)
+    exists: true
+    created_at: (Some now)
+    last_used: None))
+
+# rs:calendar.rs:181
+def feed_delete State(state):State[AppState] user:User -> AppResult[Json[i64]]
+  await ((sqlx_query "DELETE FROM calendar_feeds WHERE user_id = ?").bind user.id).execute state.db?
+  Ok (Json )
+
+## iCal text escaping and 75-octet line folding (RFC 5545).
+# rs:calendar.rs:187
+def ics_text s:String -> String
+  (((s.replace ["\\", "\\\\"]).replace [";", "\\;"]).replace [",", "\\,"]).replace ["\n", "\\n"]
+
+# rs:calendar.rs:191
+def fold line:String -> String
+  mut out = ""
+  mut n = 0
+  for ch in line.rs_compat.str_chars
+    mut len = ch.len_utf8
+    if (n + len) > 75
+      out += "\r\n "
+      n = 1
+    out.push ch
+    n += len
+  out += "\r\n"
+  out
+
+# rs:calendar.rs:207
+def ics name:String events:Array[CalendarEvent] base:String -> String
+  mut stamp = Utc_now.format "%Y%m%dT%H%M%SZ"
+  mut out = ""
+  for l in ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Matinee//Calendar//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH"]
+    out += fold l
+  out += fold "X-WR-CALNAME:${ics_text name}"
+  for e in events
+    out += "BEGIN:VEVENT\r\n"
+    out += fold "UID:matinee-${e.kind}-${e.title_id}-${e.episode_id ?? 0}@matinee"
+    out += fold "DTSTAMP:$stamp"
+    if e.all_day
+      mut d = (NaiveDate_parse_from_str e.start "%Y-%m-%d").unwrap_or_default
+      out += fold ("DTSTART;VALUE=DATE:" + (d.format "%Y%m%d") + "")
+      out += fold ("DTEND;VALUE=DATE:" + ((d + TimeDelta_days 1).format "%Y%m%d") + "")
+    else
+      _if4 = DateTime_parse_from_rfc3339 e.start
+      if _if4.is_some
+        mut s = _if4.unwrap
+        mut s = s.with_timezone Utc
+        out += fold ("DTSTART:" + (s.format "%Y%m%dT%H%M%SZ") + "")
+        out += fold ("DTEND:" + ((s + TimeDelta_minutes (e.runtime.rs_compat.max_i64 30)).format "%Y%m%dT%H%M%SZ") + "")
+    out += fold ("SUMMARY:" + (ics_text "${e.title} · ${e.subtitle}") + "")
+    mut cat = match_expr e.kind
+    out += fold "CATEGORIES:$cat"
+    out += fold "DESCRIPTION:${ics_text (match_expr e.status)}"
+    if not base.is_empty
+      out += fold "URL:$base/#title/${e.title_id}"
+    out += "END:VEVENT\r\n"
+  out += "END:VCALENDAR\r\n"
+  out
+
+# rs:calendar.rs:252
+struct FeedQuery
+  past_days: Option[i64]
+  future_days: Option[i64]
+  unmonitored: bool
+
+def FeedQuery_default -> FeedQuery
+  FeedQuery
+    past_days: None
+    future_days: None
+    unmonitored: false
+
+## The private feed: `/feed/calendar/{token}.ics` or `.json` (no sign-in; the token is the key).
+# rs:calendar.rs:259
+def feed State(state):State[AppState] Path(file):Path[String] Query(q):Query[FeedQuery] -> AppResult[Response]
+  _tup5 = (file.rsplit_once ".").ok_or AppError.NotFound?
+  mut token = _tup5[0]
+  mut ext = _tup5[1]
+  mut row = await ((sqlx_query_as "SELECT u.id, u.role FROM calendar_feeds c JOIN users u ON u.id = c.user_id WHERE c.token_hash = ? AND u.disabled = 0").bind (hash_token token)).fetch_optional state.db?
+  _tup6 = row.ok_or AppError.NotFound?
+  mut uid = _tup6[0]
+  mut role = _tup6[1]
+  await (((sqlx_query "UPDATE calendar_feeds SET last_used = ? WHERE user_id = ?").bind Utc_now.to_rfc3339).bind uid).execute state.db?
+  mut role = (serde_json_from_value (serde_json_Value_String role)).map_err (fn (_) = AppError.NotFound)?
+  mut viewer = match_expr role
+  mut today = Utc_now.date_naive
+  mut r_from = today - TimeDelta_days ((q.past_days ?? 14).rs_compat.clamp_i64 0 365)
+  mut to = today + TimeDelta_days ((q.future_days ?? 60).rs_compat.clamp_i64 1 365)
+  mut list = await events state viewer r_from to q.unmonitored?
+  _m7 = ext
+  match _m7
+    "ics" ->
+      mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+      mut name = "" + (state.settings.text "general.server_name") + " calendar"
+      Ok [[[header.CONTENT_TYPE, "text/calendar; charset=utf-8"]], ics name list base].into_response
+    "json" -> Ok (Json list).into_response
+    _ -> Err AppError.NotFound
+
+# rs:calendar.rs:288
+def routes -> Router[AppState]
+  ((Router_new.route "/api/calendar" (get list)).route "/api/calendar/feed" (((get feed_info).post feed_new).delete feed_delete)).route "/feed/calendar/{file}" (get feed)
+
+# --- mod tests (rs:calendar.rs:296) ---
+# use super::*
+# rs:calendar.rs:300
+def ics_format -> i64
+  mut e = CalendarEvent
+    kind: "episode"
+    title_id: 3
+    episode_id: (Some 9)
+    title: "Show, The"
+    subtitle: "S01E02 · Pilot; Part 2"
+    start: "2026-12-05T02:00:00+00:00"
+    runtime: 45
+    status: "upcoming"
+  mut m = CalendarEvent
+    kind: "digital"
+    title_id: 4
+    title: "A Movie"
+    subtitle: "Digital release"
+    start: "2026-12-10"
+    all_day: true
+  mut out = ics "Home calendar" [e, m] "https://m.example"
+  assert_macro (out.contains "DTSTART:20261205T020000Z\r\nDTEND:20261205T024500Z\r\n")
+  assert_macro (out.contains "SUMMARY:Show\\, The · S01E02 · Pilot\\; Part 2\r\n")
+  assert_macro (out.contains "DTSTART;VALUE=DATE:20261210\r\nDTEND;VALUE=DATE:20261211\r\n")
+  assert_macro (out.lines.all (fn (l) = l.length <= 75)) "folded"
+

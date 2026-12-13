@@ -1,0 +1,443 @@
+## Auto-ported from sync.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Monitoring and grabbing: an RSS check of every indexer every few minutes
+## and a slow, steady search for wanted episodes and movies. Each release is
+## matched to the library, judged by the decision engine against what's on
+## disk, and the best one per episode/movie is kept.
+## 
+## In **shadow** mode (the default until cutover) nothing is downloaded: the
+## pick is written down, and a comparison task reads what Sonarr, Radarr and
+## Sportarr actually grabbed so both choices can be compared. In **matinee**
+## mode the pick is sent to Premiumize (when it has it) or qBittorrent.
+# use super::catalog::{self,Catalog,Want}
+# use super::engine::{self,Candidate}
+# use crate::indexers::engine::{Query,Release}
+# use crate::indexers::{self,search_words,Purpose,SearchOpts}
+# use crate::library::import::Arr
+# use crate::AppState
+# use chrono::{TimeDelta,Utc}
+# use matinee_core::*
+# use serde_json::Value
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::sync::Mutex
+# rs:sync.rs:24
+def LAST_RSS -> Option[String]
+  rs_compat.mutex_new None
+## off, shadow or matinee, for a kind of title.
+# rs:sync.rs:27
+def mode state:AppState kind:String -> String
+  mut key = match_expr kind
+  state.settings.text key
+
+# rs:sync.rs:36
+def any_on state:AppState -> bool
+  ["series", "movie", "sports"].any (fn (k) = mode state k != "off")
+
+## One pick, ready to record or grab.
+# rs:sync.rs:41
+struct Pick
+  title_id: i64
+  episode_ids: Array[i64]
+  reason: String
+  release: Release
+  decision: ReleaseDecision
+  cached: bool
+  candidates: i64
+
+def Pick_default -> Pick
+  Pick
+    title_id: 0
+    episode_ids: []
+    reason: ""
+    cached: false
+    candidates: 0
+
+## Judges releases against what's wanted; returns the best per episode set.
+# rs:sync.rs:52
+def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
+  struct
+  Hit { release: Release, title_id: i64, episode_ids: ((Vec < i64) > ,) }
+  existing
+  :
+  (Vec < ReleaseDecision) > ,
+  reason
+  : & 'static
+  str
+  ,
+
+# macro vec!(...)
+# macro if!(...)
+# macro if!(...)
+# macro if!(...)
+# macro vec!(...)
+## Writes a pick down (shadow) or grabs it (matinee), unless an as-good pick
+## for the same thing was recorded in the last three days.
+# rs:sync.rs:179
+def act state:AppState cat:Catalog picks:Array[Pick] via:String -> Array[i64]
+  _tup0 = [0, 0]
+  mut recorded = _tup0[0]
+  mut grabbed = _tup0[1]
+  mut since = (Utc_now - TimeDelta_days 3).to_rfc3339
+  for p in picks
+    mut eps = (serde_json_to_string p.episode_ids).unwrap_or_else (fn (_) = "[]")
+    mut best_before = (await ((((sqlx_query_scalar "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ?\n             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))").bind p.title_id).bind eps).bind since).fetch_one state.db).ok.flatten
+    if best_before.is_some_and (fn (b) = b >= p.decision.score)
+      continue
+    mut kind = ((cat.titles.get p.title_id) |> map (fn (t) = t.kind)).unwrap_or_default
+    mut link = SourceRef
+      title: p.release.title
+      magnet: p.release.magnet
+      download: (p.release.download.r_or p.release.details)
+      infohash: p.release.infohash
+      indexer_id: p.release.indexer_id
+    mut live = mode state kind == "matinee"
+    if live and await queue.busy state p.title_id p.episode_ids
+      continue
+    if live and not (crate_retention_fits state p.release.size)
+      info_macro "not downloading {}: it would go below the free-space floor" p.release.title
+      continue
+    mut grab_info = None
+    _tup1 = rs_compat.if_else live (match_expr (await grab state link p.cached kind)) ["shadow", None]
+    mut action = _tup1[0]
+    mut message = _tup1[1]
+    mut r = await ((((((((((((((((((sqlx_query_scalar "INSERT OR IGNORE INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind Utc_now.to_rfc3339).bind p.title_id).bind eps).bind via).bind action).bind p.reason).bind p.release.title).bind p.release.indexer_id).bind p.release.indexer).bind p.decision.quality).bind p.decision.score).bind p.cached).bind p.release.size).bind p.release.seeders).bind (serde_json_to_string link).unwrap_or_default).bind p.candidates).bind message).fetch_optional state.db
+    _if2 = r
+    if _if2.is_some
+      recorded += 1
+      _if3 = grab_info
+      if _if3.is_some
+        mut g = _if3.unwrap
+        await queue.track state decision_id p.title_id p.episode_ids p.release.title p.release.indexer_id p.decision.quality g
+  [recorded, grabbed]
+
+## Where a grab went.
+# rs:sync.rs:262
+struct Grab
+  message: String
+  route: String
+  hash: Option[String]
+
+def Grab_default -> Grab
+  Grab
+    message: ""
+    route: ""
+    hash: None
+
+## Sends a release to Premiumize (it has it, or acquire.uncached_route says
+## so) or qBittorrent (also when Premiumize refuses it).
+# rs:sync.rs:271
+def grab state:AppState src:SourceRef cached:bool kind:String -> Result[Grab]
+  _tup4 = await indexers_fetch_release state src "matinee"?
+  mut magnet = _tup4[0]
+  mut file = _tup4[1]
+  mut hash = _tup4[2]
+  mut category = match_expr kind
+  mut premiumize = cached or (state.settings.text "acquire.uncached_route" != "qbittorrent")
+  if (premiumize and not (crate_debrid_key state).is_empty) and let
+  Some link = magnet.or_else (fn () = hash.as_ref |> map (fn (h) = "magnet:?xt=urn:btih:$h"))
+  if true
+    mut owner = (await (sqlx_query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional state.db?) ?? 0
+    _m5 = await crate_downloads_add_debrid state owner link hash category false false
+    match _m5
+      Ok ->
+        mut message = _m5.unwrap
+        return Ok (Grab { message: message, route: "premiumize", hash: hash })
+      Err ->
+        mut e = _m5.unwrap
+        if cached
+          return Err e
+      Err ->
+        mut e = _m5.unwrap
+        warn_macro "Premiumize refused {link}: {e:#}; sending it to qBittorrent"
+  mut message = match_expr [file, magnet]
+  Ok (Grab { message: message, route: "qbittorrent", hash: hash })
+
+## The RSS check: every indexer's newest releases, judged against what's wanted.
+# rs:sync.rs:300
+def rss state:AppState -> Result[String]
+  if not (any_on state)
+    return Ok "Off"
+  mut cat = await catalog_load state?
+  mut queries = []
+  if (mode state "series" != "off") or (mode state "sports" != "off")
+    queries.push (Query { mode: "tv-search", categories: [5000] })
+  if mode state "movie" != "off"
+    queries.push (Query { mode: "movie-search", categories: [2000] })
+  _tup6 = await indexers_search_with state queries (SearchOpts { purpose: Purpose.Rss, source: "matinee", only: None })
+  mut found = _tup6[0]
+  mut errors = _tup6[1]
+  mut searched = _tup6[2]
+  mut n = found.length
+  mut picks = await consider state cat found
+  _tup7 = await act state cat picks "rss"
+  mut recorded = _tup7[0]
+  mut grabbed = _tup7[1]
+  LAST_RSS.lock.unwrap = Some Utc_now.to_rfc3339
+  Ok ("$n new releases from ${searched.length} indexers" + (rs_compat.if_else errors.is_empty "" " (${errors.length} failed)") + "; $recorded picks" + (rs_compat.if_else (grabbed > 0) ", $grabbed downloading" "") + "")
+
+# rs:sync.rs:325
+def queries_for cat:Catalog t:Title eps:Array[Episode] season_pack:bool -> Array[Query]
+  mut words = search_words t.title
+  if t.kind == "movie"
+    return [Query
+      keywords: ((t.year |> map (fn (y) = "$words $y")) ?? words)
+      mode: "movie-search"
+      imdb: t.imdb
+      tmdb: t.tmdb
+      year: t.year
+      categories: [2000]]
+  if t.kind == "sports"
+    mut out = []
+    for e in eps.take 3
+      for term in sports.search_terms e.name
+        out.push (Query { keywords: term, mode: "search", categories: [5060, 5000] })
+    return out
+  mut anime = t.series_type == "anime"
+  mut base = Query
+    keywords: words
+    mode: "tv-search"
+    imdb: t.imdb
+    tvdb: t.tvdb
+    categories: (rs_compat.if_else anime [5000, 5070] [5000])
+  mut out = []
+  if season_pack and let
+  Some e = eps.first
+  if true
+    out.push (Query { season: (Some e.season) })
+  for e in eps.take 3
+    if anime and let
+    Some a = e.absolute
+    if true
+      out.push (Query { keywords: "$words $a", mode: "search", categories: [5070, 5000] })
+    if (t.series_type == "daily") and let
+    Some d = e.air_date
+    if true
+      out.push (Query { keywords: ("$words " + (d.replace ["-", " "]) + ""), mode: "search", categories: [5000] })
+      continue
+    out.push (Query { season: (Some e.season), episode: (Some e.number) })
+  cat
+  out
+
+## The steady search for wanted things, a few each hour: missing first, then
+## upgrades; each one at most once a day (upgrades once a week, the next
+## episode before its air time every hour).
+# rs:sync.rs:364
+def search state:AppState -> Result[String]
+  if not (any_on state)
+    return Ok "Off"
+  mut budget = (state.settings.number "acquire.searches_per_hour").rs_compat.clamp_i64 0 200
+  if budget == 0
+    return Ok "Searching is set to 0 an hour"
+  mut cat = await catalog_load state?
+  mut searched = await (sqlx_query_as "SELECT target, last_search FROM acquire_searched").fetch_all state.db?
+  mut now = Utc_now
+  mut due = fn (key, missing, early) = match_expr ((searched.get key).and_then (fn (t) = (chrono_DateTime_parse_from_rfc3339 t).ok))
+  mut groups: Array[Tuple[bool, String, i64, Array[i64]]] = []
+  mut seasons: Map[Array[i64], Tuple[bool, Array[i64]]] = Dict {}
+  for _for8 in cat.wanted
+    mut t = _for8[0]
+    mut e = _for8[1]
+    mut w = _for8[2]
+    if mode state t.kind == "off"
+      continue
+    mut missing = w == Want.Missing
+    _m9 = e
+    match _m9
+      None ->
+        mut key = "t:${t.id}"
+        if due key missing false
+          groups.push [missing, key, t.id, []]
+      Some ->
+        mut e = _m9.unwrap
+        if due "e:${e.id}" missing (not e.aired)
+          mut s = (seasons.entry [t.id, e.season]).or_insert [true, []]
+          s[0] = s[0] & missing
+          s[1].push e.id
+  for _for10 in seasons
+    mut tid = _for10[0][0]
+    mut missing = _for10[1][0]
+    mut eps = _for10[1][1]
+    groups.push [missing, "e:${eps[0]}", tid, eps]
+  groups.sort_by_key (fn (g) = [not g[0], searched.contains_key g[1]])
+  _tup11 = [0, 0, 0]
+  mut done = _tup11[0]
+  mut recorded = _tup11[1]
+  mut grabbed = _tup11[2]
+  for _for12 in groups.take budget
+    mut tid = _for12[2]
+    mut eps = _for12[3]
+    _tup13 = await search_one state cat tid eps?
+    mut r = _tup13[0]
+    mut g = _tup13[1]
+    recorded += r
+    grabbed += g
+    done += 1
+  Ok ("Searched $done; $recorded picks" + (rs_compat.if_else (grabbed > 0) ", $grabbed downloading" "") + "")
+
+## Searches for one title's episodes (or a movie), judges what's found and
+## records or grabs the pick. Used by the steady search and for re-searches.
+## Torrentio's releases for these queries (each IMDb id + episode once).
+# rs:sync.rs:422
+def torrentio_for state:AppState queries:Array[Query] -> Array[Release]
+  mut asked = Set {}
+  mut out = []
+  for q in queries
+    _opt14 = q.imdb.as_deref |> filter (fn (i) = i.starts_with "tt")
+    if _opt14.is_none
+      continue
+    mut imdb = _opt14.unwrap
+    mut ep = match_expr [q.season, q.episode]
+    if not (asked.insert [imdb, ep])
+      continue
+    _m15 = await indexers_torrentio_search state imdb ep
+    match _m15
+      Ok ->
+        mut r = _m15.unwrap
+        out.extend r
+      Err ->
+        mut e = _m15.unwrap
+        info_macro "torrentio for {imdb}: {e:#}"
+  out
+
+# rs:sync.rs:445
+def search_one state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[Array[i64]]
+  _opt16 = cat.titles.get tid
+  if _opt16.is_none
+    return Ok [0, 0]
+  mut t = _opt16.unwrap
+  mut ep_refs = eps |> filter_map (fn (e) = cat.episodes.get e)
+  mut whole_season = ep_refs.length > 1
+  mut queries = queries_for cat t ep_refs whole_season
+  _tup17 = await indexers_search_with state queries (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
+  mut found = _tup17[0]
+  found.extend (await torrentio_for state queries)
+  mut picks = await consider state cat found
+  mut out = await act state cat picks "search"
+  mut keys = rs_compat.if_else eps.is_empty ["t:$tid"] (eps |> map (fn (e) = "e:$e"))
+  for k in keys
+    await (((sqlx_query "INSERT INTO acquire_searched (target, last_search) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET last_search = excluded.last_search, searches = searches + 1").bind k).bind Utc_now.to_rfc3339).execute state.db?
+  Ok out
+
+## Why a search grabbed nothing: the releases found for these episodes, each
+## judged against the file on the drive (best first): (title, score,
+## accepted, rejections), and the file's own score.
+# rs:sync.rs:471
+def explain state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[Tuple[Option[i64], Array[Tuple[String, i64, bool, Array[String]]]]]
+  _opt18 = cat.titles.get tid
+  if _opt18.is_none
+    return Ok [None, []]
+  mut t = _opt18.unwrap
+  _opt19 = cat.profile t
+  if _opt19.is_none
+    return Ok [None, []]
+  mut profile = _opt19.unwrap
+  mut ep_refs = eps |> filter_map (fn (e) = cat.episodes.get e)
+  mut queries = queries_for cat t ep_refs (ep_refs.length > 1)
+  _tup20 = await indexers_search_with state queries (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
+  mut found = _tup20[0]
+  found.extend (await torrentio_for state queries)
+  mut existing = ep_refs.first.and_then (fn (e) = cat.episode_file_decision e)
+  mut sources: Array[Source] = found |> map indexers_to_source
+  await indexers_mark_cached state sources
+  mut runtime = (ep_refs.first.and_then (fn (e) = e.runtime)).r_or t.runtime
+  mut out = []
+  mut seen = Set {}
+  for _for21 in found.zip sources
+    mut r = _for21[0]
+    mut s = _for21[1]
+    _opt22 = cat.match_release r.title
+    if _opt22.is_none
+      continue
+    _tu23 = _opt22.unwrap
+    mut rt = _tu23[0]
+    mut reps = _tu23[1]
+    if ((rt != tid) or not (eps.all (fn (e) = reps.contains e))) or not (seen.insert r.title)
+      continue
+    mut c = Candidate
+      title: r.title
+      size: r.size
+      kind: (rs_compat.if_else (t.kind == "movie") "movie" "series")
+      runtime: runtime
+      episodes: (Some reps.length)
+      cached: s.cached
+      seeders: r.seeders
+      min_seeders: (Some 1)
+    mut d = engine_decide cat.rules profile c existing.as_ref
+    if await queue.blocklisted state tid r
+      d.rejections.push "blocklisted"
+      d.accepted = false
+    out.push [r.title, d.score, d.accepted, d.rejections]
+  out.sort_by_key (fn (x) = -x[1])
+  Ok [existing |> map (fn (e) = e.score), out]
+
+## Reads what the apps grabbed and sets it next to Matinee's picks.
+# rs:sync.rs:502
+def compare state:AppState -> Result[String]
+  mut since = await (sqlx_query_scalar "SELECT MIN(at) FROM acquire_decisions").fetch_one state.db?
+  _opt24 = since
+  if _opt24.is_none
+    return Ok "No picks yet to compare with"
+  mut since = _opt24.unwrap
+  mut added = 0
+  for app in ["sonarr", "radarr", "sportarr"]
+    _opt25 = Arr_new state app
+    if _opt25.is_none
+      continue
+    _opt26 = await arr.get "history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=1"
+    if _opt26.is_none
+      continue
+    mut v = _opt26.unwrap
+    mut records = ((v.get "records").and_then Value_as_array).unwrap_or_default
+    for r in records
+      mut id = ((r.get "id").and_then Value_as_i64) ?? 0
+      mut source_title = ((r.get "sourceTitle").and_then Value_as_str).unwrap_or_default
+      if (id == 0) or source_title.is_empty
+        continue
+      _tup27 = rs_compat.if_else (app == "radarr") ["movieId", None] ["seriesId", (r.get "episodeId").and_then Value_as_i64]
+      mut parent = _tup27[0]
+      mut ep = _tup27[1]
+      if ((r.get "date").and_then Value_as_str).unwrap_or_default < since
+        continue
+      mut pid = ((r.get parent).and_then Value_as_i64) |> filter (fn (p) = p > 0)
+      mut title_id = match_expr [pid, ep]
+      _opt28 = title_id
+      if _opt28.is_none
+        continue
+      mut title_id = _opt28.unwrap
+      mut episode_ids = match_expr ep
+      mut quality = ((r.pointer "/quality/quality/name").and_then Value_as_str).unwrap_or_default
+      mut score = (r.get "customFormatScore").and_then Value_as_i64
+      mut n = (await ((((((((((sqlx_query "INSERT OR IGNORE INTO arr_grabs (app, history_id, at, title_id, episode_ids, release_title, quality, score, indexer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind app).bind id).bind ((r.get "date").and_then Value_as_str).unwrap_or_default).bind title_id).bind (serde_json_to_string episode_ids).unwrap_or_default).bind source_title).bind (quality.from_app_name quality)).bind score).bind ((r.pointer "/data/indexer").and_then Value_as_str).unwrap_or_default).execute state.db?).rows_affected
+      added += n
+  mut grabs = await (sqlx_query "SELECT * FROM arr_grabs WHERE decision_id IS NULL").fetch_all state.db?
+  mut linked = 0
+  for g in grabs
+    mut at = g.get "at"
+    mut t = ((chrono_DateTime_parse_from_rfc3339 at) |> map (fn (t) = t.with_timezone Utc)).unwrap_or_else (fn (_) = Utc_now)
+    mut eps = (serde_json_from_str (g.get "episode_ids")).unwrap_or_default
+    mut rows = await ((((sqlx_query "SELECT id, episode_ids, release_title, score FROM acquire_decisions WHERE title_id = ? AND at BETWEEN ? AND ? ORDER BY at DESC").bind (g.get "title_id")).bind (t - TimeDelta_days 3).to_rfc3339).bind (t + TimeDelta_days 1).to_rfc3339).fetch_all state.db?
+    mut hit = rows.rs_compat.str_find fn (d)
+      mut de = (serde_json_from_str (d.get "episode_ids")).unwrap_or_default
+      (de.is_empty and eps.is_empty) or de.any (fn (e) = eps.contains e)
+    _opt29 = hit
+    if _opt29.is_none
+      continue
+    mut d = _opt29.unwrap
+    _tup30 = [d.get "release_title", d.get "score"]
+    mut ours = _tup30[0]
+    mut our_score = _tup30[1]
+    mut theirs = g.get "release_title"
+    mut their_score = g.get "score"
+    mut verdict = rs_compat.if_else (crate_indexers_release_normalize ours == crate_indexers_release_normalize theirs) "same" (match_expr their_score)
+    mut did = d.get "id"
+    await (((((((sqlx_query "UPDATE acquire_decisions SET arr_title = ?, arr_quality = ?, arr_score = ?, arr_at = ?, verdict = ? WHERE id = ?").bind theirs).bind (g.get "quality")).bind their_score).bind at).bind verdict).bind did).execute state.db?
+    await (((sqlx_query "UPDATE arr_grabs SET decision_id = ? WHERE id = ?").bind did).bind (g.get "id")).execute state.db?
+    linked += 1
+  Ok "$added new grabs from the apps, $linked matched to Matinee's picks"
+

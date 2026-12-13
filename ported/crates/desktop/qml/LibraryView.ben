@@ -1,0 +1,126 @@
+## Auto-ported from LibraryView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:LibraryView.qml:6 (Item)
+ui.Box
+  id = lib
+  mut kind: String = "movie"
+  mut query: String = ""
+  mut sort: String = "title"
+  mut onDisk: bool = false
+  # signal open(var item)
+  # signal play(var item)
+  # qml:LibraryView.qml:15 (ListModel)
+  ui.ListModel
+    id = items
+  mut total: i64 = 0
+  mut loading: bool = false
+  mut generation: i64 = 0
+  # qml:LibraryView.qml:20
+  def reload -> Any
+    { items.clear() total = 0 generation + + loading = false if(App.m and App.m.signedIn) more() }
+  # qml:LibraryView.qml:27
+  def more -> Any
+    { if(loading or(items.count > 0 and items.count >= total)) return loading = true const g = generation const q = "/api/library?kind=" + kind + "&sort=" + sort + "&offset=" + items.count + "&limit=120" +(onDisk ? "&on_disk=true" : "") +(query ? "&q=" + encodeURIComponent(query) : "") Async.get(App.m, q, r => { if(g != = generation) return for(const it of r.items) items.append({ card : it }) total = r.total loading = false }, e => { loading = false; if(g == = generation) Async.onError(e) }) }
+  onKindChanged = reload()
+  onSortChanged = reload()
+  onOnDiskChanged = reload()
+  onQueryChanged = queryTimer.restart()
+  # qml:LibraryView.qml:44 (Timer)
+  ui.Timer
+    id = queryTimer
+    interval = 250
+    onTriggered = lib.reload()
+  # qml:LibraryView.qml:46 (Row)
+  ui.Row
+    id = bar
+    x = 24
+    y = 14
+    spacing = 10
+    # qml:LibraryView.qml:51 (GLabel)
+    ui.GLabel
+      anchors.verticalCenter = parent.verticalCenter
+      text = lib.total == = 1 ? "1 title" : lib.total + " titles"
+      color = Theme.fgSecondary
+      width = Math.round(90 * Theme.pt)
+    # qml:LibraryView.qml:57 (Segmented)
+    ui.Segmented
+      sorts: Any = lib.kind == = "movie" ?["title", "added", "year", "rating"] :["title", "added", "episode", "year", "rating"]
+      model = lib.kind == = "movie" ?
+      [:
+        text = "A–Z", tip : "By name"
+      ,:
+        text = "Added", tip : "Newest in the library first"
+      ,:
+        text = "Year", tip : "Newest releases first"
+      ,:
+        text = "Rating", tip : "Best rated first"
+      ] = [{ text : "A–Z", tip : "By name" }
+      ,:
+        text = "Added", tip : "Newest in the library first"
+      ,:
+        text = "New Episode", tip : "The show with the newest episode on the drive first"
+      ,:
+        text = "Year", tip : "Newest releases first"
+      ,:
+        text = "Rating", tip : "Best rated first"
+      current = Math.max(0, sorts.indexOf(lib.sort))
+      onPicked = i => lib.sort = sorts[i]
+    # qml:LibraryView.qml:68 (GSwitch)
+    ui.GSwitch
+      anchors.verticalCenter = parent.verticalCenter
+      text = "On the drive only"
+      tip = "Only titles with a file you can play straight away"
+      checked = lib.onDisk
+      onToggled = lib.onDisk = checked
+  # qml:LibraryView.qml:77 (GridView)
+  ui.GridView
+    id = grid
+    anchors.fill = parent
+    anchors.topMargin = bar.y + bar.height + 14
+    clip = true
+    minCell: i64 = Math.round(148 * Theme.pt)
+    columns: i64 = Math.max(1, Math.floor((width - 32) / minCell))
+    cellWidth = Math.floor((width - 32) / columns)
+    cellHeight = Math.round((cellWidth - 18) * 1.5) + 62
+    leftMargin = 16
+    rightMargin = 16
+    bottomMargin = 24
+    model = items
+    boundsBehavior = Flickable.StopAtBounds
+    delegate:
+      # qml:LibraryView.qml:91 (Item)
+      ui.Box
+        mut card: Any = None
+        width = grid.cellWidth
+        height = grid.cellHeight
+        # qml:LibraryView.qml:95 (PosterCard)
+        ui.PosterCard
+          anchors.horizontalCenter = parent.horizontalCenter
+          posterWidth = grid.cellWidth - 18
+          item = parent.card
+          onOpen = i => lib.open(i)
+          onPlay = i => lib.play(i)
+    onContentYChanged = if(contentY + height > contentHeight - height) lib.more()
+    ScrollBar.vertical:
+      # qml:LibraryView.qml:104 (ScrollBar)
+      ui.ScrollBar
+        policy = ScrollBar.AsNeeded
+  # qml:LibraryView.qml:106 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = grid
+    flickable = grid
+    notch = 120
+  # qml:LibraryView.qml:107 (GLabel)
+  ui.GLabel
+    anchors.centerIn = parent
+    visible = !lib.loading and items.count == = 0
+    text = lib.query ? "Nothing matches “" + lib.query + "”." : "No titles here yet."
+    color = Theme.fgSecondary
+    font.pixelSize = Theme.title
+  # qml:LibraryView.qml:114 (BusyDots)
+  ui.BusyDots
+    anchors.centerIn = parent
+    running = lib.loading and items.count == = 0

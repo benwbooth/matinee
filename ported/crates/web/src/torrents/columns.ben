@@ -1,0 +1,103 @@
+## Auto-ported from columns.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Every column qBittorrent's list has, with how to show and sort it. Which
+## ones are shown, their order and widths are kept per browser.
+# use super::format::*
+# rs:columns.rs:7
+enum Align
+  Left
+  Right
+
+# rs:columns.rs:12
+struct Column
+  id: String
+  label: String
+  tip: String
+  width: i64
+  align: Align
+  shown: bool
+
+def Column_default -> Column
+  Column
+    id: ""
+    label: ""
+    tip: ""
+    width: 0
+    shown: false
+
+# rs:columns.rs:21
+def col id:String label:String tip:String width:i64 align:Align shown:bool -> Column
+  Column
+    id: id
+    label: label
+    tip: tip
+    width: width
+    align: align
+    shown: shown
+
+# use Align::{Left,Right}
+# rs:columns.rs:27
+def COLUMNS -> Array[Column]
+  [col "priority" "#" "Queue position (when queueing is on)" 44 Right false, col "name" "Name" "Torrent name" 380 Left true, col "size" "Size" "Size of the files selected for download" 90 Right true, col "total_size" "Total size" "Size of every file in the torrent" 90 Right false, col "progress" "Progress" "How much is downloaded" 150 Left true, col "state" "Status" "What it's doing" 140 Left true, col "num_seeds" "Seeds" "Seeds connected (in the swarm)" 80 Right true, col "num_leechs" "Peers" "Peers connected (in the swarm)" 80 Right true, col "dlspeed" "Down" "Download speed" 95 Right true, col "upspeed" "Up" "Upload speed" 95 Right true, col "eta" "ETA" "Time left to finish" 80 Right true, col "ratio" "Ratio" "Uploaded ÷ downloaded" 64 Right true, col "popularity" "Popularity" "Ratio per month seeded" 80 Right false, col "category" "Category" "Category" 110 Left true, col "tags" "Tags" "Tags" 120 Left true, col "added_on" "Added" "When it was added" 150 Left true, col "completion_on" "Completed" "When it finished downloading" 150 Left false, col "tracker" "Tracker" "The tracker currently working" 160 Left false, col "dl_limit" "Down limit" "Download speed limit" 90 Right false, col "up_limit" "Up limit" "Upload speed limit" 90 Right false, col "downloaded" "Downloaded" "Downloaded in total" 95 Right false, col "uploaded" "Uploaded" "Uploaded in total" 95 Right false, col "downloaded_session" "Session down" "Downloaded since qBittorrent started" 100 Right false, col "uploaded_session" "Session up" "Uploaded since qBittorrent started" 100 Right false, col "amount_left" "Remaining" "Still to download" 95 Right false, col "time_active" "Time active" "How long it has been running" 100 Right false, col "seeding_time" "Seeding time" "How long it has seeded" 100 Right false, col "save_path" "Save path" "Where it's saved" 220 Left false, col "download_path" "Incomplete path" "Where it downloads before moving" 220 Left false, col "completed" "Completed size" "Bytes completed" 100 Right false, col "max_ratio" "Ratio limit" "Share ratio limit" 80 Right false, col "seen_complete" "Last seen complete" "Last time a full copy was in the swarm" 150 Left false, col "last_activity" "Last activity" "Last time data moved" 150 Left false, col "availability" "Availability" "Copies of the torrent in the swarm" 90 Right false, col "infohash_v1" "Info hash v1" "SHA-1 info hash" 320 Left false, col "infohash_v2" "Info hash v2" "SHA-256 info hash" 320 Left false, col "reannounce" "Reannounce in" "Time to the next tracker announce" 100 Right false, col "private" "Private" "Private torrent (no DHT/PeX)" 70 Left false]
+# rs:columns.rs:68
+def column id:String -> Option[Column]
+  COLUMNS.rs_compat.str_find (fn (c) = c.id == id)
+
+## The text a cell shows.
+# rs:columns.rs:73
+def text id:String t:T -> String
+  _m0 = id
+  match _m0
+    "priority" -> match_expr (i t "priority")
+    "name" -> s t "name"
+    "size" -> bytes (f t id)
+    "progress" -> percent (f t "progress")
+    "state" -> (state (s t "state"))[0]
+    "num_seeds" -> "" + (i t "num_seeds") + " (" + (i t "num_complete") + ")"
+    "num_leechs" -> "" + (i t "num_leechs") + " (" + (i t "num_incomplete") + ")"
+    "dlspeed" -> speed (f t id)
+    "dl_limit" -> limit (f t id)
+    "eta" ->
+      if is_completed t
+        "—"
+      else
+        duration (i t "eta")
+    "ratio" -> ratio (f t id)
+    "max_ratio" -> match_expr (f t "max_ratio")
+    "category" -> s t "category"
+    "tags" -> (tags t).join ", "
+    "added_on" -> date (i t id)
+    "tracker" -> host (s t "tracker")
+    "time_active" -> duration (i t id)
+    "save_path" -> s t id
+    "availability" -> match_expr (f t "availability")
+    "private" -> rs_compat.if_else (b t "private") "Yes" "No"
+    _ -> ""
+
+## What a column sorts by.
+# rs:columns.rs:112
+enum Key
+  Num(f64)
+  Text(String)
+
+# rs:columns.rs:117
+def key id:String t:T -> Key
+  _m1 = id
+  match _m1
+    "name" -> Key.Text (text id t).to_lower
+    "tracker" -> Key.Text (host (s t "tracker"))
+    "state" -> Key.Text (s t "state")
+    "priority" -> Key.Num (match_expr (i t "priority"))
+    "num_seeds" -> Key.Num ((f t "num_seeds" * 1e6) + f t "num_complete")
+    "num_leechs" -> Key.Num ((f t "num_leechs" * 1e6) + f t "num_incomplete")
+    "eta" -> Key.Num (rs_compat.if_else (is_completed t) f64.MAX (f t "eta"))
+    "private" -> Key.Num (rs_compat.if_else (b t "private") 1.0 0.0)
+    _ ->
+      mut other = _m1
+      Key.Num (f t other)
+

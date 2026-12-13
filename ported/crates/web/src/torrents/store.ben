@@ -1,0 +1,190 @@
+## Auto-ported from store.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The live torrent list: `sync/maindata` diffs applied to one signal per
+## torrent, so only the rows that changed redraw.
+# use super::format::{T,f}
+# use super::qapi
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use serde_json::{Map,Value}
+# use std::collections::{HashMap,VecDeque}
+## Speed samples kept for the status bar graph.
+# rs:store.rs:12
+def HISTORY -> i64
+  90
+# rs:store.rs:15
+struct Store
+  torrents: Map[String, T]
+  tick: i64
+  categories: Map[String, Value]
+  tags: Array[String]
+  trackers: Map[String, Array[String]]
+  server: T
+  error: Option[String]
+  loaded: bool
+  speeds: Array[Array[f64]]
+  rid: StoredValue[i64]
+  alive: StoredValue[bool]
+
+def Store_default -> Store
+  Store
+    tick: 0
+    tags: []
+    error: None
+    loaded: false
+    speeds: []
+
+# rs:store.rs:31
+def sleep ms:i64 -> i64
+  mut promise = js_sys_Promise_new fn (resolve, _)
+    _if0 = web_sys_window
+    if _if0.is_some
+      mut w = _if0.unwrap
+      w.set_timeout_with_callback_and_timeout_and_arguments_0 resolve ms
+  await wasm_bindgen_futures_JsFuture_from promise
+
+# --- impl Store (rs:store.rs:40) ---
+# rs:store.rs:41
+def Store_new -> Store
+  Store
+    torrents: (RwSignal_new (Dict {}))
+    tick: (RwSignal_new 0)
+    categories: (RwSignal_new Map_new)
+    tags: (RwSignal_new [])
+    trackers: (RwSignal_new (Dict {}))
+    server: (RwSignal_new Map_new)
+    error: (RwSignal_new None)
+    loaded: (RwSignal_new false)
+    speeds: (RwSignal_new VecDeque_new)
+    rid: (StoredValue_new 0)
+    alive: (StoredValue_new true)
+
+# rs:store.rs:58
+def Store_run self:Store -> i64
+  on_cleanup (fn () = self.alive.set_value false)
+  spawn_local async
+  await sleep (rs_compat.if_else ((self.server.with_untracked (fn (s) = f s "refresh_interval")) >= 500) (self.server.with_untracked (fn (s) = f s "refresh_interval")) 1500)
+  )
+
+# rs:store.rs:79
+def Store_apply self:Store data:Value -> i64
+  mut full = ((data.get "full_update").and_then Value_as_bool) ?? false
+  self.rid.set_value (((data.get "rid").and_then Value_as_i64) ?? 0)
+  mut added = []
+  mut removed: Array[String] = (((data.get "torrents_removed").and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (v) = v |> map str_to_owned))).unwrap_or_default
+  _if1 = (data.get "torrents").and_then Value_as_object
+  if _if1.is_some
+    mut torrents = _if1.unwrap
+    mut existing = self.torrents.get_untracked
+    if full
+      removed.extend (existing.keys |> filter (fn (h) = not (torrents.contains_key h)))
+    for _for2 in torrents
+      mut hash = _for2[0]
+      mut delta = _for2[1]
+      _opt3 = delta.as_object
+      if _opt3.is_none
+        continue
+      mut delta = _opt3.unwrap
+      _m4 = existing.get hash
+      match _m4
+        Some ->
+          mut sig = _m4.unwrap
+          sig.update fn (t)
+          if full
+            t = delta
+          else
+            for _for5 in delta
+              mut k = _for5[0]
+              mut v = _for5[1]
+              t.insert k v
+        None -> added.push [hash, delta]
+  elif full
+    removed.extend (self.torrents.with_untracked (fn (m) = m.keys))
+  if not added.is_empty or not removed.is_empty
+    self.torrents.update fn (m)
+      for h in removed
+        m.remove h
+      for _for6 in added
+        mut h = _for6[0]
+        mut t = _for6[1]
+        m.insert h (RwSignal_new t)
+  if full
+    self.categories.set Map_new
+    self.tags.set []
+    self.trackers.set (Dict {})
+  _if7 = (data.get "categories").and_then Value_as_object
+  if _if7.is_some
+    mut cats = _if7.unwrap
+    self.categories.update fn (c)
+      for _for8 in cats
+        mut k = _for8[0]
+        mut v = _for8[1]
+        mut entry = (c.entry k).or_insert_with (fn () = Value.Object Map_new)
+        _if9 = [entry.as_object_mut, v.as_object]
+        if (_if9[0].is_some) and (_if9[1].is_some)
+          mut e = _if9[0].unwrap
+          mut d = _if9[1].unwrap
+          for _for10 in d
+            mut dk = _for10[0]
+            mut dv = _for10[1]
+            e.insert dk dv
+  _if11 = (data.get "categories_removed").and_then Value_as_array
+  if _if11.is_some
+    mut gone = _if11.unwrap
+    self.categories.update fn (c)
+      for g in gone |> filter_map Value_as_str
+        c.remove g
+  _if12 = (data.get "tags").and_then Value_as_array
+  if _if12.is_some
+    mut tags = _if12.unwrap
+    self.tags.update fn (t)
+      for tag in tags |> filter_map Value_as_str
+        if not (t.any (fn (x) = x == tag))
+          t.push tag
+      t.sort_by_key (fn (x) = x.to_lower)
+  _if13 = (data.get "tags_removed").and_then Value_as_array
+  if _if13.is_some
+    mut gone = _if13.unwrap
+    self.tags.update (fn (t) = t.retain (fn (x) = not (gone.any (fn (g) = g == Some x))))
+  _if14 = (data.get "trackers").and_then Value_as_object
+  if _if14.is_some
+    mut trackers = _if14.unwrap
+    self.trackers.update fn (m)
+      for _for15 in trackers
+        mut url = _for15[0]
+        mut hashes = _for15[1]
+        mut list = (hashes.as_array |> map (fn (a) = a |> filter_map (fn (h) = h |> map str_to_owned))).unwrap_or_default
+        m.insert url list
+  _if16 = (data.get "trackers_removed").and_then Value_as_array
+  if _if16.is_some
+    mut gone = _if16.unwrap
+    self.trackers.update fn (m)
+      for g in gone |> filter_map Value_as_str
+        m.remove g
+  _if17 = (data.get "server_state").and_then Value_as_object
+  if _if17.is_some
+    mut ss = _if17.unwrap
+    self.server.update fn (s)
+      for _for18 in ss
+        mut k = _for18[0]
+        mut v = _for18[1]
+        s.insert k v
+  _tup19 = self.server.with_untracked (fn (s) = [f s "dl_info_speed", f s "up_info_speed"])
+  mut dl = _tup19[0]
+  mut ul = _tup19[1]
+  self.speeds.update fn (q)
+    q.push_back [dl, ul]
+    while q.length > HISTORY
+      q.pop_front
+  self.loaded.set true
+  self.tick.update (fn (t) = t += 1)
+
+# rs:store.rs:191
+def Store_get self:Store hash:String -> Option[T]
+  self.torrents.with_untracked (fn (m) = (m.get hash) |> map (fn (s) = s.get_untracked))
+

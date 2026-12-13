@@ -1,0 +1,222 @@
+## Auto-ported from legacy.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## What the old apps knew that clean-up needs: which download each library
+## file came from (Sonarr/Radarr import history, Sportarr's grabs, RDTClient's
+## folders) and their "keep" tags. Read from copies of their databases, which
+## are mounted read-only; nothing is ever written to them.
+# use crate::AppState
+# use crate::library::import::map_path
+# use chrono::Utc
+# use serde_json::{Value,json}
+# use sqlx::sqlite::{SqliteConnectOptions,SqlitePool,SqlitePoolOptions}
+# use sqlx::Row
+# use std::collections::{HashMap,HashSet}
+# use std::path::{Path,PathBuf}
+# rs:legacy.rs:16
+struct Link
+  hash: String
+  client: String
+  category: String
+  content_path: Option[String]
+  added_at: Option[String]
+  release: String
+
+def Link_default -> Link
+  Link
+    hash: ""
+    client: ""
+    category: ""
+    content_path: None
+    added_at: None
+    release: ""
+
+## Opens a copy of an app's database (with its write-ahead log, so the newest
+## rows are there too). None when the app's folder isn't mounted.
+# rs:legacy.rs:28
+def open_copy state:AppState db:Path -> Result[Option[Tuple[SqlitePool, TempDir]]]
+  if not db.is_file
+    return Ok None
+  mut tmp = (tempfile_Builder_new.prefix "legacy-").tempdir_in state.config.data_dir?
+  mut name = db.file_name.unwrap_or_default.to_string_lossy.into_owned
+  mut copy = tmp.path.join name
+  await tokio_fs_copy db copy?
+  for ext in ["-wal", "-shm"]
+    mut side = Path "${db.display}$ext"
+    if side.is_file
+      await tokio_fs_copy side (tmp.path.join "$name$ext")?
+  mut opts = SqliteConnectOptions_new.filename copy
+  mut pool = await (SqlitePoolOptions_new.max_connections 1).connect_with opts?
+  Ok (Some [pool, tmp])
+
+# rs:legacy.rs:47
+def debrid_client name:String -> bool
+  mut n = name.to_lower
+  ((n.contains "rdtclient" or n.contains "premiumize") or n.contains "alldebrid") or n.contains "debrid"
+
+## RDTClient's downloads by hash: category, folder on the drive, when added.
+# rs:legacy.rs:53
+def rdtclient state:AppState dir:Path -> Result[Map[String, Link]]
+  mut out = Dict {}
+  for provider in ["premiumize", "alldebrid"]
+    _opt0 = await open_copy state (((dir.join "rdtclient").join provider).join "rdtclient.db")?
+    if _opt0.is_none
+      continue
+    _tu1 = _opt0.unwrap
+    mut db = _tu1[0]
+    mut _tmp = _tu1[1]
+    mut rows = await (sqlx_query "SELECT Hash, Category, RdName, Added FROM Torrents").fetch_all db?
+    for r in rows
+      mut hash = (r.get "Hash").unwrap_or_default.to_lower
+      mut cat = (r.get "Category").unwrap_or_default
+      mut name = r.get "RdName"
+      if hash.is_empty
+        continue
+      mut content = (name |> filter (fn (n) = not n.is_empty)) |> map (fn (n) = map_path state "/data/Downloads/debrid-$provider/$cat/$n")
+      out.insert hash (Link
+        hash: hash
+        client: "rdtclient"
+        category: cat
+        content_path: content
+        added_at: (r.get "Added")
+        release: "")
+    await db.close
+  Ok out
+
+## The folder (or file) a debrid download dropped, from the file's path in it:
+## ".../debrid-premiumize/sonarr/<download>/<file>" → ".../sonarr/<download>".
+# rs:legacy.rs:75
+def dropped_root state:AppState dropped:String -> Option[String]
+  mut parts = dropped.split "/"
+  mut i = parts.position (fn (p) = p.starts_with "debrid-")?
+  (parts.length > (i + 2)).then (fn () = map_path state (parts[0:(i + 3)].join "/"))
+
+# rs:legacy.rs:81
+def link_for state:AppState rdt:Map[String, Link] hash:String client_name:String category:String dropped:Option[String] -> Link
+  mut hash = hash.to_lower
+  if debrid_client client_name
+    return (rdt.get hash).unwrap_or_else fn ()
+      Link
+        hash: hash
+        client: "rdtclient"
+        category: category
+        content_path: (dropped.and_then (fn (d) = dropped_root state d))
+        added_at: None
+        release: ""
+  Link
+    hash: hash
+    client: "qbittorrent"
+    category: category
+    content_path: None
+    added_at: None
+    release: ""
+
+## Sonarr or Radarr: the newest import of each library path.
+# rs:legacy.rs:99
+def arr_history state:AppState db:SqlitePool category:String rdt:Map[String, Link] -> Result[Map[String, Link]]
+  mut rows = await (sqlx_query "SELECT DownloadId, Data, COALESCE(SourceTitle, '') AS SourceTitle FROM History WHERE EventType = 3 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY Date, Id").fetch_all db?
+  mut out = Dict {}
+  for r in rows
+    mut data = (serde_json_from_str (r.get "Data")) ?? Value.Null
+    _opt2 = ((data.get "importedPath").and_then Value_as_str) |> filter (fn (p) = not p.is_empty)
+    if _opt2.is_none
+      continue
+    mut imported = _opt2.unwrap
+    mut client = ((data.get "downloadClientName").and_then Value_as_str).unwrap_or_default
+    mut link = link_for state rdt (r.get "DownloadId") client category ((data.get "droppedPath").and_then Value_as_str)
+    link.release = r.get "SourceTitle"
+    out.insert (map_path state imported) link
+  Ok out
+
+## Sportarr: each import, joined to the newest grab of that event before it.
+# rs:legacy.rs:114
+def sportarr_history state:AppState db:SqlitePool rdt:Map[String, Link] -> Result[Map[String, Link]]
+  mut clients = await (sqlx_query_as "SELECT Id, Name FROM DownloadClients").fetch_all db?
+  mut grabs = await (sqlx_query "SELECT EventId, COALESCE(PartName, '') AS PartName, COALESCE(Title, '') AS Title, DownloadId, GrabbedAt, DownloadClientId FROM GrabHistory WHERE WasImported = 1 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY GrabbedAt").fetch_all db?
+  mut imports = await (sqlx_query "SELECT EventId, DestinationPath, COALESCE(Part, '') AS Part, ImportedAt FROM ImportHistories ORDER BY ImportedAt").fetch_all db?
+  mut out = Dict {}
+  for i in imports
+    _tup3 = [i.get "EventId", i.get "ImportedAt", i.get "Part"]
+    mut event = _tup3[0]
+    mut at = _tup3[1]
+    mut part = _tup3[2]
+    mut grab = ((grabs |> filter (fn (g) = (g.get "EventId" == event) and (g.get "GrabbedAt" <= at))) |> filter (fn (g) = (part.is_empty or (g.get "PartName").is_empty) or (g.get "PartName" == part))).next_back
+    _opt4 = grab
+    if _opt4.is_none
+      continue
+    mut g = _opt4.unwrap
+    mut client = ((g.get "DownloadClientId").and_then (fn (id) = clients.get id)).unwrap_or_default
+    mut link = link_for state rdt (g.get "DownloadId") client "sportarr" None
+    link.release = g.get "Title"
+    out.insert (map_path state (i.get "DestinationPath")) link
+  Ok out
+
+## Titles carrying the app's "keep" tag, as Matinee title ids.
+# rs:legacy.rs:138
+def keep_tagged state:AppState db:SqlitePool app:String table:String -> Result[Array[i64]]
+  mut tags = await (sqlx_query_as "SELECT Id, Label FROM Tags").fetch_all db?
+  mut keep = (tags |> filter (fn (_, l) = l.eq_ignore_ascii_case "keep")) |> map (fn (id, _) = id)
+  if keep.is_empty
+    return Ok []
+  mut rows = await (sqlx_query_as "SELECT Id, Tags FROM $table").fetch_all db?
+  mut out = []
+  for _for5 in rows
+    mut id = _for5[0]
+    mut tags = _for5[1]
+    mut ids = (serde_json_from_str (tags.as_deref ?? "[]")).unwrap_or_default
+    if ids.any (fn (t) = keep.contains t)
+      mut title = await (((sqlx_query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ?").bind app).bind id).fetch_optional state.db?
+      out.extend title
+  Ok out
+
+## Reads all of it into Matinee. Safe to run again: Matinee's own links win,
+## and Keep is only ever switched on here.
+# rs:legacy.rs:158
+def r_import state:AppState -> Result[String]
+  mut dir = Path (state.settings.text "cleanup.legacy_dir")
+  mut rdt = await rdtclient state dir?
+  mut links: Array[Tuple[String, Link, String]] = []
+  mut keep: Array[i64] = []
+  mut apps = []
+  for _for6 in [["sonarr", "sonarr", "Series"], ["radarr", "radarr", "Movies"], ["sportarr", "sportarr", "Leagues"]]
+    mut app = _for6[0]
+    mut category = _for6[1]
+    mut table = _for6[2]
+    _opt7 = await open_copy state ((dir.join app).join "$app.db")?
+    if _opt7.is_none
+      continue
+    _tu8 = _opt7.unwrap
+    mut db = _tu8[0]
+    mut _tmp = _tu8[1]
+    mut found = rs_compat.if_else (app == "sportarr") (await sportarr_history state db rdt?) (await arr_history state db category rdt?)
+    links.extend (found |> map (fn (p, l) = [p, l, app]))
+    keep.extend (await keep_tagged state db app table?)
+    await db.close
+    apps.push app
+  if apps.is_empty
+    return Ok "No old app databases under ${dir.display}"
+  mut present = await (sqlx_query_scalar "SELECT path FROM media_files WHERE present = 1").fetch_all state.db?
+  mut ours = await (sqlx_query_scalar "SELECT DISTINCT path FROM file_downloads WHERE source = 'matinee'").fetch_all state.db?
+  mut now = Utc_now.to_rfc3339
+  mut tx = await state.db.begin?
+  mut n = 0
+  for _for9 in links
+    mut path = _for9[0]
+    mut l = _for9[1]
+    mut app = _for9[2]
+    if not (present.contains path) or ours.contains path
+      continue
+    await ((sqlx_query "DELETE FROM file_downloads WHERE path = ? AND source != 'matinee'").bind path).execute tx?
+    await ((((((((((sqlx_query "INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at, release) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind path).bind l.hash).bind l.client).bind l.category).bind l.content_path).bind l.added_at).bind app).bind now).bind l.release).execute tx?
+    n += 1
+  for t in keep
+    await ((sqlx_query "UPDATE titles SET keep = 1 WHERE id = ?").bind t).execute tx?
+  await tx.commit?
+  mut msg = "Read " + (apps.join ", ") + ": $n of ${present.length} library files linked to their downloads, ${keep.length} titles kept"
+  await state.events.emit ((crate_events_EventInput_new "cleanup.legacy" matinee_core_Level_Info "cleanup" msg).data (json_macro keep.length))
+  Ok msg
+

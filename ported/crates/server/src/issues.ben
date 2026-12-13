@@ -1,0 +1,181 @@
+## Auto-ported from issues.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Problem reports: "no sound", "subtitles out of sync", "wrong episode".
+## Anyone who can see a title can report one (kids too); the owner and
+## approvers see them all, reply, and mark them fixed.
+# use crate::auth::User
+# use crate::error::{bad,AppError,AppResult}
+# use crate::events::EventInput
+# use crate::notify::{self,Payload}
+# use crate::AppState
+# use axum::extract::{Path,Query,State}
+# use axum::routing::{get,post}
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use sqlx::Row
+# rs:issues.rs:17
+def routes -> Router[AppState]
+  ((((Router_new.route "/api/issues" ((get list).post create)).route "/api/issues/{id}" (get one_issue)).route "/api/issues/{id}/comments" (post comment)).route "/api/issues/{id}/resolve" (post resolve)).route "/api/issues/{id}/reopen" (post reopen)
+
+# rs:issues.rs:26
+def manages state:AppState user:User -> AppResult[bool]
+  Ok (match_expr user.role)
+
+# rs:issues.rs:34
+def SELECT -> String
+  "SELECT i.*, t.title, t.poster, u.display_name AS created_by_name, e.season AS ep_season, e.number AS ep_number, e.name AS ep_name\n    FROM issues i JOIN titles t ON t.id = i.title_id JOIN users u ON u.id = i.created_by LEFT JOIN episodes e ON e.id = i.episode_id"
+# rs:issues.rs:37
+def load state:AppState id:i64 -> AppResult[Issue]
+  mut r = (await ((sqlx_query "$SELECT WHERE i.id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  mut issue = dto r
+  issue.comments = (await ((sqlx_query "SELECT c.*, u.display_name FROM issue_comments c JOIN users u ON u.id = c.user_id WHERE c.issue_id = ? ORDER BY c.id").bind id).fetch_all state.db?) |> map fn (c)
+    IssueComment
+      id: (c.get "id")
+      user_name: (c.get "display_name")
+      body: (c.get "body")
+      created_at: (c.get "created_at")
+  Ok issue
+
+# rs:issues.rs:50
+def dto r:SqliteRow -> Issue
+  Issue
+    id: (r.get "id")
+    title_id: (r.get "title_id")
+    title: (r.get "title")
+    poster: (r.get "poster")
+    episode_id: (r.get "episode_id")
+    episode: ((r.get "ep_season") |> map (fn (s) = "S${s}E" + ((r.get "ep_number") ?? 0) + " · " + ((r.get "ep_name").unwrap_or_default) + ""))
+    season: (r.get "season")
+    kind: (r.get "kind")
+    status: (r.get "status")
+    created_by: (r.get "created_by")
+    created_by_name: (r.get "created_by_name")
+    created_at: (r.get "created_at")
+    updated_at: (r.get "updated_at")
+    comments: []
+
+# rs:issues.rs:69
+def kind_label k:String -> String
+  _m0 = k
+  match _m0
+    "video" -> "Picture"
+    "audio" -> "Sound"
+    "subtitles" -> "Subtitles"
+    _ -> "Something else"
+
+# rs:issues.rs:79
+struct ListQuery
+  status: String
+
+def ListQuery_default -> ListQuery
+  ListQuery
+    status: ""
+
+# rs:issues.rs:84
+def list State(state):State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[Issue]]]
+  mut all = await manages state user?
+  mut filter = [rs_compat.if_else all "1 = 1" "i.created_by = ${user.id}"]
+  _m1 = q.status
+  match _m1
+    "open" -> filter.push "i.status = 'open'"
+    "resolved" -> filter.push "i.status = 'resolved'"
+    _ ->
+      0
+  mut rows = await (sqlx_query ("$SELECT WHERE " + (filter.join " AND ") + " ORDER BY i.status = 'open' DESC, i.updated_at DESC LIMIT 300")).fetch_all state.db?
+  Ok (Json (rows |> map dto))
+
+# rs:issues.rs:96
+def one_issue State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[Issue]]
+  mut issue = await load state id?
+  if (issue.created_by != user.id) and not (await manages state user?)
+    return Err AppError.NotFound
+  Ok (Json issue)
+
+# rs:issues.rs:104
+def tell state:AppState users:Array[i64] event:String title:String body:String id:i64 -> i64
+  mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+  await notify_send state users event (Payload
+    title: title
+    body: body
+    url: "$base/#issues"
+    tag: (Some "issue-$id"))
+
+# rs:issues.rs:109
+def managers state:AppState except:i64 -> AppResult[Array[i64]]
+  Ok (await ((sqlx_query_scalar "SELECT u.id FROM users u LEFT JOIN user_rules r ON r.user_id = u.id\n         WHERE u.disabled = 0 AND u.id != ? AND (u.role = 'owner' OR (u.role = 'adult' AND COALESCE(r.can_approve, 0) = 1))").bind except).fetch_all state.db?)
+
+# rs:issues.rs:119
+def create State(state):State[AppState] user:User Json(n):Json[NewIssue] -> AppResult[Json[Issue]]
+  mut viewer = await crate_family_viewer state user?
+  if not (rs_compat.matches_pat n.kind)
+    return Err (bad "Pick what's wrong: picture, sound, subtitles or something else.")
+  mut desc = n.description.trim.rs_compat.str_chars.take 2000
+  if desc.is_empty
+    return Err (bad "Say a little about what's wrong.")
+  _if2 = viewer.filter
+  if _if2.is_some
+    mut f = _if2.unwrap
+    mut ok = await ((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind n.title_id).fetch_one state.db?
+    if not ok
+      return Err AppError.NotFound
+  mut now = crate_family_now_text
+  mut id = await ((((((((sqlx_query_scalar "INSERT INTO issues (title_id, episode_id, season, kind, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id").bind n.title_id).bind n.episode_id).bind n.season).bind n.kind).bind user.id).bind now).bind now).fetch_one state.db?
+  await (((((sqlx_query "INSERT INTO issue_comments (issue_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").bind id).bind user.id).bind desc).bind now).execute state.db?
+  mut issue = await load state id?
+  await state.events.emit ((EventInput_new "issue.created" Level.Warning "issues" "${issue.created_by_name} reported a problem with ${issue.title}: ${kind_label issue.kind}").by user.id)
+  mut to = await managers state user.id?
+  await tell state to "issue_created" "${issue.title}: ${kind_label issue.kind} problem" "${issue.created_by_name} says: $desc" id
+  Ok (Json issue)
+
+# rs:issues.rs:155
+struct Body
+  body: String
+
+def Body_default -> Body
+  Body
+    body: ""
+
+# rs:issues.rs:159
+def comment State(state):State[AppState] user:User Path(id):Path[i64] Json(b):Json[Body] -> AppResult[Json[Issue]]
+  mut issue = await load state id?
+  mut manager = await manages state user?
+  if (issue.created_by != user.id) and not manager
+    return Err AppError.NotFound
+  mut text = b.body.trim.rs_compat.str_chars.take 2000
+  if text.is_empty
+    return Err (bad "Write something first.")
+  mut now = crate_family_now_text
+  await (((((sqlx_query "INSERT INTO issue_comments (issue_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").bind id).bind user.id).bind text).bind now).execute state.db?
+  await (((sqlx_query "UPDATE issues SET updated_at = ? WHERE id = ?").bind now).bind id).execute state.db?
+  mut who = await ((sqlx_query_scalar "SELECT display_name FROM users WHERE id = ?").bind user.id).fetch_one state.db?
+  mut to = rs_compat.if_else manager [issue.created_by] (await managers state user.id?)
+  to.retain (fn (u) = u != user.id)
+  await tell state to "issue_comment" "${issue.title}: reply from $who" text id
+  Ok (Json (await load state id?))
+
+# rs:issues.rs:179
+def set_status state:AppState user:User id:i64 status:String -> AppResult[Issue]
+  mut issue = await load state id?
+  mut manager = await manages state user?
+  if not (manager or ((status == "open") and (issue.created_by == user.id)))
+    return Err AppError.Forbidden
+  await ((((((sqlx_query "UPDATE issues SET status = ?, updated_at = ?, resolved_by = CASE WHEN ? = 'resolved' THEN ? ELSE NULL END WHERE id = ?").bind status).bind crate_family_now_text).bind status).bind user.id).bind id).execute state.db?
+  if (status == "resolved") and (issue.created_by != user.id)
+    await tell state [issue.created_by] "issue_resolved" "${issue.title}: fixed" "The ${(kind_label issue.kind).to_lower} problem you reported has been sorted out." id
+  await load state id
+
+# rs:issues.rs:200
+def resolve State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[Issue]]
+  Ok (Json (await set_status state user id "resolved"?))
+
+# rs:issues.rs:204
+def reopen State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[Issue]]
+  Ok (Json (await set_status state user id "open"?))
+

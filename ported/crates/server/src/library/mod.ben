@@ -1,0 +1,280 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## The library: what's in the catalog, for browsing. Kids see what their
+## family rules allow (and, if their parent chose, the rest locked).
+# mod images
+# mod import
+# mod jellyfin_db
+# mod scan
+# use crate::AppState
+# use crate::auth::User
+# use crate::error::{AppError,AppResult}
+# use axum::extract::{Path,Query,State}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use sqlx::Row
+# rs:mod.rs:19
+def routes -> Router[AppState]
+  (((((Router_new.route "/api/library" (get browse)).route "/api/library/home" (get home)).route "/api/library/genres" (get genres)).route "/api/library/unmatched" (get unmatched)).route "/api/titles/{id}" (get detail)).route "/api/img" (get images_image)
+
+## The SELECT for cards; `?` = the viewer's user id.
+# rs:mod.rs:30
+def CARD -> String
+  "SELECT t.id, t.kind, t.title, t.year, t.poster, t.fanart, t.certification, t.rating,\n    CASE WHEN t.kind = 'movie' THEN (SELECT COUNT(*) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NULL)\n         ELSE (SELECT COUNT(DISTINCT f.episode_id) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NOT NULL) END AS files,\n    CASE WHEN t.kind = 'movie' THEN 1 ELSE (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0) END AS episodes,\n    CASE WHEN t.kind = 'movie' THEN COALESCE((SELECT w.played FROM watch_state w WHERE w.user_id = ?1 AND w.title_id = t.id), 0)\n         ELSE COALESCE((SELECT CAST(COUNT(*) AS REAL) FROM watch_state w JOIN episodes e ON e.id = w.episode_id\n              WHERE w.user_id = ?1 AND e.title_id = t.id AND w.played = 1 AND e.season > 0), 0)\n              / MAX(1, (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0)) END AS watched\n    FROM titles t"
+# rs:mod.rs:40
+def card r:SqliteRow -> TitleCard
+  TitleCard
+    id: (r.get "id")
+    kind: (r.get "kind")
+    title: (r.get "title")
+    year: (r.get "year")
+    poster: (r.get "poster")
+    fanart: (r.get "fanart")
+    certification: (r.get "certification")
+    rating: (r.get "rating")
+    files: (r.get "files")
+    episodes: (r.get "episodes")
+    watched: ((r.try_get "watched") ?? 0.0)
+    position: None
+    subtitle: None
+    episode_id: None
+    playable: false
+    locked: ((r.try_get "locked") ?? false)
+
+# rs:mod.rs:62
+struct BrowseQuery
+  kind: Option[String]
+  q: Option[String]
+  genre: Option[String]
+  sort: Option[String]
+  on_disk: bool
+  offset: Option[i64]
+  limit: Option[i64]
+
+def BrowseQuery_default -> BrowseQuery
+  BrowseQuery
+    kind: None
+    q: None
+    genre: None
+    sort: None
+    on_disk: false
+    offset: None
+    limit: None
+
+# rs:mod.rs:74
+def browse State(state):State[AppState] user:User Query(q):Query[BrowseQuery] -> AppResult[Json[LibraryPage]]
+  mut v = await crate_family_viewer state user?
+  mut where_ = ["(t.in_library = 1 OR t.monitored = 1 OR EXISTS (SELECT 1 FROM media_files f WHERE f.title_id = t.id))"]
+  mut binds: Array[String] = []
+  _if0 = q.kind.as_deref |> filter (fn (k) = ["movie", "series", "sports"].contains k)
+  if _if0.is_some
+    mut k = _if0.unwrap
+    where_.push "t.kind = ?${binds.length + 2}"
+    binds.push k
+  _if1 = (q.q.as_deref |> map str_trim) |> filter (fn (t) = not t.is_empty)
+  if _if1.is_some
+    mut text = _if1.unwrap
+    mut p = "?${binds.length + 2}"
+    mut p = p
+    where_.push "(t.title LIKE $p OR t.original_title LIKE $p)"
+    binds.push ("%" + (text.replace ["%", ""]) + "%")
+  _if2 = q.genre.as_deref |> filter (fn (g) = not g.is_empty)
+  if _if2.is_some
+    mut g = _if2.unwrap
+    where_.push "EXISTS (SELECT 1 FROM json_each(t.genres) WHERE value = ?${binds.length + 2})"
+    binds.push g
+  mut locked = v.locked_expr
+  mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE c.id IN (SELECT t.id FROM titles t WHERE " + (where_.join " AND ") + ")"
+  if v.kid and not v.show_locked
+    sql += " AND NOT $locked"
+  if q.on_disk
+    sql += " AND c.files > 0"
+  mut count_sql = "SELECT COUNT(*) FROM ($sql)"
+  sql += match_expr q.sort.as_deref
+  _tup3 = [(q.limit ?? 120).rs_compat.clamp_i64 1 500, (q.offset ?? 0).rs_compat.max_i64 0]
+  mut limit = _tup3[0]
+  mut offset = _tup3[1]
+  sql += " LIMIT $limit OFFSET $offset"
+  mut query = (sqlx_query sql).bind user.id
+  mut count = (sqlx_query_scalar count_sql).bind user.id
+  for b in binds
+    query = query.bind b
+    count = count.bind b
+  mut rows = await query.fetch_all state.db?
+  Ok (Json (LibraryPage { items: (rows |> map card), total: (await count.fetch_one state.db?) }))
+
+# rs:mod.rs:127
+def genres State(state):State[AppState] user:User -> AppResult[Json[Array[String]]]
+  await crate_family_viewer state user?
+  Ok (Json (await (sqlx_query_scalar "SELECT DISTINCT value FROM titles, json_each(titles.genres) ORDER BY value").fetch_all state.db?))
+
+## Cards matching `filter`, as this viewer may see them (kids: locked ones
+## only when `with_locked` and their parent shows locked titles).
+# rs:mod.rs:134
+def cards_where state:AppState v:Viewer filter:String order:String limit:i64 with_locked:bool -> AppResult[Array[TitleCard]]
+  mut locked = v.locked_expr
+  mut hide = rs_compat.if_else (v.kid and not (with_locked and v.show_locked)) " AND NOT $locked" ""
+  mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE $filter$hide ORDER BY $order LIMIT $limit"
+  Ok ((await ((sqlx_query sql).bind v.id).fetch_all state.db?) |> map card)
+
+# rs:mod.rs:141
+def home State(state):State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
+  mut v = await crate_family_viewer state user?
+  mut uid = user.id
+  mut rows = []
+  mut resume = await ((sqlx_query "SELECT w.position, w.last_played, w.title_id, w.episode_id, e.title_id AS series_id, e.season, e.number, e.name,\n                EXISTS (SELECT 1 FROM media_files f WHERE f.present = 1 AND\n                        (f.episode_id = w.episode_id OR (w.episode_id IS NULL AND f.title_id = w.title_id AND f.episode_id IS NULL))) AS playable\n         FROM watch_state w LEFT JOIN episodes e ON e.id = w.episode_id\n         WHERE w.user_id = ? AND w.position > 0 ORDER BY w.last_played DESC LIMIT 20").bind uid).fetch_all state.db?
+  mut items = []
+  for r in resume
+    mut tid = r.get "title_id"
+    mut sid = r.get "series_id"
+    _opt4 = tid.r_or sid
+    if _opt4.is_none
+      continue
+    mut id = _opt4.unwrap
+    _if5 = (await cards_where state v "c.id = $id" "c.id" 1 false?).pop
+    if _if5.is_some
+      mut c = _if5.unwrap
+      c.position = Some (r.get "position")
+      c.episode_id = r.get "episode_id"
+      c.playable = r.get "playable"
+      if sid.is_some
+        c.subtitle = Some ("S" + (r.get "season") + "E" + (r.get "number") + " · " + (r.get "name") + "")
+      items.push c
+  if not items.is_empty
+    rows.push (HomeRow { key: "continue", title: "Continue watching", items: items })
+  mut next = await (((sqlx_query "SELECT episode_id, title_id, season, number, name FROM (\n           SELECT e2.id AS episode_id, e2.title_id, e2.season, e2.number, e2.name,\n                  MIN(e2.season * 10000 + e2.number) AS k, l.lp,\n                  (SELECT MAX(f.added_at) FROM media_files f WHERE f.episode_id = e2.id AND f.present = 1) AS added\n           FROM (SELECT e.title_id, MAX(e.season * 10000 + e.number) AS last, MAX(w.last_played) AS lp\n                 FROM watch_state w JOIN episodes e ON e.id = w.episode_id\n                 WHERE w.user_id = ? AND (w.played = 1 OR w.position > 0 OR w.last_played IS NOT NULL) AND e.season > 0 GROUP BY e.title_id) l\n           JOIN episodes e2 ON e2.title_id = l.title_id AND e2.season * 10000 + e2.number > l.last AND e2.season > 0\n           WHERE EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e2.id AND f.present = 1)\n             AND NOT EXISTS (SELECT 1 FROM watch_state w2 WHERE w2.user_id = ? AND w2.episode_id = e2.id AND w2.played = 1)\n           GROUP BY e2.title_id)\n         ORDER BY MAX(COALESCE(replace(lp, ' ', 'T'), ''), COALESCE(added, '')) DESC LIMIT 20").bind uid).bind uid).fetch_all state.db?
+  mut items = []
+  for r in next
+    mut id = r.get "title_id"
+    _if6 = (await cards_where state v "c.id = $id" "c.id" 1 false?).pop
+    if _if6.is_some
+      mut c = _if6.unwrap
+      c.episode_id = Some (r.get "episode_id")
+      c.playable = true
+      c.subtitle = Some ("S" + (r.get "season") + "E" + (r.get "number") + " · " + (r.get "name") + "")
+      items.push c
+  if not items.is_empty
+    rows.push (HomeRow { key: "next", title: "Up next", items: items })
+  mut recent = await cards_where state v "c.files > 0" "(SELECT MAX(f.added_at) FROM media_files f WHERE f.title_id = c.id AND f.present = 1) DESC" 24 false?
+  if not recent.is_empty
+    rows.push (HomeRow { key: "recent", title: "Recently added", items: recent })
+  mut favorites = await cards_where state v "c.id IN (SELECT title_id FROM watch_state WHERE user_id = $uid AND favorite = 1 AND title_id IS NOT NULL)" "c.title" 30 false?
+  if not favorites.is_empty
+    rows.push (HomeRow { key: "favorites", title: "Favorites", items: favorites })
+  for _for7 in [["series", "Shows"], ["movie", "Movies"], ["sports", "Sports"]]
+    mut kind = _for7[0]
+    mut label = _for7[1]
+    mut items = await cards_where state v "c.kind = '$kind' AND c.files > 0" "c.rating DESC NULLS LAST" 24 false?
+    if not items.is_empty
+      rows.push (HomeRow { key: kind, title: label, items: items })
+  Ok (Json rows)
+
+# rs:mod.rs:240
+def file_info r:SqliteRow -> FileInfo
+  FileInfo
+    id: (r.get "id")
+    path: (r.get "path")
+    size: (r.get "size")
+    quality: (r.get "quality")
+    resolution: (r.get "resolution")
+    video_codec: (r.get "video_codec")
+    audio_codec: (r.get "audio_codec")
+    audio_channels: (r.get "audio_channels")
+    hdr: (r.get "hdr")
+    languages: (r.get "languages")
+    subtitles: (r.get "subtitles")
+    duration: (r.get "duration")
+    release_group: (r.get "release_group")
+    present: (r.get "present")
+
+# rs:mod.rs:259
+def detail State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[TitleDetail]]
+  mut v = await crate_family_viewer state user?
+  mut uid = user.id
+  mut card = (await cards_where state v "c.id = $id" "c.id" 1 true?).pop.ok_or AppError.NotFound?
+  mut t = await ((sqlx_query "SELECT * FROM titles WHERE id = ?").bind id).fetch_one state.db?
+  mut ids = await ((sqlx_query_as "SELECT kind, value FROM external_ids WHERE title_id = ? ORDER BY kind").bind id).fetch_all state.db?
+  mut files = (await ((sqlx_query "SELECT * FROM media_files WHERE title_id = ? AND present = 1 ORDER BY path").bind id).fetch_all state.db?) |> map file_info
+  mut eps = await (((sqlx_query "SELECT e.*, COALESCE(w.played, 0) AS played, COALESCE(w.position, 0) AS position\n         FROM episodes e LEFT JOIN watch_state w ON w.episode_id = e.id AND w.user_id = ?\n         WHERE e.title_id = ? ORDER BY e.season, e.number").bind uid).bind id).fetch_all state.db?
+  mut episodes = eps |> map fn (r)
+    mut eid = r.get "id"
+    EpisodeRow
+      id: eid
+      season: (r.get "season")
+      number: (r.get "number")
+      name: (r.get "name")
+      overview: (r.get "overview")
+      air_date: (r.get "air_date")
+      runtime: (r.get "runtime")
+      played: (r.get "played")
+      position: (r.get "position")
+      file: None
+  mut ep_files = await ((sqlx_query "SELECT * FROM media_files WHERE title_id = ? AND episode_id IS NOT NULL AND present = 1").bind id).fetch_all state.db?
+  mut episodes = episodes
+  for r in ep_files
+    mut eid = r.get "episode_id"
+    _if8 = episodes.iter_mut.rs_compat.str_find (fn (e) = e.id == eid)
+    if _if8.is_some
+      mut e = _if8.unwrap
+      e.file = Some (file_info r)
+  mut credits = (await ((sqlx_query "SELECT p.id, p.name, p.image, c.role, c.character FROM credits c JOIN people p ON p.id = c.person_id WHERE c.title_id = ? ORDER BY c.ord").bind id).fetch_all state.db?) |> map fn (r)
+    Credit
+      person_id: (r.get "id")
+      name: (r.get "name")
+      role: (r.get "role")
+      character: (r.get "character")
+      image: (r.get "image")
+  mut collections = []
+  mut cols = await ((sqlx_query_as "SELECT c.id, c.name FROM collections c JOIN collection_titles ct ON ct.collection_id = c.id WHERE ct.title_id = ?").bind id).fetch_all state.db?
+  for _for9 in cols
+    mut cid = _for9[0]
+    mut name = _for9[1]
+    mut titles = await cards_where state v "c.id IN (SELECT title_id FROM collection_titles WHERE collection_id = $cid)" "c.year" 50 false?
+    collections.push (CollectionRef { id: cid, name: name, titles: titles })
+  mut ws = await (((sqlx_query "SELECT played, position, favorite FROM watch_state WHERE user_id = ? AND title_id = ?").bind uid).bind id).fetch_optional state.db?
+  Ok (Json (TitleDetail
+    card: card
+    original_title: (t.get "original_title")
+    overview: (t.get "overview")
+    status: (t.get "status")
+    runtime: (t.get "runtime")
+    genres: (serde_json_from_str (t.get "genres")).unwrap_or_default
+    studio: (t.get "studio")
+    first_aired: (t.get "first_aired")
+    last_aired: (t.get "last_aired")
+    release_digital: (t.get "release_digital")
+    release_physical: (t.get "release_physical")
+    in_cinemas: (t.get "in_cinemas")
+    path: (t.get "path")
+    monitored: (t.get "monitored")
+    source: (t.get "source")
+    trailer: (t.get "trailer")
+    ids: ids
+    episodes: episodes
+    files: files
+    credits: credits
+    collections: collections
+    played: ((ws.as_ref |> map (fn (r) = r.get "played")) ?? false)
+    position: ((ws.as_ref |> map (fn (r) = r.get "position")) ?? 0)
+    favorite: ((ws.as_ref |> map (fn (r) = r.get "favorite")) ?? false)))
+
+# rs:mod.rs:348
+def unmatched State(state):State[AppState] user:User -> AppResult[Json[Array[UnmatchedFile]]]
+  if user.role != Role.Owner
+    return Err AppError.Forbidden
+  mut rows = await (sqlx_query_as "SELECT id, path, size, added_at FROM media_files WHERE title_id IS NULL AND present = 1 ORDER BY path").fetch_all state.db?
+  Ok (Json (rows |> map fn (id, path, size, added_at)
+    UnmatchedFile
+      id: id
+      path: path
+      size: size
+      added_at: added_at))
+

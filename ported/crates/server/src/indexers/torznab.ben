@@ -1,0 +1,127 @@
+## Auto-ported from torznab.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Generic Torznab indexers (any Torznab URL + API key: Jackett, a remote
+## Prowlarr, a tracker's own feed).
+# use super::engine::{keywords_for,Query,Release}
+# use anyhow::{bail,Result}
+# use regex::Regex
+# use std::sync::LazyLock
+# rs:torznab.rs:9
+struct Torznab
+  id: i64
+  name: String
+  url: String
+  api_key: String
+
+def Torznab_default -> Torznab
+  Torznab
+    id: 0
+    name: ""
+    url: ""
+    api_key: ""
+
+# rs:torznab.rs:17
+def ITEM -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "(?s)<item>(.*?)</item>").unwrap)
+# rs:torznab.rs:18
+def ATTR -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "<(?:torznab|newznab):attr\\s+name=\"([^\"]+)\"\\s+value=\"([^\"]*)\"").unwrap)
+# rs:torznab.rs:19
+def ERROR -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "<error\\s+code=\"(\\d+)\"\\s+description=\"([^\"]*)\"").unwrap)
+# rs:torznab.rs:21
+def tag block:String name:String -> Option[String]
+  mut re = (Regex_new "(?s)<$name(?:\\s[^>]*)?>(.*?)</$name>").ok?
+  mut v = ((re.captures block?).get 1?).trim
+  mut v = ((v.rs_compat.str_strip_prefix "<![CDATA[").and_then (fn (x) = x.rs_compat.str_strip_suffix "]]>")) ?? v
+  Some (filters.html_decode v)
+
+# rs:torznab.rs:28
+def enclosure block:String -> Option[String]
+  mut re = (Regex_new "<enclosure[^>]*\\surl=\"([^\"]+)\"").ok?
+  Some (filters.html_decode ((re.captures block?).get 1?))
+
+## Parses a Torznab RSS reply into releases.
+# rs:torznab.rs:34
+def parse ix_id:i64 name:String xml:String -> Result[Array[Release]]
+  _if0 = ERROR.captures xml
+  if _if0.is_some
+    mut e = _if0.unwrap
+    bail_macro "the indexer says: {} (code {})" e[2] e[1]
+  mut out = []
+  for c in ITEM.captures_iter xml
+    mut b = c[1]
+    mut attrs = (ATTR.captures_iter b) |> map (fn (a) = [a[1], filters.html_decode a[2]])
+    mut attr = fn (k) = (attrs.rs_compat.str_find (fn (n, _) = n == k)) |> map (fn (_, v) = v)
+    mut link = (tag b "link").or_else (fn () = enclosure b)
+    _tup1 = match_expr [attr "magneturl", link]
+    mut magnet = _tup1[0]
+    mut download = _tup1[1]
+    mut infohash = ((attr "infohash") |> map (fn (h) = h.to_lower)).or_else (fn () = magnet.as_deref.and_then crate_premiumize_magnet_hash)
+    mut r = Release
+      indexer_id: ix_id
+      indexer: name
+      title: (tag b "title").unwrap_or_default
+      details: ((tag b "comments").or_else (fn () = (tag b "guid") |> filter (fn (g) = g.starts_with "http")))
+      download: download
+      magnet: magnet
+      infohash: infohash
+      size: ((((attr "size").or_else (fn () = tag b "size")).and_then (fn (s) = s.parse.ok)) ?? 0)
+      seeders: ((attr "seeders").and_then (fn (s) = s.parse.ok))
+      leechers: ((((attr "peers").and_then (fn (p) = p.parse.ok)) |> map (fn (p) = p - ((attr "seeders").and_then (fn (s) = s.parse.ok)) ?? 0)) |> map (fn (l) = l.rs_compat.max_i64 0))
+      date: (((tag b "pubDate").and_then (fn (d) = (chrono_DateTime_parse_from_rfc2822 d).ok)) |> map (fn (d) = d.to_rfc3339))
+      categories: ((attrs |> filter (fn (n, _) = n == "category")) |> filter_map (fn (_, v) = v.parse.ok))
+      imdb: ((((attr "imdbid").r_or (attr "imdb")) |> filter (fn (i) = not i.is_empty and (i != "0"))) |> map (fn (i) = rs_compat.if_else (i.starts_with "tt") i "tt$i"))
+      needs_resolve: false
+    if r.magnet.is_none
+      _if2 = r.infohash
+      if _if2.is_some
+        mut h = _if2.unwrap
+        r.magnet = Some "magnet:?xt=urn:btih:$h&dn=${url_form_urlencoded_byte_serialize r.title}"
+    if not r.title.is_empty
+      out.push r
+  Ok out
+
+# rs:torznab.rs:78
+def search http:Client ix:Torznab q:Query -> Result[Array[Release]]
+  mut base = ix.url.trim_end_matches "/"
+  mut api = rs_compat.if_else (base.ends_with "/api") base "$base/api"
+  mut t = match_expr q.mode
+  mut params: Array[Array[String]] = [["t", t], ["apikey", ix.api_key]]
+  mut words = rs_compat.if_else (t == "search") (keywords_for q) q.keywords
+  if not words.is_empty
+    params.push ["q", words]
+  _if3 = q.season |> filter (fn (_) = t == "tvsearch")
+  if _if3.is_some
+    mut s = _if3.unwrap
+    params.push ["season", s]
+  _if4 = q.episode |> filter (fn (_) = t == "tvsearch")
+  if _if4.is_some
+    mut e = _if4.unwrap
+    params.push ["ep", e]
+  if not q.categories.is_empty
+    params.push ["cat", (q.categories |> map u32_to_string).join ","]
+  mut res = (await ((http.get api).query params).send).map_err (fn (e) = anyhow_macro "can't reach the indexer ({})" e.without_url)?
+  if not res.status.is_success
+    bail_macro "the indexer answered HTTP {}" res.status.as_u16
+  parse ix.id ix.name (await res.text?)
+
+# --- mod tests (rs:torznab.rs:109) ---
+# rs:torznab.rs:111
+def parses_torznab -> i64
+  mut xml = "<?xml version=\"1.0\"?><rss><channel>\n          <item><title>Show S01E02 1080p WEB-DL</title><guid>https://x/t/1</guid><link>https://x/dl/1.torrent</link>\n            <comments>https://x/t/1</comments><pubDate>Mon, 01 Dec 2025 10:00:00 +0000</pubDate>\n            <torznab:attr name=\"seeders\" value=\"12\"/><torznab:attr name=\"peers\" value=\"15\"/>\n            <torznab:attr name=\"infohash\" value=\"ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD\"/><torznab:attr name=\"size\" value=\"1500000000\"/>\n            <torznab:attr name=\"category\" value=\"5040\"/></item>\n        </channel></rss>"
+  mut r = (parse 3 "T" xml).unwrap
+  assert_eq_macro r.length 1
+  assert_eq_macro r[0].seeders (Some 12)
+  assert_eq_macro r[0].leechers (Some 3)
+  assert_eq_macro r[0].size 1500000000
+  assert_eq_macro r[0].categories [5040]
+  assert_macro (r[0].magnet.as_deref.unwrap.contains "abcdef")
+  assert_eq_macro r[0].download.as_deref (Some "https://x/dl/1.torrent")
+  assert_macro (parse 1 "T" "<error code=\"100\" description=\"Invalid API Key\"/>").is_none
+

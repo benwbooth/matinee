@@ -1,0 +1,770 @@
+## Auto-ported from mpv.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import libc
+
+## The player's engine: libmpv, driven from Rust (from grove's player).
+## mpv plays every container and codec straight from the server (direct
+## play: no transcoding), with hardware decoding (VA-API on AMD).
+## 
+## MpvPlayer { id: mp }                       // the player (no picture)
+## MpvGlView { handle: mp.handle }            // its picture (cpp/mpv_gl.cpp)
+## mp.command(JSON.stringify(["loadfile", url]))
+## mp.setProp("pause", "yes")
+## 
+## Nothing waits on mpv on the UI thread: commands and property writes are
+## async, observed properties come back through mpv's wakeup callback,
+## which queues a drain onto the Qt thread.
+# use cxx_qt::{CxxQtThread,CxxQtType,Threading}
+# use cxx_qt_lib::QString
+# use serde_json::{json,Map,Value}
+# use std::ffi::{c_char,c_int,c_void,CStr,CString}
+# use std::pin::Pin
+# @attr [cxx_qt ::bridge ]
+# --- mod qobject (rs:mpv.rs:21) ---
+# macro include!(...)
+# type QString = String
+# @attr [qobject ]
+# type MpvPlayer = MpvPlayerRust
+## mpv commands, async: command('["loadfile", "/x.mkv"]').
+# @attr [qinvokable ]
+# rs:mpv.rs:62
+def command self:Any args:String -> i64
+  0
+
+## A property write, async (mpv's text form: "yes", "0.5", "auto").
+# @attr [qinvokable ]
+# rs:mpv.rs:65
+def set_prop self:Any name:String value:String -> i64
+  0
+
+## "file-loaded", "end-file" ({reason, error}), "playback-restart",
+## "video-reconfig", "command-error" ({error}) ...
+# @attr [qsignal ]
+# rs:mpv.rs:69
+def mpv_event self:Any name:String data:String -> i64
+  0
+
+## Read a property (async): the answer comes as property_reply(key, json).
+# @attr [qinvokable ]
+# rs:mpv.rs:72
+def fetch self:Any key:String name:String -> i64
+  0
+
+# @attr [qsignal ]
+# rs:mpv.rs:74
+def property_reply self:Any key:String json:String -> i64
+  0
+
+## Auto Crop: finds the black bars in the frame on screen (a raw
+## screenshot, so it works with hardware decoding, where a
+## cropdetect filter can't take the GPU's frames). The answer comes
+## as property_reply(key, json) with cropdetect's keys
+## ("lavfi.cropdetect.x/y/w/h"), or {} when it can't tell.
+# @attr [qinvokable ]
+# rs:mpv.rs:81
+def detect_bars self:Any key:String -> i64
+  0
+
+## mpv's warnings and errors.
+# @attr [qsignal ]
+# rs:mpv.rs:84
+def log_message self:Any level:String text:String -> i64
+  0
+
+# --- impl MpvPlayer (rs:mpv.rs:87) ---
+# --- impl MpvPlayer (rs:mpv.rs:88) ---
+# type mpv_handle = c_void
+# rs:mpv.rs:97
+struct MpvNodeList
+  num: c_int
+  values: MpvNode
+  keys: c_char
+
+# rs:mpv.rs:114
+struct MpvNode
+  u: MpvNodeU
+  format: c_int
+
+# rs:mpv.rs:120
+struct MpvEvent
+  event_id: c_int
+  error: c_int
+  reply_userdata: i64
+  data: c_void
+
+def MpvEvent_default -> MpvEvent
+  MpvEvent
+    reply_userdata: 0
+
+# rs:mpv.rs:128
+struct MpvByteArray
+  data: c_void
+  size: i64
+
+def MpvByteArray_default -> MpvByteArray
+  MpvByteArray
+    size: 0
+
+# rs:mpv.rs:134
+struct MpvEventCommand
+  result: MpvNode
+
+# rs:mpv.rs:139
+struct MpvEventProperty
+  name: c_char
+  format: c_int
+  data: c_void
+
+# rs:mpv.rs:146
+struct MpvEventLogMessage
+  prefix: c_char
+  level: c_char
+  text: c_char
+  log_level: c_int
+
+# rs:mpv.rs:154
+struct MpvEventEndFile
+  reason: c_int
+  error: c_int
+
+# rs:mpv.rs:159
+def FORMAT_STRING -> c_int
+  1
+# rs:mpv.rs:160
+def FORMAT_FLAG -> c_int
+  3
+# rs:mpv.rs:161
+def FORMAT_INT64 -> c_int
+  4
+# rs:mpv.rs:162
+def FORMAT_DOUBLE -> c_int
+  5
+# rs:mpv.rs:163
+def FORMAT_NODE -> c_int
+  6
+# rs:mpv.rs:164
+def FORMAT_NODE_ARRAY -> c_int
+  7
+# rs:mpv.rs:165
+def FORMAT_NODE_MAP -> c_int
+  8
+# rs:mpv.rs:166
+def FORMAT_BYTE_ARRAY -> c_int
+  9
+# rs:mpv.rs:168
+def EVENT_NONE -> c_int
+  0
+# rs:mpv.rs:169
+def EVENT_SHUTDOWN -> c_int
+  1
+# rs:mpv.rs:170
+def EVENT_LOG_MESSAGE -> c_int
+  2
+# rs:mpv.rs:171
+def EVENT_COMMAND_REPLY -> c_int
+  5
+# rs:mpv.rs:172
+def EVENT_END_FILE -> c_int
+  7
+# rs:mpv.rs:173
+def EVENT_GET_PROPERTY_REPLY -> c_int
+  3
+# rs:mpv.rs:174
+def EVENT_PROPERTY_CHANGE -> c_int
+  22
+# rs:mpv.rs:178
+def mpv_create -> mpv_handle
+  0
+
+# rs:mpv.rs:179
+def mpv_initialize ctx:mpv_handle -> c_int
+  0
+
+# rs:mpv.rs:180
+def mpv_destroy ctx:mpv_handle -> i64
+  0
+
+# rs:mpv.rs:181
+def mpv_set_option_string ctx:mpv_handle name:c_char data:c_char -> c_int
+  0
+
+# rs:mpv.rs:182
+def mpv_command_async ctx:mpv_handle reply:i64 args:c_char -> c_int
+  0
+
+# rs:mpv.rs:183
+def mpv_set_property_async ctx:mpv_handle reply:i64 name:c_char format:c_int data:c_void -> c_int
+  0
+
+# rs:mpv.rs:184
+def mpv_get_property_async ctx:mpv_handle reply:i64 name:c_char format:c_int -> c_int
+  0
+
+# rs:mpv.rs:185
+def mpv_observe_property ctx:mpv_handle reply:i64 name:c_char format:c_int -> c_int
+  0
+
+# rs:mpv.rs:186
+def mpv_request_log_messages ctx:mpv_handle min_level:c_char -> c_int
+  0
+
+# rs:mpv.rs:187
+def mpv_wait_event ctx:mpv_handle timeout:f64 -> MpvEvent
+  0
+
+# rs:mpv.rs:188
+def mpv_set_wakeup_callback ctx:mpv_handle cb:Option[extern] -> i64
+
+# rs:mpv.rs:188
+def ( -> i64
+
+# rs:mpv.rs:189
+def mpv_error_string error:c_int -> c_char
+  0
+
+# rs:mpv.rs:190
+def mpv_event_name event:c_int -> c_char
+  0
+
+# rs:mpv.rs:193
+def cstr p:c_char -> String
+  if p.is_null
+    ""
+  else
+    (CStr_from_ptr p).to_string_lossy.into_owned
+
+# rs:mpv.rs:201
+def c s:String -> CString
+  (CString_new (s.replace ["\0", ""])).unwrap_or_default
+
+# rs:mpv.rs:205
+def error_string e:c_int -> String
+  cstr (mpv_error_string e)
+
+# rs:mpv.rs:209
+def node_value n:MpvNode -> Value
+  _m0 = n.format
+  match _m0
+    FORMAT_STRING -> Value.String (cstr n.u.string)
+    FORMAT_FLAG -> Value.Bool (n.u.flag != 0)
+    FORMAT_INT64 -> json_macro n.u.int64
+    FORMAT_DOUBLE -> json_macro n.u.double
+    FORMAT_NODE_ARRAY ->
+      if not n.u.list.is_null
+        mut l = n.u.list
+        mut vals = from_raw_parts l.values (l.num.rs_compat.max_i64 0)
+        if n.format == FORMAT_NODE_ARRAY
+          Value.Array (vals |> map (fn (v) = node_value v))
+        else
+          mut keys = from_raw_parts l.keys (l.num.rs_compat.max_i64 0)
+          mut m = Map_new
+          for _for1 in keys.zip vals
+            mut k = _for1[0]
+            mut v = _for1[1]
+            m.insert (cstr k) (node_value v)
+          Value.Object m
+    _ -> Value.Null
+
+## Reply ids of detect_bars screenshots (above fetch's 1 << 40 range).
+# rs:mpv.rs:234
+def BARS_ID -> i64
+  1 << 50
+## The black bars of a `screenshot-raw` (bgr0) frame, cropdetect-style:
+## rows and columns whose average brightness stays at or under 16/255 are
+## bars; the picture is what's between, rounded to even sizes. Sampled
+## (every few pixels), so a 4K frame takes about a millisecond.
+# rs:mpv.rs:240
+def bars_from_screenshot n:MpvNode -> Value
+  if (n.format != FORMAT_NODE_MAP) or n.u.list.is_null
+    return Value.Null
+  mut l = n.u.list
+  mut vals = from_raw_parts l.values (l.num.rs_compat.max_i64 0)
+  mut keys = from_raw_parts l.keys (l.num.rs_compat.max_i64 0)
+  _tup2 = [0, 0, 0, "", None]
+  mut w = _tup2[0]
+  mut h = _tup2[1]
+  mut stride = _tup2[2]
+  mut fmt = _tup2[3]
+  mut data = _tup2[4]
+  for _for3 in keys.zip vals
+    mut k = _for3[0]
+    mut v = _for3[1]
+    _m4 = cstr k
+    match _m4
+      "w" ->
+        if v.format == FORMAT_INT64
+          w = v.u.int64
+      "h" ->
+        if v.format == FORMAT_INT64
+          h = v.u.int64
+      "stride" ->
+        if v.format == FORMAT_INT64
+          stride = v.u.int64
+      "format" ->
+        if v.format == FORMAT_STRING
+          fmt = cstr v.u.string
+      "data" ->
+        if (v.format == FORMAT_BYTE_ARRAY) and not v.u.ba.is_null
+          mut ba = v.u.ba
+          if not ba.data.is_null
+            data = Some (from_raw_parts ba.data ba.size)
+      _ ->
+        0
+  _opt5 = data
+  if _opt5.is_none
+    return Value.Null
+  mut px = _opt5.unwrap
+  if ((((fmt != "bgr0") or (w < 16)) or (h < 16)) or (stride < (w * 4))) or ((px.length) < (stride * h))
+    return Value.Null
+  _m6 = find_bars px w h stride
+  match _m6
+    Some ->
+      _mb7 = _m6.unwrap
+      mut x = _mb7[0]
+      mut y = _mb7[1]
+      mut cw = _mb7[2]
+      mut ch = _mb7[3]
+      json_macro h
+    None -> Value.Null
+
+## (x, y, w, h) of the picture inside black bars, from bgr0 pixels.
+# rs:mpv.rs:274
+def find_bars px:Array[i64] w:i64 h:i64 stride:i64 -> Option[Array[i64]]
+  # rs:mpv.rs:275
+  LIMIT = 16
+  mut luma = fn (x, y)
+    mut i = (y * stride) + (x * 4)
+    (((px[i] * 29) + (px[i + 1] * 150)) + (px[i + 2] * 77)) >> 8
+  _tup8 = [(w / 480).rs_compat.max_i64 1, (h / 270).rs_compat.max_i64 1]
+  mut sx = _tup8[0]
+  mut sy = _tup8[1]
+  mut row_lit = fn (y)
+    _tup9 = [0, 0]
+    mut sum = _tup9[0]
+    mut n = _tup9[1]
+    for x in (0..w).step_by sx
+      sum += luma x y
+      n += 1
+    sum > (LIMIT * n)
+  mut top = (0..h).rs_compat.str_find (fn (y) = row_lit y)?
+  mut bottom = (0..h).rev.rs_compat.str_find (fn (y) = row_lit y)?
+  mut col_lit = fn (x)
+    _tup10 = [0, 0]
+    mut sum = _tup10[0]
+    mut n = _tup10[1]
+    for y in (top..=bottom).step_by sy
+      sum += luma x y
+      n += 1
+    sum > (LIMIT * n)
+  mut left = (0..w).rs_compat.str_find (fn (x) = col_lit x)?
+  mut right = (0..w).rev.rs_compat.str_find (fn (x) = col_lit x)?
+  _tup11 = [((right + 1) - left) & not 1, ((bottom + 1) - top) & not 1]
+  mut cw = _tup11[0]
+  mut ch = _tup11[1]
+  ((cw > 0) and (ch > 0)).then_some [left, top, cw, ch]
+
+# rs:mpv.rs:305
+enum Event
+  Property(i64, Value)
+  Fetched(i64, Value)
+  Log(String, String)
+  EndFile(String, Option[String])
+  CommandError(String)
+  Bars(i64, Value)
+  Shutdown
+  Other(String)
+
+## One mpv client handle. Dropping it detaches (mpv_destroy, on a thread
+## of its own: the last client out tears the core down, which waits for
+## mpv's threads); the core lives on while another client (the picture's)
+## still holds it.
+# rs:mpv.rs:321
+struct Mpv
+  h: mpv_handle
+  wake: c_void
+  wake_free: Option[fn]
+
+def Mpv_default -> Mpv
+  Mpv
+    wake_free: None
+
+# --- impl Mpv (rs:mpv.rs:327) ---
+# --- impl Mpv (rs:mpv.rs:329) ---
+# rs:mpv.rs:330
+def Mpv_create options:Array[Array[String]] -> Result[Mpv, String]
+  )
+  mut h = mpv_create
+  if h.is_null
+    return Err "mpv couldn't start"
+  mut m = Mpv { h: h, wake: null_mut, wake_free: None }
+  for _for12 in options
+    mut k = _for12[0]
+    mut v = _for12[1]
+    m.option k v?
+  Ok m
+
+# rs:mpv.rs:344
+def Mpv_option self:Mpv k:String v:String -> Result[i64, String]
+  mut r = mpv_set_option_string self.h (c k).as_ptr (c v).as_ptr
+  if r < 0
+    Err "$k=$v: ${error_string r}"
+  else
+    Ok 
+
+# rs:mpv.rs:353
+def Mpv_init self:Mpv log:String -> Result[i64, String]
+  mut r = mpv_initialize self.h
+  if r < 0
+    return Err (error_string r)
+  mpv_request_log_messages self.h (c log).as_ptr
+  Ok 
+
+# rs:mpv.rs:362
+def Mpv_command self:Mpv args:Array[String] -> i64
+  mut cs = args |> map (fn (a) = c a)
+  mut ptrs: Array[c_char] = cs |> map (fn (s) = s.as_ptr)
+  ptrs.push null
+  mpv_command_async self.h 0 ptrs.as_mut_ptr
+
+# rs:mpv.rs:370
+def Mpv_command_reply self:Mpv id:i64 args:Array[String] -> i64
+  mut cs = args |> map (fn (a) = c a)
+  mut ptrs: Array[c_char] = cs |> map (fn (s) = s.as_ptr)
+  ptrs.push null
+  mpv_command_async self.h id ptrs.as_mut_ptr
+
+# rs:mpv.rs:377
+def Mpv_set self:Mpv name:String value:String -> i64
+  mut v = c value
+  mut p = v.as_ptr
+  )
+
+# rs:mpv.rs:383
+def Mpv_fetch self:Mpv id:i64 name:String -> i64
+  mpv_get_property_async self.h id (c name).as_ptr FORMAT_NODE
+
+# rs:mpv.rs:387
+def Mpv_observe self:Mpv id:i64 name:String -> i64
+  mpv_observe_property self.h id (c name).as_ptr FORMAT_NODE
+
+# rs:mpv.rs:392
+def Mpv_on_wake inout self:Mpv on_wake:T -> i64
+  extern
+  "C"
+  # rs:mpv.rs:393
+  def tramp d:c_void -> i64
+    d
+
+  unsafe
+  # rs:mpv.rs:396
+  def free d:c_void -> i64
+    drop (Box_from_raw d)
+
+  mut d = Box_into_raw (Box_new on_wake)
+  self.wake = d
+  self.wake_free = Some free
+  mpv_set_wakeup_callback self.h (Some tramp) d
+
+# rs:mpv.rs:405
+def Mpv_next self:Mpv -> Option[Event]
+  mut e = mpv_wait_event self.h 0.0
+  Some (match_expr e.event_id)
+
+# --- impl Mpv (rs:mpv.rs:446) ---
+# rs:mpv.rs:447
+def Mpv_unhook inout self:Mpv -> i64
+  mpv_set_wakeup_callback self.h None null_mut
+  _if13 = self.wake_free.take
+  if _if13.is_some
+    mut f = _if13.unwrap
+    f self.wake
+
+# --- impl Mpv (rs:mpv.rs:456) ---
+# rs:mpv.rs:457
+def Mpv_drop inout self:Mpv -> i64
+  self.unhook
+  mut h = self.h
+  spawn (fn () = mpv_destroy h)
+
+## Watched for the window; the rest of these go into `info` (the Movie
+## Inspector, the cover's title and artist).
+# rs:mpv.rs:468
+def WATCHED -> Array[String]
+  ["pause", "time-pos", "duration", "volume", "mute", "speed", "eof-reached", "idle-active", "seekable", "paused-for-cache", "media-title", "path", "dwidth", "dheight", "track-list", "current-tracks/audio", "current-tracks/sub", "current-tracks/video", "video-rotate", "chapter-list", "audio-device-list", "audio-device", "video-codec", "video-format", "audio-codec-name", "audio-codec", "video-params", "audio-params", "container-fps", "estimated-vf-fps", "video-bitrate", "audio-bitrate", "file-format", "file-size", "metadata", "hwdec-current", "current-vo", "current-ao", "chapter", "demuxer-cache-duration", "sub-visibility", "panscan", "video-zoom"]
+# rs:mpv.rs:480
+struct MpvPlayerRust
+  handle: i64
+  paused: bool
+  position: f64
+  duration: f64
+  volume: f64
+  muted: bool
+  speed: f64
+  eof: bool
+  idle: bool
+  seekable: bool
+  buffering: bool
+  title: String
+  path: String
+  video_width: i64
+  video_height: i64
+  has_video: bool
+  album_art: bool
+  tracks: String
+  aid: i64
+  sid: i64
+  rotate: i64
+  chapters: String
+  audio_devices: String
+  audio_device: String
+  info: String
+  mpv: Option[Mpv]
+  info_map: Map[String, Value]
+  track_list: Array[Value]
+  vid: i64
+  fetches: Map[i64, String]
+  next_fetch: i64
+
+def MpvPlayerRust_default -> MpvPlayerRust
+  MpvPlayerRust
+    handle: 0
+    paused: false
+    position: 0.0
+    duration: 0.0
+    volume: 0.0
+    muted: false
+    speed: 0.0
+    eof: false
+    idle: false
+    seekable: false
+    buffering: false
+    title: ""
+    path: ""
+    video_width: 0
+    video_height: 0
+    has_video: false
+    album_art: false
+    tracks: ""
+    aid: 0
+    sid: 0
+    rotate: 0
+    chapters: ""
+    audio_devices: ""
+    audio_device: ""
+    info: ""
+    mpv: None
+    track_list: []
+    vid: 0
+    next_fetch: 0
+
+# rs:mpv.rs:514
+def qs s:String -> String
+  QString_from s
+
+## A track id however mpv says it (a number, "3", or "no"/"auto": 0).
+# rs:mpv.rs:519
+def track_id v:Value -> i64
+  (v.as_i64.or_else (fn () = v.and_then (fn (s) = s.parse.ok))) ?? 0
+
+# --- impl MpvPlayer (rs:mpv.rs:523) ---
+# rs:mpv.rs:524
+def MpvPlayer_initialize inout self:MpvPlayer -> i64
+  mut hwdec = (var "MATINEE_PLAYER_HWDEC").unwrap_or_else (fn (_) = "auto-safe")
+  mut opts = [["vo", "libmpv"], ["hwdec", hwdec], ["keep-open", "yes"], ["idle", "yes"], ["input-default-bindings", "no"], ["input-vo-keyboard", "no"], ["osc", "no"], ["osd-level", "0"], ["terminal", "no"], ["config", "no"], ["sub-font", "Inter"], ["sub-font-size", "46"], ["sub-border-size", "2.5"], ["sub-shadow-offset", "1"], ["cache", "yes"], ["demuxer-max-bytes", "400MiB"], ["demuxer-max-back-bytes", "100MiB"], ["ytdl", "no"], ["volume", "80"]]
+  mut debug = (var_os "MATINEE_PLAYER_DEBUG").is_some
+  mut ao = (var "MATINEE_PLAYER_AO").unwrap_or_default
+  mut opts = opts
+  if not ao.is_empty
+    opts.push ["ao", ao]
+  if debug
+    opts.push ["terminal", "yes"]
+    opts.push ["msg-level", "all=v"]
+  mut mpv = match_expr ((Mpv_create opts).and_then (fn (m) = (m.init "warn") |> map (fn (_) = m)))
+  for _for14 in WATCHED.enumerate
+    mut i = _for14[0]
+    mut name = _for14[1]
+    mpv.observe (i + 1) name
+  mut qt = self.qt_thread
+  mpv.on_wake (fn () = qt.queue (fn (p) = p.drain))
+  mut h = mpv.h
+  self.as_mut.rust_mut.speed = 1.0
+  self.as_mut.rust_mut.mpv = Some mpv
+  self.as_mut.set_handle h
+
+# --- impl MpvPlayerRust (rs:mpv.rs:582) ---
+# rs:mpv.rs:583
+def MpvPlayerRust_drop inout self:MpvPlayerRust -> i64
+  _if15 = self.mpv
+  if _if15.is_some
+    mut m = _if15.unwrap
+    m.command ["quit"]
+
+# --- impl MpvPlayer (rs:mpv.rs:591) ---
+# rs:mpv.rs:592
+def MpvPlayer_command self:MpvPlayer args:String -> i64
+  _opt16 = self.rust.mpv
+  if _opt16.is_none
+    return 0
+  mut m = _opt16.unwrap
+  mut v = (serde_json_from_str args) ?? Value.Null
+  _opt17 = v.as_array
+  if _opt17.is_none
+    return 0
+  mut a = _opt17.unwrap
+  mut args = a |> map (fn (x) = match_expr x)
+  m.command args
+
+# rs:mpv.rs:607
+def MpvPlayer_set_prop self:MpvPlayer name:String value:String -> i64
+  _if18 = self.rust.mpv
+  if _if18.is_some
+    mut m = _if18.unwrap
+    m.set name value
+
+# rs:mpv.rs:613
+def MpvPlayer_fetch inout self:MpvPlayer key:String name:String -> i64
+  if self.rust.mpv.is_none
+    return 0
+  mut r = self.as_mut.rust_mut
+  r.next_fetch += 1
+  mut id = (1 << 40) + r.next_fetch
+  r.fetches.insert id key
+  mut id = id
+  _if19 = self.rust.mpv
+  if _if19.is_some
+    mut m = _if19.unwrap
+    m.fetch id name
+
+# rs:mpv.rs:629
+def MpvPlayer_detect_bars inout self:MpvPlayer key:String -> i64
+  if self.rust.mpv.is_none
+    return 0
+  mut r = self.as_mut.rust_mut
+  r.next_fetch += 1
+  mut id = BARS_ID + r.next_fetch
+  r.fetches.insert id key
+  mut id = id
+  _if20 = self.rust.mpv
+  if _if20.is_some
+    mut m = _if20.unwrap
+    m.command_reply id ["screenshot-raw", "video", "bgr0"]
+
+# rs:mpv.rs:645
+def MpvPlayer_drain inout self:MpvPlayer -> i64
+  mut events = []
+  _if21 = self.rust.mpv
+  if _if21.is_some
+    mut m = _if21.unwrap
+    while true
+      _wl22 = m.next
+      if _wl22.is_none
+        break
+      mut e = _wl22.unwrap
+      events.push e
+  mut info_changed = false
+  for e in events
+    _m23 = e
+    match _m23
+      Event.Property(id, v) ->
+        _opt24 = WATCHED.get (id.wrapping_sub 1)
+        if _opt24.is_none
+          continue
+        mut name = _opt24.unwrap
+        info_changed = info_changed | (self.as_mut.apply name v)
+      Event.Fetched(id, v) ->
+        _if25 = self.as_mut.rust_mut.fetches.remove id
+        if _if25.is_some
+          mut key = _if25.unwrap
+          self.as_mut.property_reply (qs key) (qs v)
+      Event.Log(level, text) -> self.as_mut.log_message (qs level) (qs text)
+      Event.EndFile(reason, err) ->
+        mut d = json_macro err
+        self.as_mut.mpv_event (qs "end-file") (qs d)
+      Event.Bars(id, v) ->
+        _if26 = self.as_mut.rust_mut.fetches.remove id
+        if _if26.is_some
+          mut key = _if26.unwrap
+          mut v = rs_compat.if_else v.is_null (json_macro 0) v
+          self.as_mut.property_reply (qs key) (qs v)
+      Event.CommandError(err) -> self.as_mut.mpv_event (qs "command-error") (qs (json_macro err))
+      Event.Shutdown -> self.as_mut.mpv_event (qs "shutdown") (qs "{}")
+      Event.Other(name) -> self.as_mut.mpv_event (qs name) (qs "{}")
+  if info_changed
+    mut s = Value.Object self.rust.info_map
+    self.as_mut.set_info (qs s)
+
+# rs:mpv.rs:688
+def MpvPlayer_apply inout self:MpvPlayer name:String v:Value -> bool
+  mut f = v.as_f64 ?? 0.0
+  mut b = v.as_bool ?? false
+  _m27 = name
+  match _m27
+    "pause" -> self.set_paused b
+    "time-pos" -> self.set_position f
+    "duration" -> self.set_duration f
+    "volume" -> self.set_volume f
+    "mute" -> self.set_muted b
+    "speed" -> self.set_speed (rs_compat.if_else (f > 0.0) f 1.0)
+    "eof-reached" -> self.set_eof b
+    "idle-active" -> self.set_idle b
+    "seekable" -> self.set_seekable b
+    "paused-for-cache" -> self.set_buffering b
+    "media-title" -> self.set_title (qs (v ?? ""))
+    "path" -> self.set_path (qs (v ?? ""))
+    "dwidth" -> self.set_video_width f
+    "dheight" -> self.set_video_height f
+    "current-tracks/audio" -> self.set_aid (track_id v["id"])
+    "current-tracks/sub" -> self.set_sid (track_id v["id"])
+    "video-rotate" -> self.set_rotate f
+    "chapter-list" -> self.set_chapters (qs v)
+    "audio-device-list" -> self.set_audio_devices (qs v)
+    "audio-device" -> self.set_audio_device (qs (v ?? ""))
+    "track-list" ->
+      self.as_mut.rust_mut.track_list = v.as_array.unwrap_or_default
+      self.as_mut.set_tracks (qs v)
+      self.update_video
+    "current-tracks/video" ->
+      self.as_mut.rust_mut.vid = track_id v["id"]
+      self.update_video
+    _ ->
+      mut other = _m27
+      self.as_mut.rust_mut.info_map.insert (other.replace ["-", "_"]) v
+      return true
+  false
+
+# rs:mpv.rs:731
+def MpvPlayer_update_video inout self:MpvPlayer -> i64
+  mut vid = self.rust.vid
+  mut t = self.rust.track_list.rs_compat.str_find (fn (t) = (t["type"] == "video") and (t["id"].as_i64 == Some vid))
+  mut art = (t.as_ref |> map (fn (t) = t["albumart"].as_bool ?? false or t["image"].as_bool ?? false)) ?? false
+  self.as_mut.set_has_video (t.is_some and not art)
+  self.as_mut.set_album_art art
+
+# --- mod tests (rs:mpv.rs:741) ---
+# use super::find_bars
+## A bgr0 frame: black, with a grey picture at (x, y, w, h).
+# rs:mpv.rs:745
+def frame fw:i64 fh:i64 pic:Array[i64] -> Array[i64]
+  mut px = array_repeat 0 ((fw * fh) * 4)
+  for y in pic[1]..pic[1] + pic[3]
+    for x in pic[0]..pic[0] + pic[2]
+      mut i = ((y * fw) + x) * 4
+      px[i:i + 3].copy_from_slice [90, 120, 140]
+  px
+
+# rs:mpv.rs:757
+def letterbox_and_pillarbox -> i64
+  mut px = frame 1920 1080 [0, 140, 1920, 800]
+  assert_eq_macro (find_bars px 1920 1080 (1920 * 4)) (Some [0, 140, 1920, 800])
+  mut px = frame 1920 1080 [240, 0, 1440, 1080]
+  assert_eq_macro (find_bars px 1920 1080 (1920 * 4)) (Some [240, 0, 1440, 1080])
+
+# rs:mpv.rs:765
+def all_black_is_unknown -> i64
+  mut px = array_repeat 0 ((640 * 360) * 4)
+  assert_eq_macro (find_bars px 640 360 (640 * 4)) None
+

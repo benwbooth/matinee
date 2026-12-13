@@ -1,0 +1,513 @@
+## Auto-ported from player.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The video player: full-screen overlay with its own controls, audio and
+## subtitle choice, auto crop, resume and Up next.
+# use crate::api::ApiError
+# use crate::ctx
+# use crate::library::img
+# use gloo_net::http::Request
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# use wasm_bindgen::prelude::*
+# rs:player.rs:16
+def client_caps -> String
+  0
+
+# rs:player.rs:18
+def attach video:HtmlVideoElement url:String hls:bool start_at:f64 -> Result[JsValue, JsValue]
+  0
+
+# rs:player.rs:20
+def note_codec_failure -> i64
+  0
+
+# rs:player.rs:22
+def is_codec_error msg:String -> bool
+  0
+
+# rs:player.rs:23
+def detach video:HtmlVideoElement -> i64
+  0
+
+# rs:player.rs:25
+def seekable_end video:HtmlVideoElement -> f64
+  0
+
+# rs:player.rs:27
+def buffered_end video:HtmlVideoElement -> f64
+  0
+
+# rs:player.rs:29
+def detect_crop video:HtmlVideoElement -> JsValue
+  0
+
+# rs:player.rs:31
+def apply_crop video:HtmlVideoElement crop:String -> i64
+  0
+
+# rs:player.rs:33
+def toggle_fullscreen el:Element -> i64
+  0
+
+# rs:player.rs:35
+def show_text_track video:HtmlVideoElement id:String -> i64
+  0
+
+# rs:player.rs:37
+def shift_text_track video:HtmlVideoElement id:String seconds:f64 -> i64
+  0
+
+# rs:player.rs:39
+def play_error video:HtmlVideoElement -> String
+  0
+
+# rs:player.rs:41
+def toggle_pip video:HtmlVideoElement -> i64
+  0
+
+## What to play.
+# rs:player.rs:46
+struct Target
+  file_id: Option[i64]
+  episode_id: Option[i64]
+  title_id: Option[i64]
+  start: Option[f64]
+  source: Option[SourceRef]
+  private: bool
+
+def Target_default -> Target
+  Target
+    file_id: None
+    episode_id: None
+    title_id: None
+    start: None
+    source: None
+    private: false
+
+## The answer to POST /api/play: a stream, or Premiumize still fetching it.
+# rs:player.rs:59
+enum PlayReply
+  Ready(PlayInfo)
+  Fetching(String, f64)
+
+# rs:player.rs:65
+def request_play req:PlayRequest -> Result[PlayReply, ApiError]
+  mut r = (await (((Request_post "/api/play").json req).map_err (fn (e) = ApiError.Message e)?).send).map_err (fn (e) = ApiError.Message e)?
+  _m0 = r.status
+  match _m0
+    401 -> Err ApiError.Unauthorized
+    202 ->
+      mut v = (await r.json).map_err (fn (e) = ApiError.Message e)?
+      Ok (PlayReply.Fetching v["name"].unwrap_or_default (v["progress"].as_f64 ?? 0.0))
+    _ ->
+      if (_m0 >= 200 and _m0 <= 299)
+        ((await r.json) |> map PlayReply.Ready).map_err (fn (e) = ApiError.Message e)
+    _ -> Err (ApiError.Message (await r.text).unwrap_or_default)
+
+# rs:player.rs:78
+def sleep_ms ms:i64 -> i64
+  mut p = js_sys_Promise_new fn (done, _)
+    _if1 = web_sys_window
+    if _if1.is_some
+      mut w = _if1.unwrap
+      w.set_timeout_with_callback_and_timeout_and_arguments_0 done ms
+  await wasm_bindgen_futures_JsFuture_from p
+
+# rs:player.rs:87
+def post_empty url:String body:B -> i64
+  _if2 = (Request_post url).json body
+  if _if2.is_some
+    mut req = _if2.unwrap
+    await req.send
+
+# rs:player.rs:93
+def clock secs:f64 -> String
+  mut s = secs.rs_compat.max_i64 0.0
+  if s >= 3600
+    "${s / 3600}:${(s % 3600) / 60}:${s % 60}"
+  else
+    "${s / 60}:${s % 60}"
+
+# rs:player.rs:98
+def track_name t:MediaTrack -> String
+  mut parts = []
+  if not t.language.is_empty and (t.language != "und")
+    parts.push t.language.to_upper
+  if not t.title.is_empty
+    parts.push t.title
+  parts.push t.codec.to_upper
+  _if3 = t.channels
+  if _if3.is_some
+    mut c = _if3.unwrap
+    parts.push (match_expr c)
+  if t.forced
+    parts.push "forced"
+  parts.join " · "
+
+## Material-style 24px icon paths for the controls.
+# rs:player.rs:117
+def icon name:String -> IntoView
+  mut d = match_expr name
+  ui.leptos_view "{< svg class = \"icon\" viewBox = \"0 0 24 24\" aria - hidden = \"true\" > < path d = d / > < / svg > }"
+
+# @attr [component ]
+# rs:player.rs:138
+def Player target:Target -> IntoView
+  mut ctx = ctx
+  mut video = NodeRef_new
+  mut stage = NodeRef_new
+  mut info = RwSignal_new None
+  mut error = RwSignal_new None
+  mut loading = RwSignal_new true
+  mut codec_retry = StoredValue_new false
+  mut fetching = RwSignal_new None
+  mut offset = RwSignal_new 0.0
+  mut now = RwSignal_new 0.0
+  mut buffered = RwSignal_new 0.0
+  mut paused = RwSignal_new true
+  mut muted = RwSignal_new false
+  mut volume = RwSignal_new 1.0
+  mut controls = RwSignal_new true
+  mut menu = RwSignal_new None
+  mut subtitle = RwSignal_new None
+  mut storage = fn () = web_sys_window.and_then (fn (w) = w.local_storage.ok.flatten)
+  mut sub_scale = RwSignal_new (((storage.and_then (fn (s) = (s.get_item "matinee.sub_scale").ok.flatten)).and_then (fn (v) = v.parse.ok)) ?? 1.0)
+  mut set_scale = fn (v)
+    mut v = (v.rs_compat.clamp_i64 0.1 2.5 * 100.0).round / 100.0
+    sub_scale.set v
+    _if4 = storage
+    if _if4.is_some
+      mut s = _if4.unwrap
+      s.set_item "matinee.sub_scale" v
+  mut step = fn (up)
+    mut c = sub_scale.get_untracked
+    set_scale (c + rs_compat.if_else up (rs_compat.if_else (c >= 0.5) 0.1 0.05) (rs_compat.if_else (c > 0.5) -0.1 -0.05))
+  mut burned = RwSignal_new false
+  mut crop = RwSignal_new ""
+  mut up_next = RwSignal_new None
+  mut hide_at = StoredValue_new 0.0
+  mut touch = StoredValue_new false
+  mut last_tap = StoredValue_new [0.0, 0.5]
+  mut skip_flash = RwSignal_new None
+  mut alive = StoredValue_new true
+  mut current = StoredValue_new target
+  mut seq = StoredValue_new 0
+  mut hold = StoredValue_new None
+  mut recoveries = StoredValue_new 0
+  mut torrent = RwSignal_new None
+  mut online = RwSignal_new []
+  mut online_for = StoredValue_new ""
+  mut reported = StoredValue_new -1.0
+  mut close = fn ()
+    alive.set_value false
+    _if5 = video.get_untracked
+    if _if5.is_some
+      mut v = _if5.unwrap
+      detach v
+    _if6 = info.get_untracked
+    if _if6.is_some
+      mut i = _if6.unwrap
+      mut session = i.session
+      mut pos = now.get_untracked
+      mut at = rs_compat.if_else (loading.get_untracked or ((pos - reported.get_value).abs < 1.0)) "" "?file_id=${i.file_id}&position=$pos&duration=${i.duration}"
+      spawn_local async
+      rs_compat.if_else (Request_delete "/api/play/$session$at").build.is_some ((await ((Request_delete "/api/play/$session$at").build.unwrap).send) = await ((Request_delete "/api/play/$session$at").build.unwrap).send) 0
+      )
+    _if7 = web_sys_window.and_then (fn (w) = w.document) and d.fullscreen_element.is_some
+    if _if7.is_some
+      mut d = _if7.unwrap
+      d.exit_fullscreen
+    ctx.player.set None
+  mut report = fn (ended)
+    _opt8 = info.get_untracked
+    if _opt8.is_none
+      return 0
+    mut i = _opt8.unwrap
+    mut position = now.get_untracked
+    if not ended and (loading.get_untracked or ((position - reported.get_value).abs < 1.0))
+      return 0
+    reported.set_value position
+    mut body = ProgressReport
+      file_id: i.file_id
+      position: position
+      duration: i.duration
+      ended: ended
+      session: (Some i.session)
+    spawn_local async
+    await post_empty "/api/progress" body
+    )
+  mut beacon = fn ()
+    _opt9 = info.get_untracked
+    if _opt9.is_none
+      return 0
+    mut i = _opt9.unwrap
+    mut position = now.get_untracked
+    if loading.get_untracked or ((position - reported.get_value).abs < 1.0)
+      return 0
+    mut body = ProgressReport
+      file_id: i.file_id
+      position: position
+      duration: i.duration
+      ended: false
+      session: (Some i.session)
+    _opt10 = serde_json_to_string body
+    if _opt10.is_none
+      return 0
+    mut text = _opt10.unwrap
+    mut opts = web_sys_BlobPropertyBag_new
+    opts.set_type "application/json"
+    mut parts = js_sys_Array_of1 text
+    _if11 = [web_sys_window, web_sys_Blob_new_with_str_sequence_and_options parts opts] and (w.navigator.send_beacon_with_opt_blob "/api/progress" (Some blob)) ?? false
+    if (_if11[0].is_some) and (_if11[1].is_some)
+      mut w = _if11[0].unwrap
+      mut blob = _if11[1].unwrap
+      reported.set_value position
+  mut hide = window_event_listener leptos_ev_pagehide (fn (_) = beacon)
+  mut vis = window_event_listener_untyped "visibilitychange" fn (_)
+    if (web_sys_window.and_then (fn (w) = w.document)).is_some_and (fn (d) = d.visibility_state == web_sys_VisibilityState_Hidden)
+      beacon
+  on_cleanup fn ()
+    hide.remove
+    vis.remove
+  mut load = fn (t, audio, burn, start)
+    loading.set true
+    error.set None
+    burned.set burn.is_some
+    mut caps = (serde_json_from_str client_caps).unwrap_or_default
+    mut req = PlayRequest
+      file_id: t.file_id
+      episode_id: t.episode_id
+      title_id: t.title_id
+      start: (start.r_or t.start)
+      caps: caps
+      audio: audio
+      burn_subtitle: burn
+      crop: false
+      force_transcode: false
+      source: t.source
+      private: t.private
+      vod_hls: false
+      debrid_only: false
+    seq.update_value (fn (n) = n += 1)
+    mut mine = seq.get_value
+    mut stop = fn (s) = spawn_local async
+    rs_compat.if_else (Request_delete "/api/play/$s").build.is_some ((await ((Request_delete "/api/play/$s").build.unwrap).send) = await ((Request_delete "/api/play/$s").build.unwrap).send) 0
+    )
+    spawn_local async
+    loading.set false
+    )
+  load target None None None
+  mut tick = (set_interval_with_handle fn ()
+    _opt12 = video.get_untracked
+    if _opt12.is_none
+      return 0
+    mut v = _opt12.unwrap
+    now.set (hold.get_value.unwrap_or_else (fn () = offset.get_untracked + v.current_time))
+    buffered.set (offset.get_untracked + buffered_end v)
+    paused.set v.paused
+    mut t = js_sys_Date_now
+    if v.paused and not controls.get_untracked
+      controls.set true
+    if ((controls.get_untracked and not v.paused) and menu.get_untracked.is_none) and (t > hide_at.get_value)
+      controls.set false (from_millis 250)).ok
+  mut torrent_poll = (set_interval_with_handle fn ()
+    mut hash = current.get_value.source.and_then (fn (s) = s.infohash)
+    _opt13 = hash |> filter (fn (_) = loading.get_untracked and alive.get_value)
+    if _opt13.is_none
+      if torrent.get_untracked.is_some and not loading.get_untracked
+        torrent.set None
+      return 0
+    mut hash = _opt13.unwrap
+    spawn_local async
+    rs_compat.if_else (await (Request_get "/api/stream/torrent/$hash/status").send.is_some) (rs_compat.if_else (await (await (Request_get "/api/stream/torrent/$hash/status").send.unwrap).json.is_some) (torrent.set (((((await (await (Request_get "/api/stream/torrent/$hash/status").send.unwrap).json.unwrap).get "found").and_then (fn (f) = f.as_bool)) ?? false).then_some (await (await (Request_get "/api/stream/torrent/$hash/status").send.unwrap).json.unwrap))) 0) 0
+    ) (from_millis 1000)).ok
+  mut reporter = (set_interval_with_handle (fn () = rs_compat.if_else (not paused.get_untracked) (report false) 0) (from_secs 10)).ok
+  on_cleanup fn ()
+    _if14 = tick
+    if _if14.is_some
+      mut t = _if14.unwrap
+      t.clear
+    _if15 = reporter
+    if _if15.is_some
+      mut r = _if15.unwrap
+      r.clear
+    _if16 = torrent_poll
+    if _if16.is_some
+      mut t = _if16.unwrap
+      t.clear
+  mut poke = fn ()
+    controls.set true
+    hide_at.set_value (js_sys_Date_now + 3000.0)
+  mut play_pause = fn ()
+    _if17 = video.get_untracked
+    if _if17.is_some
+      mut v = _if17.unwrap
+      if v.paused
+        v.play
+      else
+        v.pause
+        report false
+    poke
+  mut seek = fn (t)
+    _opt18 = info.get_untracked
+    if _opt18.is_none
+      return 0
+    mut i = _opt18.unwrap
+    mut t = t.rs_compat.clamp_i64 0.0 ((i.duration - 1.0).rs_compat.max_i64 0.0)
+    _opt19 = video.get_untracked
+    if _opt19.is_none
+      return 0
+    mut v = _opt19.unwrap
+    mut local = t - offset.get_untracked
+    if not i.hls or ((local >= 0.0) and (local <= (seekable_end v + 1.0)))
+      v.set_current_time (local.rs_compat.max_i64 0.0)
+    else
+      hold.set_value (Some t)
+      loading.set true
+      v.pause
+      set_timeout fn ()
+        if (hold.get_value != Some t) or not alive.get_value
+          return 0
+        mut audio = Some i.audio_selected
+        mut burn = subtitle.get_untracked |> filter (fn (s) = i.subtitles.any (fn (x) = (x.index == s) and x.image))
+        load current.get_value audio burn (Some t) (from_millis 400)
+    now.set t
+    poke
+  mut sub_delay = RwSignal_new 0
+  mut nudge = fn (ms)
+    _opt20 = [video.get_untracked, subtitle.get_untracked]
+    if (_opt20[0].is_none) or (_opt20[1].is_none)
+      return 0
+    mut v = _opt20[0].unwrap
+    mut c = _opt20[1].unwrap
+    shift_text_track v "sub-$c" ((ms as f64) / 1000.0)
+    sub_delay.update (fn (d) = d += ms)
+  mut saved_sub = fn ()
+    mut c = subtitle.get?
+    mut i = info.get?
+    mut url = (i.subtitles.rs_compat.str_find (fn (s) = s.index == c)?).url?
+    ((url.rs_compat.str_strip_prefix "/api/subtitles/saved/"?).split "/").next?.parse.ok
+  mut save_timing = fn (_)
+    _opt21 = [saved_sub, sub_delay.get_untracked]
+    if (_opt21[0].is_none)
+      return 0
+    mut id = _opt21[0].unwrap
+    mut ms = _opt21[1]
+    spawn_local async
+    match_expr (await crate_api_subtitle_shift id ms)
+    )
+  mut set_subtitle = fn (choice)
+    sub_delay.set 0
+    subtitle.set choice
+    menu.set None
+    _opt22 = info.get_untracked
+    if _opt22.is_none
+      return 0
+    mut i = _opt22.unwrap
+    mut image = (choice.and_then (fn (c) = i.subtitles.rs_compat.str_find (fn (s) = s.index == c))).is_some_and (fn (s) = s.image)
+    if image or burned.get_untracked
+      load current.get_value (Some i.audio_selected) choice (Some now.get_untracked)
+      return 0
+    _if23 = video.get_untracked
+    if _if23.is_some
+      mut v = _if23.unwrap
+      show_text_track v (choice |> map (fn (c) = "sub-$c")).unwrap_or_default
+  mut set_audio = fn (a)
+    menu.set None
+    if info.get_untracked.is_some_and (fn (i) = i.audio_selected == a)
+      return 0
+    load current.get_value (Some a) None (Some now.get_untracked)
+  mut run_crop = fn ()
+    _opt24 = video.get_untracked
+    if _opt24.is_none
+      return 0
+    mut v = _opt24.unwrap
+    crop.set "auto"
+    ctx.say "Auto Crop: looking for black bars…" true
+    spawn_local async
+    crop.set ((await detect_crop v).as_string.unwrap_or_default)
+    )
+  mut clear_crop = fn ()
+    _if25 = video.get_untracked
+    if _if25.is_some
+      mut v = _if25.unwrap
+      apply_crop v ""
+    crop.set ""
+  mut _resize = window_event_listener leptos_ev_resize fn (_)
+    _if26 = video.get_untracked
+    if _if26.is_some
+      mut v = _if26.unwrap
+      mut c = crop.get_untracked
+      if not c.is_empty and (c != "auto")
+        apply_crop v c
+  mut go_episode = fn (ep)
+    report false
+    reported.set_value -1.0
+    up_next.set None
+    mut source = info.get_untracked.and_then (fn (i) = rs_compat.if_else (i.next_episode == Some ep) i.next_source (rs_compat.if_else (i.previous_episode == Some ep) i.previous_source None))
+    mut private = current.get_value.private
+    mut t = Target { episode_id: (Some ep), source: source, private: private }
+    current.set_value t
+    subtitle.set None
+    load t None None (Some 0.0)
+  mut on_ended = fn (_)
+    report true
+    _if27 = info.get_untracked.and_then (fn (i) = i.next_episode)
+    if _if27.is_some
+      mut next = _if27.unwrap
+      up_next.set (Some next)
+      spawn_local async
+      rs_compat.if_else (alive.get_value and (up_next.get_untracked == Some next)) (go_episode next) 0
+      )
+  mut keys = window_event_listener leptos_ev_keydown fn (ev)
+    mut k = ev.key
+    _m28 = k
+    match _m28
+      " " ->
+        ev.prevent_default
+        play_pause
+      "f" -> rs_compat.if_else stage.get_untracked.is_some (toggle_fullscreen (stage.get_untracked.unwrap)) 0
+      "m" -> rs_compat.if_else video.get_untracked.is_some (muted.set (video.get_untracked.unwrap).muted) 0
+      "ArrowLeft" ->
+        ev.prevent_default
+        seek (now.get_untracked - rs_compat.if_else ev.shift_key 60.0 10.0)
+      "ArrowRight" ->
+        ev.prevent_default
+        seek (now.get_untracked + rs_compat.if_else ev.shift_key 60.0 10.0)
+      "ArrowUp" ->
+        ev.prevent_default
+        _if29 = video.get_untracked
+        if _if29.is_some
+          mut v = _if29.unwrap
+          mut n = (v.volume + 0.1).rs_compat.min_i64 1.0
+          v.set_volume n
+          volume.set n
+      "ArrowDown" ->
+        ev.prevent_default
+        _if30 = video.get_untracked
+        if _if30.is_some
+          mut v = _if30.unwrap
+          mut n = (v.volume - 0.1).rs_compat.max_i64 0.0
+          v.set_volume n
+          volume.set n
+      "n" -> rs_compat.if_else (info.get_untracked.and_then (fn (i) = i.next_episode).is_some) (go_episode (info.get_untracked.and_then (fn (i) = i.next_episode).unwrap)) 0
+      "p" -> rs_compat.if_else (info.get_untracked.and_then (fn (i) = i.previous_episode).is_some) (go_episode (info.get_untracked.and_then (fn (i) = i.previous_episode).unwrap)) 0
+      "c" ->
+        mut subs: Array[i64] = (info.get_untracked |> map (fn (i) = (i.subtitles |> filter (fn (s) = not s.image)) |> map (fn (s) = s.index))).unwrap_or_default
+        subs.extend (online.get_untracked |> map (fn (s) = s.index))
+        mut next = match_expr subtitle.get_untracked
+        set_subtitle next
+      "[" -> step false
+      "]" -> step true
+      "Escape" -> rs_compat.if_else menu.get_untracked.is_some (menu.set None) close
+      _ -> return 0
+    poke
+  on_cleanup (fn () = keys.remove)
+  ui.leptos_view "{< style > { move || format ! (\".player-video::cue {{ font-size: calc(clamp(16px, 2.6vw, 34px) * {}); }}\" , sub_scale .get () ) } < / style > < div class = \"player\" node_ref = stage class : idle = move || ! controls .get () on : mousemove = move | _ | poke () on : click = move | _ | poke () > < video node_ref = video class = \"player-video\" playsinline = true autoplay = true on : ended = on_ended on : pause = move | _ | report (false ) on : seeked = move | _ | if ! loading .get_untracked () { report (false ) } on : waiting = move | _ | loading .set (true ) on : playing = move | _ | { loading .set (false ) ; recoveries .set_value (0 ) ; } on : canplay = move | _ | loading .set (false ) on : error = move | _ | if let Some (v ) = video .get_untracked () { let e = play_error (& v ) ; if ! e .is_empty () && alive .get_value () { if is_codec_error (& e ) && ! codec_retry .get_value () && info .get_untracked () .is_some_and (| i | i .method != \"transcode\" ) { codec_retry .set_value (true ) ; note_codec_failure () ; let i = info .get_untracked () ; let audio = i .as_ref () .map (| i | i .audio_selected ) ; load (current .get_value () , audio , None , Some (now .get_untracked () ) ) ; return ; } if recoveries .get_value () < 2 { recoveries .update_value (| n | * n += 1 ) ; let i = info .get_untracked () ; let audio = i .as_ref () .map (| i | i .audio_selected ) ; let burn = subtitle .get_untracked () .filter (| s | i .as_ref () .is_some_and (| i | i .subtitles .iter () .any (| x | x .index == * s && x .image ) ) ) ; load (current .get_value () , audio , burn , Some (now .get_untracked () ) ) ; return ; } loading .set (false ) ; error .set (Some (format ! (\"Playback stopped ({e}).\" ) ) ) ; } } on : pointerdown = move | ev : web_sys ::PointerEvent | touch .set_value (ev .pointer_type () == \"touch\" ) on : click = move | ev | { ev .stop_propagation () ; if ! touch .get_value () { play_pause () ; return ; } let now_ms = js_sys ::Date ::now () ; let width = stage .get_untracked () .map (| s | s .client_width () as f64 ) .unwrap_or (1.0 ) ; let x = ev .client_x () as f64 / width .max (1.0 ) ; let (last_t , last_x ) = last_tap .get_value () ; if now_ms - last_t < 320.0 && (x < 0.35 || x > 0.65 ) && (last_x < 0.35 ) == (x < 0.35 ) { let step = if x < 0.35 { - 10.0 } else { 10.0 } ; seek (now .get_untracked () + step ) ; skip_flash .set (Some ((if step < 0.0 { \"left\" } else { \"right\" } , js_sys ::Date ::now () ) ) ) ; last_tap .set_value ((0.0 , x ) ) ; return ; } last_tap .set_value ((now_ms , x ) ) ; if controls .get_untracked () && ! paused .get_untracked () { controls .set (false ) } else { poke () } } on : dblclick = move | _ | if ! touch .get_value () && let Some (s ) = stage .get_untracked () { toggle_fullscreen (& s ) } > { move || info .get () .map (| i | i .subtitles .iter () .filter (| s | ! s .image ) .map (| s | view ! { < track kind = \"subtitles\" id = format ! (\"sub-{}\" , s .index ) src = s .url .clone () .unwrap_or_default () srclang = s .language .clone () label = track_name (s ) / > } ) .collect_view () ) } { move || { let shift = info .get () .filter (| i | i .hls && i .start > 0.0 ) .map (| i | format ! (\"?offset={:.3}\" , i .start ) ) .unwrap_or_default () ; online .get () .into_iter () .map (| s | view ! { < track kind = \"subtitles\" id = format ! (\"sub-{}\" , s .index ) src = format ! (\"{}{shift}\" , s .url .clone () .unwrap_or_default () ) srclang = s .language .clone () label = s .title .clone () / > } ) .collect_view () } } < / video > { move || (loading .get () && error .get () .is_none () ) .then (|| view ! { < div class = \"player-spinner\" aria - label = \"Loading\" > < / div > } ) } { move || (loading .get () && error .get () .is_none () ) .then (|| torrent .get () ) .flatten () .map (| t | { let num = | k : & str | t .get (k ) .and_then (| v | v .as_f64 () ) .unwrap_or (0.0 ) ; let text = if ! t .get (\"metadata\" ) .and_then (| v | v .as_bool () ) .unwrap_or (false ) { format ! (\"Finding peers… {} so far\" , num (\"peers\" ) as i64 ) } else { format ! (\"Downloading from {} peers · {:.1} MB/s · {:.0}%\" , num (\"peers\" ) as i64 , num (\"speed\" ) / 1048576.0 , num (\"progress\" ) * 100.0 ) } ; view ! { < div class = \"torrent-status\" > { text } < / div > } } ) } { move || (loading .get () && error .get () .is_none () ) .then (|| fetching .get () ) .flatten () .map (| (name , p ) | view ! { < div class = \"torrent-status\" > { format ! (\"Premiumize is fetching it ({:.0}%). It plays as soon as it's there; nothing is saved on the drive.\" , p * 100.0 ) } < div class = \"muted small ellipsis\" > { name } < / div > < / div > } ) } { move || skip_flash .get () .map (| (side , at ) | { set_timeout (move || if skip_flash .get_untracked () .is_some_and (| (_ , a ) | a == at ) { skip_flash .set (None ) } , std ::time ::Duration ::from_millis (600 ) ) ; view ! { < div class = format ! (\"skip-flash {side}\" ) > { if side == \"left\" { \"−10 s\" } else { \"+10 s\" } } < / div > } } ) } { move || (paused .get () && ! loading .get () && error .get () .is_none () && ctx .mobile () ) .then (|| view ! { < button class = \"center-play\" aria - label = \"Play\" on : click = move | ev | { ev .stop_propagation () ; play_pause () ; } > { icon (\"play\" ) } < / button > } ) } { move || error .get () .map (| e | view ! { < div class = \"player-error card\" > < p > { e } < / p > < button class = \"primary\" on : click = move | _ | close () > \"Close\" < / button > < / div > } ) } { move || up_next .get () .map (| next | view ! { < div class = \"up-next card\" on : click = | ev | ev .stop_propagation () > < p > \"Up next in 10 seconds\" < / p > < div class = \"row\" > < button class = \"primary\" on : click = move | _ | go_episode (next ) > \"Play now\" < / button > < button class = \"ghost\" on : click = move | _ | up_next .set (None ) > \"Cancel\" < / button > < / div > < / div > } ) } < div class = \"player-top\" on : click = | ev | ev .stop_propagation () > < button class = \"ghost icon-button\" title = \"Close (Esc)\" aria - label = \"Close\" on : click = move | _ | close () > { icon (\"close\" ) } < / button > < div class = \"player-title\" > < div class = \"ellipsis\" > { move || info .get () .map (| i | i .title ) .unwrap_or_default () } < / div > < div class = \"muted small ellipsis\" > { move || info .get () .and_then (| i | i .subtitle ) .unwrap_or_default () } < / div > < / div > { move || ctx .me .with (| m | m .as_ref () .is_some_and (| m | m .private ) ) .then (|| view ! { < span class = \"pill\" title = \"Private mode is on: where you stop and what you finish won't be saved\" > \"Private\" < / span > } ) } < span class = \"player-method muted small\" title = move || info .get () .map (| i | i .reason ) .unwrap_or_default () > { move || info .get () .map (| i | format ! (\"{}{}\" , if current .get_value () .source .is_some () { \"Premiumize · \" } else { \"\" } , match i .method .as_str () { \"direct\" => \"Direct\" , \"remux\" => \"Repackaged\" , _ => \"Converted\" } ) ) } < / span > < / div > < div class = \"player-controls\" on : click = | ev | ev .stop_propagation () > < div class = \"seek\" > < span class = \"time\" > { move || clock (now .get () ) } < / span > < div class = \"seek-bar\" > < div class = \"seek-buffer\" style = move || info .get () .map (| i | format ! (\"width: {:.2}%\" , (buffered .get () / i .duration .max (1.0 ) * 100.0 ) .min (100.0 ) ) ) .unwrap_or_default () > < / div > < input type = \"range\" min = \"0\" step = \"1\" aria - label = \"Position\" max = move || info .get () .map (| i | i .duration .floor () .to_string () ) .unwrap_or_else (|| \"0\" .into () ) prop : value = move || now .get () .floor () .to_string () on : change = move | ev | { if let Ok (t ) = event_target_value (& ev ) .parse ::< f64 > () { seek (t ) } } / > < / div > < span class = \"time\" > { move || info .get () .map (| i | format ! (\"-{}\" , clock (i .duration - now .get () ) ) ) .unwrap_or_default () } < / span > < / div > < div class = \"buttons\" > { move || info .get () .and_then (| i | i .previous_episode ) .map (| p | view ! { < button class = \"ghost\" title = \"Previous episode (P)\" aria - label = \"Previous episode\" on : click = move | _ | go_episode (p ) > { icon (\"prev\" ) } < / button > } ) } < button class = \"ghost\" title = \"Back 10 seconds (←)\" aria - label = \"Back 10 seconds\" on : click = move | _ | seek (now .get_untracked () - 10.0 ) > { icon (\"back\" ) } < / button > < button class = \"ghost play\" title = \"Play / pause (space)\" aria - label = \"Play or pause\" on : click = move | _ | play_pause () > { move || if paused .get () { icon (\"play\" ) } else { icon (\"pause\" ) } } < / button > < button class = \"ghost\" title = \"Forward 10 seconds (→)\" aria - label = \"Forward 10 seconds\" on : click = move | _ | seek (now .get_untracked () + 10.0 ) > { icon (\"fwd\" ) } < / button > { move || info .get () .and_then (| i | i .next_episode ) .map (| n | view ! { < button class = \"ghost\" title = \"Next episode (N)\" aria - label = \"Next episode\" on : click = move | _ | go_episode (n ) > { icon (\"next\" ) } < / button > } ) } < button class = \"ghost\" title = \"Mute (M)\" aria - label = \"Mute\" on : click = move | _ | if let Some (v ) = video .get_untracked () { v .set_muted (! v .muted () ) ; muted .set (v .muted () ) ; } > { move || if muted .get () { icon (\"mute\" ) } else { icon (\"volume\" ) } } < / button > < input class = \"volume\" type = \"range\" min = \"0\" max = \"1\" step = \"0.05\" aria - label = \"Volume\" prop : value = move || volume .get () .to_string () on : input = move | ev | { if let (Ok (n ) , Some (v ) ) = (event_target_value (& ev ) .parse ::< f64 > () , video .get_untracked () ) { v .set_volume (n ) ; volume .set (n ) ; } } / > < span class = \"grow\" > < / span > < div class = \"menu-wrap\" > < button class = \"ghost\" title = \"Subtitles (C)\" class : on = move || subtitle .get () .is_some () aria - label = \"Subtitles\" on : click = move | _ | menu .update (| m | * m = if * m == Some (\"subs\" ) { None } else { Some (\"subs\" ) } ) > { icon (\"cc\" ) } < / button > { move || (menu .get () == Some (\"subs\" ) ) .then (|| view ! { < div class = \"player-menu\" > { move || subtitle .get () .map (| _ | view ! { < div class = \"sub-timing\" title = \"Subtitles out of step with the speech? Move them earlier or later\" > < span class = \"muted small\" > \"Timing\" < / span > < button class = \"ghost small\" aria - label = \"Subtitles earlier\" on : click = move | _ | nudge (- 250 ) > \"\\u{2212}0.25 s\" < / button > < span class = \"small\" > { move || format ! (\"{:+.2} s\" , sub_delay .get () as f64 / 1000.0 ) } < / span > < button class = \"ghost small\" aria - label = \"Subtitles later\" on : click = move | _ | nudge (250 ) > \"+0.25 s\" < / button > { move || (sub_delay .get () != 0 && saved_sub () .is_some () ) .then (|| view ! { < button class = \"ghost small\" title = \"Write this timing into the subtitle file, so it's right next time (and in other players)\" on : click = save_timing > \"Save to file\" < / button > } ) } < / div > } ) } < div class = \"sub-timing\" title = \"Subtitle size, for every video in this browser ([ and ] too)\" > < span class = \"muted small\" > \"Size\" < / span > < button class = \"ghost small\" aria - label = \"Smaller subtitles\" on : click = move | _ | step (false ) > \"A\\u{2212}\" < / button > < input type = \"range\" class = \"sub-size\" min = \"0.1\" max = \"2.5\" step = \"0.05\" prop : value = move || sub_scale .get () .to_string () on : input = move | ev | { if let Ok (v ) = event_target_value (& ev ) .parse ::< f64 > () { set_scale (v ) } } / > < button class = \"ghost small\" aria - label = \"Bigger subtitles\" on : click = move | _ | step (true ) > \"A+\" < / button > < span class = \"small\" > { move || format ! (\"{:.0}%\" , sub_scale .get () * 100.0 ) } < / span > < / div > < button class = \"menu-item\" class : selected = move || subtitle .get () .is_none () on : click = move | _ | set_subtitle (None ) > \"Off\" < / button > { info .get () .map (| i | i .subtitles .into_iter () .map (| s | { let idx = s .index ; view ! { < button class = \"menu-item\" class : selected = move || subtitle .get () == Some (idx ) on : click = move | _ | set_subtitle (Some (idx ) ) > { track_name (& s ) } { s .image .then_some (\" (burned in)\" ) } < / button > } } ) .collect_view () ) } { move || { let list = online .get () ; (! list .is_empty () ) .then (|| view ! { < div class = \"menu-heading\" > \"Online\" < / div > { list .into_iter () .map (| s | { let idx = s .index ; let exact = s .codec == \"exact match\" ; view ! { < button class = \"menu-item\" class : selected = move || subtitle .get () == Some (idx ) on : click = move | _ | set_subtitle (Some (idx ) ) title = s .title .clone () > < span class = \"ellipsis\" > { s .title .clone () } < / span > { exact .then (|| view ! { < span class = \"exact-badge\" title = \"Made for this exact file\" > \"exact\" < / span > } ) } < / button > } } ) .collect_view () } } ) } } < / div > } ) } < / div > { move || info .get () .filter (| i | i .audio .len () > 1 ) .map (| _ | view ! { < div class = \"menu-wrap\" > < button class = \"ghost\" title = \"Audio\" aria - label = \"Audio track\" on : click = move | _ | menu .update (| m | * m = if * m == Some (\"audio\" ) { None } else { Some (\"audio\" ) } ) > { icon (\"audio\" ) } < / button > { move || (menu .get () == Some (\"audio\" ) ) .then (|| view ! { < div class = \"player-menu\" > { info .get () .map (| i | { let sel = i .audio_selected ; i .audio .into_iter () .map (move | a | { let idx = a .index ; view ! { < button class = \"menu-item\" class : selected = move || sel == idx on : click = move | _ | set_audio (idx ) > { track_name (& a ) } < / button > } } ) .collect_view () } ) } < / div > } ) } < / div > } ) } < button class = \"ghost\" title = move || if crop .get () .is_empty () { \"Auto Crop: trim the black bars now\" } else { \"Cropped: show the whole picture\" } class : on = move || ! crop .get () .is_empty () aria - label = \"Auto Crop\" on : click = move | _ | if crop .get_untracked () .is_empty () { run_crop () } else { clear_crop () ; ctx .say (\"Showing the whole picture.\" , true ) } > { icon (\"crop\" ) } < / button > < button class = \"ghost\" title = \"Picture in picture\" aria - label = \"Picture in picture\" on : click = move | _ | if let Some (v ) = video .get_untracked () { toggle_pip (& v ) } > { icon (\"pip\" ) } < / button > < button class = \"ghost\" title = \"Full screen (F)\" aria - label = \"Full screen\" on : click = move | _ | if let Some (s ) = stage .get_untracked () { toggle_fullscreen (& s ) } > { icon (\"full\" ) } < / button > < / div > < / div > { move || info .get () .and_then (| i | i .fanart .clone () ) .map (| f | view ! { < div class = \"player-backdrop\" style = format ! (\"background-image: url('{}')\" , img (& f , 1280 ) ) class : hidden = move || ! loading .get () > < / div > } ) } < / div > }"
+

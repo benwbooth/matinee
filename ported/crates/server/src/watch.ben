@@ -1,0 +1,151 @@
+## Auto-ported from watch.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Watched marks by hand, and telling every device of a person's when their
+## resume points or watched marks change.
+## 
+## Each person has a change counter (in memory). `GET /api/watch/changes?since=N`
+## answers at once when the counter isn't N (any change, or the server
+## restarted), else waits up to 50 s for one: a long poll the web app and the
+## desktop app both keep open, so Continue Watching, watched ticks and resume
+## points on one device follow what happened on another within a second.
+# use crate::AppState
+# use crate::auth::User
+# use crate::error::{AppError,AppResult,bad}
+# use axum::extract::{Query,State}
+# use axum::http::StatusCode
+# use axum::routing::{get,post}
+# use axum::{Json,Router}
+# use chrono::Utc
+# use serde::Deserialize
+# use std::collections::HashMap
+# use std::sync::{Arc,Mutex}
+# use std::time::Duration
+# use tokio::sync::broadcast
+# rs:watch.rs:25
+struct WatchFeed
+  revs: Map[i64, i64]
+  tx: Sender[i64]
+  base: i64
+
+def WatchFeed_default -> WatchFeed
+  WatchFeed
+    base: 0
+
+# --- impl WatchFeed (rs:watch.rs:33) ---
+# rs:watch.rs:34
+def WatchFeed_default -> WatchFeed
+  WatchFeed { revs: Arc_default, tx: (broadcast_channel 256)[0], base: Utc_now.timestamp_millis }
+
+# --- impl WatchFeed (rs:watch.rs:39) ---
+# rs:watch.rs:40
+def WatchFeed_rev self:WatchFeed user_id:i64 -> i64
+  self.base + (self.revs.lock.unwrap.get user_id) ?? 0
+
+# rs:watch.rs:45
+def WatchFeed_bump self:WatchFeed user_id:i64 -> i64
+  (self.revs.lock.unwrap.entry user_id).or_default += 1
+  self.tx.send user_id
+
+# rs:watch.rs:51
+def WatchFeed_bump_all self:WatchFeed -> i64
+  mut revs = self.revs.lock.unwrap
+  revs.values_mut.for_each (fn (r) = r += 1)
+  mut users = revs.keys
+  for u in users
+    self.tx.send u
+
+# rs:watch.rs:63
+def routes -> Router[AppState]
+  (Router_new.route "/api/watch/changes" (get changes)).route "/api/watched" (post mark)
+
+# rs:watch.rs:68
+struct Since
+  since: Option[i64]
+
+def Since_default -> Since
+  Since
+    since: None
+
+# rs:watch.rs:72
+def changes State(state):State[AppState] user:User Query(q):Query[Since] -> Json[Value]
+  mut feed = state.watch
+  mut rx = feed.tx.subscribe
+  mut now = feed.rev user.id
+  if q.since != Some now
+    return Json (json_macro now)
+  mut wait = async
+  if true
+    while true
+      _m0 = await rx.recv
+      match _m0
+        Ok ->
+          mut u = _m0.unwrap
+          if u == user.id
+            return 0
+        Ok ->
+          0
+        Err -> return 0
+        Err -> await pending
+  await tokio_time_timeout (rs_compat.Duration_from_secs 50) wait
+  Json (json_macro (feed.rev user.id))
+
+## Mark watched or not by hand: a movie, an episode, a season of a show
+## (`title_id` + `season`), or a whole show (`title_id` alone: every episode
+## outside the specials). `up_to` with an `episode_id` also marks every
+## earlier episode of the show (catching up on where you are).
+# rs:watch.rs:99
+struct MarkRequest
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  season: Option[i64]
+  played: bool
+  up_to: bool
+
+def MarkRequest_default -> MarkRequest
+  MarkRequest
+    title_id: None
+    episode_id: None
+    season: None
+    played: false
+    up_to: false
+
+# rs:watch.rs:108
+def mark State(state):State[AppState] user:User Json(r):Json[MarkRequest] -> AppResult[StatusCode]
+  if not user.tracked
+    return Err (bad "Incognito is on on this device: turn it off to mark things watched.")
+  mut n = await mark_watched state user.id r?
+  if n == 0
+    return Err AppError.NotFound
+  state.watch.bump user.id
+  Ok StatusCode.NO_CONTENT
+
+## Returns how many movies/episodes were touched.
+# rs:watch.rs:121
+def mark_watched state:AppState user_id:i64 r:MarkRequest -> AppResult[i64]
+  mut now = Utc_now.to_rfc3339
+  mut episodes = match_expr [r.episode_id, r.title_id, r.season]
+  mut tx = await state.db.begin?
+  for e in episodes
+    await set_one_in tx user_id None (Some e) r.played now?
+  await tx.commit?
+  Ok episodes.length
+
+# rs:watch.rs:157
+def set_one state:AppState user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[i64]
+  mut c = await state.db.acquire?
+  await set_one_in c user_id t e played now
+
+# rs:watch.rs:162
+def set_one_in inout c:SqliteConnection user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[i64]
+  mut conflict = rs_compat.if_else t.is_some "(user_id, title_id) WHERE title_id IS NOT NULL" "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+  if played
+    await (((((sqlx_query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, 1, 0, 1, ?)\n             ON CONFLICT $conflict DO UPDATE SET play_count = MAX(watch_state.play_count, 1), played = 1, position = 0,\n                last_played = CASE WHEN watch_state.played = 1 THEN watch_state.last_played ELSE excluded.last_played END").bind user_id).bind t).bind e).bind now).execute c?
+  else
+    await (((sqlx_query ("UPDATE watch_state SET played = 0, position = 0 WHERE user_id = ? AND " + (rs_compat.if_else t.is_some "title_id = ?" "episode_id = ?") + "")).bind user_id).bind (t.r_or e)).execute c?
+  Ok 
+

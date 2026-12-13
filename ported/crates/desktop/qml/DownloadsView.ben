@@ -1,0 +1,397 @@
+## Auto-ported from DownloadsView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:DownloadsView.qml:8 (Item)
+ui.Box
+  id = dl
+  # signal openTitle(int id)
+  mut listing: Any = null
+  mut mine: Any = null
+  mut filter: String = "all"
+  mut mineOnly: bool = true
+  mut confirm: Any = null
+  mut vpn: Any = null
+  # qml:DownloadsView.qml:18
+  def reload -> Any
+    { Async.get(App.m, "/api/downloads", r => dl.listing = r,() => { }) }
+  # qml:DownloadsView.qml:21
+  def loadVpn -> Any
+    { Async.get(App.m, "/api/health/vpn", r => dl.vpn = r,() => { }) }
+  # qml:DownloadsView.qml:22 (Timer)
+  ui.Timer
+    interval = 15000
+    repeat = true
+    running = dl.visible and App.m and App.m.signedIn
+    triggeredOnStart = true
+    onTriggered = dl.loadVpn()
+  # qml:DownloadsView.qml:24
+  def vpnDetails v:Any -> Any
+    { if(!v) return "" const lines =[v.explanation, ""] lines.push("VPN: " +(v.vpn_up ? "connected" : v.vpn_state) +(v.region ? " to " + v.region : "") +(v.server ? " (" + v.server + ")" : "")) if(v.exit_ip) lines.push("The internet sees: " + v.exit_ip +(v.exit_city or v.exit_country ? " (" +[v.exit_city, v.exit_country].filter(x => !!x).join(", ") + ")" : "") +(v.ip_differs_from_home == = true ? ", not your home address" : v.ip_differs_from_home == = false ? " — your home address!" : "")) lines.push("Kill switch: " +(v.kill_switch ? "on (nothing can leave outside the VPN)" : "not confirmed")) lines.push("qBittorrent tied to the VPN only: " +(v.bound_to_vpn ? "yes" : "no")) lines.push("Forwarded port: " +(v.forwarded_port or "none") +(v.listen_port ? " · qBittorrent listens on " + v.listen_port +(v.port_matches ? " (matches)" : " (doesn't match)") : "")) lines.push("Others can connect in: " +(v.connectable ? "yes" : "no" +(v.qbit_status ? " (qBittorrent says " + v.qbit_status + ")" : ""))) return lines.join("\n") }
+  # qml:DownloadsView.qml:38 (TextEdit)
+  ui.TextEdit
+    id = clipboard
+    visible = false
+  # qml:DownloadsView.qml:39
+  def copyPath p:Any -> Any
+    { clipboard.text = p clipboard.selectAll() clipboard.copy() App.toast("Copied " + p) }
+  # qml:DownloadsView.qml:46
+  def showInFiles p:Any -> Any
+    { const dir = p.replace(/ \ / + $ /, "").replace(/ \ /[^ \ /] * $ /, "") or "/" Qt.openUrlExternally("file://" + dir.split("/").map(encodeURIComponent).join("/")) }
+  LinkButton:
+    # qml:DownloadsView.qml:50 (AbstractButton)
+    ui.AbstractButton
+      id = lb
+      mut tip: String = ""
+      hoverEnabled = true
+      anchors.verticalCenter = parent ? parent.verticalCenter : undefined
+      contentItem:
+        # qml:DownloadsView.qml:55 (GLabel)
+        ui.GLabel
+          text = lb.text
+          color = Theme.blue
+          font.pixelSize = Theme.caption
+          font.underline = lb.hovered
+      background = null
+      # qml:DownloadsView.qml:57 (GTip)
+      ui.GTip
+        visible = lb.hovered and lb.tip != = ""
+        text = lb.tip
+  # qml:DownloadsView.qml:59
+  def loadMine -> Any
+    { Async.get(App.m, "/api/downloads/mine", r => dl.mine = r,() => { }) }
+  # qml:DownloadsView.qml:60 (Timer)
+  ui.Timer
+    interval = 2000
+    repeat = true
+    running = dl.visible and App.m and App.m.signedIn
+    triggeredOnStart = true
+    onTriggered = dl.reload()
+  # qml:DownloadsView.qml:61 (Timer)
+  ui.Timer
+    interval = 60000
+    repeat = true
+    running = dl.visible and App.m and App.m.signedIn
+    triggeredOnStart = true
+    onTriggered = dl.loadMine()
+  # qml:DownloadsView.qml:63
+  def ours it:Any -> Any
+    { if(!mineOnly or !mine or it.source != = "qbittorrent") return true const h = String(it.id).replace(/ ^ qbit : /, "").toLowerCase() return(mine.hashes or[]).indexOf(h) >= 0 or(mine.categories or[]).some(c => it.category == = c or it.category.indexOf(c + "/") == = 0) }
+  items: Any = { const all =(listing and listing.items) or[] return all.filter(it => ours(it)).filter(it => { if(filter == = "active") return["dl", "stalled", "queued", "checking", "cloud"].indexOf(it.class) >= 0 if(filter == = "done") return["done", "up"].indexOf(it.class) >= 0 if(filter == = "problems") return it.class == = "error" or !!it.error return true }) }
+  # qml:DownloadsView.qml:77
+  def rate b:Any -> Any
+    { return b > 0 ? App.size(b) + "/s" : "" }
+  # qml:DownloadsView.qml:78
+  def eta s:Any -> Any
+    { if(!s or s <= 0 or s >= 8640000) return "" const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60 return h > 0 ? h + " h " + m + " min left" :(m > 0 ? m + " min left" : "under a minute left") }
+  # qml:DownloadsView.qml:83
+  def act it:Any action:Any -> Any
+    { if(it.source == = "qbittorrent") { const path = action == = "pause" ? "torrents/stop" : action == = "resume" ? "torrents/start" : "" if(path) Async.form(App.m, "/api/qbit/" + path, { hashes : String(it.id).replace(/ ^ qbit : /, "") },() => reload()) } else { Async.send(App.m, "POST", "/api/downloads/debrid/" + String(it.id).replace(/ ^ \ D + /, "") + "/" + action, null,() => reload()) } }
+  # qml:DownloadsView.qml:91
+  def remove it:Any files:Any -> Any
+    { if(it.source == = "qbittorrent") Async.form(App.m, "/api/qbit/torrents/delete", { hashes : String(it.id).replace(/ ^ qbit : /, ""), deleteFiles : files ? "true" : "false" },() => reload()) else Async.send(App.m, "POST", "/api/downloads/debrid/" + String(it.id).replace(/ ^ \ D + /, "") + "/delete" +(files ? "?files=true" : ""), null,() => reload()) }
+  # qml:DownloadsView.qml:97 (Flow)
+  ui.Flow
+    id = bar
+    x = 24
+    y = 14
+    width = parent.width - 48
+    spacing = 14
+    # qml:DownloadsView.qml:102 (Segmented)
+    ui.Segmented
+      model = [{ text : "All", tip : "Everything" }
+      ,:
+        text = "Active", tip : "Downloading, queued or waiting"
+      ,:
+        text = "Done", tip : "Finished or seeding"
+      ,:
+        text = "Problems", tip : "Errors and stalled ones"
+      current = ["all", "active", "done", "problems"].indexOf(dl.filter)
+      onPicked = i => dl.filter =["all", "active", "done", "problems"][i]
+    # qml:DownloadsView.qml:110 (Rectangle)
+    ui.Rect
+      id = vpnPill
+      visible = dl.vpn != = null
+      height = Theme.controlHeight
+      width = vpnRow.implicitWidth + 20
+      radius = height / 2
+      tone: String = !dl.vpn ? Theme.fgTertiary : dl.vpn.level == = "info" ? Theme.good : dl.vpn.level == = "warning" ? "#f5a623" : Theme.danger
+      color = Qt.rgba(tone.r, tone.g, tone.b, 0.14)
+      border.width = 1
+      border.color = Qt.rgba(tone.r, tone.g, tone.b, 0.35)
+      # qml:DownloadsView.qml:120 (Row)
+      ui.Row
+        id = vpnRow
+        anchors.centerIn = parent
+        spacing = 7
+        # qml:DownloadsView.qml:124 (Rectangle)
+        ui.Rect
+          width = 8
+          height = 8
+          radius = 4
+          color = vpnPill.tone
+          anchors.verticalCenter = parent.verticalCenter
+        # qml:DownloadsView.qml:125 (GLabel)
+        ui.GLabel
+          anchors.verticalCenter = parent.verticalCenter
+          text = dl.vpn ? dl.vpn.headline : ""
+          font.pixelSize = Theme.small
+          color = Theme.fg
+      # qml:DownloadsView.qml:132 (HoverHandler)
+      ui.HoverHandler
+        id = vpnHover
+      # qml:DownloadsView.qml:133 (GTip)
+      ui.GTip
+        visible = vpnHover.hovered
+        text = dl.vpnDetails(dl.vpn)
+    # qml:DownloadsView.qml:135 (GSwitch)
+    ui.GSwitch
+      height = Theme.controlHeight
+      text = "Matinee's only"
+      tip = "On: only what Matinee grabbed, streams and its media categories. Off: everything in qBittorrent."
+      checked = dl.mineOnly
+      onToggled = dl.mineOnly = checked
+    # qml:DownloadsView.qml:142 (Row)
+    ui.Row
+      spacing = 10
+      # qml:DownloadsView.qml:144 (Segmented)
+      ui.Segmented
+        model = [{ text : "Auto", tip : "Follow the download windows (Server Settings › Downloads)" }
+        ,:
+          text = "Full", tip : "Full speed now"
+        ,:
+          text = "Slow", tip : "Slow now (leaves the connection for watching)"
+        current = dl.listing and dl.listing.speed ?["auto", "full", "slow"].indexOf(String(dl.listing.speed.mode).toLowerCase()) : 0
+        onPicked = i => Async.send(App.m, "POST", "/api/downloads/speed", { mode :["auto", "full", "slow"][i] }
+      # qml:DownloadsView.qml:149 (GLabel)
+      ui.GLabel
+        anchors.verticalCenter = parent.verticalCenter
+        text = dl.listing and dl.listing.speed ? "Now " + dl.listing.speed.effective : ""
+        color = Theme.fgSecondary
+        font.pixelSize = Theme.small
+        # qml:DownloadsView.qml:154 (GTip)
+        ui.GTip
+          visible = speedHover.hovered and !!dl.listing and !!dl.listing.speed and !!dl.listing.speed.reason
+          text = dl.listing and dl.listing.speed ? dl.listing.speed.reason : ""
+        # qml:DownloadsView.qml:155 (HoverHandler)
+        ui.HoverHandler
+          id = speedHover
+  # qml:DownloadsView.qml:159 (GLabel)
+  ui.GLabel
+    id = guard
+    anchors.top = bar.bottom
+    anchors.topMargin = 8
+    x = 24
+    width = parent.width - 48
+    visible = dl.listing != = null and !!dl.listing.guard
+    text = dl.listing and dl.listing.guard ? "⚠ " + dl.listing.guard : ""
+    color = Theme.danger
+    wrapMode = Text.Wrap
+    elide = Text.ElideNone
+  # qml:DownloadsView.qml:173 (ListView)
+  ui.List
+    id = list
+    leftMargin = 24
+    rightMargin = 24
+    anchors.top = guard.visible ? guard.bottom : bar.bottom
+    anchors.topMargin = 12
+    anchors.bottom = parent.bottom
+    width = parent.width
+    clip = true
+    spacing = 6
+    bottomMargin = 20
+    model = dl.items
+    delegate:
+      # qml:DownloadsView.qml:185 (Rectangle)
+      ui.Rect
+        id = dlRow
+        mut modelData: Any = None
+        width = list.width - 48
+        height = Math.max(Math.round(62 * Theme.pt), info.implicitHeight + 20)
+        radius = 10
+        color = rowHover.hovered ? Qt.rgba(1, 1, 1, 0.06) : Theme.card
+        border.width = 1
+        border.color = Qt.rgba(1, 1, 1, 0.05)
+        # qml:DownloadsView.qml:194 (HoverHandler)
+        ui.HoverHandler
+          id = rowHover
+        bad: bool = modelData.class == = "error" or !!modelData.error
+        paused: bool = modelData.class == = "stopped"
+        # qml:DownloadsView.qml:197 (Rectangle)
+        ui.Rect
+          x = 12
+          anchors.verticalCenter = parent.verticalCenter
+          width = 30
+          height = 30
+          radius = 8
+          color = modelData.source == = "qbittorrent" ? Qt.rgba(0.23, 0.48, 1, 0.18) : Qt.rgba(0.75, 0.09, 0.18, 0.22)
+          # qml:DownloadsView.qml:202 (GLabel)
+          ui.GLabel
+            anchors.centerIn = parent
+            text = modelData.source == = "qbittorrent" ? "qB" : "PM"
+            font.pixelSize = Theme.caption
+            font.weight = Font.Black
+            color = modelData.source == = "qbittorrent" ? Theme.blue : Theme.accentBright
+          # qml:DownloadsView.qml:209 (GTip)
+          ui.GTip
+            visible = srcHover.hovered
+            text = modelData.source == = "qbittorrent" ? "qBittorrent" : "Premiumize"
+          # qml:DownloadsView.qml:210 (HoverHandler)
+          ui.HoverHandler
+            id = srcHover
+        # qml:DownloadsView.qml:212 (Column)
+        ui.Column
+          id = info
+          x = 54
+          anchors.verticalCenter = parent.verticalCenter
+          width = parent.width - 54 - side.width - 24
+          spacing = 5
+          # qml:DownloadsView.qml:218 (GLabel)
+          ui.GLabel
+            width = parent.width
+            text = modelData.name
+            font.weight = Font.DemiBold
+          # qml:DownloadsView.qml:220 (AbstractButton)
+          ui.AbstractButton
+            id = titleLink
+            visible = !!dlRow.modelData.title_id
+            hoverEnabled = true
+            text = "For " +(dlRow.modelData.title or "") + "  ›"
+            contentItem:
+              # qml:DownloadsView.qml:225 (GLabel)
+              ui.GLabel
+                text = titleLink.text
+                color = Theme.blue
+                font.pixelSize = Theme.small
+                font.weight = Font.Medium
+                font.underline = titleLink.hovered
+            background = null
+            onClicked = dl.openTitle(dlRow.modelData.title_id)
+            # qml:DownloadsView.qml:228 (HoverHandler)
+            ui.HoverHandler
+              cursorShape = Qt.PointingHandCursor
+            # qml:DownloadsView.qml:229 (GTip)
+            ui.GTip
+              visible = titleLink.hovered
+              text = "Open its page"
+          # qml:DownloadsView.qml:231 (Rectangle)
+          ui.Rect
+            width = parent.width
+            height = 4
+            radius = 2
+            color = Theme.field
+            # qml:DownloadsView.qml:236 (Rectangle)
+            ui.Rect
+              width = parent.width * Math.max(0, Math.min(1, modelData.progress or 0))
+              height = parent.height
+              radius = 2
+              color = parent.parent.parent.bad ? Theme.danger :(modelData.progress >= 1 ? Theme.good : Theme.blue)
+          # qml:DownloadsView.qml:243 (GLabel)
+          ui.GLabel
+            width = parent.width
+            color = parent.parent.bad ? Theme.danger : Theme.fgSecondary
+            font.pixelSize = Theme.caption
+            text = modelData.error ? modelData.state + ": " + modelData.error :[modelData.state, Math.round((modelData.progress or 0) * 100) + "%", modelData.size > 0 ? App.size(modelData.done) + " of " + App.size(modelData.size) : "", dl.rate(modelData.speed), dl.eta(modelData.eta), modelData.category].filter(x => x).join("  ·  ")
+          # qml:DownloadsView.qml:253 (Row)
+          ui.Row
+            visible = !!dlRow.modelData.path
+            width = parent.width
+            spacing = 10
+            # qml:DownloadsView.qml:257 (GLabel)
+            ui.GLabel
+              id = pathText
+              anchors.verticalCenter = parent.verticalCenter
+              width = Math.min(implicitWidth, parent.width - copyLink.width - showLink.width - 20)
+              text = dlRow.modelData.path or ""
+              color = Theme.fgTertiary
+              font.pixelSize = Theme.caption
+              font.family = "monospace"
+              elide = Text.ElideMiddle
+              # qml:DownloadsView.qml:266 (HoverHandler)
+              ui.HoverHandler
+                id = pathHover
+              # qml:DownloadsView.qml:267 (GTip)
+              ui.GTip
+                visible = pathHover.hovered
+                text = dlRow.modelData.path or ""
+            # qml:DownloadsView.qml:269 (LinkButton)
+            ui.LinkButton
+              id = copyLink
+              text = "Copy"
+              tip = "Copy the full path"
+              onClicked = dl.copyPath(dlRow.modelData.path)
+            # qml:DownloadsView.qml:270 (LinkButton)
+            ui.LinkButton
+              id = showLink
+              text = "Show in Files"
+              tip = "Open the folder it's in"
+              onClicked = dl.showInFiles(dlRow.modelData.path)
+        # qml:DownloadsView.qml:273 (Row)
+        ui.Row
+          id = side
+          anchors.right = parent.right
+          anchors.rightMargin = 10
+          anchors.verticalCenter = parent.verticalCenter
+          spacing = 4
+          opacity = rowHover.hovered ? 1 : 0.0 Behavior on
+          opacity:
+            duration = 120
+        # qml:DownloadsView.qml:281 (GButton)
+        ui.GButton
+          visible = ["dl", "stalled", "queued", "up", "cloud"].indexOf(modelData.class) >= 0
+          iconName = "media-playback-pause"
+          tip = "Stop"
+          onClicked = dl.act(modelData, "pause")
+        # qml:DownloadsView.qml:287 (GButton)
+        ui.GButton
+          visible = parent.parent.paused or modelData.class == = "error"
+          iconName = "media-playback-start"
+          tip = modelData.source == = "qbittorrent" ? "Start" : "Try again"
+          onClicked = dl.act(modelData, modelData.source == = "qbittorrent" ? "resume" :(modelData.class == = "error" ? "retry" : "resume"))
+        # qml:DownloadsView.qml:293 (GButton)
+        ui.GButton
+          iconName = "edit-delete"
+          tip = "Remove…"
+          onClicked = dl.confirm = modelData
+  ScrollBar.vertical:
+    # qml:DownloadsView.qml:296 (ScrollBar)
+    ui.ScrollBar
+      policy = ScrollBar.AsNeeded
+# qml:DownloadsView.qml:298 (KineticWheel)
+ui.KineticWheel
+  anchors.fill = list
+  flickable = list
+  notch = 100
+# qml:DownloadsView.qml:299 (GLabel)
+ui.GLabel
+  anchors.centerIn = list
+  visible = dl.listing != = null and dl.items.length == = 0
+  text = dl.filter == = "all" ? "Nothing downloading." : "Nothing here."
+  color = Theme.fgSecondary
+  font.pixelSize = Theme.title
+# qml:DownloadsView.qml:306 (BusyDots)
+ui.BusyDots
+  anchors.centerIn = parent
+  running = dl.listing == = null
+# qml:DownloadsView.qml:308 (Sheet)
+ui.Sheet
+  id = confirmSheet
+  visible = dl.confirm != = null
+  title = dl.confirm ? "Remove “" + dl.confirm.name + "”?" : ""
+  message = "Remove it from the list only, or its downloaded files too. Files already imported into the library stay either way."
+  onClosed = dl.confirm = null
+  buttons = [PushButton { text : "Cancel"; onClicked : confirmSheet.close() }
+  # qml:DownloadsView.qml:316 (PushButton)
+  ui.PushButton
+    text = "Remove"
+    tip = "Keep the files"
+    onClicked = { dl.remove(dl.confirm, false); confirmSheet.close() }
+  # qml:DownloadsView.qml:317 (PushButton)
+  ui.PushButton
+    destructive = true
+    text = "Remove with Files"
+    tip = "Delete what it downloaded too"
+    onClicked = { dl.remove(dl.confirm, true); confirmSheet.close() }
+# qml:DownloadsView.qml:320 (})
+ui.}

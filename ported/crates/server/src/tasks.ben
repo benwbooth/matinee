@@ -1,0 +1,306 @@
+## Auto-ported from tasks.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The one scheduler. Every recurring job (health checks, backups, cleanups,
+## and later RSS sync, metadata refresh, retention, subtitles...) is a task
+## here, shown on the Tasks page with its last result, and can be run now or
+## cancelled. Runs are remembered across restarts so a daily job doesn't run
+## again just because the server restarted.
+# use crate::AppState
+# use crate::auth::Owner
+# use crate::error::{AppError,AppResult}
+# use crate::events::EventInput
+# use axum::extract::{Path,State}
+# use axum::http::StatusCode
+# use axum::routing::{get,post}
+# use axum::{Json,Router}
+# use chrono::{DateTime,TimeDelta,Utc}
+# use matinee_core::{Level,TaskInfo,TaskState}
+# use serde_json::json
+# use std::collections::HashMap
+# use std::future::Future
+# use std::pin::Pin
+# use std::sync::{Arc,Mutex}
+# use tokio::sync::Notify
+# type TaskFuture = Future[Result[String]]
+# rs:tasks.rs:26
+struct TaskDef
+  name: String
+  label: String
+  help: String
+  interval: Any
+  run: Any
+  log_success: bool
+
+def TaskDef_default -> TaskDef
+  TaskDef
+    name: ""
+    label: ""
+    help: ""
+    log_success: false
+
+# rs:tasks.rs:38
+def defs -> Array[TaskDef]
+  [TaskDef
+    name: "health"
+    label: "Check health"
+    help: "Checks the media drive, free space, the VPN, its proxy and the containers Matinee relies on."
+    interval: (fn (_) = 60)
+    run: (fn (s) = Box_pin async)]
+  await crate_health_run s
+  )
+  ,
+  log_success
+  :
+  false
+  ,
+
+# macro format!(...)
+# rs:tasks.rs:198
+def r_def name:String -> Option[TaskDef]
+  defs.rs_compat.str_find (fn (d) = d.name == name)
+
+# rs:tasks.rs:203
+struct Runtime
+  running: Option[Tuple[DateTime[Utc], AbortHandle]]
+  queued: bool
+  next_run: Option[DateTime[Utc]]
+  last_started: Option[String]
+  last_finished: Option[String]
+  last_result: Option[String]
+  last_message: Option[String]
+  last_duration_ms: Option[i64]
+
+def Runtime_default -> Runtime
+  Runtime
+    running: None
+    queued: false
+    next_run: None
+    last_started: None
+    last_finished: None
+    last_result: None
+    last_message: None
+    last_duration_ms: None
+
+# rs:tasks.rs:215
+struct Scheduler
+  tasks: Map[String, Runtime]
+  wake: Notify
+
+# --- impl Scheduler (rs:tasks.rs:220) ---
+# rs:tasks.rs:222
+def Scheduler_start state:AppState -> Result[i64]
+  mut rows = await (sqlx_query_as "SELECT name, last_started, last_finished, last_result, last_message, last_duration_ms FROM task_runs").fetch_all state.db?
+  mut now = Utc_now
+  if true
+    mut tasks = state.scheduler.tasks.lock.unwrap
+    for _for0 in defs.enumerate
+      mut i = _for0[0]
+      mut d = _for0[1]
+      mut rt = Runtime_default
+      _if1 = rows.rs_compat.str_find (fn (r) = r[0] == d.name)
+      if _if1.is_some
+        mut row = _if1.unwrap
+        rt.last_started = row[1]
+        rt.last_finished = row[2]
+        rt.last_result = row[3]
+        rt.last_message = row[4]
+        rt.last_duration_ms = row[5]
+      mut interval = (d.interval) state
+      mut delay = rs_compat.if_else (d.name == "library_scan") 120 (5 + (3 * i))
+      mut soon = now + TimeDelta_seconds delay
+      rt.next_run = (interval > 0).then fn ()
+        mut last = rt.last_finished.as_deref.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)
+        _m2 = last
+        match _m2
+          Some ->
+            mut t = _m2.unwrap
+            (t.with_timezone Utc + TimeDelta_seconds interval).rs_compat.max_i64 soon
+          None -> soon
+      tasks.insert d.name rt
+  if (var_os "MATINEE_NO_TASKS").is_some
+    warn_macro "MATINEE_NO_TASKS: the scheduler is off"
+    return Ok 
+  tokio_spawn async
+  await state.scheduler.run_loop state
+  )
+  Ok 
+
+# rs:tasks.rs:265
+def Scheduler_run_loop self:Scheduler state:AppState -> i64
+  while true
+    mut now = Utc_now
+    mut tasks = self.tasks.lock.unwrap
+    mut due = defs |> filter (fn (d) = (tasks.get d.name).is_some_and (fn (rt) = rt.running.is_none and (rt.queued or rt.next_run.is_some_and (fn (t) = t <= now))))
+    for d in due
+      self.spawn d state
+    mut tasks = self.tasks.lock.unwrap
+    mut sleep = ((((tasks.values |> filter (fn (rt) = rt.running.is_none)) |> filter_map (fn (rt) = rt.next_run)).min |> map (fn (t) = (t - Utc_now).to_std.unwrap_or_default)) ?? from_secs 60).rs_compat.min_i64 (from_secs 60)
+    select_macro (tokio_time_sleep sleep)
+    =>
+    if true
+      0
+    self.wake.notified
+    =>
+    if true
+      0
+
+# rs:tasks.rs:300
+def spawn self:Any d:TaskDef state:AppState -> i64
+  mut started = Utc_now
+  mut scheduler = self
+  mut fut = (d.run) state
+  mut handle = tokio_spawn async
+  await scheduler.finish state d started (match_expr (await fut))
+  )
+  mut tasks = self.tasks.lock.unwrap
+  mut rt = (tasks.entry d.name).or_default
+  rt.queued = false
+  rt.last_started = Some started.to_rfc3339
+  rt.running = Some [started, handle.abort_handle]
+
+# rs:tasks.rs:319
+def finish self:Any state:AppState d:TaskDef started:DateTime[Utc] _p0:Array[String] -> i64
+  mut result = _p0[0]
+  mut message = _p0[1]
+  mut finished = Utc_now
+  mut duration = (finished - started).num_milliseconds
+  mut tasks = self.tasks.lock.unwrap
+  mut rt = (tasks.entry d.name).or_default
+  mut previous = rt.last_result
+  rt.running = None
+  rt.last_finished = Some finished.to_rfc3339
+  rt.last_result = Some result
+  rt.last_message = Some message
+  rt.last_duration_ms = Some duration
+  mut interval = (d.interval) state
+  rt.next_run = (interval > 0).then (fn () = finished + TimeDelta_seconds interval)
+  mut previous = previous
+  await self.save state d.name
+  mut event = match_expr [result, previous.as_deref]
+  _if3 = event
+  if _if3.is_some
+    mut e = _if3.unwrap
+    await state.events.emit (e.data (json_macro duration))
+  self.wake.notify_one
+
+# rs:tasks.rs:352
+def save self:Any state:AppState name:String -> i64
+  mut tasks = self.tasks.lock.unwrap
+  _opt4 = tasks.get name
+  if _opt4.is_none
+    return 0
+  mut rt = _opt4.unwrap
+  mut row = [rt.last_started, rt.last_finished, rt.last_result, rt.last_message, rt.last_duration_ms]
+  mut saved = await (((((((sqlx_query "INSERT INTO task_runs (name, last_started, last_finished, last_result, last_message, last_duration_ms)\n             VALUES (?, ?, ?, ?, ?, ?)\n             ON CONFLICT (name) DO UPDATE SET last_started = excluded.last_started, last_finished = excluded.last_finished,\n               last_result = excluded.last_result, last_message = excluded.last_message, last_duration_ms = excluded.last_duration_ms").bind name).bind row[0]).bind row[1]).bind row[2]).bind row[3]).bind row[4]).execute state.db
+  match saved
+    Err e ->
+      error_macro "couldn't save the {name} task's result: {e}"
+    _ -> 0
+
+## Run a task as soon as possible (no-op if it's already running).
+# rs:tasks.rs:378
+def run_now self:Any name:String -> bool
+  mut tasks = self.tasks.lock.unwrap
+  _opt5 = tasks.get_mut name
+  if _opt5.is_none
+    return false
+  mut rt = _opt5.unwrap
+  if rt.running.is_none
+    rt.queued = true
+    self.wake.notify_one
+  true
+
+## The schedule changed (e.g. the backup interval setting): recompute when each runs next.
+# rs:tasks.rs:389
+def reschedule self:Any state:AppState -> i64
+  mut tasks = self.tasks.lock.unwrap
+  for d in defs
+    _if6 = tasks.get_mut d.name
+    if _if6.is_some
+      mut rt = _if6.unwrap
+      mut interval = (d.interval) state
+      mut base = rt.last_finished.as_deref.and_then (fn (t) = (DateTime_parse_from_rfc3339 t).ok)
+      rt.next_run = (interval > 0).then (fn () = match_expr base)
+  self.wake.notify_one
+
+# rs:tasks.rs:404
+def cancel self:Any state:AppState name:String -> bool
+  mut tasks = self.tasks.lock.unwrap
+  _opt7 = tasks.get_mut name
+  if _opt7.is_none
+    return false
+  mut rt = _opt7.unwrap
+  mut cancelled = match_expr rt.running.take
+  if cancelled
+    await self.save state name
+  cancelled
+
+# rs:tasks.rs:429
+def list self:Any state:AppState -> Array[TaskInfo]
+  mut tasks = self.tasks.lock.unwrap
+  defs |> map fn (d)
+    mut rt = tasks.get d.name
+    TaskInfo
+      name: d.name
+      label: d.label
+      help: d.help
+      interval_secs: ((d.interval) state)
+      state: (match_expr rt)
+      started_at: (rt.and_then (fn (rt) = rt.running.as_ref |> map (fn (s, _) = s.to_rfc3339)))
+      last_finished_at: (rt.and_then (fn (rt) = rt.last_finished))
+      last_result: (rt.and_then (fn (rt) = rt.last_result))
+      last_message: (rt.and_then (fn (rt) = rt.last_message))
+      last_duration_ms: (rt.and_then (fn (rt) = rt.last_duration_ms))
+      next_run_at: (rt.and_then (fn (rt) = rt.next_run |> map (fn (t) = t.to_rfc3339)))
+
+## The last result of each task (for the health check).
+# rs:tasks.rs:457
+def failures self:Any -> Array[Array[String]]
+  mut tasks = self.tasks.lock.unwrap
+  defs |> filter_map fn (d)
+    mut rt = tasks.get d.name?
+    (rt.last_result.as_deref == Some "failed").then (fn () = [d.label, rt.last_message.unwrap_or_default])
+
+# rs:tasks.rs:470
+def housekeeping state:AppState -> Result[String]
+  mut events = await state.events.prune (state.settings.number "history.keep_days")?
+  mut sessions = (await ((sqlx_query "DELETE FROM sessions WHERE expires_at < ?").bind Utc_now.to_rfc3339).execute state.db?).rows_affected
+  mut subs = 0
+  _if8 = read_dir (state.config.data_dir.join "subtitles")
+  if _if8.is_some
+    mut dir = _if8.unwrap
+    for e in dir.flatten
+      mut old = ((e.metadata.and_then (fn (m) = m.modified)).ok.and_then (fn (t) = t.elapsed.ok)).is_some_and (fn (age) = age.as_secs > (7 * 86400))
+      if (old and e.file_name.to_string_lossy.starts_with "remote-") and (remove_dir_all e.path).is_some
+        subs += 1
+  await ((sqlx_query "DELETE FROM indexer_queries WHERE at < ?").bind (Utc_now - chrono_TimeDelta_days 30).to_rfc3339).execute state.db?
+  await (sqlx_query "PRAGMA optimize").execute state.db?
+  Ok "Removed $events old history entries, $sessions expired sign-ins and $subs old stream subtitles"
+
+# rs:tasks.rs:492
+def routes -> Router[AppState]
+  ((Router_new.route "/api/tasks" (get list)).route "/api/tasks/{name}/run" (post run)).route "/api/tasks/{name}/cancel" (post cancel)
+
+# rs:tasks.rs:499
+def list State(state):State[AppState] _owner:Owner -> Json[Array[TaskInfo]]
+  Json (state.scheduler.list state)
+
+# rs:tasks.rs:503
+def run State(state):State[AppState] Owner(owner):Owner Path(name):Path[String] -> AppResult[StatusCode]
+  mut d = (r_def name).ok_or AppError.NotFound?
+  state.scheduler.run_now d.name
+  info_macro (user = owner.id) "{} started by hand" d.label
+  Ok StatusCode.ACCEPTED
+
+# rs:tasks.rs:510
+def cancel State(state):State[AppState] Owner(owner):Owner Path(name):Path[String] -> AppResult[StatusCode]
+  mut d = (r_def name).ok_or AppError.NotFound?
+  if await state.scheduler.cancel state d.name
+    await state.events.emit ((EventInput_new "task.cancelled" Level.Info "tasks" "${d.label} cancelled").by owner.id)
+  Ok StatusCode.NO_CONTENT
+

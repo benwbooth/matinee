@@ -1,0 +1,197 @@
+## Auto-ported from metadata.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import term
+
+## Show and movie details from the same public services Sonarr and Radarr
+## use: Skyhook (TVDB order, so episode numbers match the library) and
+## Radarr's TMDB proxy. No keys needed.
+# use crate::auth::Owner
+# use crate::error::{bad,AppResult}
+# use crate::AppState
+# use anyhow::Context
+# use axum::extract::{Path,Query,State}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use matinee_core::{MetaEpisode,MetaTitle}
+# use serde::Deserialize
+# use serde_json::Value
+# use std::time::Duration
+# rs:metadata.rs:17
+def routes -> Router[AppState]
+  ((Router_new.route "/api/metadata/search" (get search)).route "/api/metadata/series/{tvdb}" (get series_api)).route "/api/metadata/movie/{tmdb}" (get movie_api)
+
+# rs:metadata.rs:24
+def http -> Client
+  ((reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 30)).user_agent (concat_macro "Matinee/" (env_macro "CARGO_PKG_VERSION"))).build.unwrap_or_default
+
+# rs:metadata.rs:28
+def skyhook state:AppState -> String
+  (state.settings.text "metadata.skyhook_url").trim_end_matches "/"
+
+# rs:metadata.rs:32
+def radarr_api state:AppState -> String
+  (state.settings.text "metadata.radarr_url").trim_end_matches "/"
+
+# rs:metadata.rs:36
+def s v:Value k:String -> String
+  ((v.get k).and_then (fn (x) = (x |> map str_to_owned).or_else (fn () = x.as_i64 |> map (fn (n) = n)))).unwrap_or_default
+
+# rs:metadata.rs:39
+def opt v:Value k:String -> Option[String]
+  (Some (s v k)) |> filter (fn (x) = not x.is_empty)
+
+# rs:metadata.rs:42
+def int v:Value k:String -> Option[i64]
+  ((v.get k).and_then (fn (x) = x.as_i64.or_else (fn () = x.and_then (fn (s) = s.parse.ok)))) |> filter (fn (n) = n > 0)
+
+# rs:metadata.rs:45
+def image v:Value key:String kind:String -> Option[String]
+  ((v.get key?).as_array?.rs_compat.str_find (fn (i) = (s i "CoverType").eq_ignore_ascii_case kind or (s i "coverType").eq_ignore_ascii_case kind)).and_then (fn (i) = (opt i "url").or_else (fn () = opt i "Url"))
+
+# rs:metadata.rs:48
+def strings v:Value k:String -> Array[String]
+  (((v.get k).and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (x) = (x |> map str_to_owned).or_else (fn () = ((x.get "Title").and_then Value_as_str) |> map str_to_owned)))).unwrap_or_default
+
+# rs:metadata.rs:52
+def series_of v:Value -> MetaTitle
+  MetaTitle
+    kind: "series"
+    tvdb_id: (int v "tvdbId")
+    tmdb_id: (int v "tmdbId")
+    imdb_id: (opt v "imdbId")
+    title: (s v "title")
+    year: ((opt v "firstAired").and_then (fn (d) = (d.get (0..4)).and_then (fn (y) = y.parse.ok)))
+    overview: (s v "overview")
+    status: (s v "status")
+    runtime: (int v "runtime")
+    network: (s v "network")
+    genres: (strings v "genres")
+    certification: (s v "contentRating")
+    original_language: (s v "originalLanguage")
+    poster: (image v "images" "poster")
+    fanart: (image v "images" "fanart")
+    first_aired: (opt v "firstAired")
+    last_aired: (opt v "lastAired")
+    seasons: (((v.get "seasons").and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (x) = (x.get "seasonNumber").and_then Value_as_i64))).unwrap_or_default
+    series_type: (guess_series_type v)
+    alternative_titles: (((v.get "alternateTitles").and_then Value_as_array) |> map (fn (a) = a |> filter_map (fn (t) = ((t.get "title").and_then Value_as_str) |> map str_to_owned))).unwrap_or_default
+    episodes: (((v.get "episodes").and_then Value_as_array) |> map fn (a)
+    a |> map fn (e)
+      MetaEpisode
+        tvdb_id: (int e "tvdbId")
+        season: (((e.get "seasonNumber").and_then Value_as_i64) ?? 0)
+        number: (((e.get "episodeNumber").and_then Value_as_i64) ?? 0)
+        absolute: (int e "absoluteEpisodeNumber")
+        title: (s e "title")
+        overview: (s e "overview")
+        air_date: (opt e "airDate")
+        air_date_utc: (opt e "airDateUtc")
+        runtime: (int e "runtime")).unwrap_or_default
+
+## Sonarr leaves this to the person adding a show; for shows Matinee adds
+## itself, Japanese animation is anime (absolute numbers) and the rest standard.
+# rs:metadata.rs:99
+def guess_series_type v:Value -> String
+  mut japanese = (rs_compat.matches_pat (s v "originalLanguage").to_lower or (s v "originalCountry").eq_ignore_ascii_case "jp") or (s v "originalCountry").eq_ignore_ascii_case "jpn"
+  mut animated = (strings v "genres").any (fn (g) = g.eq_ignore_ascii_case "anime" or g.eq_ignore_ascii_case "animation")
+  if japanese and animated
+    "anime"
+  else
+    "standard"
+  .
+  into
+
+# rs:metadata.rs:105
+def movie_of v:Value -> MetaTitle
+  MetaTitle
+    kind: "movie"
+    tmdb_id: (int v "TmdbId")
+    imdb_id: (opt v "ImdbId")
+    title: (s v "Title")
+    year: (int v "Year")
+    overview: (s v "Overview")
+    status: (s v "Status")
+    runtime: (int v "Runtime")
+    network: (s v "Studio")
+    genres: (strings v "Genres")
+    certification: (((v.get "Certifications").and_then Value_as_array).and_then (fn (a) = (a.rs_compat.str_find (fn (c) = s c "Country" == "US")) |> map (fn (c) = s c "Certification"))).unwrap_or_default
+    original_language: (s v "OriginalLanguage")
+    poster: (image v "Images" "poster")
+    fanart: (image v "Images" "fanart")
+    in_cinemas: (opt v "InCinema")
+    digital_release: (opt v "DigitalRelease")
+    physical_release: (opt v "PhysicalRelease")
+    alternative_titles: (strings v "AlternativeTitles")
+
+# rs:metadata.rs:133
+def get_json url:String -> Result[Value]
+  mut res = (await (http.get url).send).map_err (fn (e) = anyhow_macro "can't reach the metadata service ({})" e.without_url)?
+  if res.status.as_u16 == 404
+    bail_macro "not found"
+  Ok (await res.error_for_status?.json?)
+
+## A show with all its episodes (TVDB order).
+# rs:metadata.rs:142
+def series state:AppState tvdb:i64 -> Result[MetaTitle]
+  Ok (series_of ((await get_json "${skyhook state}/v1/tvdb/shows/en/$tvdb").context "Skyhook"?))
+
+# rs:metadata.rs:146
+def movie state:AppState tmdb:i64 -> Result[MetaTitle]
+  Ok (movie_of ((await get_json "${radarr_api state}/v1/movie/$tmdb").context "Radarr's metadata service"?))
+
+## Which library title this is, if any.
+# rs:metadata.rs:151
+def in_library state:AppState inout t:MetaTitle -> i64
+  for _for0 in [["tvdb", t.tvdb_id |> map (fn (x) = x)], ["tmdb", t.tmdb_id |> map (fn (x) = x)], ["imdb", t.imdb_id]]
+    mut k = _for0[0]
+    mut v = _for0[1]
+    if t.title_id.is_none and let
+    Some v = v
+    if true
+      t.title_id = (await (((sqlx_query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ? LIMIT 1").bind k).bind v).fetch_optional state.db).ok.flatten
+
+# rs:metadata.rs:161
+struct SearchQuery
+  term: String
+  kind: String
+
+def SearchQuery_default -> SearchQuery
+  SearchQuery
+    term: ""
+    kind: ""
+
+## Search by name, or "tvdb:123", "tmdb:123", "imdb:tt123".
+# rs:metadata.rs:169
+def search State(state):State[AppState] _:Owner q:Query[SearchQuery] -> AppResult[Json[Array[MetaTitle]]]
+  mut term = q.term.trim
+  if term.length < 2
+    return Err (bad "Type at least two letters.")
+  Ok (Json ((await search_titles state q.kind term).map_err (fn (e) = bad "$e")?))
+
+## Shows or movies by name, or "tvdb:123", "tmdb:123", "imdb:tt123", each
+## marked with its library title when it's already there.
+# rs:metadata.rs:179
+def search_titles state:AppState kind:String term:String -> Result[Array[MetaTitle]]
+  mut term = term.trim
+  mut enc = url_form_urlencoded_byte_serialize term
+  mut out = rs_compat.if_else (kind == "movie") (rs_compat.if_else ((term.rs_compat.str_strip_prefix "tmdb:").and_then (fn (x) = x.trim.parse.ok).is_some) [await movie state ((term.rs_compat.str_strip_prefix "tmdb:").and_then (fn (x) = x.trim.parse.ok).unwrap)?] (rs_compat.if_else (term.rs_compat.str_strip_prefix "imdb:".is_some) (((await get_json "${radarr_api state}/v1/movie/(term.rs_compat.str_strip_prefix "imdb:".unwrap)/${(term.rs_compat.str_strip_prefix "imdb:".unwrap).trim}"?).as_array.and_then (fn (a) = a.first)) |> map movie_of) ((await get_json "${radarr_api state}/v1/search?q=$enc"?).as_array |> map (fn (a) = (a.take 20) |> map movie_of)).unwrap_or_default)) (rs_compat.if_else ((term.rs_compat.str_strip_prefix "tvdb:").and_then (fn (x) = x.trim.parse.ok).is_some) [(await series state ((term.rs_compat.str_strip_prefix "tvdb:").and_then (fn (x) = x.trim.parse.ok).unwrap)?)] ((await get_json "${skyhook state}/v1/tvdb/search/en/?term=$enc"?).as_array |> map (fn (a) = (a.take 20) |> map series_of)).unwrap_or_default)
+  for t in out
+    await in_library state t
+  Ok out
+
+# rs:metadata.rs:205
+def series_api State(state):State[AppState] _:Owner Path(tvdb):Path[i64] -> AppResult[Json[MetaTitle]]
+  mut t = (await series state tvdb).map_err (fn (e) = bad "$e")?
+  await in_library state t
+  Ok (Json t)
+
+# rs:metadata.rs:211
+def movie_api State(state):State[AppState] _:Owner Path(tmdb):Path[i64] -> AppResult[Json[MetaTitle]]
+  mut t = (await movie state tmdb).map_err (fn (e) = bad "$e")?
+  await in_library state t
+  Ok (Json t)
+

@@ -1,0 +1,699 @@
+## Auto-ported from api.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Calls to the server's JSON API.
+# use gloo_net::http::{Request,Response}
+# use matinee_core::*
+# use serde::{Serialize,de::DeserializeOwned}
+# rs:api.rs:8
+enum ApiError
+  Unauthorized
+  Message(String)
+
+# --- impl ApiError (rs:api.rs:14) ---
+# rs:api.rs:15
+def ApiError_fmt self:ApiError inout f:Formatter -> Result
+  _m0 = self
+  match _m0
+    ApiError.Unauthorized -> f += "Please sign in again."
+    ApiError.Message(m) -> f += "$m"
+
+# type ApiResult = Result[T, ApiError]
+# macro thread_local!(...)
+## The server was upgraded while this page was open: load the new UI rather
+## than misread the new API. Returns true when a reload is under way.
+# rs:api.rs:32
+def reload_if_upgraded resp:Response -> bool
+  _opt1 = resp.headers.get "x-matinee-ui"
+  if _opt1.is_none
+    return false
+  mut version = _opt1.unwrap
+  mut upgraded = UI_VERSION.with fn (v)
+    mut v = v.borrow_mut
+    _m2 = v.as_deref
+    match _m2
+      None ->
+        v = Some version
+        false
+      Some ->
+        mut old = _m2.unwrap
+        old != version
+  if upgraded and let
+  Some w = web_sys_window
+  if true
+    w.location.reload
+  upgraded
+
+# rs:api.rs:50
+def check resp:Result[Response, Error] -> ApiResult[Response]
+  mut resp = resp.map_err (fn (e) = ApiError.Message "Can't reach Matinee ($e).")?
+  if reload_if_upgraded resp
+    return Err (ApiError.Message "Matinee was updated; reloading\u{2026}")
+  _m3 = resp.status
+  match _m3
+    _ ->
+      if (_m3 >= 200 and _m3 <= 299)
+        Ok resp
+    401 -> Err ApiError.Unauthorized
+    429 -> Err (ApiError.Message "Too many wrong tries. Wait a few minutes and try again.")
+    _ ->
+      mut text = (await resp.text).unwrap_or_default
+      Err (ApiError.Message (rs_compat.if_else text.is_empty "Error ${resp.status}" text))
+
+# rs:api.rs:66
+def json resp:Response -> ApiResult[T]
+  (await resp.json).map_err (fn (e) = ApiError.Message "Unexpected reply ($e).")
+
+# rs:api.rs:70
+def get url:String -> ApiResult[T]
+  await json (await check (await (Request_get url).send)?)
+
+# rs:api.rs:74
+def send method:String url:String body:B -> ApiResult[Response]
+  mut builder = match_expr method
+  mut req = (builder.json body).map_err (fn (e) = ApiError.Message e)?
+  mut resp = await check (await req.send)?
+  if ((url.starts_with "/api/requests" or url.starts_with "/api/issues") or url.starts_with "/api/blocklist") and let
+  Some w = web_sys_window and let
+  Ok ev = web_sys_Event_new "matinee-badges"
+  if true
+    w.dispatch_event ev
+  Ok resp
+
+## Mark watched / not watched (POST /api/watched).
+# rs:api.rs:94
+def mark_watched body:Value -> ApiResult[i64]
+  (await send "POST" "/api/watched" body) |> map drop
+
+# rs:api.rs:98
+def setup_state -> ApiResult[SetupState]
+  await get "/api/setup"
+
+# rs:api.rs:102
+def setup req:SetupRequest -> ApiResult[Me]
+  await json (await send "POST" "/api/setup" req?)
+
+# rs:api.rs:106
+def login req:LoginRequest -> ApiResult[Me]
+  await json (await send "POST" "/api/login" req?)
+
+# rs:api.rs:110
+def logout -> ApiResult[i64]
+  (await send "POST" "/api/logout" ) |> map drop
+
+# rs:api.rs:114
+def me -> ApiResult[Me]
+  await get "/api/me"
+
+# rs:api.rs:118
+def update_me update:UserUpdate -> ApiResult[Me]
+  await json (await send "PATCH" "/api/me" update?)
+
+# rs:api.rs:122
+def change_password change:PasswordChange -> ApiResult[i64]
+  (await send "POST" "/api/me/password" change) |> map drop
+
+# rs:api.rs:126
+def set_private on:bool -> ApiResult[Me]
+  await json (await send "POST" "/api/me/private" (PrivateMode { on: on })?)
+
+# rs:api.rs:130
+def change_pin pin:String -> ApiResult[i64]
+  (await send "POST" "/api/me/pin" (PinChange { pin: pin })) |> map drop
+
+# rs:api.rs:134
+def sessions -> ApiResult[Array[SessionRow]]
+  await get "/api/me/sessions"
+
+# rs:api.rs:138
+def end_session id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/me/sessions/$id" ) |> map drop
+
+# rs:api.rs:142
+def profiles -> ApiResult[Array[Profile]]
+  await get "/api/profiles"
+
+# rs:api.rs:146
+def switch id:i64 secret:String -> ApiResult[Me]
+  await json (await send "POST" "/api/switch" (SwitchRequest { id: id, secret: secret })?)
+
+# rs:api.rs:150
+def users -> ApiResult[Array[UserRow]]
+  await get "/api/users"
+
+# rs:api.rs:154
+def create_user user:NewUser -> ApiResult[UserRow]
+  await json (await send "POST" "/api/users" user?)
+
+# rs:api.rs:158
+def update_user id:i64 update:UserUpdate -> ApiResult[UserRow]
+  await json (await send "PATCH" "/api/users/$id" update?)
+
+# rs:api.rs:162
+def my_history -> ApiResult[Array[PlayRecord]]
+  await get "/api/me/history"
+
+# rs:api.rs:166
+def forget_play id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/me/history/$id" ) |> map drop
+
+# rs:api.rs:170
+def clear_history -> ApiResult[i64]
+  (await send "DELETE" "/api/me/history" ) |> map drop
+
+# rs:api.rs:174
+def delete_user id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/users/$id" ) |> map drop
+
+# rs:api.rs:180
+def settings -> ApiResult[Array[Setting]]
+  await get "/api/settings"
+
+## Try a TMDB or OMDb key before saving it; Ok is a message saying it works.
+# rs:api.rs:185
+def check_key service:String key:String -> ApiResult[String]
+  await json (await send "POST" "/api/keys/check" (json_macro key)?)
+
+# rs:api.rs:189
+def update_settings update:SettingsUpdate -> ApiResult[Array[Setting]]
+  await json (await send "PATCH" "/api/settings" update?)
+
+# rs:api.rs:193
+def tags -> ApiResult[Array[Tag]]
+  await get "/api/tags"
+
+# rs:api.rs:197
+def create_tag input:TagInput -> ApiResult[Tag]
+  await json (await send "POST" "/api/tags" input?)
+
+# rs:api.rs:201
+def update_tag id:i64 input:TagInput -> ApiResult[Tag]
+  await json (await send "PATCH" "/api/tags/$id" input?)
+
+# rs:api.rs:205
+def delete_tag id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/tags/$id" ) |> map drop
+
+# rs:api.rs:209
+def encode s:String -> String
+  (js_sys_encode_uri_component s).as_string.unwrap_or_default
+
+# rs:api.rs:213
+def history before:Option[i64] level:String kind:String q:String -> ApiResult[HistoryPage]
+  mut url = "/api/history?limit=100&level=${encode level}"
+  _if4 = before
+  if _if4.is_some
+    mut b = _if4.unwrap
+    url += "&before=$b"
+  if not kind.is_empty
+    url += "&kind=${encode kind}"
+  if not q.is_empty
+    url += "&q=${encode q}"
+  await get url
+
+# rs:api.rs:227
+def tasks -> ApiResult[Array[TaskInfo]]
+  await get "/api/tasks"
+
+# rs:api.rs:231
+def run_task name:String -> ApiResult[i64]
+  (await send "POST" "/api/tasks/$name/run" ) |> map drop
+
+# rs:api.rs:235
+def cancel_task name:String -> ApiResult[i64]
+  (await send "POST" "/api/tasks/$name/cancel" ) |> map drop
+
+# rs:api.rs:239
+def health -> ApiResult[HealthReport]
+  await get "/api/health"
+
+# rs:api.rs:243
+def backups -> ApiResult[Array[BackupFile]]
+  await get "/api/backups"
+
+# rs:api.rs:247
+def backup_now -> ApiResult[BackupFile]
+  await json (await send "POST" "/api/backups" ?)
+
+# rs:api.rs:251
+def delete_backup name:String -> ApiResult[i64]
+  (await send "DELETE" "/api/backups/${encode name}" ) |> map drop
+
+# rs:api.rs:255
+def restore_backup name:String -> ApiResult[i64]
+  (await send "POST" "/api/backups/${encode name}/restore" ) |> map drop
+
+# rs:api.rs:259
+def upload_backup file:File -> ApiResult[BackupFile]
+  mut req = (((Request_post "/api/backups/upload").header "content-type" "application/octet-stream").body file).map_err (fn (e) = ApiError.Message e)?
+  await json (await check (await req.send)?)
+
+# rs:api.rs:267
+def logs level:String q:String -> ApiResult[Array[LogLine]]
+  await get "/api/logs?limit=1000&level=${encode level}&q=${encode q}"
+
+# rs:api.rs:271
+def tokens -> ApiResult[Array[AccessToken]]
+  await get "/api/me/tokens"
+
+# rs:api.rs:275
+def create_token name:String -> ApiResult[CreatedToken]
+  await json (await send "POST" "/api/me/tokens" (NewAccessToken { name: name })?)
+
+# rs:api.rs:279
+def revoke_token id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/me/tokens/$id" ) |> map drop
+
+# rs:api.rs:285
+def sources title_id:Option[i64] episode_id:Option[i64] -> ApiResult[SourcesReply]
+  mut q = match_expr [episode_id, title_id]
+  await get "/api/sources?$q"
+
+# rs:api.rs:294
+def download_links links:Array[String] -> ApiResult[Array[Value]]
+  await json (await send "POST" "/api/downloads/add" (json_macro "")?)
+
+# rs:api.rs:298
+def indexers -> ApiResult[Array[IndexerInfo]]
+  await get "/api/indexers"
+
+# rs:api.rs:302
+def indexer_catalog -> ApiResult[Array[DefinitionInfo]]
+  await get "/api/indexers/definitions"
+
+# rs:api.rs:306
+def save_indexer id:Option[i64] s:IndexerSave -> ApiResult[i64]
+  _m5 = id
+  match _m5
+    Some ->
+      mut id = _m5.unwrap
+      (await send "PUT" "/api/indexers/$id" s) |> map drop
+    None -> (await send "POST" "/api/indexers" s) |> map drop
+
+# rs:api.rs:313
+def delete_indexer id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/indexers/$id" ) |> map drop
+
+# rs:api.rs:317
+def test_indexer id:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/indexers/$id/test" ?)
+
+# rs:api.rs:321
+def import_indexers r_from:String -> ApiResult[String]
+  await json (await send "POST" "/api/indexers/import?from=$r_from" ?)
+
+# rs:api.rs:325
+def sync_definitions -> ApiResult[String]
+  await json (await send "POST" "/api/indexers/sync" ?)
+
+# rs:api.rs:329
+def test_all_indexers -> ApiResult[Array[Tuple[i64, bool, String]]]
+  await json (await send "POST" "/api/indexers/test" ?)
+
+# rs:api.rs:333
+def retry_indexer id:i64 -> ApiResult[i64]
+  (await send "POST" "/api/indexers/$id/retry" ) |> map drop
+
+# rs:api.rs:337
+def indexer_stats days:i64 -> ApiResult[Array[IndexerStats]]
+  await get "/api/indexers/stats?days=$days"
+
+# rs:api.rs:341
+def indexer_history indexer:Option[i64] kind:String failed:bool before:Option[i64] -> ApiResult[Array[QueryLog]]
+  mut q = "kind=$kind&failed=$failed&limit=100"
+  _if6 = indexer
+  if _if6.is_some
+    mut i = _if6.unwrap
+    q += "&indexer=$i"
+  _if7 = before
+  if _if7.is_some
+    mut b = _if7.unwrap
+    q += "&before=$b"
+  await get "/api/indexers/history?$q"
+
+# rs:api.rs:352
+def feed_key -> ApiResult[String]
+  await get "/api/indexers/feed-key"
+
+# rs:api.rs:356
+def arrs_preview -> ApiResult[Array[ArrSwitch]]
+  await get "/api/indexers/arrs"
+
+# rs:api.rs:360
+def arrs_switch back:bool -> ApiResult[Array[ArrSwitch]]
+  await json (await send "POST" (rs_compat.if_else back "/api/indexers/arrs/switch-back" "/api/indexers/arrs/switch") ?)
+
+## The Search page.
+# rs:api.rs:365
+def manual_search q:String kind:String cats:String indexers:String -> ApiResult[SourcesReply]
+  mut enc = fn (s) = (js_sys_encode_uri_component s).as_string.unwrap_or_default
+  await get "/api/search?q=${enc q}&kind=$kind&cats=$cats&indexers=$indexers"
+
+# rs:api.rs:370
+def grab source:SourceRef route:String -> ApiResult[String]
+  await json (await send "POST" "/api/search/grab" (json_macro route)?)
+
+# rs:api.rs:376
+def requests scope:String -> ApiResult[Array[MediaRequest]]
+  await get "/api/requests?scope=$scope"
+
+# rs:api.rs:380
+def create_request r:NewRequest -> ApiResult[MediaRequest]
+  await json (await send "POST" "/api/requests" r?)
+
+# rs:api.rs:384
+def decide_request id:i64 approve:bool d:Decision -> ApiResult[MediaRequest]
+  await json (await send "POST" ("/api/requests/$id/" + (rs_compat.if_else approve "approve" "deny") + "") d?)
+
+# rs:api.rs:388
+def cancel_request id:i64 -> ApiResult[i64]
+  (await send "POST" "/api/requests/$id/cancel" ) |> map drop
+
+# rs:api.rs:392
+def lookup q:String -> ApiResult[Array[LookupResult]]
+  await get "/api/requests/lookup?q=${js_sys_encode_uri_component q}"
+
+# rs:api.rs:396
+def family_rules uid:i64 -> ApiResult[FamilyRules]
+  await get "/api/family/$uid/rules"
+
+# rs:api.rs:400
+def save_family_rules uid:i64 r:FamilyRules -> ApiResult[FamilyRules]
+  await json (await send "PUT" "/api/family/$uid/rules" r?)
+
+# rs:api.rs:404
+def grants uid:i64 -> ApiResult[Array[Grant]]
+  await get "/api/family/$uid/grants"
+
+# rs:api.rs:408
+def remove_grant id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/family/grants/$id" ) |> map drop
+
+# rs:api.rs:412
+def activity uid:i64 -> ApiResult[Array[PlayRecord]]
+  await get "/api/family/$uid/activity"
+
+# rs:api.rs:416
+def push_key -> ApiResult[String]
+  await get "/api/push/key"
+
+# rs:api.rs:420
+def push_subscribe sub_json:String -> ApiResult[i64]
+  mut v = (serde_json_from_str sub_json).map_err (fn (e) = ApiError.Message e)?
+  (await send "POST" "/api/push/subscribe" v) |> map drop
+
+# rs:api.rs:425
+def push_test -> ApiResult[i64]
+  await json (await send "POST" "/api/push/test" ?)
+
+# rs:api.rs:431
+def discover_rows video:bool released:bool -> ApiResult[Array[DiscoverRow]]
+  await get "/api/discover?video=$video&released=$released"
+
+# rs:api.rs:435
+def discover_row key:String page:i64 genre:String video:bool released:bool -> ApiResult[Array[DiscoverItem]]
+  await get "/api/discover/row/$key?page=$page&genre=${js_sys_encode_uri_component genre}&video=$video&released=$released"
+
+# rs:api.rs:439
+def discover_genres -> ApiResult[Array[String]]
+  await get "/api/discover/genres"
+
+## A Discover title's catalog id (put in the catalog unmonitored if needed).
+# rs:api.rs:444
+def discover_open body:Value -> ApiResult[i64]
+  await json (await send "POST" "/api/discover/open" body?)
+
+# rs:api.rs:448
+def discover_search q:String -> ApiResult[Array[DiscoverItem]]
+  await get "/api/discover/search?q=${js_sys_encode_uri_component q}"
+
+# rs:api.rs:452
+def watchlist_add e:ListEntry -> ApiResult[ListEntry]
+  await json (await send "POST" "/api/watchlist" e?)
+
+# rs:api.rs:456
+def watchlist -> ApiResult[Array[ListEntry]]
+  await get "/api/watchlist"
+
+# rs:api.rs:460
+def watchlist_remove id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/watchlist/$id" ) |> map drop
+
+# rs:api.rs:464
+def watchlist_remove_title title_id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/watchlist/title/$title_id" ) |> map drop
+
+# rs:api.rs:468
+def blocklist -> ApiResult[Array[ListEntry]]
+  await get "/api/blocklist"
+
+# rs:api.rs:472
+def block e:ListEntry -> ApiResult[ListEntry]
+  await json (await send "POST" "/api/blocklist" e?)
+
+# rs:api.rs:476
+def unblock id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/blocklist/$id" ) |> map drop
+
+# rs:api.rs:480
+def issues status:String -> ApiResult[Array[Issue]]
+  await get "/api/issues?status=$status"
+
+# rs:api.rs:484
+def issue id:i64 -> ApiResult[Issue]
+  await get "/api/issues/$id"
+
+# rs:api.rs:488
+def report_issue n:NewIssue -> ApiResult[Issue]
+  await json (await send "POST" "/api/issues" n?)
+
+# rs:api.rs:492
+def issue_comment id:i64 body:String -> ApiResult[Issue]
+  await json (await send "POST" "/api/issues/$id/comments" (json_macro body)?)
+
+# rs:api.rs:496
+def issue_status id:i64 resolve:bool -> ApiResult[Issue]
+  await json (await send "POST" ("/api/issues/$id/" + (rs_compat.if_else resolve "resolve" "reopen") + "") ?)
+
+# rs:api.rs:500
+def quota -> ApiResult[Quota]
+  await get "/api/requests/quota"
+
+# rs:api.rs:504
+def badges -> ApiResult[Badges]
+  await get "/api/badges"
+
+# rs:api.rs:508
+def delete_request id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/requests/$id" ) |> map drop
+
+# rs:api.rs:512
+def retry_request id:i64 -> ApiResult[MediaRequest]
+  await json (await send "POST" "/api/requests/$id/retry" ?)
+
+# rs:api.rs:516
+def import_seerr -> ApiResult[String]
+  await json (await send "POST" "/api/requests/import-seerr" ?)
+
+# rs:api.rs:520
+def notify_prefs -> ApiResult[NotifyPrefs]
+  await get "/api/notifications"
+
+# rs:api.rs:524
+def save_notify_prefs p:NotifyPrefs -> ApiResult[i64]
+  (await send "PUT" "/api/notifications" p) |> map drop
+
+# rs:api.rs:528
+def push_devices -> ApiResult[Array[PushDevice]]
+  await get "/api/push/devices"
+
+# rs:api.rs:532
+def remove_push_device id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/push/devices/$id" ) |> map drop
+
+# rs:api.rs:538
+def quality_setup -> ApiResult[QualitySetup]
+  await get "/api/quality"
+
+# rs:api.rs:542
+def save_qualities list:Array[QualityDef] -> ApiResult[i64]
+  (await send "PUT" "/api/quality/qualities" list) |> map drop
+
+# rs:api.rs:546
+def save_format f:CustomFormat -> ApiResult[i64]
+  if f.id > 0
+    (await send "PUT" "/api/quality/formats/${f.id}" f) |> map drop
+  else
+    (await send "POST" "/api/quality/formats" f) |> map drop
+
+# rs:api.rs:550
+def delete_format id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/quality/formats/$id" ) |> map drop
+
+# rs:api.rs:554
+def import_formats app:String json:Value -> ApiResult[String]
+  await self_json (await send "POST" "/api/quality/formats/import?app=$app" json?)
+
+# rs:api.rs:558
+def save_profile p:QualityProfile -> ApiResult[i64]
+  if p.id > 0
+    (await send "PUT" "/api/quality/profiles/${p.id}" p) |> map drop
+  else
+    (await send "POST" "/api/quality/profiles" p) |> map drop
+
+# rs:api.rs:562
+def delete_profile id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/quality/profiles/$id" ) |> map drop
+
+# rs:api.rs:566
+def save_release_profile p:ReleaseProfile -> ApiResult[i64]
+  if p.id > 0
+    (await send "PUT" "/api/quality/release-profiles/${p.id}" p) |> map drop
+  else
+    (await send "POST" "/api/quality/release-profiles" p) |> map drop
+
+# rs:api.rs:570
+def delete_release_profile id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/quality/release-profiles/$id" ) |> map drop
+
+# rs:api.rs:574
+def try_release t:TryRelease -> ApiResult[ReleaseDecision]
+  await json (await send "POST" "/api/quality/try" t?)
+
+# rs:api.rs:580
+def wanted reason:String kind:String -> ApiResult[WantedReply]
+  await get "/api/acquire/wanted?reason=$reason&kind=$kind"
+
+# rs:api.rs:584
+def shadow verdict:String -> ApiResult[Array[ShadowDecision]]
+  await get "/api/acquire/shadow?verdict=$verdict"
+
+# rs:api.rs:588
+def shadow_summary -> ApiResult[ShadowSummary]
+  await get "/api/acquire/summary"
+
+# rs:api.rs:592
+def acquire_run job:String -> ApiResult[String]
+  await json (await send "POST" "/api/acquire/run/$job" ?)
+
+# rs:api.rs:596
+def acquire_queue -> ApiResult[Array[QueueItem]]
+  await get "/api/acquire/queue"
+
+# rs:api.rs:600
+def release_blocklist -> ApiResult[Array[BlocklistEntry]]
+  await get "/api/acquire/blocklist"
+
+# rs:api.rs:604
+def release_unblock id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/acquire/blocklist/$id" ) |> map drop
+
+# rs:api.rs:608
+def naming_check -> ApiResult[NamingCheck]
+  await get "/api/acquire/naming-check"
+
+# rs:api.rs:612
+def title_acquire id:i64 -> ApiResult[TitleAcquire]
+  await get "/api/acquire/title/$id"
+
+# rs:api.rs:616
+def set_title_acquire id:i64 update:Value -> ApiResult[TitleAcquire]
+  await json (await send "PATCH" "/api/acquire/title/$id" update?)
+
+# rs:api.rs:620
+def set_season_monitored id:i64 season:i64 monitored:bool -> ApiResult[TitleAcquire]
+  await json (await send "PATCH" "/api/acquire/title/$id/season/$season" (json_macro monitored)?)
+
+# rs:api.rs:624
+def search_title id:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/acquire/title/$id/search" ?)
+
+# rs:api.rs:628
+def cleanup -> ApiResult[CleanupStatus]
+  await get "/api/cleanup"
+
+# rs:api.rs:632
+def cleanup_run -> ApiResult[String]
+  await json (await send "POST" "/api/cleanup/run" ?)
+
+# rs:api.rs:636
+def cleanup_import_legacy -> ApiResult[String]
+  await json (await send "POST" "/api/cleanup/import-legacy" ?)
+
+# rs:api.rs:640
+def recycle_restore id:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/cleanup/recycle/$id/restore" ?)
+
+# rs:api.rs:644
+def recycle_purge id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/cleanup/recycle/$id" ) |> map drop
+
+# rs:api.rs:648
+def title_subtitles title:i64 -> ApiResult[Array[FileSubtitles]]
+  await get "/api/subtitles/title/$title"
+
+# rs:api.rs:652
+def subtitle_search file:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/file/$file/search" ?)
+
+# rs:api.rs:656
+def subtitle_offers file:i64 lang:String -> ApiResult[Array[SubtitleOffer]]
+  await get "/api/subtitles/file/$file/offers?lang=${encode lang}"
+
+# rs:api.rs:660
+def subtitle_download file:i64 key:String -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/file/$file/download" (json_macro key)?)
+
+# rs:api.rs:664
+def subtitle_extract file:i64 track:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/file/$file/extract" (json_macro track)?)
+
+# rs:api.rs:668
+def subtitle_shift id:i64 ms:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/saved/$id/shift" (json_macro ms)?)
+
+# rs:api.rs:672
+def subtitle_sync id:i64 -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/saved/$id/sync" ?)
+
+# rs:api.rs:676
+def subtitle_fix id:i64 what:String -> ApiResult[String]
+  await json (await send "POST" "/api/subtitles/saved/$id/fix" (json_macro what)?)
+
+# rs:api.rs:680
+def subtitle_delete id:i64 blacklist:bool -> ApiResult[String]
+  await json (await send "DELETE" "/api/subtitles/saved/$id?blacklist=$blacklist" ?)
+
+# rs:api.rs:684
+def subtitles_wanted -> ApiResult[Array[SubtitleWanted]]
+  await get "/api/subtitles/wanted"
+
+# rs:api.rs:688
+def subtitle_blacklist -> ApiResult[Array[SubtitleBlacklisted]]
+  await get "/api/subtitles/blacklist"
+
+# rs:api.rs:692
+def subtitle_unblacklist id:i64 -> ApiResult[i64]
+  (await send "DELETE" "/api/subtitles/blacklist/$id" ) |> map drop
+
+# rs:api.rs:696
+def calendar start:String r_end:String unmonitored:bool -> ApiResult[Array[CalendarEvent]]
+  await get "/api/calendar?start=$start&end=$r_end&unmonitored=$unmonitored"
+
+# rs:api.rs:700
+def calendar_feed -> ApiResult[CalendarFeed]
+  await get "/api/calendar/feed"
+
+# rs:api.rs:704
+def calendar_feed_new -> ApiResult[CalendarFeed]
+  await json (await send "POST" "/api/calendar/feed" ?)
+
+# rs:api.rs:708
+def calendar_feed_delete -> ApiResult[i64]
+  (await send "DELETE" "/api/calendar/feed" ) |> map drop
+

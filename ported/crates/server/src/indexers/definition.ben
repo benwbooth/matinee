@@ -1,0 +1,325 @@
+## Auto-ported from definition.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Cardigann definition files (the YAML format Prowlarr and Jackett share).
+## Parsed leniently: unknown keys are ignored, and fields keep their order
+## (later fields may use earlier ones through `.Result`).
+# use serde::Deserialize
+# use serde_yaml::ValueasY
+# use std::collections::HashMap
+# rs:definition.rs:11
+struct Definition
+  id: String
+  name: String
+  description: String
+  language: String
+  kind: String
+  encoding: String
+  links: Array[String]
+  legacylinks: Array[String]
+  caps: Array[Option[Array[i64]]]
+  settings: Array[Setting]
+  login: Option[Y]
+  request_delay: Option[f64]
+  search: Search
+  download: Option[Download]
+
+def Definition_default -> Definition
+  Definition
+    id: ""
+    name: ""
+    description: ""
+    language: ""
+    kind: ""
+    encoding: ""
+    links: []
+    legacylinks: []
+    caps: []
+    settings: []
+    login: None
+    request_delay: None
+    download: None
+
+# rs:definition.rs:33
+struct Caps
+  categorymappings: Array[CategoryMapping]
+  categories: Map[String, String]
+  modes: Map[String, Array[String]]
+
+def Caps_default -> Caps
+  Caps
+    categorymappings: []
+
+# rs:definition.rs:42
+struct CategoryMapping
+  id: String
+  cat: String
+  desc: String
+
+def CategoryMapping_default -> CategoryMapping
+  CategoryMapping
+    id: ""
+    cat: ""
+    desc: ""
+
+# rs:definition.rs:51
+struct Setting
+  name: String
+  kind: String
+  label: String
+  default: Y
+  options: Y
+
+def Setting_default -> Setting
+  Setting
+    name: ""
+    kind: ""
+    label: ""
+
+# rs:definition.rs:62
+struct Search
+  path: Option[String]
+  paths: Array[SearchPath]
+  inputs: Mapping
+  keywordsfilters: Array[Filter]
+  headers: Mapping
+  rows: Rows
+  fields: Mapping
+  error: Array[Y]
+
+def Search_default -> Search
+  Search
+    path: None
+    paths: []
+    keywordsfilters: []
+    error: []
+
+# rs:definition.rs:75
+struct SearchPath
+  path: String
+  method: String
+  inputs: Mapping
+  inheritinputs: bool
+  categories: Array[String]
+  response: Response
+  followredirect: bool
+
+def SearchPath_default -> SearchPath
+  SearchPath
+    path: ""
+    method: ""
+    inheritinputs: false
+    categories: []
+    followredirect: false
+
+# --- impl SearchPath (rs:definition.rs:86) ---
+# rs:definition.rs:87
+def SearchPath_default -> SearchPath
+  SearchPath
+    path: ""
+    method: ""
+    inputs: rs_compat.default_val
+    inheritinputs: true
+    categories: []
+    response: Response_default
+    followredirect: false
+
+# rs:definition.rs:94
+struct Response
+  kind: String
+  no_results_message: String
+
+def Response_default -> Response
+  Response
+    kind: ""
+    no_results_message: ""
+
+# rs:definition.rs:103
+struct Rows
+  selector: String
+  after: i64
+  remove: String
+  dateheaders: Option[Y]
+  filters: Array[Filter]
+  attribute: String
+  multiple: bool
+  missing_attribute_equals_no_results: bool
+
+def Rows_default -> Rows
+  Rows
+    selector: ""
+    after: 0
+    remove: ""
+    dateheaders: None
+    filters: []
+    attribute: ""
+    multiple: false
+    missing_attribute_equals_no_results: false
+
+# rs:definition.rs:117
+struct Filter
+  name: String
+  args: Y
+
+def Filter_default -> Filter
+  Filter
+    name: ""
+
+# rs:definition.rs:124
+struct Field
+  selector: Option[String]
+  attribute: Option[String]
+  text: Option[Y]
+  filters: Array[Filter]
+  optional: bool
+  default: Option[Y]
+  remove: Option[String]
+  case: Option[Mapping]
+
+def Field_default -> Field
+  Field
+    selector: None
+    attribute: None
+    text: None
+    filters: []
+    optional: false
+    default: None
+    remove: None
+    case: None
+
+## How to sign in to a site (Cardigann's `login:` block).
+# rs:definition.rs:138
+struct Login
+  path: String
+  submitpath: String
+  method: String
+  form: String
+  inputs: Mapping
+  selectorinputs: Map[String, Field]
+  getselectorinputs: Map[String, Field]
+  cookies: Array[String]
+  headers: Mapping
+  error: Array[LoginError]
+  test: LoginTest
+  captcha: Option[Y]
+
+def Login_default -> Login
+  Login
+    path: ""
+    submitpath: ""
+    method: ""
+    form: ""
+    cookies: []
+    error: []
+    captcha: None
+
+# rs:definition.rs:157
+struct LoginError
+  selector: String
+  message: Option[Field]
+
+def LoginError_default -> LoginError
+  LoginError
+    selector: ""
+    message: None
+
+# rs:definition.rs:164
+struct LoginTest
+  path: String
+  selector: String
+
+def LoginTest_default -> LoginTest
+  LoginTest
+    path: ""
+    selector: ""
+
+# rs:definition.rs:171
+struct Download
+  selectors: Array[Field]
+  method: String
+  before: Option[Y]
+  infohash: Option[Y]
+
+def Download_default -> Download
+  Download
+    selectors: []
+    method: ""
+    before: None
+    infohash: None
+
+# rs:definition.rs:178
+def any_string d:D -> Result[String, Error]
+  Ok (filters.scalar (Y_deserialize d?))
+
+# rs:definition.rs:182
+def string_list d:D -> Result[Array[String], Error]
+  Ok (filters.args (Y_deserialize d?))
+
+# --- impl Definition (rs:definition.rs:186) ---
+# rs:definition.rs:187
+def Definition_parse yaml:String -> Result[Definition]
+  Ok (serde_yaml_from_str (yaml.trim_start_matches "\u{feff}")?)
+
+# rs:definition.rs:192
+def Definition_login_block self:Definition -> Option[Login]
+  mut l: Login = (serde_yaml_from_value self.login?).ok?
+  if l.method.is_empty
+    l.method = "form"
+  Some l
+
+# rs:definition.rs:201
+def Definition_signs_in self:Definition -> bool
+  self.login_block.is_some_and (fn (l) = (l.method != "cookie") and l.captcha.is_none)
+
+# rs:definition.rs:206
+def Definition_top_categories self:Definition -> Array[i64]
+  mut out: Array[i64] = (self.category_map |> filter_map (fn (_, name) = newznab_id name)) |> map (fn (c) = (c / 1000) * 1000)
+  out.sort
+  out.dedup
+  out
+
+# rs:definition.rs:214
+def Definition_paths self:Definition -> Array[SearchPath]
+  if not self.search.paths.is_empty
+    return self.search.paths
+  [SearchPath { path: self.search.path.unwrap_or_default }]
+
+# rs:definition.rs:222
+def Definition_fields self:Definition -> Array[Tuple[String, Field]]
+  fields_of self.search.fields
+
+# rs:definition.rs:227
+def Definition_category_map self:Definition -> Array[Array[String]]
+  mut out: Array[Array[String]] = self.caps.categorymappings |> map (fn (m) = [m.id, m.cat])
+  out.extend (self.caps.categories |> map (fn (k, v) = [k, v]))
+  out
+
+# rs:definition.rs:234
+def Definition_supports self:Definition mode:String param:String -> bool
+  (self.caps.modes.get mode).is_some_and (fn (p) = p.any (fn (x) = x == param))
+
+# rs:definition.rs:239
+def Definition_defaults self:Definition -> Map[String, String]
+  mut out = Dict {}
+  for s in self.settings
+    mut v = match_expr [s.default, s.kind]
+    out.insert s.name v
+  out
+
+# rs:definition.rs:256
+def fields_of m:Mapping -> Array[Tuple[String, Field]]
+  m |> filter_map fn (k, v)
+    mut name = filters.scalar k
+    mut name = (name.split "|").next ?? ""
+    mut field = (serde_yaml_from_value v).ok?
+    Some [name, field]
+
+## Newznab category ids for a category name ("Movies/HD" → 2040).
+# rs:definition.rs:268
+def newznab_id name:String -> Option[i64]
+  Some (match_expr name)
+

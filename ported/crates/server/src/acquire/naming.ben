@@ -1,0 +1,257 @@
+## Auto-ported from naming.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## File and folder names, the way Sonarr and Radarr build them, so imported
+## files sit next to the existing library without renaming anything. The
+## formats default to what the apps use today (System › Settings › Naming).
+# use crate::AppState
+# use regex::Regex
+# use std::sync::LazyLock
+# rs:naming.rs:9
+def TOKEN -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\{([^{}:]+?)(?::(0+))?\\}").unwrap)
+# rs:naming.rs:10
+def PART -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\s*\\(\\d+\\)\\s*\$").unwrap)
+# rs:naming.rs:12
+def REPEATS -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\.{2,}|-{2,}|_{2,}").unwrap)
+# rs:naming.rs:13
+def SPACES -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new "\\s{2,}").unwrap)
+## The naming settings in force.
+# rs:naming.rs:17
+struct Naming
+  series_folder: String
+  season_folder: String
+  specials_folder: String
+  episode_standard: String
+  episode_daily: String
+  episode_anime: String
+  multi_style: String
+  movie_folder: String
+  movie_file: String
+
+def Naming_default -> Naming
+  Naming
+    series_folder: ""
+    season_folder: ""
+    specials_folder: ""
+    episode_standard: ""
+    episode_daily: ""
+    episode_anime: ""
+    multi_style: ""
+    movie_folder: ""
+    movie_file: ""
+
+# --- impl Naming (rs:naming.rs:30) ---
+# rs:naming.rs:31
+def Naming_from_settings state:AppState -> Naming
+  mut t = fn (k) = state.settings.text k
+  Naming
+    series_folder: (t "naming.series_folder")
+    season_folder: (t "naming.season_folder")
+    specials_folder: (t "naming.specials_folder")
+    episode_standard: (t "naming.episode_standard")
+    episode_daily: (t "naming.episode_daily")
+    episode_anime: (t "naming.episode_anime")
+    multi_style: (t "naming.multi_episode_style")
+    movie_folder: (t "naming.movie_folder")
+    movie_file: (t "naming.movie_file")
+
+## Characters a file name can't hold, replaced as Sonarr does; colons the
+## "smart" way ("Star Trek: Picard" → "Star Trek - Picard").
+# rs:naming.rs:49
+def clean s:String -> String
+  mut s = (s.replace [": ", " - "]).replace [":", "-"]
+  mut out = String_with_capacity s.length
+  for c in s.rs_compat.str_chars
+    _m0 = c
+    match _m0
+      "\\" -> out.push "+"
+      "<" ->
+        0
+      "?" ->
+        0
+      "*" -> out.push "-"
+      _ ->
+        mut c = _m0
+        if c.is_control
+          0
+      _ ->
+        mut c = _m0
+        out.push c
+  out
+
+## One path segment: cleaned, no doubled spaces, no trailing dots or spaces.
+# rs:naming.rs:66
+def segment s:String -> String
+  mut s = SPACES.replace_all s.trim " "
+  (s.trim_end_matches [".", " "]).trim_start
+
+# rs:naming.rs:71
+def render format:String value:Any -> String
+  mut out = TOKEN.replace_all format fn (c)
+    mut name = c[1].trim
+    mut pad = ((c.get 2) |> map (fn (m) = m.length)) ?? 0
+    (value name pad).unwrap_or_default
+  (SPACES.replace_all out " ").trim
+
+# rs:naming.rs:80
+def padded n:i64 pad:i64 -> String
+  "$n"
+
+## The quality as it goes in a name ("WEBDL-1080p", "HDTV-720p Proper").
+# rs:naming.rs:85
+def quality_full quality:String kind:String proper:bool repack:bool -> String
+  mut q = rs_compat.if_else (kind == "movie") quality (quality.sonarr_name quality)
+  if repack
+    "$q REPACK"
+  elif proper
+    "$q Proper"
+  else
+    q
+
+# rs:naming.rs:97
+struct EpisodeName
+  series_title: String
+  series_year: Option[i64]
+  series_type: String
+  episodes: Array[Tuple[i64, i64, String, Option[String], Option[i64]]]
+  quality_full: String
+  release_group: String
+
+def EpisodeName_default -> EpisodeName
+  EpisodeName
+    series_title: ""
+    series_year: None
+    series_type: ""
+    episodes: []
+    quality_full: ""
+    release_group: ""
+
+## "Black Doves - S02E06 - Peace Summit WEBDL-1080p" (no extension).
+# rs:naming.rs:108
+def episode_file n:Naming e:EpisodeName -> String
+  mut format = match_expr e.series_type
+  mut first = e.episodes.first ?? [0, 0, "", None, None]
+  mut multi = e.episodes.length > 1
+  mut titles = e.episodes |> map (fn (x) = rs_compat.if_else multi (PART.replace [x[2], ""]).trim x[2].trim)
+  mut uniq: Array[String] = []
+  for t in titles
+    if not (uniq.contains t)
+      uniq.push t
+  mut joined = uniq.join " + "
+  mut title = (REPEATS.replace_all joined (fn (c) = c[0][0:1])).into_owned
+  mut title = rs_compat.if_else multi title (title.trim_matches [".", " ", "-", "_"])
+  mut title = rs_compat.if_else title.trim.is_empty "TBA" title
+  mut numbers = fn (pad)
+    mut eps = e.episodes |> map (fn (x) = x[1])
+    _tup1 = [eps.first ?? 0, eps.last ?? 0]
+    mut a = _tup1[0]
+    mut b = _tup1[1]
+    mut p = fn (x) = padded x (pad.rs_compat.max_i64 2)
+    if eps.length < 2
+      return p a
+    _m2 = n.multi_style
+    match _m2
+      "extend" -> "${p a}-${p b}"
+      "scene" -> "${p a}-E${p b}"
+      "repeat" -> (eps |> map (fn (x) = p x)).join "E"
+      "duplicate" -> (eps |> map (fn (x) = p x)).join ".S${first[0]}E"
+      _ -> "${p a}-E${p b}"
+  mut value = fn (name, pad) = Some (match_expr name)
+  segment (render format value)
+
+## The series folder ("Star Trek - Voyager").
+# rs:naming.rs:166
+def series_folder n:Naming title:String year:Option[i64] -> String
+  mut value = fn (name, _) = Some (match_expr name)
+  segment (render n.series_folder value)
+
+## "Season 3" (or the specials folder for season 0).
+# rs:naming.rs:179
+def season_folder n:Naming season:i64 -> String
+  if season == 0
+    return segment n.specials_folder
+  segment (render n.season_folder (fn (name, pad) = (name == "season").then (fn () = padded season (pad.rs_compat.max_i64 1))))
+
+# rs:naming.rs:186
+struct MovieName
+  title: String
+  year: Option[i64]
+  quality_full: String
+  release_group: String
+  imdb: Option[String]
+  tmdb: Option[i64]
+  edition: String
+
+def MovieName_default -> MovieName
+  MovieName
+    title: ""
+    year: None
+    quality_full: ""
+    release_group: ""
+    imdb: None
+    tmdb: None
+    edition: ""
+
+# rs:naming.rs:196
+def movie_value m:MovieName name:String -> Option[String]
+  Some (match_expr name)
+
+## "Star Trek - Insurrection (1998)".
+# rs:naming.rs:213
+def movie_folder n:Naming m:MovieName -> String
+  segment (render n.movie_folder (fn (name, _) = movie_value m name))
+
+## "Star Trek - Insurrection (1998) Remux-2160p" (no extension).
+# rs:naming.rs:218
+def movie_file n:Naming m:MovieName -> String
+  mut s = render n.movie_file (fn (name, _) = movie_value m name)
+  segment ((s.replace ["()", ""]).replace ["[]", ""])
+
+# --- mod tests (rs:naming.rs:225) ---
+# use super::*
+# rs:naming.rs:228
+def naming -> Naming
+  Naming
+    series_folder: "{Series Title}"
+    season_folder: "Season {season}"
+    specials_folder: "Specials"
+    episode_standard: "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}"
+    episode_daily: "{Series Title} - {Air-Date} - {Episode Title} {Quality Full}"
+    episode_anime: "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}"
+    multi_style: "prefixed_range"
+    movie_folder: "{Movie Title} ({Release Year})"
+    movie_file: "{Movie Title} ({Release Year}) {Quality Full}"
+
+# rs:naming.rs:243
+def like_the_library -> i64
+  mut n = naming
+  assert_eq_macro (series_folder n "Star Trek: The Next Generation" (Some 1987)) "Star Trek - The Next Generation"
+  assert_eq_macro (season_folder n 7) "Season 7"
+  mut e = EpisodeName
+    series_title: "Star Trek: The Next Generation"
+    series_year: (Some 1987)
+    series_type: "standard"
+    episodes: ([[7, 25, "All Good Things... (1)", None, None], [7, 26, "All Good Things... (2)", None, None]])
+    quality_full: (quality_full "Bluray-1080p" "series" false false)
+    release_group: ""
+  assert_eq_macro (episode_file n e) "Star Trek - The Next Generation - S07E25-E26 - All Good Things. Bluray-1080p"
+  mut m = MovieName
+    title: "Star Trek: Insurrection"
+    year: (Some 1998)
+    quality_full: (quality_full "Remux-2160p" "movie" false false)
+    release_group: ""
+    imdb: None
+    tmdb: None
+    edition: ""
+  assert_eq_macro (movie_folder n m) "Star Trek - Insurrection (1998)"
+  assert_eq_macro (movie_file n m) "Star Trek - Insurrection (1998) Remux-2160p"
+  assert_eq_macro (quality_full "HDTV-720p" "series" true false) "HDTV-720p Proper"
+

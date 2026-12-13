@@ -1,0 +1,1660 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee's own indexers: Cardigann definitions (Prowlarr's files) run
+## natively, the indexer list imported from Jackett, and the search behind
+## "Stream now / Download" on title and episode pages.
+# mod arrs
+# mod definition
+# mod engine
+# mod feed
+# mod filters
+# mod login
+# mod release
+# mod template
+# mod torrentio
+# mod torznab
+# use crate::auth::{Owner,User}
+# use crate::error::{bad,AppError,AppResult}
+# use crate::events::EventInput
+# use crate::AppState
+# use axum::extract::{Path,QueryasQ,State}
+# use axum::http::StatusCode
+# use axum::routing::{get,post,put}
+# use axum::{Json,Router}
+# use chrono::{TimeDelta,Utc}
+# use definition::Definition
+# use engine::{Indexer,Query,Release}
+# use matinee_core::*
+# use serde::Deserialize
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::path::PathBuf
+# use std::sync::{Arc,RwLock}
+# use std::time::{Duration,Instant}
+## Sites see a current desktop browser.
+# rs:mod.rs:36
+def USER_AGENT -> String
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+## The loaded definition files, by id, plus each site's request pacing and a
+## short-lived result cache (so several asks for the same thing hit the site once).
+# rs:mod.rs:41
+struct Indexers
+  defs: RwLock[Map[String, Definition]]
+  pacers: Map[i64, Pacer]
+  cache: Map[String, Tuple[Instant, Array[Release]]]
+  clearances: Map[i64, Option[Array[String]]]
+
+# --- impl Indexers (rs:mod.rs:48) ---
+# rs:mod.rs:49
+def Indexers_pacer self:Indexers id:i64 r_def:Definition -> Option[Pacer]
+  mut delay = r_def.request_delay |> filter (fn (d) = d > 0.0)?
+  mut p = self.pacers.lock.unwrap
+  Some ((p.entry id).or_insert_with (fn () = Arc_new (engine_Pacer_new (Duration_from_secs_f64 (delay.rs_compat.min_i64 60.0)))))
+
+# rs:mod.rs:55
+def Indexers_clearance self:Indexers id:i64 -> Option[Array[String]]
+  (self.clearances.lock.unwrap.entry id).or_default
+
+# rs:mod.rs:59
+def Indexers_cached self:Indexers key:String ttl:Duration -> Option[Array[Release]]
+  mut c = self.cache.lock.unwrap
+  c.retain (fn (_, at, _) = at.elapsed < rs_compat.Duration_from_secs 3600)
+  ((c.get key) |> filter (fn (at, _) = at.elapsed < ttl)) |> map (fn (_, r) = r)
+
+# rs:mod.rs:65
+def Indexers_remember self:Indexers key:String r:Array[Release] -> i64
+  self.cache.lock.unwrap.insert key [rs_compat.now, r.to_vec]
+
+# rs:mod.rs:70
+def Indexers_forget self:Indexers id:i64 -> i64
+  mut prefix = "$id|"
+  self.cache.lock.unwrap.retain (fn (k, _) = not (k.starts_with prefix))
+
+# rs:mod.rs:75
+def Indexers_get self:Indexers id:String -> Option[Definition]
+  self.defs.read.unwrap.get id
+
+# rs:mod.rs:79
+def Indexers_count self:Indexers -> i64
+  self.defs.read.unwrap.length
+
+# rs:mod.rs:84
+def Indexers_load self:Indexers state:AppState -> i64
+  mut own = own_dir state
+  mut fallback = Path (state.settings.text "indexers.prowlarr_definitions")
+  mut map = Dict {}
+  for dir in [jackett_defs_dir state, fallback, own]
+    _opt0 = read_dir dir
+    if _opt0.is_none
+      continue
+    mut entries = _opt0.unwrap
+    for e in entries.flatten
+      mut path = e.path
+      if path.extension.is_some_and (fn (x) = x == "yml")
+        _m1 = ((read_to_string path).map_err anyhow_Error_from).and_then (fn (y) = Definition_parse y)
+        match _m1
+          Ok ->
+            mut d = _m1.unwrap
+            if not d.id.is_empty
+              map.insert d.id (Arc_new d)
+          Ok ->
+            0
+          Err ->
+            mut e = _m1.unwrap
+            debug_macro (file = %)
+          _ ->
+            mut path = _m1
+            .
+          _ ->
+            mut display = _m1
+            ,
+          "skipping definition: {e}" -> )
+  map.insert TORZNAB (Arc_new torznab_definition)
+  info_macro "{} indexer definitions loaded" map.length
+  self.defs.write.unwrap = map
+
+# rs:mod.rs:111
+def Indexers_start state:AppState -> i64
+  tokio_spawn async
+  rs_compat.if_else ((await (sqlx_query_scalar "SELECT COUNT(*) = 0 FROM indexers").fetch_one state.db) ?? false) (match_expr (await import_prowlarr state)) 0
+  )
+
+# rs:mod.rs:135
+def own_dir state:AppState -> Path
+  state.config.data_dir.join "definitions"
+
+## Jackett's definition files for sites Prowlarr's set doesn't have.
+# rs:mod.rs:140
+def jackett_defs_dir state:AppState -> Path
+  state.config.data_dir.join "definitions-jackett"
+
+## Settings that are secrets (kept encrypted): passwords, cookies, API keys.
+# rs:mod.rs:145
+def is_secret r_def:Option[Definition] k:String -> bool
+  rs_compat.matches_pat k or r_def.is_some_and (fn (d) = d.settings.any (fn (s) = (s.name == k) and (s.kind == "password")))
+
+## Encrypts the secret values of a settings map before it's stored.
+# rs:mod.rs:150
+def seal_settings r_def:Option[Definition] inout map:Map[String, String] -> i64
+  for _for2 in map.iter_mut
+    mut k = _for2[0]
+    mut v = _for2[1]
+    if is_secret r_def k
+      v = crate_crypt_seal v
+
+## Stored settings, decrypted.
+# rs:mod.rs:159
+def open_settings json:String -> Map[String, String]
+  mut map = (serde_json_from_str json).unwrap_or_default
+  map |> map (fn (k, v) = [k, crate_crypt_open v])
+
+## Encrypts credentials stored before encryption existed.
+# rs:mod.rs:165
+def seal_existing state:AppState -> i64
+  mut rows = (await (sqlx_query_as "SELECT id, definition, settings, session_cookies FROM indexers").fetch_all state.db).unwrap_or_default
+  for _for3 in rows
+    mut id = _for3[0]
+    mut definition = _for3[1]
+    mut settings = _for3[2]
+    mut session = _for3[3]
+    mut r_def = state.indexers.get definition
+    mut map: Map[String, String] = (serde_json_from_str settings).unwrap_or_default
+    mut before = map
+    seal_settings r_def.as_deref map
+    mut session_sealed = session.as_deref |> map crate_crypt_seal
+    if (map != before) or (session_sealed != session)
+      await ((((sqlx_query "UPDATE indexers SET settings = ?, session_cookies = ? WHERE id = ?").bind (serde_json_to_string map).unwrap_or_default).bind session_sealed).bind id).execute state.db
+
+## The pseudo-definition behind a plain Torznab feed (URL + API key).
+# rs:mod.rs:180
+def TORZNAB -> String
+  "torznab"
+# rs:mod.rs:182
+def torznab_definition -> Definition
+  mut setting = fn (name, label, kind) = definition.Setting { name: name, kind: kind, label: label }
+  Definition
+    id: TORZNAB
+    name: "Torznab feed"
+    description: "Any Torznab indexer by its address and API key (Jackett, another Prowlarr, a tracker's own feed)."
+    language: "en-US"
+    kind: "private"
+    settings: [setting "url" "Torznab address (…/api)" "text", setting "apikey" "API key" "password"]
+
+## Fetches Jackett's definition for a site (through the VPN) into our Jackett folder.
+# rs:mod.rs:196
+def fetch_jackett_definition state:AppState id:String -> Result[Definition]
+  mut url = "https://raw.githubusercontent.com/Jackett/Jackett/master/src/Jackett.Common/Definitions/${id.to_lower}.yml"
+  mut text = await (await ((http state?).get url).send?).error_for_status?.text?
+  mut r_def = Definition_parse text?
+  mut dir = jackett_defs_dir state
+  create_dir_all dir?
+  write (dir.join "${id.to_lower}.yml") text?
+  mut r_def = Arc_new r_def
+  state.indexers.defs.write.unwrap.insert r_def.id r_def
+  if r_def.id != id
+    state.indexers.defs.write.unwrap.insert id r_def
+  Ok r_def
+
+## One indexer, ready to search.
+# rs:mod.rs:212
+enum Ix
+  Cardigann(Indexer)
+  Torznab(Torznab)
+
+# --- impl Ix (rs:mod.rs:217) ---
+# rs:mod.rs:218
+def Ix_def self:Ix -> Option[Definition]
+  _m4 = self
+  match _m4
+    Ix.Cardigann(i) -> Some i.r_def
+    Ix.Torznab(_) -> None
+
+# rs:mod.rs:224
+def Ix_id self:Ix -> i64
+  _m5 = self
+  match _m5
+    Ix.Cardigann(i) -> i.id
+    Ix.Torznab(t) -> t.id
+
+# rs:mod.rs:230
+def Ix_name self:Ix -> String
+  _m6 = self
+  match _m6
+    Ix.Cardigann(i) -> i.name
+    Ix.Torznab(t) -> t.name
+
+# rs:mod.rs:237
+def Ix_search inout self:Ix state:AppState http:Client q:Query -> Result[Array[Release]]
+  _m7 = self
+  match _m7
+    Ix.Torznab(t) -> await torznab_search http t q
+    Ix.Cardigann(i) ->
+      if (i.r_def.signs_in and i.session.is_none) and (i.settings.get "cookie").is_none_or (fn (c) = c.is_empty)
+        await sign_in state i?
+      _m8 = await engine_search http i q
+      match _m8
+        Err ->
+          mut e = _m8.unwrap
+          if e.contains engine.SIGNED_OUT and i.r_def.signs_in
+            await sign_in state i?
+            (await engine_search http i q).map_err (fn (e) = rs_compat.if_else (e.contains engine.SIGNED_OUT) (anyhow_macro "{} signs Matinee out straight after signing in" i.name) e)
+        _ ->
+          mut r = _m8
+          r
+
+## Signs in to a site and keeps its cookies.
+# rs:mod.rs:257
+def sign_in state:AppState inout ix:Indexer -> Result[i64]
+  mut started = rs_compat.now
+  mut jar = Arc_new reqwest_cookie_Jar_default
+  mut client = jar_client state jar?
+  mut r = (await tokio_time_timeout (rs_compat.Duration_from_secs 60) (login_login client jar ix)).unwrap_or_else (fn (_) = Err (anyhow_macro "signing in took too long"))
+  mut log = Log { kind: "login", source: "matinee" }
+  _m9 = r
+  match _m9
+    Ok ->
+      mut cookies = _m9.unwrap
+      await ((((sqlx_query "UPDATE indexers SET session_cookies = ?, session_at = ? WHERE id = ?").bind (crate_crypt_seal cookies)).bind Utc_now.to_rfc3339).bind ix.id).execute state.db
+      ix.session = Some cookies
+      await record state ix.id [] 0 started.elapsed None log
+      Ok 
+    Err ->
+      mut e = _m9.unwrap
+      mut msg = "$e"
+      await ((sqlx_query "UPDATE indexers SET session_cookies = NULL WHERE id = ?").bind ix.id).execute state.db
+      await record state ix.id [] 0 started.elapsed (Some msg) log
+      Err e
+
+# rs:mod.rs:279
+def load_any state:AppState row:SqliteRow -> Option[Ix]
+  if row.get "definition" == TORZNAB
+    mut saved = open_settings (row.get "settings")
+    return Some (Ix.Torznab (torznab.Torznab
+      id: (row.get "id")
+      name: (row.get "name")
+      url: (saved.get "url").unwrap_or_default
+      api_key: (saved.get "apikey").unwrap_or_default))
+  (await load_indexer state row) |> map (fn (i) = Ix.Cardigann (Box_new i))
+
+# rs:mod.rs:292
+def proxy_url state:AppState -> Result[String]
+  mut proxy = state.settings.text "vpn.proxy_url"
+  if proxy.is_empty
+    bail_macro "no VPN proxy set; indexer traffic only goes through the VPN"
+  Ok proxy
+
+## Everything indexers do goes through the VPN proxy: searches, sign-ins,
+## page reads and .torrent downloads, so torrent sites only ever see the
+## VPN's address. Addresses inside the house (Docker names such as jackett
+## or pia-vpn, localhost, private IPs) go direct: the VPN's DNS can't find
+## them and they never leave the machine.
+# rs:mod.rs:305
+def vpn_proxy state:AppState -> Result[Proxy]
+  mut proxy = url_Url_parse (proxy_url state?)?
+  Ok (reqwest_Proxy_custom (fn (u) = (not (is_internal u)).then (fn () = proxy)))
+
+## A Docker name (no dot), localhost, or a private / link-local address.
+# rs:mod.rs:311
+def is_internal u:Url -> bool
+  _m10 = u.host
+  match _m10
+    Some ->
+      mut d = _m10.unwrap
+      ((not (d.contains ".") or d.ends_with ".local") or d.ends_with ".internal") or (d == "localhost")
+    Some ->
+      mut ip = _m10.unwrap
+      (ip.is_private or ip.is_loopback) or ip.is_link_local
+    Some ->
+      mut ip = _m10.unwrap
+      (ip.is_loopback or ((ip.segments[0] & 0xfe00) == 0xfc00)) or ((ip.segments[0] & 0xffc0) == 0xfe80)
+    None -> true
+
+## With its own cookie jar (for signing in), through the VPN.
+# rs:mod.rs:321
+def jar_client state:AppState jar:Jar -> Result[Client]
+  Ok ((((reqwest_Client_builder.proxy (vpn_proxy state?)).user_agent USER_AGENT).timeout (rs_compat.Duration_from_secs 30)).cookie_provider jar).build?
+
+## Downloading a .torrent file: through the VPN, not following redirects
+## (a download link may end at a magnet). Only used when there's no magnet.
+# rs:mod.rs:327
+def http_no_redirect state:AppState -> Result[Client]
+  Ok ((((reqwest_Client_builder.proxy (vpn_proxy state?)).user_agent USER_AGENT).timeout (rs_compat.Duration_from_secs 30)).redirect reqwest_redirect_Policy_none).build?
+
+## An HTTP client for searching torrent sites and reading their pages:
+## through the VPN (refused when no VPN proxy is set).
+# rs:mod.rs:338
+def http state:AppState -> Result[Client]
+  Ok ((((reqwest_Client_builder.proxy (vpn_proxy state?)).user_agent USER_AGENT).timeout (rs_compat.Duration_from_secs 30)).cookie_store true).build?
+
+## Downloads Prowlarr's definitions package and swaps it in.
+# rs:mod.rs:348
+def sync_definitions state:AppState -> Result[String]
+  mut url = state.settings.text "indexers.definitions_url"
+  mut bytes = await (await (((http state?).get url).timeout (rs_compat.Duration_from_secs 120)).send?).error_for_status?.bytes?
+  mut dir = own_dir state
+  mut tmp = state.config.data_dir.join "definitions.new"
+  remove_dir_all tmp
+  create_dir_all tmp?
+  mut zip = zip_ZipArchive_new (rs_compat.default_new bytes)?
+  mut n = 0
+  for i in 0..zip.length
+    mut f = zip.by_index i?
+    _opt11 = f.enclosed_name.and_then (fn (p) = p.file_name |> map (fn (n) = n))
+    if _opt11.is_none
+      continue
+    mut name = _opt11.unwrap
+    if not (name.to_string_lossy.ends_with ".yml")
+      continue
+    mut out = create (tmp.join name)?
+    copy f out?
+    n += 1
+  if n < 50
+    bail_macro "the package only had {n} definitions; keeping the current ones"
+  mut old = state.config.data_dir.join "definitions.old"
+  remove_dir_all old
+  if dir.exists
+    rename dir old?
+  rename tmp dir?
+  remove_dir_all old
+  mut jackett = match_expr (await sync_jackett_definitions state)
+  state.indexers.load state
+  Ok "$n Prowlarr definitions; $jackett"
+
+## Mirrors Jackett's definition folder from its GitHub source tree: one listing
+## call, then only the files whose content hash changed.
+# rs:mod.rs:391
+def sync_jackett_definitions state:AppState -> Result[String]
+  mut http = http state?
+  mut list = await (await ((http.get "https://api.github.com/repos/Jackett/Jackett/contents/src/Jackett.Common/Definitions").header "accept" "application/vnd.github+json").send?).error_for_status?.json?
+  mut dir = jackett_defs_dir state
+  create_dir_all dir?
+  mut manifest_path = dir.join ".shas.json"
+  mut manifest: Map[String, String] = ((read manifest_path).ok.and_then (fn (b) = (serde_json_from_slice b).ok)).unwrap_or_default
+  mut wanted = list |> filter_map fn (f)
+    mut name = (f.get "name"?)?
+    if not (name.ends_with ".yml")
+      return None
+    Some [name, (f.get "sha"?)?, (f.get "download_url"?)?]
+  mut changed = wanted |> filter (fn (n, sha, _) = (manifest.get n != Some sha) or not (dir.join n).exists)
+  mut fetched = 0
+  for batch in changed.chunks 8
+    mut jobs = (batch |> map fn (name, sha, url)
+      _tup12 = [http, url, name, sha]
+      mut http = _tup12[0]
+      mut url = _tup12[1]
+      mut name = _tup12[2]
+      mut sha = _tup12[3]
+      tokio_spawn async
+      )
+      ))
+    for j in jobs
+      _if13 = await j
+      if _if13.is_some
+        _tu14 = _if13.unwrap
+        mut name = _tu14[0]
+        mut sha = _tu14[1]
+        mut Ok text = _tu14[2]
+        if (write (dir.join name) text).is_some
+          manifest.insert name sha
+          fetched += 1
+  mut names = wanted |> map (fn (n, _, _) = n)
+  manifest.retain (fn (n, _) = names.contains n)
+  _if15 = read_dir dir
+  if _if15.is_some
+    mut entries = _if15.unwrap
+    for e in entries.flatten
+      mut n = e.file_name.to_string_lossy
+      if n.ends_with ".yml" and not (names.contains n)
+        remove_file e.path
+  write manifest_path (serde_json_to_vec manifest?)?
+  Ok "${wanted.length} Jackett definitions ($fetched updated)"
+
+## Jackett's setting ids are its labels squashed ("Sort requested from site" → "sortrequestedfromsite").
+# rs:mod.rs:450
+def squash s:String -> String
+  s.to_lower.rs_compat.str_chars |> filter (fn (c) = (((c.is_alphanumeric or (c == "(")) or (c == ")")) or (c == ".")) or (c == "-"))
+
+## Brings Jackett's configured indexers across (skipping ones already here).
+# rs:mod.rs:455
+def import_jackett state:AppState -> Result[i64]
+  mut dir = Path (state.settings.text "indexers.jackett_dir")
+  mut added = 0
+  for e in (read_dir dir?).flatten
+    mut path = e.path
+    if path.extension.is_none_or (fn (x) = x != "json")
+      continue
+    mut id = path.file_stem.unwrap_or_default.to_string_lossy
+    mut r_def = match_expr ((state.indexers.get id).or_else (fn () = state.indexers.get id.to_lower))
+    mut exists = await ((sqlx_query_scalar "SELECT COUNT(*) > 0 FROM indexers WHERE definition = ?").bind r_def.id).fetch_one state.db?
+    if exists
+      continue
+    mut items = serde_json_from_str (read_to_string path?)?
+    mut jackett = items |> filter_map fn (i)
+      mut id = (i.get "id"?)?
+      mut v = match_expr (i.get "value"?)
+      Some [id, v]
+    mut settings: Map[String, String] = Dict {}
+    _if16 = (jackett.get "sitelink") |> filter (fn (s) = not s.is_empty)
+    if _if16.is_some
+      mut site = _if16.unwrap
+      settings.insert "sitelink" site
+    _if17 = (jackett.get "cookieheader") |> filter (fn (s) = not s.is_empty)
+    if _if17.is_some
+      mut c = _if17.unwrap
+      settings.insert "cookie" c
+    for s in r_def.settings
+      _if18 = ((jackett.get (squash s.label)).r_or (jackett.get s.name) and not v.is_empty) and (s.kind != "info")
+      if _if18.is_some
+        mut v = _if18.unwrap
+        settings.insert s.name v
+    seal_settings (Some r_def) settings
+    await ((((sqlx_query "INSERT INTO indexers (definition, name, settings) VALUES (?, ?, ?)").bind r_def.id).bind r_def.name).bind (serde_json_to_string settings?)).execute state.db?
+    added += 1
+  if added > 0
+    await state.events.emit (EventInput_new "indexers.imported" Level.Info "indexers" "Imported $added indexers from Jackett")
+  Ok added
+
+## A configured indexer, ready to search (None when its definition is gone).
+# rs:mod.rs:523
+def load_indexer state:AppState row:SqliteRow -> Option[Indexer]
+  mut r_def = (state.indexers.get (row.get "definition")) |> filter (fn (d) = d.id != TORZNAB)?
+  mut settings = r_def.defaults
+  mut saved = open_settings (row.get "settings")
+  settings.extend (saved |> filter (fn (_, v) = not v.is_empty))
+  mut id = row.get "id"
+  mut pace = state.indexers.pacer id r_def
+  mut session = ((row.try_get "session_cookies").ok.flatten |> map (fn (s) = crate_crypt_open s)) |> filter (fn (s) = not s.is_empty)
+  mut debug = (row.try_get "debug") ?? false
+  mut flare_url = state.settings.text "indexers.flaresolverr_url"
+  mut flare_tags = state.settings.list "indexers.flaresolverr_tags"
+  mut tags = ((row.try_get "tags").ok.and_then (fn (t) = (serde_json_from_str t).ok)).unwrap_or_default
+  mut flare = (not flare_url.trim.is_empty and (flare_tags.is_empty or tags.any (fn (t) = flare_tags.any (fn (f) = f.eq_ignore_ascii_case t)))).then (fn () = engine.Flare { url: flare_url.trim, proxy: (state.settings.text "vpn.proxy_url"), timeout_ms: ((state.settings.number "indexers.flaresolverr_timeout").rs_compat.clamp_i64 10 180 * 1000) })
+  Some (Indexer
+    id: id
+    name: (row.get "name")
+    r_def: r_def
+    settings: settings
+    session: session
+    pace: pace
+    debug: debug
+    flare: flare
+    clearance: (state.indexers.clearance id))
+
+## Why a search runs: decides which indexers take part (their RSS /
+## automatic / interactive switches).
+# rs:mod.rs:549
+enum Purpose
+  Interactive
+  Automatic
+  Rss
+
+## How a search runs.
+# rs:mod.rs:557
+struct SearchOpts
+  purpose: Purpose
+  source: String
+  only: Option[Array[i64]]
+
+def SearchOpts_default -> SearchOpts
+  SearchOpts
+    source: ""
+    only: None
+
+# --- impl SearchOpts (rs:mod.rs:565) ---
+# rs:mod.rs:566
+def SearchOpts_default -> SearchOpts
+  SearchOpts { purpose: Purpose.Interactive, source: "matinee", only: None }
+
+## What a history line records besides the query.
+# rs:mod.rs:573
+struct Log
+  kind: String
+  source: String
+  title: Option[String]
+
+def Log_default -> Log
+  Log
+    kind: ""
+    source: ""
+    title: None
+
+# rs:mod.rs:579
+def unit_start unit:String -> String
+  (Utc_now - rs_compat.if_else (unit == "hour") (TimeDelta_hours 1) (TimeDelta_days 1)).to_rfc3339
+
+## Has the indexer used up its query (or grab) allowance for the period?
+# rs:mod.rs:584
+def over_limit state:AppState row:SqliteRow grabs:bool -> Option[String]
+  mut limit = (row.try_get (rs_compat.if_else grabs "grab_limit" "query_limit")).ok.flatten |> filter (fn (l) = l > 0)
+  mut limit = limit?
+  mut unit = (row.try_get "limit_unit").unwrap_or_else (fn (_) = "day")
+  mut kinds = rs_compat.if_else grabs "('grab')" "('search', 'rss')"
+  mut used = (await (((sqlx_query_scalar "SELECT COUNT(*) FROM indexer_queries WHERE indexer_id = ? AND kind IN $kinds AND at > ?").bind (row.get "id")).bind (unit_start unit)).fetch_one state.db) ?? 0
+  (used >= limit).then (fn () = "used its $limit " + (rs_compat.if_else grabs "downloads" "searches") + " a $unit")
+
+## How long an interactive search waits for the indexers before answering
+## with what it has (the rest finish in the background, into the cache).
+# rs:mod.rs:600
+def INTERACTIVE_WAIT -> Duration
+  rs_compat.Duration_from_secs 25
+## Searches every enabled indexer at once (Stream now and the like).
+# rs:mod.rs:603
+def search_all state:AppState queries:Array[Query] -> Tuple[Array[Release], Array[Array[String]], Array[String]]
+  await search_with state queries (SearchOpts { source: "stream" })
+
+## Searches the indexers that fit: switched on for this purpose, not resting
+## after failures, under their limits, and carrying the wanted categories
+## (TV searches skip movie-only and ROM sites). Results are cached briefly.
+# rs:mod.rs:610
+def search_with state:AppState queries:Array[Query] opts:SearchOpts -> Tuple[Array[Release], Array[Array[String]], Array[String]]
+  mut now = Utc_now.to_rfc3339
+  mut flag = match_expr opts.purpose
+  mut rows = (await ((sqlx_query "SELECT * FROM indexers WHERE enabled = 1 AND $flag = 1 AND (disabled_until IS NULL OR disabled_until < ?) ORDER BY priority, id").bind now).fetch_all state.db).unwrap_or_default
+  mut http = match_expr (http state)
+  mut w: Array[i64] = queries.flat_map (fn (q) = q.categories |> map (fn (c) = (c / 1000) * 1000))
+  w.sort
+  w.dedup
+  mut wanted = w
+  mut ttl = rs_compat.Duration_from_secs (60 * (state.settings.number "indexers.cache_minutes").rs_compat.clamp_i64 0 240)
+  mut ttl = rs_compat.if_else (opts.purpose == Purpose.Rss) (ttl.rs_compat.min_i64 (rs_compat.Duration_from_secs 600)) ttl
+  mut jobs = []
+  mut searched = []
+  mut errors = []
+  for row in rows
+    mut id = row.get "id"
+    if opts.only.is_some_and (fn (o) = not (o.contains id))
+      continue
+    _opt19 = await load_any state row
+    if _opt19.is_none
+      continue
+    mut ix = _opt19.unwrap
+    if not wanted.is_empty and let
+    Some d = ix.r_def
+    if true
+      mut has = d.top_categories
+      if not has.is_empty and not (wanted.any (fn (w) = has.contains w))
+        continue
+    _if20 = await over_limit state row false
+    if _if20.is_some
+      mut why = _if20.unwrap
+      errors.push [ix.name, why]
+      continue
+    mut min_seeders = (row.try_get "min_seeders") ?? 0
+    searched.push ix.name
+    _tup21 = [http, state, queries.to_vec, opts.source]
+    mut http = _tup21[0]
+    mut state = _tup21[1]
+    mut queries = _tup21[2]
+    mut source = _tup21[3]
+    mut kind = rs_compat.if_else (opts.purpose == Purpose.Rss) "rss" "search"
+    mut name = ix.name
+    jobs.push [name, tokio_spawn async]
+    rs_compat.if_else (not (rs_compat.matches_pat source)) (([]).retain (fn (r) = r.seeders.is_none_or (fn (s) = s >= min_seeders))) 0 ([]) (None)
+    )
+    )
+    )
+  mut deadline = (opts.purpose == Purpose.Interactive).then (fn () = tokio_time_Instant_now + INTERACTIVE_WAIT)
+  mut releases = []
+  for _for22 in jobs
+    mut name = _for22[0]
+    mut j = _for22[1]
+    mut done = match_expr deadline
+    _if23 = done
+    if _if23.is_some
+      _tu24 = _if23.unwrap
+      mut found = _tu24[0]
+      mut err = _tu24[1]
+      if found.is_empty and let
+      Some e = err
+      if true
+        errors.push [name, e]
+      releases.extend found
+  [releases, errors, searched]
+
+# rs:mod.rs:718
+def params_of queries:Array[Query] -> String
+  mut list = queries |> map fn (q)
+    mut m = serde_json_Map_new
+    m.insert "mode" q.mode
+    if not q.keywords.is_empty
+      m.insert "q" q.keywords
+    for _for25 in [["season", q.season], ["ep", q.episode], ["tvdbid", q.tvdb], ["tmdbid", q.tmdb], ["year", q.year]]
+      mut k = _for25[0]
+      mut v = _for25[1]
+      _if26 = v
+      if _if26.is_some
+        mut v = _if26.unwrap
+        m.insert k v
+    _if27 = q.imdb
+    if _if27.is_some
+      mut i = _if27.unwrap
+      m.insert "imdbid" i
+    if not q.categories.is_empty
+      m.insert "cat" q.categories
+    serde_json_Value_Object m
+  (serde_json_to_string list).unwrap_or_else (fn (_) = "[]")
+
+## Logs a search (or test, grab, sign-in) and updates the indexer's health:
+## backing off after repeated failures, except when the VPN itself is down.
+# rs:mod.rs:746
+def record state:AppState id:i64 queries:Array[Query] results:i64 took:Duration error:Option[String] log:Log -> i64
+  mut q = (queries |> map engine_keywords_for).join " | "
+  await ((((((((((sqlx_query "INSERT INTO indexer_queries (indexer_id, query, results, ms, error, kind, source, params, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind id).bind q).bind results).bind took.as_millis).bind error).bind (rs_compat.if_else log.kind.is_empty "search" log.kind)).bind log.source).bind (params_of queries)).bind log.title).execute state.db
+  mut now = Utc_now
+  _m28 = error
+  match _m28
+    None ->
+      await (((sqlx_query "UPDATE indexers SET last_ok = ?, last_error = NULL, failures = 0, disabled_until = NULL, failing_since = NULL, long_fail_told = 0 WHERE id = ?").bind now.to_rfc3339).bind id).execute state.db
+    Some ->
+      mut e = _m28.unwrap
+      if e.contains "can't reach" and not (await crate_health_proxy_works state)
+        await (((sqlx_query "UPDATE indexers SET last_error = ? WHERE id = ?").bind "$e (the VPN proxy isn't working)").bind id).execute state.db
+        return 0
+      mut failures = (await ((((sqlx_query_scalar "UPDATE indexers SET failures = failures + 1, last_error = ?, failing_since = COALESCE(failing_since, ?) WHERE id = ? RETURNING failures").bind e).bind now.to_rfc3339).bind id).fetch_one state.db) ?? 1
+      if failures >= 3
+        mut mins = [5, 15, 30, 60, 180, 360, 720, 1440][(failures - 3).rs_compat.min_i64 7]
+        mut until = now + TimeDelta_minutes mins
+        await (((sqlx_query "UPDATE indexers SET disabled_until = ? WHERE id = ?").bind until.to_rfc3339).bind id).execute state.db
+        if failures == 3
+          mut name = (await ((sqlx_query_scalar "SELECT name FROM indexers WHERE id = ?").bind id).fetch_one state.db).unwrap_or_default
+          await state.events.emit (EventInput_new "indexers.failing" Level.Warning "indexers" "$name keeps failing ($e); resting it for a while")
+
+## Names a release may go by for a catalog title.
+# rs:mod.rs:793
+def title_names title:String original:Option[String] year:Option[i64] -> Array[String]
+  mut out = []
+  mut paren = (regex_Regex_new "\\s*\\((\\d{4}|[A-Z]{2})\\)\\s*\$").unwrap
+  for t in [Some title, original].flatten
+    mut n = release_normalize t
+    mut bare = release_normalize (paren.replace [t, ""])
+    for x in [n, bare]
+      if not x.is_empty and not (out.contains x)
+        out.push x
+    _if29 = bare.rs_compat.str_strip_prefix "the "
+    if _if29.is_some
+      mut rest = _if29.unwrap
+      out.push rest
+    _if30 = year
+    if _if30.is_some
+      mut y = _if30.unwrap
+      out.push "$bare $y"
+  out
+
+## Search words for a title: punctuation out, "(2024)" kept only as the year.
+# rs:mod.rs:816
+def search_words title:String -> String
+  mut paren = (regex_Regex_new "\\s*\\((\\d{4}|[A-Z]{2})\\)\\s*\$").unwrap
+  mut t = (paren.replace [title, ""]).replace [["'", "’"], ""]
+  (t.rs_compat.str_chars |> map (fn (c) = rs_compat.if_else c.is_alphanumeric c " ")).split_whitespace.join " "
+
+# rs:mod.rs:823
+struct SourcesQuery
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  fresh: bool
+  device: Option[String]
+  all: bool
+
+def SourcesQuery_default -> SourcesQuery
+  SourcesQuery
+    title_id: None
+    episode_id: None
+    fresh: false
+    device: None
+    all: false
+
+## What to search for one movie or episode, and how to tell its releases.
+# rs:mod.rs:839
+struct Plan
+  queries: Array[Query]
+  names: Array[String]
+  year: Option[i64]
+  season: Option[i64]
+  episode: Option[i64]
+  absolute: Option[i64]
+  anime: bool
+  imdb: Option[String]
+  season_done: bool
+
+def Plan_default -> Plan
+  Plan
+    queries: []
+    names: []
+    year: None
+    season: None
+    episode: None
+    absolute: None
+    anime: false
+    imdb: None
+    season_done: false
+
+# rs:mod.rs:853
+def plan state:AppState q:SourcesQuery -> AppResult[Plan]
+  _tup31 = match_expr [q.episode_id, q.title_id]
+  mut title_id = _tup31[0]
+  mut season = _tup31[1]
+  mut episode = _tup31[2]
+  mut absolute = _tup31[3]
+  mut t = (await ((sqlx_query "SELECT kind, title, original_title, year, series_type FROM titles WHERE id = ?").bind title_id).fetch_optional state.db?).ok_or AppError.NotFound?
+  mut anime = t.get "series_type" == "anime"
+  _tup32 = [t.get "kind", t.get "title", t.get "original_title", t.get "year"]
+  mut kind = _tup32[0]
+  mut title = _tup32[1]
+  mut original = _tup32[2]
+  mut year = _tup32[3]
+  mut ids = await ((sqlx_query_as "SELECT kind, value FROM external_ids WHERE title_id = ?").bind title_id).fetch_all state.db?
+  mut id_of = fn (k) = (ids.rs_compat.str_find (fn (kk, _) = kk == k)) |> map (fn (_, v) = v)
+  mut words = search_words title
+  mut queries = []
+  if kind == "movie"
+    queries.push (Query
+      keywords: (match_expr year)
+      mode: "movie-search"
+      imdb: (id_of "imdb")
+      tmdb: ((id_of "tmdb").and_then (fn (v) = v.parse.ok))
+      year: year
+      categories: [2000])
+  else
+    mut cats = rs_compat.if_else anime [5000, 5070] [5000]
+    mut base = Query
+      keywords: words
+      mode: "tv-search"
+      imdb: (id_of "imdb")
+      tvdb: ((id_of "tvdb").and_then (fn (v) = v.parse.ok))
+      categories: cats
+    _if33 = absolute |> filter (fn (_) = anime)
+    if _if33.is_some
+      mut a = _if33.unwrap
+      queries.push (Query { keywords: "$words $a", mode: "search", categories: [5070, 5000] })
+    queries.push (Query { season: season, episode: episode })
+    if season.is_some
+      queries.push (Query { season: season, episode: None })
+  mut names = title_names title original.as_deref year
+  mut season_done = match_expr [season, episode]
+  Ok (Plan
+    queries: queries
+    names: names
+    year: year
+    season: season
+    episode: episode
+    absolute: absolute
+    anime: anime
+    imdb: (id_of "imdb")
+    season_done: season_done)
+
+## Matches, de-duplicates, completes (magnets from detail pages), checks
+## against Premiumize's cache and ranks what the searches found.
+# rs:mod.rs:911
+def finish state:AppState p:Plan found:Array[Release] -> AppResult[Array[Source]]
+  _tup34 = [p.names, p.year, p.season, p.episode, p.absolute, p.anime]
+  mut names = _tup34[0]
+  mut year = _tup34[1]
+  mut season = _tup34[2]
+  mut episode = _tup34[3]
+  mut absolute = _tup34[4]
+  mut anime = _tup34[5]
+  mut by_key: Map[String, Tuple[Release, Parsed]] = Dict {}
+  for r in found
+    mut p = release_parse r.title
+    if not (release_matches_anime p names year season episode (absolute |> filter (fn (_) = anime)))
+      continue
+    mut key = r.infohash.unwrap_or_else (fn () = "${release_normalize r.title}|${r.size / 1000000}")
+    _m35 = by_key.get key
+    match _m35
+      Some ->
+        _mb36 = _m35.unwrap
+        mut old = _mb36[0]
+        if old.seeders ?? 0 >= r.seeders ?? 0
+          0
+      _ ->
+        by_key.insert key [r, p]
+  mut list: Array[Tuple[Release, Parsed]] = by_key.into_values
+  list.sort_by_key (fn (r, p) = -(release_score p false r.seeders r.size p.pack))
+  list.truncate 80
+  mut http = (http state).ok
+  _if37 = http
+  if _if37.is_some
+    mut http = _if37.unwrap
+    mut jobs = []
+    for _for38 in (list.enumerate |> filter (fn (_, r, _) = r.needs_resolve)).take 20
+      mut i = _for38[0]
+      mut r = _for38[1][0]
+      mut row = await ((sqlx_query "SELECT * FROM indexers WHERE id = ?").bind r.indexer_id).fetch_optional state.db?
+      _if39 = match_expr row
+      if _if39.is_some
+        mut ix = _if39.unwrap
+        _tup40 = [http, r]
+        mut http = _tup40[0]
+        mut r = _tup40[1]
+        jobs.push [i, tokio_spawn async]
+        await tokio_time_timeout (rs_compat.Duration_from_secs 15) (engine_resolve http ix r)
+        )
+        )
+        )
+    for _for41 in jobs
+      mut i = _for41[0]
+      mut j = _for41[1]
+      _if42 = await j
+      if _if42.is_some
+        list[i][0] = r
+  mut seen: Map[String, i64] = Dict {}
+  mut keep = array_repeat true list.length
+  for _for43 in list.enumerate
+    mut i = _for43[0]
+    mut r = _for43[1][0]
+    _if44 = r.infohash
+    if _if44.is_some
+      mut h = _if44.unwrap
+      _m45 = seen.get h
+      match _m45
+        Some ->
+          mut j = _m45.unwrap
+          if list[j][0].seeders ?? 0 >= r.seeders ?? 0
+            keep[i] = false
+        Some ->
+          mut j = _m45.unwrap
+          keep[j] = false
+          seen.insert h i
+        None ->
+          seen.insert h i
+  mut it = keep
+  list.retain (fn (_) = it.next ?? true)
+  mut key = crate_debrid_key state
+  mut hashes = list |> filter_map (fn (r, _) = r.infohash)
+  mut cached = rs_compat.if_else (not key.is_empty and not hashes.is_empty) (match_expr (await state.debrid.api.cached key hashes)) (Dict {})
+  _if46 = [season, episode]
+  if (_if46[0].is_some) and (_if46[1].is_some)
+    mut season = _if46[0].unwrap
+    mut episode = _if46[1].unwrap
+    mut checks = []
+    for _for47 in list.enumerate
+      mut i = _for47[0]
+      mut r = _for47[1][0]
+      mut p = _for47[1][1]
+      mut has = (r.infohash.as_ref.and_then (fn (h) = cached.get h)) ?? false
+      if (not p.pack or not has) or (checks.length >= 24)
+        continue
+      _opt48 = r.magnet.or_else (fn () = r.infohash.as_ref |> map (fn (h) = "magnet:?xt=urn:btih:$h"))
+      if _opt48.is_none
+        continue
+      mut link = _opt48.unwrap
+      _tup49 = [state, key]
+      mut state = _tup49[0]
+      mut key = _tup49[1]
+      checks.push [i, tokio_spawn async]
+      await tokio_time_timeout (rs_compat.Duration_from_secs 12) (state.debrid.api.directdl key link)
+      )
+      )
+      )
+    mut contains: Map[i64, bool] = Dict {}
+    for _for50 in checks
+      mut i = _for50[0]
+      mut j = _for50[1]
+      _if51 = await j
+      if _if51.is_some
+        mut numbers = files |> filter_map (fn (f) = crate_library_scan_episode_number ((f.path.rsplit "/").next ?? f.path))
+        if not numbers.is_empty
+          contains.insert i (numbers.contains [season, episode])
+    mut i = 0
+    list.retain fn (_, rp)
+      mut keep = not rp.pack or (contains.get i) ?? p.season_done
+      i += 1
+      keep
+  mut out: Array[Source] = list |> map fn (r, p)
+    mut is_cached = (r.infohash.as_ref.and_then (fn (h) = cached.get h)) ?? false
+    Source
+      score: (release_score p is_cached r.seeders r.size p.pack)
+      cached: is_cached
+      resolution: p.resolution
+      source: p.source
+      codec: p.codec
+      hdr: p.hdr
+      audio: p.audio
+      languages: p.languages
+      pack: p.pack
+      group: p.group
+      title: r.title
+      indexer: r.indexer
+      indexer_id: r.indexer_id
+      size: r.size
+      seeders: r.seeders
+      leechers: r.leechers
+      date: r.date
+      magnet: r.magnet
+      download: r.download
+      details: r.details
+      infohash: r.infohash
+      categories: r.categories
+      verdict: None
+  out.sort_by_key (fn (s) = -s.score)
+  Ok out
+
+## A release search running in the background: Torrentio's answer first
+## (about a second), then the indexers' merged in. Kept 10 minutes after it
+## finishes, so opening a title (which starts one) makes Stream instant.
+# rs:mod.rs:1057
+struct Search
+  reply: SourcesReply
+  finished: Option[Instant]
+  changed: Notify
+
+def Search_default -> Search
+  Search
+    finished: None
+
+# rs:mod.rs:1063
+def SEARCHES -> LazyLock[Map[String, Search]]
+  rs_compat.default_new rs_compat.default_val
+# rs:mod.rs:1065
+def start_search state:AppState key:String p:Plan -> Search
+  mut all = SEARCHES.lock.unwrap
+  all.retain (fn (_, s) = s.finished.lock.unwrap.is_none_or (fn (t) = t.elapsed < rs_compat.Duration_from_secs 600))
+  _if52 = all.get key
+  if _if52.is_some
+    mut s = _if52.unwrap
+    return s
+  mut job = Arc_new Search_default
+  all.insert key job
+  _tup53 = [state, job]
+  mut state = _tup53[0]
+  mut j = _tup53[1]
+  tokio_spawn async
+  match_expr (await finish state p ((await search_all state p.queries)[0]))
+  )
+  job
+
+## Releases for a movie or an episode, matched, checked against Premiumize's
+## cache, ranked. Answers with what's found so far (`done` false while the
+## indexers are still searching: ask again); the first call waits up to
+## 2.5 s for Torrentio's quick answer.
+# rs:mod.rs:1116
+def sources State(state):State[AppState] user:User q:Q[SourcesQuery] -> AppResult[Json[SourcesReply]]
+  if rs_compat.matches_pat user.role
+    return Err AppError.Forbidden
+  mut key = "${q.title_id}:${q.episode_id}"
+  if q.fresh
+    mut all = SEARCHES.lock.unwrap
+    if (all.get key).is_some_and (fn (j) = j.finished.lock.unwrap.is_some)
+      all.remove key
+  mut existing = SEARCHES.lock.unwrap.get key
+  mut job = match_expr existing
+  mut ready = fn (j) = j.finished.lock.unwrap.is_some or not j.reply.lock.unwrap.sources.is_empty
+  if not (ready job)
+    mut wait = job.changed.notified
+    if not (ready job)
+      await tokio_time_timeout (rs_compat.Duration_from_millis 2500) wait
+  mut reply = job.reply.lock.unwrap
+  mut reply = fit_device state reply q.device.as_deref q.all
+  await judge state q.title_id q.episode_id reply.sources
+  Ok (Json reply)
+
+## Matinee's verdict on each release for this title's profile, as Sonarr's
+## interactive search shows it.
+# rs:mod.rs:1150
+def judge state:AppState title_id:Option[i64] episode_id:Option[i64] inout sources:Array[Source] -> i64
+  _opt54 = await crate_acquire_catalog_load state
+  if _opt54.is_none
+    return 0
+  mut cat = _opt54.unwrap
+  mut tid = match_expr [title_id, episode_id]
+  _opt55 = cat.titles.get tid
+  if _opt55.is_none
+    return 0
+  mut t = _opt55.unwrap
+  _opt56 = cat.profile t
+  if _opt56.is_none
+    return 0
+  mut profile = _opt56.unwrap
+  mut runtime = ((episode_id.and_then (fn (e) = cat.episodes.get e)).and_then (fn (e) = e.runtime)).r_or t.runtime
+  for _s in sources.iter_mut
+    mut s = _s
+    mut c = crate_acquire_engine_Candidate
+      title: s.title
+      size: s.size
+      kind: (rs_compat.if_else (t.kind == "movie") "movie" "series")
+      runtime: runtime
+      episodes: (episode_id |> map (fn (_) = 1))
+      cached: s.cached
+      seeders: s.seeders
+    s.verdict = Some (crate_acquire_engine_decide cat.rules profile c None)
+
+## Streams for one device: the ones over its size limit left out (counted in
+## `hidden`), then Instant ones (Premiumize has them) first, the preferred
+## quality before lower ones, higher ones after; otherwise the usual ranking.
+# rs:mod.rs:1178
+def fit_device state:AppState reply_in:SourcesReply device:Option[String] all:bool -> SourcesReply
+  mut reply = reply_in
+  mut prefix = match_expr device
+  mut max_gb = state.settings.number "${prefix}_max_gb"
+  mut want = (state.settings.text "${prefix}_quality").parse ?? 1080
+  if max_gb > 0
+    reply.max_gb = Some (max_gb as f64)
+    if not all
+      mut limit = max_gb * 1000000000
+      mut before = reply.sources.length
+      reply.sources.retain (fn (s) = (s.size == 0) or (s.size <= limit))
+      reply.hidden = before - reply.sources.length
+  reply.sources.sort_by_key (fn (s) = [not s.cached, quality_rank s.resolution want])
+  reply
+
+## 0: the quality wanted; 1: lower but watchable (720p and up), best first;
+## 2: higher; 3: unknown or below 720p.
+# rs:mod.rs:1201
+def quality_rank res:i64 want:i64 -> Array[i64]
+  _m57 = res
+  match _m57
+    _ ->
+      mut r = _m57
+      if r == want
+        [0, 0]
+    _ ->
+      mut r = _m57
+      if (r >= 720) and (r < want)
+        [1, want - r]
+    _ ->
+      mut r = _m57
+      if r > want
+        [2, r - want]
+    _ -> [3, 0]
+
+# rs:mod.rs:1212
+def options_of row:SqliteRow -> IndexerOptions
+  mut d = IndexerOptions_default
+  IndexerOptions
+    rss: ((row.try_get "rss") ?? d.rss)
+    auto_search: ((row.try_get "auto_search") ?? d.auto_search)
+    interactive: ((row.try_get "interactive") ?? d.interactive)
+    min_seeders: ((row.try_get "min_seeders") ?? d.min_seeders)
+    seed_ratio: (row.try_get "seed_ratio").ok.flatten
+    seed_time: (row.try_get "seed_time").ok.flatten
+    pack_seed_time: (row.try_get "pack_seed_time").ok.flatten
+    query_limit: (row.try_get "query_limit").ok.flatten
+    grab_limit: (row.try_get "grab_limit").ok.flatten
+    limit_unit: ((row.try_get "limit_unit") ?? d.limit_unit)
+    prefer_magnet: ((row.try_get "prefer_magnet") ?? d.prefer_magnet)
+    tags: ((row.try_get "tags").ok.and_then (fn (t) = (serde_json_from_str t).ok)).unwrap_or_default
+    debug: ((row.try_get "debug") ?? false)
+
+# rs:mod.rs:1231
+def save_options state:AppState id:i64 o:IndexerOptions -> AppResult[i64]
+  mut tags = (o.tags |> map (fn (t) = t.trim)) |> filter (fn (t) = not t.is_empty)
+  for t in tags
+    if not (t.rs_compat.str_chars.all (fn (c) = c.is_ascii_alphanumeric or "-._~ ".contains c))
+      return Err (bad "Tag \"$t\": use letters, numbers, spaces and - . _ ~")
+  await (((((((((((((((sqlx_query "UPDATE indexers SET rss = ?, auto_search = ?, interactive = ?, min_seeders = ?, seed_ratio = ?, seed_time = ?, pack_seed_time = ?,\n         query_limit = ?, grab_limit = ?, limit_unit = ?, prefer_magnet = ?, tags = ?, debug = ? WHERE id = ?").bind o.rss).bind o.auto_search).bind o.interactive).bind (o.min_seeders.rs_compat.max_i64 0)).bind (o.seed_ratio |> filter (fn (r) = r > 0.0))).bind (o.seed_time |> filter (fn (t) = t > 0))).bind (o.pack_seed_time |> filter (fn (t) = t > 0))).bind (o.query_limit |> filter (fn (l) = l > 0))).bind (o.grab_limit |> filter (fn (l) = l > 0))).bind (rs_compat.if_else (o.limit_unit == "hour") "hour" "day")).bind o.prefer_magnet).bind ((serde_json_to_string tags).map_err anyhow_Error_from?)).bind o.debug).bind id).execute state.db?
+  for t in tags
+    await (((sqlx_query "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?, ?)").bind t).bind Utc_now.to_rfc3339).execute state.db
+  Ok 
+
+## The key other apps put in their Torznab address (made on first use).
+# rs:mod.rs:1266
+def feed_key state:AppState -> String
+  mut path = state.config.data_dir.join "feed.key"
+  _if58 = read_to_string path and (k.trim.length >= 24)
+  if _if58.is_some
+    mut k = _if58.unwrap
+    return k.trim
+  mut k = crate_auth_new_token[0:32].to_lower
+  write path k
+  k
+
+# rs:mod.rs:1277
+def feed_key_api State(state):State[AppState] _:Owner -> Json[String]
+  Json (feed_key state)
+
+# rs:mod.rs:1281
+def feed_base state:AppState -> String
+  (state.settings.text "indexers.feed_base").trim_end_matches "/"
+
+# rs:mod.rs:1285
+def info state:AppState row:SqliteRow -> IndexerInfo
+  mut r_def = state.indexers.get (row.get "definition")
+  mut saved = (serde_json_from_str (row.get "settings")).unwrap_or_default
+  mut secret = fn (k) = (r_def.as_ref.is_some_and (fn (d) = d.settings.any (fn (s) = (s.name == k) and (s.kind == "password"))) or (k == "cookie")) or (k == "apikey")
+  mut is_torznab = row.get "definition" == TORZNAB
+  mut settings: Array[Array[String]] = saved |> map (fn (k, v) = [k, rs_compat.if_else (secret k and not v.is_empty) "set" v])
+  settings.sort
+  mut site = ((((settings.rs_compat.str_find (fn (k, _) = k == rs_compat.if_else is_torznab "url" "sitelink")) |> map (fn (_, v) = v)) |> filter (fn (v) = not v.is_empty)).or_else (fn () = r_def.as_ref.and_then (fn (d) = d.links.first))).unwrap_or_default
+  mut id = row.get "id"
+  IndexerInfo
+    id: id
+    definition: (row.get "definition")
+    name: (row.get "name")
+    description: (r_def.as_ref |> map (fn (d) = d.description)).unwrap_or_default
+    site: site
+    enabled: (row.get "enabled")
+    priority: (row.get "priority")
+    settings: settings
+    last_ok: (row.get "last_ok")
+    last_error: (row.get "last_error")
+    disabled_until: (row.get "disabled_until")
+    missing: r_def.is_none
+    kind: (r_def.as_ref |> map (fn (d) = d.kind)).unwrap_or_default
+    language: (r_def.as_ref |> map (fn (d) = d.language)).unwrap_or_default
+    links: (r_def.as_ref |> map (fn (d) = d.links.chain d.legacylinks)).unwrap_or_default
+    categories: (r_def.as_ref |> map (fn (d) = d.top_categories)).unwrap_or_default
+    options: (options_of row)
+    signed_in_at: ((row.try_get "session_at").ok.flatten |> filter (fn (_) = (row.try_get "session_cookies").ok.flatten.is_some))
+    has_login: (r_def.as_ref.is_some_and (fn (d) = d.signs_in))
+    failing_since: (row.try_get "failing_since").ok.flatten
+    feed_url: "${feed_base state}/torznab/$id/api"
+
+# rs:mod.rs:1319
+def list State(state):State[AppState] _:Owner -> AppResult[Json[Array[IndexerInfo]]]
+  mut rows = await (sqlx_query "SELECT * FROM indexers ORDER BY priority, name").fetch_all state.db?
+  Ok (Json (rows |> map (fn (r) = info state r)))
+
+# rs:mod.rs:1324
+def catalog State(state):State[AppState] _:Owner -> AppResult[Json[Array[DefinitionInfo]]]
+  mut defs = state.indexers.defs.read.unwrap.values
+  mut seen = Set {}
+  mut out: Array[DefinitionInfo] = (defs |> filter (fn (d) = seen.insert d.id)) |> map fn (d)
+    DefinitionInfo
+      id: d.id
+      name: d.name
+      description: d.description
+      language: d.language
+      kind: d.kind
+      links: d.links
+      legacylinks: d.legacylinks
+      categories: d.top_categories
+      needs_login: (d.login.is_some and not d.signs_in)
+      has_login: d.signs_in
+      settings: (d.settings |> map fn (s)
+      SettingInfo
+        name: s.name
+        label: s.label
+        kind: s.kind
+        default: (filters_scalar s.default)
+        options: (match_expr s.options))
+  out.sort_by_key (fn (d) = d.name.to_lower)
+  Ok (Json out)
+
+# rs:mod.rs:1361
+def save_settings state:AppState id:Option[i64] s:IndexerSave -> AppResult[String]
+  mut r_def = (state.indexers.get s.definition).ok_or_else (fn () = bad "Unknown indexer type.")?
+  mut merged: Map[String, String] = match_expr id
+  for _for59 in s.settings
+    mut k = _for59[0]
+    mut v = _for59[1]
+    mut secret = is_secret (Some r_def) k
+    if secret and (v.is_empty or (v == "set"))
+      continue
+    merged.insert k (rs_compat.if_else secret (crate_crypt_seal v) v)
+  Ok ((serde_json_to_string merged).map_err anyhow_Error_from?)
+
+# rs:mod.rs:1377
+def create State(state):State[AppState] _:Owner Json(s):Json[IndexerSave] -> AppResult[Json[i64]]
+  mut settings = await save_settings state None s?
+  mut name = rs_compat.if_else s.name.trim.is_empty ((state.indexers.get s.definition) |> map (fn (d) = d.name)).unwrap_or_default s.name.trim
+  mut id = await ((((((sqlx_query_scalar "INSERT INTO indexers (definition, name, enabled, priority, settings) VALUES (?, ?, ?, ?, ?) RETURNING id").bind s.definition).bind name).bind s.enabled).bind (rs_compat.if_else (s.priority == 0) 25 (s.priority.rs_compat.clamp_i64 1 50))).bind settings).fetch_one state.db?
+  _if60 = s.options
+  if _if60.is_some
+    mut o = _if60.unwrap
+    await save_options state id o?
+  Ok (Json id)
+
+# rs:mod.rs:1394
+def update State(state):State[AppState] _:Owner Path(id):Path[i64] Json(s):Json[IndexerSave] -> AppResult[StatusCode]
+  mut settings = await save_settings state (Some id) s?
+  mut before = await ((sqlx_query_scalar "SELECT settings FROM indexers WHERE id = ?").bind id).fetch_one state.db?
+  mut relogin = before != settings
+  await (((((((sqlx_query "UPDATE indexers SET name = ?, enabled = ?, priority = ?, settings = ?, failures = 0, disabled_until = NULL, session_cookies = CASE WHEN ? THEN NULL ELSE session_cookies END WHERE id = ?").bind s.name.trim).bind s.enabled).bind (s.priority.rs_compat.clamp_i64 1 50)).bind settings).bind relogin).bind id).execute state.db?
+  _if61 = s.options
+  if _if61.is_some
+    mut o = _if61.unwrap
+    await save_options state id o?
+  state.indexers.forget id
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:1415
+def remove State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  await ((sqlx_query "DELETE FROM indexers WHERE id = ?").bind id).execute state.db?
+  state.indexers.forget id
+  Ok StatusCode.NO_CONTENT
+
+## Ends the rest after failures now.
+# rs:mod.rs:1422
+def retry State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  await ((sqlx_query "UPDATE indexers SET failures = 0, disabled_until = NULL WHERE id = ?").bind id).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+## A test search (what the site lists without keywords, like Prowlarr's Test).
+# rs:mod.rs:1428
+def test_one state:AppState id:i64 -> Result[String, String]
+  mut row = ((await ((sqlx_query "SELECT * FROM indexers WHERE id = ?").bind id).fetch_optional state.db).map_err (fn (e) = e)?).ok_or "gone"?
+  mut ix = (await load_any state row).ok_or "This indexer's definition is gone."?
+  mut http = (http state).map_err (fn (e) = e)?
+  mut q = Query { keywords: "", mode: "search" }
+  mut started = rs_compat.now
+  mut r = await tokio_time_timeout (rs_compat.Duration_from_secs 60) (ix.search state http q)
+  _tup62 = match_expr r
+  mut n = _tup62[0]
+  mut err = _tup62[1]
+  await record state id (from_ref q) n started.elapsed err.as_deref (Log { kind: "test", source: "manual", title: None })
+  _m63 = err
+  match _m63
+    None ->
+      if n == 0
+        Err "answered, but listed nothing"
+    None -> Ok "Works: $n results in ${started.elapsed.as_secs_f64} s"
+    Some ->
+      mut e = _m63.unwrap
+      Err e
+
+# rs:mod.rs:1448
+def test State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[Json[String]]
+  mut name = (await ((sqlx_query_scalar "SELECT name FROM indexers WHERE id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  ((await test_one state id) |> map Json).map_err (fn (e) = bad "$name: $e")
+
+## Tests every switched-on indexer at once: (id, worked, message).
+# rs:mod.rs:1454
+def test_all State(state):State[AppState] _:Owner -> AppResult[Json[Array[Tuple[i64, bool, String]]]]
+  mut ids = await (sqlx_query_scalar "SELECT id FROM indexers WHERE enabled = 1").fetch_all state.db?
+  mut jobs = (ids |> map fn (id)
+    mut state = state
+    tokio_spawn async
+    [id, await test_one state id]
+    ))
+  mut out = []
+  for j in jobs
+    _if64 = await j
+    if _if64.is_some
+      _tu65 = _if64.unwrap
+      mut id = _tu65[0]
+      mut r = _tu65[1]
+      out.push (match_expr r)
+  Ok (Json out)
+
+# rs:mod.rs:1476
+struct StatsQuery
+  days: i64
+
+def StatsQuery_default -> StatsQuery
+  StatsQuery
+    days: 0
+
+# rs:mod.rs:1481
+def thirty -> i64
+  30
+
+## Per-indexer numbers (Prowlarr's Stats page): queries, failures, grabs, speed.
+# rs:mod.rs:1486
+def stats State(state):State[AppState] _:Owner q:Q[StatsQuery] -> AppResult[Json[Array[IndexerStats]]]
+  mut since = (Utc_now - TimeDelta_days (q.days.rs_compat.clamp_i64 1 365)).to_rfc3339
+  mut rows = await ((sqlx_query "SELECT i.id, i.name,\n            SUM(q.kind IN ('search', 'rss', 'test')) AS queries,\n            SUM(q.kind IN ('search', 'rss', 'test') AND q.error IS NOT NULL) AS failed,\n            SUM(q.kind = 'rss') AS rss,\n            SUM(q.kind = 'grab') AS grabs,\n            SUM(q.kind = 'grab' AND q.error IS NOT NULL) AS failed_grabs,\n            CAST(AVG(CASE WHEN q.kind IN ('search', 'rss', 'test') AND q.error IS NULL THEN q.ms END) AS INTEGER) AS avg_ms,\n            SUM(CASE WHEN q.kind IN ('search', 'rss') THEN q.results ELSE 0 END) AS results\n         FROM indexers i LEFT JOIN indexer_queries q ON q.indexer_id = i.id AND q.at > ?\n         GROUP BY i.id ORDER BY i.name").bind since).fetch_all state.db?
+  mut sources = await ((sqlx_query_as "SELECT indexer_id, source, COUNT(*) FROM indexer_queries WHERE at > ? AND kind IN ('search', 'rss') GROUP BY indexer_id, source").bind since).fetch_all state.db?
+  Ok (Json (rows |> map fn (r)
+    mut id = r.get "id"
+    IndexerStats
+      indexer_id: id
+      name: (r.get "name")
+      queries: ((r.try_get "queries").ok.flatten ?? 0)
+      failed: ((r.try_get "failed").ok.flatten ?? 0)
+      rss: ((r.try_get "rss").ok.flatten ?? 0)
+      grabs: ((r.try_get "grabs").ok.flatten ?? 0)
+      failed_grabs: ((r.try_get "failed_grabs").ok.flatten ?? 0)
+      avg_ms: ((r.try_get "avg_ms").ok.flatten ?? 0)
+      results: ((r.try_get "results").ok.flatten ?? 0)
+      by_source: ((sources |> filter (fn (i, _, _) = i == id)) |> map (fn (_, s, n) = [rs_compat.if_else s.is_empty "matinee" s, n]))))
+
+# rs:mod.rs:1529
+struct HistoryQuery
+  indexer: Option[i64]
+  kind: String
+  failed: bool
+  before: Option[i64]
+  limit: Option[i64]
+
+def HistoryQuery_default -> HistoryQuery
+  HistoryQuery
+    indexer: None
+    kind: ""
+    failed: false
+    before: None
+    limit: None
+
+## Every query, grab, test and sign-in, newest first.
+# rs:mod.rs:1543
+def history State(state):State[AppState] _:Owner q:Q[HistoryQuery] -> AppResult[Json[Array[QueryLog]]]
+  mut filter = ["1 = 1"]
+  _if66 = q.indexer
+  if _if66.is_some
+    mut i = _if66.unwrap
+    filter.push "q.indexer_id = $i"
+  if rs_compat.matches_pat q.kind
+    filter.push "q.kind = '${q.kind}'"
+  if q.failed
+    filter.push "q.error IS NOT NULL"
+  _if67 = q.before
+  if _if67.is_some
+    mut b = _if67.unwrap
+    filter.push "q.id < $b"
+  mut rows = await (sqlx_query ("SELECT q.*, i.name FROM indexer_queries q JOIN indexers i ON i.id = q.indexer_id WHERE " + (filter.join " AND ") + " ORDER BY q.id DESC LIMIT ${(q.limit ?? 100).rs_compat.clamp_i64 1 500}")).fetch_all state.db?
+  Ok (Json (rows |> map fn (r)
+    QueryLog
+      id: (r.get "id")
+      at: (r.get "at")
+      indexer_id: (r.get "indexer_id")
+      indexer: (r.get "name")
+      kind: (r.get "kind")
+      source: (r.get "source")
+      query: (r.get "query")
+      params: (r.get "params")
+      results: (r.get "results")
+      ms: (r.get "ms")
+      error: (r.get "error")
+      title: (r.get "title")))
+
+# rs:mod.rs:1585
+struct ImportFrom
+  r_from: String
+
+def ImportFrom_default -> ImportFrom
+  ImportFrom
+    r_from: ""
+
+# rs:mod.rs:1590
+def r_import State(state):State[AppState] _:Owner q:Q[ImportFrom] -> AppResult[Json[String]]
+  if q.r_from == "prowlarr"
+    return Ok (Json ((await import_prowlarr state).map_err (fn (e) = bad "Couldn't read Prowlarr's indexers: $e")?))
+  mut n = (await import_jackett state).map_err (fn (e) = bad "Couldn't read Jackett's indexers: $e")?
+  Ok (Json (rs_compat.if_else (n == 0) "Nothing new to import from Jackett" "Imported $n indexers from Jackett"))
+
+## Brings across Prowlarr's indexers: its Cardigann ones with their settings, and
+## Torznab feeds (except ones that are just Jackett, which Import from Jackett covers).
+# rs:mod.rs:1600
+def import_prowlarr state:AppState -> Result[String]
+  mut db = (Path (state.settings.text "indexers.prowlarr_dir")).join "prowlarr.db"
+  mut opts = ((sqlx_sqlite_SqliteConnectOptions_new.filename db).read_only true).immutable true
+  mut conn = await sqlx_ConnectOptions_connect opts?
+  mut rows = await (sqlx_query_as "SELECT Name, Implementation, Settings, Enable, Priority FROM Indexers").fetch_all conn?
+  _tup68 = [0, 0, [], 0]
+  mut added = _tup68[0]
+  mut jackett = _tup68[1]
+  mut unsupported = _tup68[2]
+  mut present = _tup68[3]
+  for _for69 in rows
+    mut name = _for69[0]
+    mut implementation = _for69[1]
+    mut settings = _for69[2]
+    mut enabled = _for69[3]
+    mut priority = _for69[4]
+    mut v = (settings.as_deref.and_then (fn (s) = (serde_json_from_str s).ok)).unwrap_or_default
+    mut str_of = fn (k) = ((v.get k).and_then (fn (x) = x)).unwrap_or_default
+    _tup70 = match_expr implementation
+    mut definition = _tup70[0]
+    mut map = _tup70[1]
+    _if71 = ((v.get "baseUrl").and_then (fn (x) = x)) |> filter (fn (b) = not b.is_empty and (definition != TORZNAB))
+    if _if71.is_some
+      mut base = _if71.unwrap
+      map.insert "sitelink" base
+    mut exists = rs_compat.if_else (definition == TORZNAB) (await (((sqlx_query_scalar "SELECT COUNT(*) > 0 FROM indexers WHERE definition = ? AND json_extract(settings, '\$.url') = ?").bind definition).bind (map.get "url")).fetch_one state.db?) (await ((sqlx_query_scalar "SELECT COUNT(*) > 0 FROM indexers WHERE definition = ?").bind definition).fetch_one state.db?)
+    if exists
+      present += 1
+      continue
+    seal_settings (state.indexers.get definition).as_deref map
+    await ((((((sqlx_query "INSERT INTO indexers (definition, name, enabled, priority, settings) VALUES (?, ?, ?, ?, ?)").bind definition).bind name).bind enabled).bind priority).bind (serde_json_to_string map?)).execute state.db?
+    added += 1
+  mut parts = [rs_compat.if_else (added == 0) "Nothing new to import from Prowlarr" "Imported $added indexers from Prowlarr"]
+  if present > 0
+    parts.push "$present already here"
+  if jackett > 0
+    parts.push "$jackett are Jackett's (use Import from Jackett)"
+  if not unsupported.is_empty
+    parts.push ("not supported yet: " + (unsupported.join ", ") + "")
+  Ok (parts.join "; ")
+
+# rs:mod.rs:1686
+def sync State(state):State[AppState] _:Owner -> AppResult[Json[String]]
+  Ok (Json ((await sync_definitions state).map_err (fn (e) = bad "Couldn't update the definitions: $e")?))
+
+# rs:mod.rs:1691
+struct ManualSearch
+  q: String
+  kind: String
+  cats: String
+  indexers: String
+  season: Option[i64]
+  ep: Option[i64]
+  imdb: Option[String]
+  tvdb: Option[i64]
+  tmdb: Option[i64]
+
+def ManualSearch_default -> ManualSearch
+  ManualSearch
+    q: ""
+    kind: ""
+    cats: ""
+    indexers: ""
+    season: None
+    ep: None
+    imdb: None
+    tvdb: None
+    tmdb: None
+
+## Prowlarr-style ids typed into the box: {ImdbId:tt123} {TvdbId:71663} {Season:3} {Episode:2}.
+# rs:mod.rs:1716
+def id_tokens inout q:ManualSearch -> i64
+  mut re = (regex_Regex_new "\\{(\\w+):([^}]*)\\}").unwrap
+  mut text = q.q
+  for c in re.captures_iter text
+    mut v = c[2].trim
+    _m72 = c[1].to_lower
+    match _m72
+      "imdbid" -> q.imdb = Some (rs_compat.if_else (v.starts_with "tt") v "tt$v")
+      "tvdbid" -> q.tvdb = v.parse.ok
+      "tmdbid" -> q.tmdb = v.parse.ok
+      "season" -> q.season = v.parse.ok
+      "episode" -> q.ep = v.parse.ok
+      _ ->
+        0
+  q.q = (re.replace_all text "").split_whitespace.join " "
+
+## Marks the sources Premiumize has.
+# rs:mod.rs:1734
+def mark_cached state:AppState inout list:Array[Source] -> i64
+  mut key = crate_debrid_key state
+  mut hashes = list |> filter_map (fn (s) = s.infohash)
+  if key.is_empty or hashes.is_empty
+    return 0
+  mut cached = Dict {}
+  for chunk in hashes.chunks 100
+    _m73 = await state.debrid.api.cached key chunk
+    match _m73
+      Ok ->
+        mut c = _m73.unwrap
+        cached.extend (chunk.zip c)
+      Err ->
+        mut e = _m73.unwrap
+        warn_macro "Premiumize cache check failed: {e}"
+  for s in list
+    s.cached = (s.infohash.as_ref.and_then (fn (h) = cached.get h)) ?? false
+
+# rs:mod.rs:1752
+def to_source r:Release -> Source
+  mut p = release_parse r.title
+  Source
+    score: (release_score p false r.seeders r.size p.pack)
+    resolution: p.resolution
+    source: p.source
+    codec: p.codec
+    hdr: p.hdr
+    audio: p.audio
+    languages: p.languages
+    pack: p.pack
+    group: p.group
+    title: r.title
+    indexer: r.indexer
+    indexer_id: r.indexer_id
+    size: r.size
+    seeders: r.seeders
+    leechers: r.leechers
+    date: r.date
+    magnet: r.magnet
+    download: r.download
+    details: r.details
+    infohash: r.infohash
+    cached: false
+    categories: r.categories
+    verdict: None
+
+## The Search page: every indexer (or the ones picked), by words, ids and category.
+# rs:mod.rs:1782
+def manual_search State(state):State[AppState] _:Owner q:Q[ManualSearch] -> AppResult[Json[SourcesReply]]
+  mut q = q[0]
+  id_tokens q
+  mut cats = (q.cats.split ",") |> filter_map (fn (c) = c.trim.parse.ok)
+  mut only = (q.indexers.split ",") |> filter_map (fn (c) = c.trim.parse.ok)
+  mut mode = match_expr q.kind
+  if ((q.q.trim.is_empty and q.imdb.is_none) and q.tvdb.is_none) and q.tmdb.is_none
+    return Err (bad "Type what to look for.")
+  mut query = Query
+    keywords: q.q
+    mode: mode
+    season: q.season
+    episode: q.ep
+    imdb: q.imdb
+    tvdb: q.tvdb
+    tmdb: q.tmdb
+    categories: (rs_compat.if_else cats.is_empty (match_expr mode) cats)
+  mut opts = SearchOpts { purpose: Purpose.Interactive, source: "manual", only: ((not only.is_empty).then_some only.as_slice) }
+  _tup74 = await search_with state [query] opts
+  mut found = _tup74[0]
+  mut errors = _tup74[1]
+  mut searched = _tup74[2]
+  mut sources: Array[Source] = found |> map to_source
+  await mark_cached state sources
+  sources.sort_by_key (fn (s) = -(s.seeders ?? 0))
+  Ok (Json (SourcesReply
+    sources: sources
+    errors: errors
+    searched: searched
+    done: true))
+
+# rs:mod.rs:1823
+struct GrabRequest
+  source: SourceRef
+  route: String
+  category: String
+
+def GrabRequest_default -> GrabRequest
+  GrabRequest
+    route: ""
+    category: ""
+
+## Fetches what a release links to (through the VPN, with the site's
+## cookies): a magnet link, or a .torrent file and its hash. Logged as a grab.
+# rs:mod.rs:1834
+def fetch_release state:AppState s:SourceRef source:String -> Result[Tuple[Option[String], Option[Array[i64]], Option[String]]]
+  mut started = rs_compat.now
+  mut row = await ((sqlx_query "SELECT * FROM indexers WHERE id = ?").bind s.indexer_id).fetch_optional state.db?
+  _if75 = row and let
+  if _if75.is_some
+    mut row = _if75.unwrap
+  Some why = await over_limit state row true
+  if true
+    bail_macro "{} has {why}" (row.get "name")
+  mut prefer_magnet = (row.as_ref |> map (fn (r) = (r.try_get "prefer_magnet") ?? true)) ?? true
+  mut r = async
+  if true
+    mut s = await resolve_source state s?
+    prefer_magnet
+    _if76 = s.magnet
+    if _if76.is_some
+      mut m = _if76.unwrap
+      return Ok [Some m, None, s.infohash]
+    mut link = (s.download.r_or s.magnet).ok_or_else (fn () = anyhow_macro "that release has no link")?
+    mut ix = match_expr row
+    _m77 = await engine_grab (http_no_redirect state?) ix.as_ref link?
+    match _m77
+      engine.Grabbed.Magnet(m) ->
+        mut h = crate_premiumize_magnet_hash m
+        Ok [Some m, None, h]
+      engine.Grabbed.Torrent(b) ->
+        mut h = crate_torrent_stream_info_hash b
+        Ok [None, Some b, h]
+  .
+  await
+  if row.is_some
+    mut err = r.as_ref.err |> map (fn (e) = "$e")
+    await record state s.indexer_id [] 1 started.elapsed err.as_deref (Log { kind: "grab", source: source, title: (Some s.title) })
+  r
+
+## Sends a release from the Search page to Premiumize or qBittorrent.
+# rs:mod.rs:1875
+def grab State(state):State[AppState] Owner(owner):Owner Json(g):Json[GrabRequest] -> AppResult[Json[String]]
+  _tup78 = (await fetch_release state g.source "manual").map_err (fn (e) = bad "$e")?
+  mut magnet = _tup78[0]
+  mut file = _tup78[1]
+  mut hash = _tup78[2]
+  mut key = crate_debrid_key state
+  mut cached = match_expr [hash, g.route, key.is_empty]
+  mut to_debrid = (g.route == "premiumize") or ((g.route == "auto") and cached)
+  if to_debrid
+    if key.is_empty
+      return Err (bad "Set the Premiumize API key first (System › Settings).")
+    mut link = match_expr [magnet, hash]
+    mut msg = (await crate_downloads_add_debrid state owner.id link hash g.category false false).map_err (fn (e) = bad "$e")?
+    return Ok (Json msg)
+  _m79 = [file, magnet]
+  match _m79
+    _ ->
+      mut bytes = _m79[0].unwrap
+      if (_m79[0].is_some)
+        mut fields = []
+        if not g.category.is_empty
+          fields.push ["category", g.category]
+        (await crate_torrent_stream_add_torrent_file state bytes fields).map_err (fn (e) = bad "qBittorrent wouldn't take it: $e")?
+        Ok (Json "Added to qBittorrent")
+    _ ->
+      mut m = _m79[1].unwrap
+      if (_m79[0].is_none) and (_m79[1].is_some)
+        Ok (Json ((await crate_downloads_add_qbit state m g.category).map_err (fn (e) = bad "$e")?))
+    _ -> Err (bad "That release has no link.")
+
+## Turns a source that still points at a details page into a magnet / .torrent link.
+# rs:mod.rs:1910
+def resolve_source state:AppState s:SourceRef -> Result[SourceRef]
+  if s.magnet.is_some
+    return Ok s
+  mut row = await ((sqlx_query "SELECT * FROM indexers WHERE id = ?").bind s.indexer_id).fetch_optional state.db?
+  _opt80 = match_expr row
+  if _opt80.is_none
+    return Ok s
+  mut ix = _opt80.unwrap
+  if ix.r_def.download.is_none
+    return Ok s
+  mut r = Release { title: s.title, download: s.download }
+  mut r = await engine_resolve (http state?) ix r?
+  Ok (SourceRef { magnet: r.magnet, download: r.download, infohash: r.infohash })
+
+# rs:mod.rs:1924
+def routes -> Router[AppState]
+  (((((((((((((((Router_new.route "/api/sources" (get sources)).route "/api/search" (get manual_search)).route "/api/search/grab" (post grab)).route "/api/indexers" ((get list).post create)).route "/api/indexers/definitions" (get catalog)).route "/api/indexers/import" (post r_import)).route "/api/indexers/sync" (post sync)).route "/api/indexers/test" (post test_all)).route "/api/indexers/stats" (get stats)).route "/api/indexers/history" (get history)).route "/api/indexers/feed-key" (get feed_key_api)).route "/api/indexers/{id}" ((put update).delete remove)).route "/api/indexers/{id}/test" (post test)).route "/api/indexers/{id}/retry" (post retry)).merge feed_routes).merge arrs_routes
+
+# --- mod vpn_tests (rs:mod.rs:1945) ---
+# use super::{is_internal,quality_rank}
+# rs:mod.rs:1949
+def preferred_quality_first_then_lower_then_higher -> i64
+  mut r = [2160, 480, 720, 1080, 0, 1440]
+  r.sort_by_key (fn (x) = quality_rank x 1080)
+  assert_eq_macro r [1080, 720, 1440, 2160, 480, 0]
+
+# rs:mod.rs:1956
+def house_addresses_skip_the_vpn_and_sites_dont -> i64
+  mut i = fn (u) = is_internal (url_Url_parse u).unwrap
+  assert_macro (i "http://jackett:9117/api")
+  assert_macro (i "http://pia-vpn:9696/1/api")
+  assert_macro (i "http://192.168.1.10:9117/")
+  assert_macro (i "http://172.19.0.5/")
+  assert_macro (i "http://localhost:8080/")
+  assert_macro (not (i "https://torrentio.strem.fun/stream/movie/tt1.json"))
+  assert_macro (not (i "https://1337x.to/search/x/1/"))
+  assert_macro (not (i "https://8.8.8.8/"))
+

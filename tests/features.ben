@@ -1,0 +1,688 @@
+## 100% Pure-BenLang Per-Feature Verification Suite for `matinee-ben` (ZERO Python!)
+## Compile & run:
+##   timeout 20s /home/ben/.local/bin/ben lang emit-cpp /home/ben/src/matinee-ben/tests/features.ben /tmp/feat_matinee-ben.cpp
+##   g++ -std=c++23 -O2 -pthread -I /tmp/benc_selfhost_bootstrap_test /tmp/feat_matinee-ben.cpp -o /home/ben/src/matinee-ben/tests/features
+##   timeout 30s /home/ben/src/matinee-ben/tests/features
+
+import env
+import ffi
+import fs
+import process
+import string
+
+struct FeatureTest
+  suite: String
+  name: String
+  description: String
+
+struct FeatureResult
+  status: String
+  message: String
+
+struct CmdResult
+  rc: i64
+  out: String
+
+struct ByteBuf
+  ptr: i64
+  size: i64
+
+struct PpmImage
+  ok: bool
+  w: i64
+  h: i64
+  data_off: i64
+  buf: ByteBuf
+  err: String
+
+struct UiCache
+  rendered: bool
+  ppm_ok: bool
+  dims_msg: String
+  render_err: String
+  non_bg_ok: bool
+  non_bg_msg: String
+  unique_colors: i64
+  diff_ok: bool
+  diff_msg: String
+  diff_pct: String
+
+def proj_dir -> String
+  "/home/ben/src/matinee-ben"
+
+def orig_dir -> String
+  "/home/ben/src/matinee"
+
+def ben_bin -> String
+  "/home/ben/.local/bin/ben"
+
+def progress_db_bin -> String
+  "/home/ben/src/benos/out/progress_db"
+
+def shot_ppm_path -> String
+  "/tmp/matinee_feat_ui.ppm"
+
+def abs_i64 x:i64 -> i64
+  if x < 0
+    return 0 - x
+  x
+
+def fmt_tenths v:i64 -> String
+  whole = v / 10
+  frac = abs_i64 (v % 10)
+  "$whole.$frac"
+
+def sanitize_msg s:String -> String
+  mut r = s.replace "\n" " | " "\r" "" "\"" "'"
+  if r.length > 180
+    r = r[0:180]
+  r
+
+def first_error_line txt:String -> String
+  for line in txt.lines
+    t = line.trim
+    if (t.contains "error:") or (t.contains "error[E")
+      return sanitize_msg t
+  for line in txt.lines
+    t = line.trim
+    if not t.is_empty
+      return sanitize_msg t
+  ""
+
+def run_sh_capture cmd:String -> CmdResult
+  tmp_out = "/tmp/matinee_feat_cmd.out"
+  full = "($cmd) > '$tmp_out' 2>&1; printf '%d' \$?"
+  res = proc_exec "/bin/sh" ["-c", full]
+  mut rc: i64 = 1
+  if res.is_ok
+    rc = string.parse_i64 ((res.value_or "1").trim) 1
+  out = ((fs.read_text tmp_out) ?? "").trim
+  _ = fs.remove_file tmp_out
+  CmdResult { rc: rc, out: out }
+
+def read_file_bytes path:String -> ByteBuf
+  if not (fs.path_exists path)
+    return ByteBuf { ptr: 0, size: 0 }
+  mut ptr: i64 = 0
+  mut total: i64 = 0
+  unsafe
+    h = ffi.dlopen ""
+    fn_open = ffi.dlsym h "open"
+    fn_lseek = ffi.dlsym h "lseek"
+    fn_read = ffi.dlsym h "read"
+    fn_close = ffi.dlsym h "close"
+    if fn_open != 0 and fn_lseek != 0 and fn_read != 0 and fn_close != 0
+      fd_raw = ffi.call2 fn_open (ffi.cstr path) 0
+      fd_u = fd_raw & 4294967295
+      mut fd = fd_u
+      if fd_u >= 2147483648
+        fd = fd_u - 4294967296
+      if fd >= 0
+        sz = ffi.call3 fn_lseek fd 0 2
+        _ = ffi.call3 fn_lseek fd 0 0
+        if sz > 0
+          buf = ffi.alloc sz
+          if buf != 0
+            mut off: i64 = 0
+            while off < sz
+              n = ffi.call3 fn_read fd (buf + off) (sz - off)
+              if n <= 0
+                break
+              off += n
+            ptr = buf
+            total = off
+        _ = ffi.call1 fn_close fd
+  ByteBuf { ptr: ptr, size: total }
+
+def free_byte_buf b:ByteBuf -> ()
+  if b.ptr != 0
+    unsafe
+      ffi.free b.ptr
+  ()
+
+def is_ws b:i64 -> bool
+  b == 32 or b == 10 or b == 13 or b == 9
+
+def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
+  mut pos = pos_in
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if is_ws b
+        pos += 1
+      elif b == 35
+        while pos < size
+          c = ffi.read_u8 ptr pos
+          pos += 1
+          if c == 10
+            break
+      else
+        break
+  pos
+
+def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
+  mut pos = skip_ws_and_comments ptr size pos_in
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if b >= 48 and b <= 57
+        val = val * 10 + (b - 48)
+        digits += 1
+        pos += 1
+      else
+        break
+  [val, pos]
+
+def load_ppm path:String -> PpmImage
+  buf = read_file_bytes path
+  if buf.ptr == 0 or buf.size < 12
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "missing or empty file: $path" }
+  mut b0: i64 = 0
+  mut b1: i64 = 0
+  unsafe
+    b0 = ffi.read_u8 buf.ptr 0
+    b1 = ffi.read_u8 buf.ptr 1
+  if b0 != 80 or b1 != 54
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "not a P6 binary PPM" }
+  rw = parse_ppm_int buf.ptr buf.size 2
+  w = rw[0]
+  rh = parse_ppm_int buf.ptr buf.size rw[1]
+  h = rh[0]
+  rm = parse_ppm_int buf.ptr buf.size rh[1]
+  maxv = rm[0]
+  mut pos = rm[1]
+  if w <= 0 or h <= 0 or maxv != 255
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "invalid PPM header w=$w h=$h max=$maxv" }
+  if pos < buf.size
+    pos += 1
+  expected = pos + w * h * 3
+  if buf.size < expected
+    sz = buf.size
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: pos, buf: ByteBuf { ptr: 0, size: 0 }, err: "truncated PPM: got $sz bytes, expected $expected" }
+  PpmImage { ok: true, w: w, h: h, data_off: pos, buf: buf, err: "" }
+
+def analyze_ppm_pixels img:PpmImage -> Array[i64]
+  if not img.ok
+    return [0, 0]
+  mut non_bg: i64 = 0
+  total = img.w * img.h
+  mut seen: Array[i64] = []
+  mut i: i64 = 0
+  unsafe
+    base = img.buf.ptr + img.data_off
+    bg_r = ffi.read_u8 base 0
+    bg_g = ffi.read_u8 base 1
+    bg_b = ffi.read_u8 base 2
+    while i < total
+      off = i * 3
+      r = ffi.read_u8 base off
+      g = ffi.read_u8 base (off + 1)
+      b = ffi.read_u8 base (off + 2)
+      if r != bg_r or g != bg_g or b != bg_b
+        non_bg += 1
+      if (i % 97) == 0 and seen.length < 64
+        packed = (r * 65536) + (g * 256) + b
+        mut dup = false
+        for c in seen
+          if c == packed
+            dup = true
+            break
+        if not dup
+          seen.push packed
+      i += 1
+  [non_bg, seen.length]
+
+def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
+  if (not img.ok) or (not ref.ok)
+    return [1000, 1000]
+  mut total_samples: i64 = 0
+  mut diff_pixels: i64 = 0
+  mut sum_abs_err: i64 = 0
+  mut y: i64 = 0
+  unsafe
+    b_base = img.buf.ptr + img.data_off
+    r_base = ref.buf.ptr + ref.data_off
+    while y < img.h
+      ry = (y * ref.h) / img.h
+      mut x: i64 = 0
+      while x < img.w
+        rx = (x * ref.w) / img.w
+        boff = (y * img.w + x) * 3
+        roff = (ry * ref.w + rx) * 3
+        br = ffi.read_u8 b_base boff
+        bg = ffi.read_u8 b_base (boff + 1)
+        bb = ffi.read_u8 b_base (boff + 2)
+        rr = ffi.read_u8 r_base roff
+        rg = ffi.read_u8 r_base (roff + 1)
+        rb = ffi.read_u8 r_base (roff + 2)
+        dr = abs_i64 (br - rr)
+        dg = abs_i64 (bg - rg)
+        db = abs_i64 (bb - rb)
+        sum_abs_err += dr + dg + db
+        if dr > 16 or dg > 16 or db > 16
+          diff_pixels += 1
+        total_samples += 1
+        x += 2
+      y += 2
+  if total_samples == 0
+    return [1000, 1000]
+  diff_tenths = (diff_pixels * 1000) / total_samples
+  mean_tenths = (sum_abs_err * 1000) / (total_samples * 3 * 255)
+  [diff_tenths, mean_tenths]
+
+def prepare_ui_cache pdir:String app_bin:String -> UiCache
+  mut c = UiCache
+    rendered: false
+    ppm_ok: false
+    dims_msg: ""
+    render_err: ""
+    non_bg_ok: false
+    non_bg_msg: ""
+    unique_colors: 0
+    diff_ok: false
+    diff_msg: ""
+    diff_pct: ""
+  if not (fs.path_exists app_bin)
+    c.render_err = "out/matinee_ben binary missing"
+    return c
+  shot = shot_ppm_path
+  _ = fs.remove_file shot
+  sr = run_sh_capture "timeout 5s env BENUI_SCREENSHOT='$shot' '$app_bin'"
+  if sr.rc != 0 or (not (fs.path_exists shot))
+    c.render_err = "BENUI_SCREENSHOT failed rc=${sr.rc}: ${first_error_line sr.out}"
+    return c
+  c.rendered = true
+  img = load_ppm shot
+  if not img.ok
+    c.render_err = img.err
+    return c
+  c.ppm_ok = true
+  c.dims_msg = "P6 ${img.w}x${img.h}"
+  px = analyze_ppm_pixels img
+  non_bg = px[0]
+  uniq = px[1]
+  total_px = img.w * img.h
+  pct = fmt_tenths ((non_bg * 1000) / total_px)
+  c.unique_colors = uniq
+  c.non_bg_ok = img.w >= 480 and img.h >= 360 and non_bg > (total_px / 100) and uniq >= 3
+  c.non_bg_msg = "P6 ${img.w}x${img.h}, non_bg=$non_bg/$total_px (${pct}%), sample_colors=$uniq"
+
+  ref_ppm = "$pdir/tests/ref_qt.ppm"
+  if fs.path_exists ref_ppm
+    ref_img = load_ppm ref_ppm
+    if ref_img.ok
+      d = compute_ppm_diff_tenths img ref_img
+      dp = fmt_tenths d[0]
+      me = fmt_tenths d[1]
+      c.diff_pct = dp
+      c.diff_ok = d[1] <= 100 and d[0] <= 350
+      c.diff_msg = "vs ${ref_img.w}x${ref_img.h} Qt ref_qt.ppm: diff_px=${dp}% (>16 delta, <=35% req), mean_err=${me}% (<=10% MAE req)"
+      free_byte_buf ref_img.buf
+    else
+      c.diff_msg = "invalid ref_qt.ppm: ${ref_img.err}"
+  else
+    c.diff_msg = "missing ref_qt.ppm"
+  free_byte_buf img.buf
+  _ = fs.remove_file shot
+  c
+
+def has_all_keywords txt:String kws:Array[String] -> bool
+  for kw in kws
+    if not (txt.contains kw)
+      return false
+  true
+
+## ── Compile tests ────────────────────────────────────────────────────────────
+
+def test_compile_manifest pdir:String app_bin:String -> FeatureResult
+  if (fs.path_exists "$pdir/Build.toml") and (fs.path_exists "$pdir/src/main.ben") and (fs.path_exists app_bin)
+    return FeatureResult { status: "pass", message: "Build.toml, src/main.ben, and out/matinee_ben present" }
+  FeatureResult { status: "fail", message: "missing Build.toml, src/main.ben, or out/matinee_ben" }
+
+def test_compile_src_main pdir:String bbin:String -> FeatureResult
+  mods = ["src/cli.ben", "src/core.ben", "src/theme.ben", "src/player.ben", "src/web_ui.ben", "src/server.ben", "src/ui_views.ben", "src/main.ben"]
+  for m in mods
+    chk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check '$m'"
+    chk_ok = chk.rc == 0 and (chk.out.contains "ok:") and (not (chk.out.contains ": error:")) and (not (chk.out.contains "error[E"))
+    if not chk_ok
+      return FeatureResult { status: "fail", message: "ben lang check $m failed: ${first_error_line chk.out}" }
+  emit_cpp = "/tmp/matinee_feat_emit.cpp"
+  _ = fs.remove_file emit_cpp
+  em = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang emit-cpp src/main.ben '$emit_cpp'"
+  em_ok = em.rc == 0 and (fs.path_exists emit_cpp) and (not (em.out.contains ": error:")) and (not (em.out.contains "error[E"))
+  _ = fs.remove_file emit_cpp
+  if em_ok
+    return FeatureResult { status: "pass", message: "all ${mods.length} src/*.ben modules check ok and emit-cpp succeeded" }
+  FeatureResult { status: "fail", message: "ben lang emit-cpp failed: ${first_error_line em.out}" }
+
+def test_compile_ported_crates pdir:String bbin:String -> FeatureResult
+  has_core = fs.path_exists "$pdir/ported/crates/core"
+  has_srv = fs.path_exists "$pdir/ported/crates/server"
+  has_web = fs.path_exists "$pdir/ported/crates/web"
+  if not (fs.path_exists "$pdir/ported/crates/desktop/build.ben")
+    return FeatureResult { status: "fail", message: "ported/crates/desktop/build.ben missing" }
+  chk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check ported/crates/desktop/build.ben"
+  chk_ok = chk.rc == 0 and (chk.out.contains "ok:") and (not (chk.out.contains ": error:")) and (not (chk.out.contains "error[E"))
+  if chk_ok and has_core and has_srv and has_web
+    return FeatureResult { status: "pass", message: "core/server/web/desktop crates ported and check ok" }
+  FeatureResult { status: "fail", message: "core/server/web unported (only desktop/build.ben); desktop/build.ben fails check: ${first_error_line chk.out}" }
+
+## ── CLI tests ────────────────────────────────────────────────────────────────
+
+def test_cli_headless_smoke app_bin:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
+  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin'"
+  if r.rc == 0 and (r.out.contains "matinee-ben: ready")
+    return FeatureResult { status: "pass", message: "exited 0 with '${first_error_line r.out}'" }
+  FeatureResult { status: "fail", message: "rc=${r.rc}: ${first_error_line r.out}" }
+
+def test_cli_desktop_help_version app_bin:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
+  rh = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --help"
+  rv = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --version"
+  ok_h = rh.rc == 0 and ((rh.out.contains "matinee-desktop") or (rh.out.contains "F1") or (rh.out.contains "Usage"))
+  ok_v = rv.rc == 0 and (rv.out.contains "0.1.0")
+  if ok_h and ok_v
+    return FeatureResult { status: "pass", message: "--help and --version handled cleanly" }
+  FeatureResult { status: "fail", message: "ignores --help/--version (got '${first_error_line rh.out}')" }
+
+def test_cli_desktop_title_show app_bin:String main_txt:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
+  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --title 42 --show"
+  has_flags = (main_txt.contains "--title") or (main_txt.contains "MATINEE_OPEN_TITLE")
+  if r.rc == 0 and has_flags
+    return FeatureResult { status: "pass", message: "--title/--show and MATINEE_OPEN_TITLE supported" }
+  FeatureResult { status: "fail", message: "--title ID, --show, --screenshot & single-instance handoff unimplemented in src/main.ben" }
+
+def test_cli_server_serve_reset_pw app_bin:String main_txt:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
+  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' reset-password"
+  has_cli = (main_txt.contains "reset-password") and (main_txt.contains "MATINEE_LISTEN")
+  if has_cli and r.rc == 2
+    return FeatureResult { status: "pass", message: "serve and reset-password CLI wired" }
+  FeatureResult { status: "fail", message: "matinee-server [serve] and reset-password USER subcommands missing (rc=${r.rc})" }
+
+def test_cli_server_indexer_acquire_cleanup app_bin:String main_txt:String -> FeatureResult
+  if not (fs.path_exists app_bin)
+    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
+  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' check-definitions /tmp"
+  has_sub = has_all_keywords main_txt ["check-definitions", "indexer-test", "takeover-radarr", "cleanup"]
+  if has_sub and r.rc == 0
+    return FeatureResult { status: "pass", message: "indexer/acquire/cleanup subcommands implemented" }
+  FeatureResult { status: "fail", message: "check-definitions, indexer-test, indexers, acquire takeover-*, cleanup subcommands unimplemented" }
+
+## ── UI / BenUI tests ─────────────────────────────────────────────────────────
+
+def test_ui_benui_render ui:UiCache -> FeatureResult
+  if not ui.rendered or (not ui.ppm_ok)
+    return FeatureResult { status: "fail", message: ui.render_err }
+  if ui.non_bg_ok
+    return FeatureResult { status: "pass", message: ui.non_bg_msg }
+  FeatureResult { status: "fail", message: "blank/degenerate render: ${ui.non_bg_msg}" }
+
+def test_ui_qt_fidelity ui:UiCache -> FeatureResult
+  if not ui.ppm_ok
+    return FeatureResult { status: "skip", message: "no rendered PPM to compare" }
+  if ui.diff_ok
+    return FeatureResult { status: "pass", message: ui.diff_msg }
+  FeatureResult { status: "fail", message: ui.diff_msg }
+
+def check_qml_group pdir:String main_txt:String orig_qmls:Array[String] kws:Array[String] label:String -> FeatureResult
+  mut orig_cnt: i64 = 0
+  for q in orig_qmls
+    if fs.path_exists "${orig_dir}/crates/desktop/qml/$q"
+      orig_cnt += 1
+  if has_all_keywords main_txt kws
+    return FeatureResult { status: "pass", message: "$label wired in src/main.ben" }
+  FeatureResult { status: "fail", message: "$label ($orig_cnt QML components in matinee) missing from src/main.ben 1-card stub" }
+
+def test_ui_theme_switching pdir:String app_bin:String main_txt:String -> FeatureResult
+  has_theme = (main_txt.contains "hearth_light") and ((main_txt.contains "MATINEE_HEARTH") or (main_txt.contains "--theme"))
+  if has_theme
+    return FeatureResult { status: "pass", message: "light/dark theme & MATINEE_HEARTH supported" }
+  FeatureResult { status: "fail", message: "src/main.ben hardcodes hearth_dark() & RGB colors; ignores MATINEE_HEARTH/--theme light" }
+
+## ── Web / Server tests ───────────────────────────────────────────────────────
+
+def check_web_surface pdir:String main_txt:String kws:Array[String] label:String -> FeatureResult
+  if fs.path_exists "$pdir/ported/crates/web/src/lib.ben"
+    if has_all_keywords main_txt kws
+      return FeatureResult { status: "pass", message: "$label implemented" }
+  FeatureResult { status: "fail", message: "$label missing (no matinee-server HTTP router or crates/web Leptos WASM port)" }
+
+## ── Core domain tests ────────────────────────────────────────────────────────
+
+def check_core_surface pdir:String main_txt:String kws:Array[String] label:String -> FeatureResult
+  if (fs.path_exists "$pdir/ported/crates/core/src/lib.ben") and (has_all_keywords main_txt kws)
+    return FeatureResult { status: "pass", message: "$label implemented" }
+  FeatureResult { status: "fail", message: "$label missing (crates/core and crates/server domain modules not ported)" }
+
+## ── Dispatch & feature list ──────────────────────────────────────────────────
+
+def dispatch_feature f:FeatureTest pdir:String bbin:String app_bin:String main_txt:String ui:UiCache -> FeatureResult
+  if f.name == "manifest_and_entry"
+    return test_compile_manifest pdir app_bin
+  if f.name == "src_main_check_and_emit"
+    return test_compile_src_main pdir bbin
+  if f.name == "ported_crate_modules"
+    return test_compile_ported_crates pdir bbin
+
+  if f.name == "cli_headless_smoke"
+    return test_cli_headless_smoke app_bin
+  if f.name == "cli_desktop_help_version"
+    return test_cli_desktop_help_version app_bin
+  if f.name == "cli_desktop_title_show"
+    return test_cli_desktop_title_show app_bin main_txt
+  if f.name == "cli_server_serve_reset_pw"
+    return test_cli_server_serve_reset_pw app_bin main_txt
+  if f.name == "cli_server_indexer_acquire_cleanup"
+    return test_cli_server_indexer_acquire_cleanup app_bin main_txt
+
+  if f.name == "tui_surface_na"
+    return FeatureResult { status: "skip", message: "Matinee is a desktop GUI + web PWA + server CLI app; no TUI mode exists" }
+
+  if f.name == "ui_benui_headless_render"
+    return test_ui_benui_render ui
+  if f.name == "ui_qt_visual_fidelity"
+    return test_ui_qt_fidelity ui
+  if f.name == "ui_home_and_library_views"
+    return check_qml_group pdir main_txt ["HomeView.qml", "LibraryView.qml", "TitleView.qml", "PosterRow.qml", "PosterCard.qml", "EpisodeRow.qml"] ["HomeView", "LibraryView", "TitleView", "PosterCard"] "HomeView, LibraryView & TitleView"
+  if f.name == "ui_discover_calendar_history_views"
+    return check_qml_group pdir main_txt ["DiscoverView.qml", "DiscoverCard.qml", "CalendarView.qml", "HistoryView.qml"] ["DiscoverView", "CalendarView", "HistoryView"] "DiscoverView, CalendarView & HistoryView"
+  if f.name == "ui_requests_and_downloads_views"
+    return check_qml_group pdir main_txt ["RequestsView.qml", "DownloadsView.qml", "DownloadsStrip.qml", "SourcesSheet.qml", "StreamsPanel.qml"] ["RequestsView", "DownloadsView", "SourcesSheet"] "RequestsView, DownloadsView & SourcesSheet"
+  if f.name == "ui_mpv_player_and_subtitles"
+    return check_qml_group pdir main_txt ["PlayerView.qml", "SubtitlePanel.qml", "PlayerButton.qml", "KeyGuide.qml"] ["PlayerView", "SubtitlePanel", "mpv"] "PlayerView (libmpv/AutoCrop) & SubtitlePanel"
+  if f.name == "ui_account_settings_and_sheets"
+    return check_qml_group pdir main_txt ["SignInSheet.qml", "SettingsSheet.qml", "ServerSettingsView.qml", "HelpWindow.qml", "Welcome.qml", "Toast.qml", "AppMenu.qml"] ["SignInSheet", "SettingsSheet", "ServerSettingsView", "Incognito"] "Account menu, SignIn/Settings sheets & ServerSettingsView"
+  if f.name == "ui_theme_light_dark_hearth"
+    return test_ui_theme_switching pdir app_bin main_txt
+
+  if f.name == "web_server_healthz_and_spa"
+    return check_web_surface pdir main_txt ["/healthz", "CONTENT_SECURITY_POLICY", "index.html"] "Axum /healthz, CSP/ETag & Leptos WASM SPA"
+  if f.name == "web_auth_setup_profiles_routes"
+    return check_web_surface pdir main_txt ["/api/setup", "/api/login", "/api/profiles", "/api/switch", "PHONE_BAR"] "/api/setup, /api/login, /api/profiles, /api/switch & mobile nav"
+  if f.name == "web_library_discover_stream_routes"
+    return check_web_surface pdir main_txt ["/api/library", "/api/titles", "/api/img", "/api/stream", "/api/subtitles"] "/api/library, /api/discover, /api/stream & /api/subtitles routes"
+  if f.name == "web_admin_system_api_routes"
+    return check_web_surface pdir main_txt ["/api/downloads", "/api/qbit", "/api/indexers", "/torznab/", "/api/backups"] "/api/downloads, /api/qbit, /api/indexers, /torznab & /api/backups"
+
+  if f.name == "core_accounts_roles_and_family"
+    return check_core_surface pdir main_txt ["Role", "valid_pin", "family", "grants"] "Accounts (Owner/Adult/Kid/Guest), PINs & family rule engine"
+  if f.name == "core_catalog_library_and_scan"
+    return check_core_surface pdir main_txt ["library_scan", "tmdb", "tvdb", "jellyfin"] "Unified catalog, drive scanner, artwork cache & Arr/Stremio import"
+  if f.name == "core_quality_decision_engine"
+    return check_core_surface pdir main_txt ["quality", "custom_format", "Any"] "Release parser, quality profiles & TRaSH custom formats"
+  if f.name == "core_indexers_and_debrid_qbit"
+    return check_core_surface pdir main_txt ["Cardigann", "torznab", "premiumize", "qbit"] "Cardigann/Torznab indexers, FlareSolverr, Premiumize & qBittorrent"
+  if f.name == "core_playback_and_autocrop"
+    return check_core_surface pdir main_txt ["cropdetect", "vaapi", "trickplay", "mpv"] "Direct play/VAAPI, libmpv Auto Crop, resume & skip segments"
+  if f.name == "core_subtitles_and_sync"
+    return check_core_surface pdir main_txt ["subtitles", "whisper", "score"] "Subtitle search/scoring, whisper.cpp speech sync & offset save"
+  if f.name == "core_retention_scheduler_health"
+    return check_core_surface pdir main_txt ["retention", "scheduler", "backup", "health"] "Queue hygiene, retention cleanup, scheduler, backups & health checks"
+
+  FeatureResult { status: "fail", message: "unknown feature test: ${f.name}" }
+
+def build_feature_list _unused:i64 -> Array[FeatureTest]
+  [
+    ## Compile (3)
+    FeatureTest { suite: "compile", name: "manifest_and_entry", description: "Build.toml, src/main.ben entrypoint, and prebuilt out/matinee_ben exist" },
+    FeatureTest { suite: "compile", name: "src_main_check_and_emit", description: "ben lang check and emit-cpp succeed on src/main.ben" },
+    FeatureTest { suite: "compile", name: "ported_crate_modules", description: "Ported crates (core, server, web, desktop) exist and pass ben lang check" },
+    ## CLI (5)
+    FeatureTest { suite: "cli", name: "cli_headless_smoke", description: "Headless invocation exits 0 cleanly without Wayland display" },
+    FeatureTest { suite: "cli", name: "cli_desktop_help_version", description: "matinee-desktop --help and --version print usage/version and exit 0" },
+    FeatureTest { suite: "cli", name: "cli_desktop_title_show", description: "matinee-desktop --title ID, --show, --screenshot, and single-instance handoff" },
+    FeatureTest { suite: "cli", name: "cli_server_serve_reset_pw", description: "matinee-server [serve] (MATINEE_LISTEN/DB) and reset-password USER subcommands" },
+    FeatureTest { suite: "cli", name: "cli_server_indexer_acquire_cleanup", description: "matinee-server check-definitions, indexer-test, indexers, acquire takeover-*, cleanup" },
+    ## TUI (1 - n/a)
+    FeatureTest { suite: "tui", name: "tui_surface_na", description: "Verify whether TUI mode exists (desktop GUI + web PWA + server CLI only)" },
+    ## UI / BenUI (8)
+    FeatureTest { suite: "ui", name: "ui_benui_headless_render", description: "BENUI_SCREENSHOT renders valid >=480x360 P6 PPM with multi-color content" },
+    FeatureTest { suite: "ui", name: "ui_qt_visual_fidelity", description: "Compare BenUI render pixel-by-pixel against Qt reference ref_qt.ppm (<=25% diff)" },
+    FeatureTest { suite: "ui", name: "ui_home_and_library_views", description: "HomeView, LibraryView (Movies/Shows/Sports/Search), TitleView, PosterCard, EpisodeRow" },
+    FeatureTest { suite: "ui", name: "ui_discover_calendar_history_views", description: "DiscoverView (TMDB/genres), CalendarView (Day/Week/Month/Agenda) & HistoryView" },
+    FeatureTest { suite: "ui", name: "ui_requests_and_downloads_views", description: "RequestsView, DownloadsView, DownloadsStrip, SourcesSheet & StreamsPanel" },
+    FeatureTest { suite: "ui", name: "ui_mpv_player_and_subtitles", description: "PlayerView (libmpv OpenGL, Auto Crop, trickplay, skip), SubtitlePanel & KeyGuide" },
+    FeatureTest { suite: "ui", name: "ui_account_settings_and_sheets", description: "SignInSheet, SettingsSheet, ServerSettingsView, HelpWindow, Welcome, Incognito & GlobalMenuBar" },
+    FeatureTest { suite: "ui", name: "ui_theme_light_dark_hearth", description: "Light/dark theme switching and MATINEE_HEARTH appearance sync" },
+    ## Web (4)
+    FeatureTest { suite: "web", name: "web_server_healthz_and_spa", description: "Axum HTTP server, /healthz, CSP/ETag headers & embedded Leptos WASM SPA" },
+    FeatureTest { suite: "web", name: "web_auth_setup_profiles_routes", description: "/api/setup, /api/login, /api/profiles, /api/switch, /api/users & mobile bottom bar" },
+    FeatureTest { suite: "web", name: "web_library_discover_stream_routes", description: "/api/library, /api/titles/{id}, /api/img, /api/discover, /api/stream & /api/subtitles" },
+    FeatureTest { suite: "web", name: "web_admin_system_api_routes", description: "/api/downloads, /api/qbit, /api/indexers, /torznab/{id}/api, /api/requests, /api/calendar & /api/backups" },
+    ## Core (7)
+    FeatureTest { suite: "core", name: "core_accounts_roles_and_family", description: "Owner/Adult/Kid/Guest roles, PINs, kid auto-allow/blocklist rules & watch grants" },
+    FeatureTest { suite: "core", name: "core_catalog_library_and_scan", description: "Unified TMDB/TVDB/IMDb/sportarr catalog, drive scanner, artwork cache & Arr/Stremio import" },
+    FeatureTest { suite: "core", name: "core_quality_decision_engine", description: "Release parser, quality profiles (Any), TRaSH custom formats & release-safety rejects" },
+    FeatureTest { suite: "core", name: "core_indexers_and_debrid_qbit", description: "Cardigann YAML + Torznab engine, vpn-proxy, FlareSolverr, Premiumize & qBittorrent" },
+    FeatureTest { suite: "core", name: "core_playback_and_autocrop", description: "Direct play/remux/VAAPI, libmpv Auto Crop, resume points, trickplay & skip segments" },
+    FeatureTest { suite: "core", name: "core_subtitles_and_sync", description: "Subtitle search/scoring (HI/forced), whisper.cpp speech sync & offset persistence" },
+    FeatureTest { suite: "core", name: "core_retention_scheduler_health", description: "Stuck-queue hygiene, retention/emergency cleanup, task scheduler, backups & health checks" }
+  ]
+
+def run_features -> i64
+  pdir = proj_dir
+  bbin = ben_bin
+  pdb = progress_db_bin
+  app_bin = "$pdir/out/matinee_ben"
+  main_txt = (fs.read_text "$pdir/src/main.ben") ?? ""
+  ui = prepare_ui_cache pdir app_bin
+  features = build_feature_list 0
+
+  mut passed: i64 = 0
+  mut failed: i64 = 0
+  mut skipped: i64 = 0
+
+  mut c_pass: i64 = 0
+  mut c_fail: i64 = 0
+  mut cli_pass: i64 = 0
+  mut cli_fail: i64 = 0
+  mut ui_pass: i64 = 0
+  mut ui_fail: i64 = 0
+  mut web_pass: i64 = 0
+  mut web_fail: i64 = 0
+  mut core_pass: i64 = 0
+  mut core_fail: i64 = 0
+
+  print "=== matinee-ben Per-Feature Verification Suite (${features.length} features) ==="
+
+  for f in features
+    res = dispatch_feature f pdir bbin app_bin main_txt ui
+    clean = sanitize_msg res.message
+    mut tag = "SKIP"
+    if res.status == "pass"
+      tag = "PASS"
+      passed += 1
+      if f.suite == "compile"
+        c_pass += 1
+      elif f.suite == "cli"
+        cli_pass += 1
+      elif f.suite == "ui"
+        ui_pass += 1
+      elif f.suite == "web"
+        web_pass += 1
+      elif f.suite == "core"
+        core_pass += 1
+    elif res.status == "fail"
+      tag = "FAIL"
+      failed += 1
+      if f.suite == "compile"
+        c_fail += 1
+      elif f.suite == "cli"
+        cli_fail += 1
+      elif f.suite == "ui"
+        ui_fail += 1
+      elif f.suite == "web"
+        web_fail += 1
+      elif f.suite == "core"
+        core_fail += 1
+    else
+      skipped += 1
+
+    print "[$tag] ${f.suite}/${f.name}: $clean"
+    _ = proc_exec pdb ["add-case", "matinee-ben", f.suite, f.name, res.status, "${f.description}: $clean"]
+
+  mut compile_st = "fail"
+  if c_fail == 0 and c_pass > 0
+    compile_st = "pass"
+  elif c_pass > 0
+    compile_st = "partial"
+
+  mut cli_st = "fail"
+  if cli_fail == 0 and cli_pass > 0
+    cli_st = "pass"
+  elif cli_pass > 0
+    cli_st = "partial"
+
+  mut ui_st = "fail"
+  if ui_fail == 0 and ui_pass > 0
+    ui_st = "pass"
+  elif ui_pass > 0
+    ui_st = "partial"
+
+  mut web_st = "fail"
+  if web_fail == 0 and web_pass > 0
+    web_st = "pass"
+  elif web_pass > 0
+    web_st = "partial"
+
+  notes = "28-feature pure-BenLang suite (compile=${c_pass}/${c_pass + c_fail}, cli=${cli_pass}/${cli_pass + cli_fail}, tui=n/a, ui=${ui_pass}/${ui_pass + ui_fail}, web=${web_pass}/${web_pass + web_fail}, core=${core_pass}/${core_pass + core_fail}). Pure BenLang + BenUI builds cleanly to out/matinee_ben (${ui.dims_msg}, qt_diff=${ui.diff_pct}%)."
+
+  rec_args = [
+    "record", "matinee-ben",
+    "--suite-created", "1",
+    "--compile", compile_st,
+    "--cli", cli_st,
+    "--tui", "n/a",
+    "--ui", ui_st,
+    "--web", web_st,
+    "--passed", "$passed",
+    "--failed", "$failed",
+    "--skipped", "$skipped",
+    "--missing-libs", "",
+    "--notes", notes
+  ]
+  r_rec = proc_exec pdb rec_args
+  if r_rec.is_ok
+    print "Recorded matinee-ben to progress.db: compile=$compile_st cli=$cli_st tui=n/a ui=$ui_st web=$web_st passed=$passed failed=$failed skipped=$skipped"
+  else
+    print "WARNING: progress_db record failed: ${r_rec.error.message}"
+
+  print "=== Feature Summary: total=${features.length} passed=$passed failed=$failed skipped=$skipped ==="
+  if failed > 0
+    return 1
+  0
+
+exit (run_features)

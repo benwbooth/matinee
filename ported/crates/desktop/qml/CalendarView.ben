@@ -1,0 +1,533 @@
+## Auto-ported from CalendarView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:CalendarView.qml:7 (Item)
+ui.Box
+  id = cv
+  # signal openTitle(int id)
+  mut mode: String = "week"
+  mut anchor: date = new Date()
+  mut events: Any = null
+  # qml:CalendarView.qml:14
+  def iso d:Any -> Any
+    { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0") }
+  # qml:CalendarView.qml:15
+  def addDays d:Any n:Any -> Any
+    { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() + n); return x }
+  # qml:CalendarView.qml:16
+  def weekStart d:Any -> Any
+    { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() - x.getDay()); return x }
+  # qml:CalendarView.qml:17
+  def monthGridStart d:Any -> Any
+    { return weekStart(new Date(d.getFullYear(), d.getMonth(), 1)) }
+  range: Any = { if(mode == = "day") return { from : new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate()), days : 1 } if(mode == = "week") return { from : weekStart(anchor), days : 7 } if(mode == = "month") return { from : monthGridStart(anchor), days : 42 } return { from : addDays(new Date(), - 7), days : 36 } }
+  heading: String = { if(mode == = "day") return Qt.formatDate(anchor, "dddd d MMMM yyyy") if(mode == = "week") { const a = range.from, b = addDays(a, 6); return Qt.formatDate(a, "d MMM") + " – " + Qt.formatDate(b, a.getFullYear() == = b.getFullYear() ? "d MMM yyyy" : "d MMM yyyy") } if(mode == = "month") return Qt.formatDate(anchor, "MMMM yyyy") return "Coming up" }
+  # qml:CalendarView.qml:31
+  def reload -> Any
+    { const from = range.from, to = addDays(range.from, range.days) const want = iso(from) + iso(to) Async.get(App.m, "/api/calendar?start=" + iso(from) + "&end=" + iso(to), r => { if(iso(cv.range.from) + iso(addDays(cv.range.from, cv.range.days)) != = want) return cv.events = r or[] if(cv.mode == = "agenda") Qt.callLater(() => { const today = iso(new Date()) const i = cv.days.findIndex(d => d.day >= today) if(i >= 0) agenda.positionViewAtIndex(i, ListView.Beginning) }) }) }
+  onRangeChanged = if(visible and App.m and App.m.signedIn) reload()
+  onVisibleChanged = if(visible and App.m and App.m.signedIn) reload()
+  # qml:CalendarView.qml:46
+  def step dir:Any -> Any
+    { if(mode == = "day") anchor = addDays(anchor, dir) else if(mode == = "week") anchor = addDays(anchor, 7 * dir) else if(mode == = "month") anchor = new Date(anchor.getFullYear(), anchor.getMonth() + dir, 1) }
+  # qml:CalendarView.qml:52
+  def dayOf e:Any -> Any
+    { return e.all_day ? e.start.slice(0, 10) : iso(new Date(e.start)) }
+  # qml:CalendarView.qml:53
+  def on day:Any -> Any
+    { return(events or[]).filter(e => dayOf(e) == = day).sort((a, b) => a.start < b.start ? - 1 : 1) }
+  days: Any = { const out =[] for(const e of events or[]) { const d = dayOf(e) let g = out.find(x => x.day == = d) if(!g) { g = { day : d, items :[] }; out.push(g) } g.items.push(e) } out.sort((a, b) => a.day < b.day ? - 1 : 1) return out }
+  # qml:CalendarView.qml:65
+  def dayLabel d:Any -> Any
+    { const today = iso(new Date()) if(d == = today) return "Today" if(d == = iso(addDays(new Date(), 1))) return "Tomorrow" return Qt.formatDate(new Date(d + "T12:00:00"), "dddd d MMMM") }
+  # qml:CalendarView.qml:71
+  def stateColor s:Any live:Any -> Any
+    { return live ? Theme.accentBright : s == = "downloaded" ? Theme.good : s == = "missing" ? Theme.danger : s == = "airing" ? Theme.blue : Theme.fgTertiary }
+  # qml:CalendarView.qml:72
+  def stateText s:Any live:Any -> Any
+    { return live ? "Live now" :({ downloaded : "On the drive", missing : "Missing", upcoming : "Coming", airing : "On air", unmonitored : "Not followed" })[s] or s }
+  # qml:CalendarView.qml:73
+  def timeOf e:Any -> Any
+    { return e.all_day ? "" : Qt.formatTime(new Date(e.start), "h:mm AP") }
+  # qml:CalendarView.qml:76 (Flow)
+  ui.Flow
+    id = bar
+    x = 24
+    y = 14
+    width = parent.width - 48
+    spacing = 10
+    # qml:CalendarView.qml:81 (Segmented)
+    ui.Segmented
+      model = [{ text : "Day", tip : "One day" }
+      ,:
+        text = "Week", tip : "Sunday to Saturday"
+      ,:
+        text = "Month", tip : "The whole month"
+      ,:
+        text = "Agenda", tip : "A list of what's coming, from last week on"
+      current = ["day", "week", "month", "agenda"].indexOf(cv.mode)
+      onPicked = i => cv.mode =["day", "week", "month", "agenda"][i]
+    # qml:CalendarView.qml:86 (Row)
+    ui.Row
+      spacing = 6
+      visible = cv.mode != = "agenda"
+      # qml:CalendarView.qml:89 (GButton)
+      ui.GButton
+        iconName = "go-previous"
+        flat = false
+        tip = "Back"
+        onClicked = cv.step(- 1)
+      # qml:CalendarView.qml:90 (GButton)
+      ui.GButton
+        text = "Today"
+        flat = false
+        tip = "Back to today"
+        onClicked = cv.anchor = new Date()
+      # qml:CalendarView.qml:91 (GButton)
+      ui.GButton
+        iconName = "go-next"
+        flat = false
+        tip = "On"
+        onClicked = cv.step(1)
+    # qml:CalendarView.qml:93 (GLabel)
+    ui.GLabel
+      height = Theme.controlHeight
+      leftPadding = 6
+      rightPadding = 18
+      text = cv.heading
+      font.pixelSize = Theme.title
+      font.bold = true
+      verticalAlignment = Text.AlignVCenter
+      elide = Text.ElideNone
+    # qml:CalendarView.qml:94 (Row)
+    ui.Row
+      height = Theme.controlHeight
+      spacing = 14
+      # qml:CalendarView.qml:97 (Repeater)
+      ui.List
+        model = [["downloaded", "On the drive"],["missing", "Missing"],["upcoming", "Coming"],["airing", "On air"]]
+        # qml:CalendarView.qml:99 (Row)
+        ui.Row
+          spacing = 5
+          anchors.verticalCenter = parent.verticalCenter
+          mut modelData: Any = None
+          # qml:CalendarView.qml:103 (Rectangle)
+          ui.Rect
+            width = 9
+            height = 9
+            radius = 4.5
+            color = cv.stateColor(modelData[0], false)
+            anchors.verticalCenter = parent.verticalCenter
+          # qml:CalendarView.qml:104 (GLabel)
+          ui.GLabel
+            text = modelData[1]
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.caption
+            elide = Text.ElideNone
+  # qml:CalendarView.qml:110 (Item)
+  ui.Box
+    id = body
+    anchors.top = bar.bottom
+    anchors.topMargin = 14
+    anchors.bottom = parent.bottom
+    anchors.left = parent.left
+    anchors.right = parent.right component
+    Chip:
+      # qml:CalendarView.qml:119 (Rectangle)
+      ui.Rect
+        id = chip
+        mut ev: Any = ({ }
+        mut compact: bool = false
+        width = parent ? parent.width : 100
+        posterW: i64 = Math.round((compact ? 22 : 30) * Theme.pt)
+        height = Math.max(chipCol.implicitHeight, poster.visible ? poster.height : 0) +(compact ? 6 : 10)
+        radius = 6
+        color = chipHover.hovered ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
+        # qml:CalendarView.qml:128 (HoverHandler)
+        ui.HoverHandler
+          id = chipHover
+          cursorShape = Qt.PointingHandCursor
+        # qml:CalendarView.qml:129 (TapHandler)
+        ui.MouseArea
+          onTapped = cv.openTitle(chip.ev.title_id)
+        # qml:CalendarView.qml:130 (Rectangle)
+        ui.Rect
+          width = 3
+          height = parent.height - 6
+          y = 3
+          x = 3
+          radius = 1.5
+          color = cv.stateColor(chip.ev.status, chip.ev.live)
+        # qml:CalendarView.qml:132 (Rectangle)
+        ui.Rect
+          id = poster
+          visible = !!chip.ev.poster
+          x = 9
+          anchors.verticalCenter = parent.verticalCenter
+          width = chip.posterW
+          height = Math.round(chip.posterW * 1.5)
+          radius = 3
+          color = Theme.field
+          clip = true
+          # qml:CalendarView.qml:142 (Image)
+          ui.Image
+            anchors.fill = parent
+            source = chip.ev.poster ? App.img(chip.ev.poster, 90) : ""
+            fillMode = Image.PreserveAspectCrop
+            asynchronous = true
+            sourceSize.width = 90
+        # qml:CalendarView.qml:144 (Column)
+        ui.Column
+          id = chipCol
+          x = poster.visible ? poster.x + poster.width + 6 : 10
+          anchors.verticalCenter = parent.verticalCenter
+          width = parent.width - x - 4
+          # qml:CalendarView.qml:150 (GLabel)
+          ui.GLabel
+            width = parent.width
+            text = chip.ev.title
+            font.pixelSize = Theme.small
+            font.weight = Font.DemiBold
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+          # qml:CalendarView.qml:151 (GLabel)
+          ui.GLabel
+            visible = text != = ""
+            width = parent.width
+            text = chip.compact ? cv.timeOf(chip.ev) :[cv.timeOf(chip.ev), chip.ev.subtitle].filter(x => x).join(" · ")
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.caption
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+        # qml:CalendarView.qml:153 (GTip)
+        ui.GTip
+          visible = chipHover.hovered
+          text = chip.ev.title +(chip.ev.subtitle ? " · " + chip.ev.subtitle : "") + "\n" + cv.stateText(chip.ev.status, chip.ev.live) +(cv.timeOf(chip.ev) ? " · " + cv.timeOf(chip.ev) : "")
+    # qml:CalendarView.qml:157 (ListView)
+    ui.List
+      id = dayList
+      visible = cv.mode == = "day"
+      anchors.fill = parent
+      leftMargin = 24
+      rightMargin = 24
+      bottomMargin = 20
+      clip = true
+      spacing = 8
+      model = cv.mode == = "day" ? cv.on(cv.iso(cv.anchor)) :[]
+      delegate:
+        # qml:CalendarView.qml:165 (Rectangle)
+        ui.Rect
+          mut modelData: Any = None
+          width = dayList.width - 48
+          height = Math.round(84 * Theme.pt)
+          radius = 12
+          color = dHover.hovered ? Qt.rgba(1, 1, 1, 0.07) : Theme.card
+          # qml:CalendarView.qml:171 (HoverHandler)
+          ui.HoverHandler
+            id = dHover
+            cursorShape = Qt.PointingHandCursor
+          # qml:CalendarView.qml:172 (TapHandler)
+          ui.MouseArea
+            onTapped = cv.openTitle(parent.modelData.title_id)
+          # qml:CalendarView.qml:173 (Rectangle)
+          ui.Rect
+            width = 4
+            height = parent.height - 20
+            y = 10
+            x = 8
+            radius = 2
+            color = cv.stateColor(modelData.status, modelData.live)
+          # qml:CalendarView.qml:174 (Rectangle)
+          ui.Rect
+            id = dArt
+            x = 22
+            anchors.verticalCenter = parent.verticalCenter
+            width = Math.round(44 * Theme.pt)
+            height = Math.round(width * 1.5)
+            radius = 6
+            color = Theme.field
+            clip = true
+            # qml:CalendarView.qml:178 (Image)
+            ui.Image
+              anchors.fill = parent
+              source = App.img(modelData.poster, 185)
+              fillMode = Image.PreserveAspectCrop
+              asynchronous = true
+          # qml:CalendarView.qml:180 (Column)
+          ui.Column
+            anchors.left = dArt.right
+            anchors.leftMargin = 16
+            anchors.right = dWhen.left
+            anchors.rightMargin = 12
+            anchors.verticalCenter = parent.verticalCenter
+            spacing = 3
+            # qml:CalendarView.qml:185 (GLabel)
+            ui.GLabel
+              width = parent.width
+              text = modelData.title
+              font.pixelSize = Theme.title
+              font.weight = Font.DemiBold
+            # qml:CalendarView.qml:186 (GLabel)
+            ui.GLabel
+              width = parent.width
+              text = modelData.subtitle
+              color = Theme.fgSecondary
+          # qml:CalendarView.qml:188 (Column)
+          ui.Column
+            id = dWhen
+            anchors.right = parent.right
+            anchors.rightMargin = 18
+            anchors.verticalCenter = parent.verticalCenter
+            # qml:CalendarView.qml:191 (GLabel)
+            ui.GLabel
+              anchors.right = parent.right
+              text = cv.timeOf(modelData) or "All day"
+              font.weight = Font.DemiBold
+            # qml:CalendarView.qml:192 (GLabel)
+            ui.GLabel
+              anchors.right = parent.right
+              text = cv.stateText(modelData.status, modelData.live)
+              color = cv.stateColor(modelData.status, modelData.live)
+              font.pixelSize = Theme.small
+              font.bold = true
+      ScrollBar.vertical:
+        # qml:CalendarView.qml:195 (ScrollBar)
+        ui.ScrollBar
+          policy = ScrollBar.AsNeeded
+    # qml:CalendarView.qml:197 (KineticWheel)
+    ui.KineticWheel
+      anchors.fill = dayList
+      flickable = dayList
+      notch = 100
+      visible = dayList.visible
+    # qml:CalendarView.qml:198 (GLabel)
+    ui.GLabel
+      anchors.centerIn = parent
+      visible = cv.mode == = "day" and cv.events != = null and dayList.count == = 0
+      text = "Nothing on this day."
+      color = Theme.fgSecondary
+      font.pixelSize = Theme.title
+    # qml:CalendarView.qml:201 (Row)
+    ui.Row
+      id = week
+      visible = cv.mode == = "week"
+      x = 24
+      width = parent.width - 48
+      height = parent.height - 16
+      spacing = 6
+      # qml:CalendarView.qml:208 (Repeater)
+      ui.List
+        model = cv.mode == = "week" ? 7 : 0
+        delegate:
+          # qml:CalendarView.qml:210 (Rectangle)
+          ui.Rect
+            mut index: i64 = None
+            day: date = cv.addDays(cv.range.from, index)
+            today: bool = cv.iso(day) == = cv.iso(new Date())
+            width = (week.width - 36) / 7
+            height = week.height
+            radius = 10
+            color = today ? Qt.rgba(0.75, 0.09, 0.18, 0.12) : Theme.card
+            border.width = today ? 1 : 0
+            border.color = Qt.rgba(0.88, 0.14, 0.25, 0.5)
+            # qml:CalendarView.qml:220 (Column)
+            ui.Column
+              id = wHead
+              x = 10
+              y = 8
+              # qml:CalendarView.qml:223 (GLabel)
+              ui.GLabel
+                text = Qt.formatDate(parent.parent.day, "ddd").toUpperCase()
+                color = parent.parent.today ? Theme.accentBright : Theme.fgSecondary
+                font.pixelSize = Theme.caption
+                font.bold = true
+              # qml:CalendarView.qml:224 (GLabel)
+              ui.GLabel
+                text = parent.parent.day.getDate()
+                font.pixelSize = Theme.large
+                font.bold = true
+                color = parent.parent.today ? Theme.accentBright : Theme.fg
+            # qml:CalendarView.qml:226 (ListView)
+            ui.List
+              id = wList
+              anchors.top = wHead.bottom
+              anchors.topMargin = 8
+              anchors.bottom = parent.bottom
+              anchors.bottomMargin = 6
+              x = 6
+              width = parent.width - 12
+              clip = true
+              spacing = 4
+              model = cv.on(cv.iso(parent.day))
+              delegate:
+                # qml:CalendarView.qml:234 (Chip)
+                ui.Chip
+                  mut modelData: Any = None
+                  ev = modelData
+                  width = wList.width
+            # qml:CalendarView.qml:236 (KineticWheel)
+            ui.KineticWheel
+              anchors.fill = wList
+              flickable = wList
+              notch = 60
+            # qml:CalendarView.qml:237 (TapHandler)
+            ui.MouseArea
+              onDoubleTapped = { cv.anchor = parent.day; cv.mode = "day" }
+    # qml:CalendarView.qml:243 (Column)
+    ui.Column
+      id = month
+      visible = cv.mode == = "month"
+      x = 24
+      width = parent.width - 48
+      height = parent.height - 16
+      spacing = 4
+      cellW: i64 = (month.width - 24) / 7
+      baseH: i64 = Math.max(Math.round(90 * Theme.pt),(month.height - 30) / 6)
+      # qml:CalendarView.qml:253 (Row)
+      ui.Row
+        spacing = 4
+        # qml:CalendarView.qml:255 (Repeater)
+        ui.List
+          model = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+          # qml:CalendarView.qml:257 (GLabel)
+          ui.GLabel
+            mut modelData: Any = None
+            width = month.cellW
+            text = modelData
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.caption
+            font.bold = true
+            horizontalAlignment = Text.AlignHCenter
+      # qml:CalendarView.qml:260 (Item)
+      ui.Box
+        width = parent.width
+        height = parent.height - 24
+        # qml:CalendarView.qml:263 (Flickable)
+        ui.Scroll
+          id = monthFlick
+          anchors.fill = parent
+          contentHeight = weeks.height
+          clip = true
+          boundsBehavior = Flickable.StopAtBounds
+          # qml:CalendarView.qml:269 (Column)
+          ui.Column
+            id = weeks
+            width = parent.width
+            spacing = 4
+            # qml:CalendarView.qml:273 (Repeater)
+            ui.List
+              model = cv.mode == = "month" ? 6 : 0
+              delegate:
+                # qml:CalendarView.qml:275 (Row)
+                ui.Row
+                  id = weekRow
+                  mut index: i64 = None
+                  spacing = 4
+                  mut tallest: i64 = 0
+                  # qml:CalendarView.qml:280
+                  def measure -> Any
+                    { let t = 0 for(let k = 0; k < cells.count; k + +) { const c = cells.itemAt(k); if(c) t = Math.max(t, c.needed) } tallest = t }
+                  height = Math.max(month.baseH, tallest)
+                  # qml:CalendarView.qml:286 (Repeater)
+                  ui.List
+                    id = cells
+                    model = 7
+                    delegate:
+                      # qml:CalendarView.qml:289 (Rectangle)
+                      ui.Rect
+                        mut index: i64 = None
+                        day: date = cv.addDays(cv.range.from, weekRow.index * 7 + index)
+                        inMonth: bool = day.getMonth() == = cv.anchor.getMonth()
+                        today: bool = cv.iso(day) == = cv.iso(new Date())
+                        evs: Any = cv.on(cv.iso(day))
+                        needed: i64 = chips.implicitHeight + 30
+                        onNeededChanged = weekRow.measure()
+                        Component.onCompleted = weekRow.measure()
+                        width = month.cellW
+                        height = weekRow.height
+                        radius = 8
+                        color = today ? Qt.rgba(0.75, 0.09, 0.18, 0.14) : inMonth ? Theme.card : Qt.rgba(1, 1, 1, 0.015)
+                        border.width = today ? 1 : 0
+                        border.color = Qt.rgba(0.88, 0.14, 0.25, 0.5)
+                        # qml:CalendarView.qml:304 (GLabel)
+                        ui.GLabel
+                          x = 8
+                          y = 5
+                          text = parent.day.getDate()
+                          font.bold = parent.today
+                          color = parent.today ? Theme.accentBright : parent.inMonth ? Theme.fg : Theme.fgTertiary
+                          font.pixelSize = Theme.small
+                        # qml:CalendarView.qml:305 (Column)
+                        ui.Column
+                          id = chips
+                          x = 4
+                          y = 24
+                          width = parent.width - 8
+                          spacing = 2
+                          # qml:CalendarView.qml:310 (Repeater)
+                          ui.List
+                            model = parent.parent.evs
+                            delegate:
+                              # qml:CalendarView.qml:312 (Chip)
+                              ui.Chip
+                                mut modelData: Any = None
+                                ev = modelData
+                                compact = true
+                                width = chips.width
+                        # qml:CalendarView.qml:315 (TapHandler)
+                        ui.MouseArea
+                          onDoubleTapped = { cv.anchor = parent.day; cv.mode = "day" }
+        # qml:CalendarView.qml:322 (KineticWheel)
+        ui.KineticWheel
+          anchors.fill = monthFlick
+          flickable = monthFlick
+          notch = 80
+    # qml:CalendarView.qml:327 (ListView)
+    ui.List
+      id = agenda
+      visible = cv.mode == = "agenda"
+      anchors.fill = parent
+      leftMargin = 24
+      rightMargin = 24
+      bottomMargin = 24
+      clip = true
+      spacing = 18
+      model = cv.mode == = "agenda" ? cv.days :[]
+      delegate:
+        # qml:CalendarView.qml:335 (Column)
+        ui.Column
+          mut modelData: Any = None
+          width = agenda.width - 48
+          spacing = 6
+          # qml:CalendarView.qml:339 (GLabel)
+          ui.GLabel
+            text = cv.dayLabel(modelData.day)
+            font.pixelSize = Theme.title
+            font.bold = true
+            color = modelData.day == = cv.iso(new Date()) ? Theme.accentBright : Theme.fg
+          # qml:CalendarView.qml:340 (Repeater)
+          ui.List
+            model = modelData.items
+            delegate:
+              # qml:CalendarView.qml:342 (Chip)
+              ui.Chip
+                mut modelData: Any = None
+                ev = modelData
+                width = parent.width
+                height = Math.round(46 * Theme.pt)
+      ScrollBar.vertical:
+        # qml:CalendarView.qml:345 (ScrollBar)
+        ui.ScrollBar
+          policy = ScrollBar.AsNeeded
+    # qml:CalendarView.qml:347 (KineticWheel)
+    ui.KineticWheel
+      anchors.fill = agenda
+      flickable = agenda
+      notch = 120
+      visible = agenda.visible
+  # qml:CalendarView.qml:349 (BusyDots)
+  ui.BusyDots
+    anchors.centerIn = parent
+    running = cv.events == = null

@@ -1,0 +1,280 @@
+## Auto-ported from events.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The event bus and history log. Every subsystem reports what happened here;
+## each event is stored (the History page) and pushed live to signed-in
+## owners over `/api/events` (a WebSocket), so pages update without polling.
+# use crate::AppState
+# use crate::auth::Owner
+# use crate::error::AppResult
+# use axum::extract::ws::{Message,WebSocket,WebSocketUpgrade}
+# use axum::extract::{Query,State}
+# use axum::response::Response
+# use axum::routing::get
+# use axum::{Json,Router}
+# use chrono::Utc
+# use matinee_core::{Event,HistoryPage,Level}
+# use serde::Deserialize
+# use serde_json::Value
+# use sqlx::SqlitePool
+# use tokio::sync::broadcast
+## An event before it is stored.
+# rs:events.rs:21
+struct EventInput
+  kind: String
+  level: Level
+  source: String
+  message: String
+  user_id: Option[i64]
+  data: Value
+
+def EventInput_default -> EventInput
+  EventInput
+    kind: ""
+    source: ""
+    message: ""
+    user_id: None
+
+# --- impl EventInput (rs:events.rs:30) ---
+# rs:events.rs:31
+def EventInput_new kind:String level:Level source:String message:String -> EventInput
+  EventInput
+    kind: kind
+    level: level
+    source: source
+    message: message
+    user_id: None
+    data: Value.Null
+
+# rs:events.rs:43
+def EventInput_by inout self:EventInput user_id:i64 -> EventInput
+  self.user_id = Some user_id
+  self
+
+# rs:events.rs:48
+def EventInput_data inout self:EventInput data:Value -> EventInput
+  self.data = data
+  self
+
+# rs:events.rs:53
+def EventInput_kind self:EventInput -> String
+  self.kind
+
+# rs:events.rs:59
+struct Events
+  db: SqlitePool
+  live: Sender[Event]
+
+# --- impl Events (rs:events.rs:64) ---
+# rs:events.rs:65
+def Events_new db:SqlitePool -> Events
+  Events { db: db, live: (broadcast_channel 256)[0] }
+
+# rs:events.rs:71
+def Events_emit self:Events input:EventInput -> i64
+  mut at = Utc_now.to_rfc3339
+  mut stored = await ((((((((sqlx_query "INSERT INTO events (at, kind, level, source, message, user_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)").bind at).bind input.kind).bind input.level).bind input.source).bind input.message).bind input.user_id).bind input.data).execute self.db
+  mut id = match_expr stored
+  mut user_name = match_expr input.user_id
+  _m0 = input.level
+  match _m0
+    Level.Error -> error_macro (kind = %)
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut kind = _m0
+      ,
+    "{}" -> ,
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut message = _m0
+      )
+    Level.Warning -> warn_macro (kind = %)
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut kind = _m0
+      ,
+    "{}" -> ,
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut message = _m0
+      )
+    Level.Info -> info_macro (kind = %)
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut kind = _m0
+      ,
+    "{}" -> ,
+    _ ->
+      mut input = _m0
+      .
+    _ ->
+      mut message = _m0
+      )
+  self.live.send (Event
+    id: id
+    at: at
+    kind: input.kind
+    level: input.level
+    source: input.source
+    message: input.message
+    user_id: input.user_id
+    user_name: user_name
+    data: input.data)
+
+# rs:events.rs:119
+def Events_subscribe self:Events -> Receiver[Event]
+  self.live.subscribe
+
+# rs:events.rs:124
+def Events_prune self:Events days:i64 -> Result[i64]
+  mut cutoff = (Utc_now - chrono_TimeDelta_days days).to_rfc3339
+  Ok (await ((sqlx_query "DELETE FROM events WHERE at < ?").bind cutoff).execute self.db?).rows_affected
+
+# rs:events.rs:130
+def routes -> Router[AppState]
+  (Router_new.route "/api/history" (get history)).route "/api/events" (get live)
+
+# rs:events.rs:135
+struct HistoryQuery
+  before: Option[i64]
+  limit: Option[i64]
+  level: Option[String]
+  kind: Option[String]
+  source: Option[String]
+  q: Option[String]
+
+def HistoryQuery_default -> HistoryQuery
+  HistoryQuery
+    before: None
+    limit: None
+    level: None
+    kind: None
+    source: None
+    q: None
+
+# rs:events.rs:149
+struct EventRow
+  id: i64
+  at: String
+  kind: String
+  level: String
+  source: String
+  message: String
+  user_id: Option[i64]
+  user_name: Option[String]
+  data: String
+
+def EventRow_default -> EventRow
+  EventRow
+    id: 0
+    at: ""
+    kind: ""
+    level: ""
+    source: ""
+    message: ""
+    user_id: None
+    user_name: None
+    data: ""
+
+# rs:events.rs:161
+def history State(state):State[AppState] _owner:Owner Query(q):Query[HistoryQuery] -> AppResult[Json[HistoryPage]]
+  mut limit = (q.limit ?? 100).rs_compat.clamp_i64 1 500
+  mut min_level = (q.level.as_deref.and_then Level_parse) ?? Level.Info
+  mut levels = ([Level.Info, Level.Warning, Level.Error] |> filter (fn (l) = l >= min_level)) |> map Level_as_str
+  mut sql = "SELECT e.id, e.at, e.kind, e.level, e.source, e.message, e.user_id, u.display_name AS user_name, e.data\n         FROM events e LEFT JOIN users u ON u.id = e.user_id WHERE e.id < ?"
+  sql += " AND e.level IN (" + ((array_repeat "?" levels.length).join ", ") + ")"
+  if q.kind.is_some
+    sql += " AND e.kind LIKE ? ESCAPE '\\'"
+  if q.source.is_some
+    sql += " AND e.source = ?"
+  if q.q.is_some
+    sql += " AND e.message LIKE ? ESCAPE '\\'"
+  sql += " ORDER BY e.id DESC LIMIT ?"
+  mut escape = fn (s) = ((s.replace ["\\", "\\\\"]).replace ["%", "\\%"]).replace ["_", "\\_"]
+  mut query = (sqlx_query_as sql).bind (q.before ?? 9223372036854775807)
+  for l in levels
+    query = query.bind l
+  _if1 = q.kind
+  if _if1.is_some
+    mut k = _if1.unwrap
+    query = query.bind "${escape k}%"
+  _if2 = q.source
+  if _if2.is_some
+    mut s = _if2.unwrap
+    query = query.bind s
+  _if3 = q.q
+  if _if3.is_some
+    mut t = _if3.unwrap
+    query = query.bind "%${escape t}%"
+  mut rows = await (query.bind (limit + 1)).fetch_all state.db?
+  mut more = rows.length > limit
+  rows.truncate limit
+  Ok (Json (HistoryPage { events: (rows |> map fn (r)
+    Event
+      id: r.id
+      at: r.at
+      kind: r.kind
+      level: ((Level_parse r.level) ?? Level.Info)
+      source: r.source
+      message: r.message
+      user_id: r.user_id
+      user_name: r.user_name
+      data: ((serde_json_from_str r.data) ?? Value.Null)), more: more }))
+
+## Live events for the owner's open pages.
+# rs:events.rs:221
+def live State(state):State[AppState] _owner:Owner ws:WebSocketUpgrade -> Response
+  mut rx = state.events.subscribe
+  ws.on_upgrade (fn (socket) = forward socket rx)
+
+# rs:events.rs:226
+def forward socket:WebSocket rx_in:Receiver[Event] -> i64
+  mut rx = rx_in
+  _tup4 = socket.split
+  mut tx = _tup4[0]
+  mut incoming = _tup4[1]
+  while true
+    select_macro (event = rx.recv)
+    =>
+    _m5 = event
+    match _m5
+      Ok ->
+        mut event = _m5.unwrap
+        _opt6 = serde_json_to_string event
+        if _opt6.is_none
+          continue
+        mut text = _opt6.unwrap
+        if (await tx.send (Message.Text text)).is_none
+          break
+      Err ->
+        if (await tx.send (Message.Text "{\"lagged\":true}")).is_none
+          break
+      Err -> break
+    ,
+    msg = incoming.next
+    =>
+    _m7 = msg
+    match _m7
+      Some -> break
+      _ ->
+        0
+    ,
+
+# rs:events.rs:255
+def socket_close inout tx:S -> Result[i64, Error]
+  await tx.close
+

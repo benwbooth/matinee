@@ -1,0 +1,251 @@
+## Auto-ported from premiumize.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Premiumize's API (https://www.premiumize.me/api).
+# use serde::Deserialize
+# use serde_json::Value
+# use std::time::Duration
+# rs:premiumize.rs:8
+struct Premiumize
+  http: Client
+  base: String
+
+def Premiumize_default -> Premiumize
+  Premiumize
+    base: ""
+
+# rs:premiumize.rs:14
+struct Account
+  customer_id: Option[Value]
+  premium_until: Option[f64]
+  limit_used: Option[f64]
+  space_used: Option[f64]
+
+def Account_default -> Account
+  Account
+    customer_id: None
+    premium_until: None
+    limit_used: None
+    space_used: None
+
+# rs:premiumize.rs:24
+struct Transfer
+  id: String
+  name: String
+  message: Option[String]
+  status: String
+  progress: Option[f64]
+  folder_id: Option[String]
+  file_id: Option[String]
+
+def Transfer_default -> Transfer
+  Transfer
+    id: ""
+    name: ""
+    message: None
+    status: ""
+    progress: None
+    folder_id: None
+    file_id: None
+
+# rs:premiumize.rs:42
+struct Item
+  id: String
+  name: String
+  kind: String
+  size: Option[f64]
+  link: Option[String]
+
+def Item_default -> Item
+  Item
+    id: ""
+    name: ""
+    kind: ""
+    size: None
+    link: None
+
+## A file to fetch: its path inside the download and a direct link.
+# rs:premiumize.rs:55
+struct RemoteFile
+  path: String
+  size: i64
+  link: String
+
+def RemoteFile_default -> RemoteFile
+  RemoteFile
+    path: ""
+    size: 0
+    link: ""
+
+# rs:premiumize.rs:62
+enum PmError
+  Auth(String)
+  RateLimited
+  Other(String)
+
+# --- impl PmError (rs:premiumize.rs:69) ---
+# rs:premiumize.rs:70
+def PmError_fmt self:PmError inout f:Formatter -> Result
+  _m0 = self
+  match _m0
+    PmError.Auth(m) -> f += "Premiumize refused the API key: $m"
+    PmError.RateLimited -> f += "Premiumize is rate limiting Matinee"
+    PmError.Other(m) -> f += "$m"
+
+# --- impl PmError (rs:premiumize.rs:79) ---
+# type R = Result[T, PmError]
+# --- impl Premiumize (rs:premiumize.rs:83) ---
+# rs:premiumize.rs:84
+def Premiumize_new base:String -> Premiumize
+  Premiumize { http: ((reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 40)).build.expect "HTTP client"), base: (base.trim_end_matches "/") }
+
+# rs:premiumize.rs:91
+def Premiumize_call self:Premiumize key:String method:Method path:String query:Array[Array[String]] form:Array[Array[String]] -> Result[Value, String]
+  if key.is_empty
+    return Err (PmError.Auth "no API key set")
+  mut req = ((self.http.request method "${self.base}/$path").query [["apikey", key]]).query query
+  if not form.is_empty
+    req = req.form form
+  mut res = (await req.send).map_err (fn (e) = PmError.Other "can't reach Premiumize (${e.without_url})")?
+  mut status = res.status
+  if status.as_u16 == 429
+    return Err PmError.RateLimited
+  if (status.as_u16 == 401) or (status.as_u16 == 403)
+    return Err (PmError.Auth "HTTP ${status.as_u16}")
+  mut body = (await res.json).map_err (fn (e) = PmError.Other "unexpected reply from Premiumize: $e")?
+  if (body.get "status").and_then Value_as_str == Some "error"
+    mut msg = ((body.get "message").and_then Value_as_str) ?? "error"
+    mut lower = msg.to_lower
+    if ((lower.contains "customer_id" or lower.contains "api key") or lower.contains "not logged in") or (lower.contains "premium" and lower.contains "expired")
+      return Err (PmError.Auth msg)
+    if lower.contains "too many" or lower.contains "rate"
+      return Err PmError.RateLimited
+    return Err (PmError.Other msg)
+  Ok body
+
+# rs:premiumize.rs:122
+def Premiumize_account self:Premiumize key:String -> Result[Account, String]
+  mut v = await self.call key reqwest_Method_GET "account/info" [] []?
+  (serde_json_from_value v).map_err (fn (e) = PmError.Other e)
+
+# rs:premiumize.rs:128
+def Premiumize_cached self:Premiumize key:String hashes:Array[String] -> Result[Array[bool], String]
+  mut out = []
+  for chunk in hashes.chunks 50
+    mut items = chunk |> map (fn (h) = ["items[]", h])
+    mut v = await self.call key reqwest_Method_GET "cache/check" items []?
+    mut list = ((v.get "response").and_then Value_as_array).unwrap_or_default
+    out.extend ((0..chunk.length) |> map (fn (i) = ((list.get i).and_then Value_as_bool) ?? false))
+  Ok out
+
+# rs:premiumize.rs:139
+def Premiumize_create self:Premiumize key:String src:String -> Result[Array[String], String]
+  mut v = await self.call key reqwest_Method_POST "transfer/create" [] [["src", src]]?
+  mut id = ((v.get "id").and_then Value_as_str).ok_or_else (fn () = PmError.Other "Premiumize didn't return a transfer")?
+  Ok [id, ((v.get "name").and_then Value_as_str).unwrap_or_default]
+
+# rs:premiumize.rs:146
+def Premiumize_directdl self:Premiumize key:String src:String -> Result[Array[RemoteFile], String]
+  mut v = await self.call key reqwest_Method_POST "transfer/directdl" [] [["src", src]]?
+  mut list = ((v.get "content").and_then Value_as_array).unwrap_or_default
+  Ok (list |> filter_map (fn (f) = Some (RemoteFile { path: (f.get "path"?)?, size: (((f.get "size").and_then (fn (s) = s.as_u64.or_else (fn () = s.and_then (fn (x) = x.parse.ok)))) ?? 0), link: (f.get "link"?)? })))
+
+# rs:premiumize.rs:161
+def Premiumize_transfers self:Premiumize key:String -> Result[Array[Transfer], String]
+  mut v = await self.call key reqwest_Method_GET "transfer/list" [] []?
+  (serde_json_from_value ((v.get "transfers") ?? Value.Array [])).map_err (fn (e) = PmError.Other e)
+
+# rs:premiumize.rs:166
+def Premiumize_delete_transfer self:Premiumize key:String id:String -> Result[i64, String]
+  (await self.call key reqwest_Method_POST "transfer/delete" [] [["id", id]]) |> map drop
+
+# rs:premiumize.rs:170
+def Premiumize_delete_folder self:Premiumize key:String id:String -> Result[i64, String]
+  (await self.call key reqwest_Method_POST "folder/delete" [] [["id", id]]) |> map drop
+
+# rs:premiumize.rs:174
+def Premiumize_delete_item self:Premiumize key:String id:String -> Result[i64, String]
+  (await self.call key reqwest_Method_POST "item/delete" [] [["id", id]]) |> map drop
+
+# rs:premiumize.rs:178
+def Premiumize_list_folder self:Premiumize key:String id:String -> Result[Array[Item], String]
+  mut v = await self.call key reqwest_Method_GET "folder/list" [["id", id]] []?
+  (serde_json_from_value ((v.get "content") ?? Value.Array [])).map_err (fn (e) = PmError.Other e)
+
+# rs:premiumize.rs:184
+def Premiumize_files self:Premiumize key:String t:Transfer -> Result[Array[RemoteFile], String]
+  mut out = []
+  _if1 = t.folder_id.as_deref |> filter (fn (f) = not f.is_empty)
+  if _if1.is_some
+    mut folder = _if1.unwrap
+    mut stack = [[folder, ""]]
+    while true
+      _wl2 = stack.pop
+      if _wl2.is_none
+        break
+      _wt3 = _wl2.unwrap
+      mut id = _wt3[0]
+      mut prefix = _wt3[1]
+      for item in await self.list_folder key id?
+        mut path = rs_compat.if_else prefix.is_empty item.name "$prefix/${item.name}"
+        if item.kind == "folder"
+          stack.push [item.id, path]
+        else
+          _if4 = item.link
+          if _if4.is_some
+            mut link = _if4.unwrap
+            out.push (RemoteFile { path: path, size: (item.size ?? 0.0), link: link })
+  else
+    _if5 = t.file_id.as_deref |> filter (fn (f) = not f.is_empty)
+    if _if5.is_some
+      mut file = _if5.unwrap
+      mut v = await self.call key reqwest_Method_GET "item/details" [["id", file]] []?
+      _if6 = (v.get "link").and_then Value_as_str
+      if _if6.is_some
+        mut link = _if6.unwrap
+        out.push (RemoteFile { path: (((v.get "name").and_then Value_as_str) ?? t.name), size: (((v.get "size").and_then Value_as_f64) ?? 0.0), link: link })
+  out.sort_by (fn (a, b) = a.path.cmp b.path)
+  Ok out
+
+## The info hash in a magnet link, lowercase hex (base32 ones converted).
+# rs:premiumize.rs:214
+def magnet_hash magnet:String -> Option[String]
+  mut lower = magnet.to_lower
+  mut start = lower.rs_compat.str_find "xt=urn:btih:"? + "xt=urn:btih:".length
+  mut rest = magnet[rs_compat.range_from start]
+  mut hash = rest.rs_compat.str_chars.take_while (fn (c) = c.is_ascii_alphanumeric)
+  _m7 = hash.length
+  match _m7
+    40 ->
+      if hash.rs_compat.str_chars.all (fn (c) = c.is_ascii_hexdigit)
+        Some hash.to_lower
+    32 -> base32_to_hex hash
+    _ -> None
+
+# rs:premiumize.rs:226
+def base32_to_hex s:String -> Option[String]
+  mut bits: i64 = 0
+  mut n = 0
+  mut out = []
+  for c in s.to_upper.rs_compat.str_chars
+    mut v = match_expr c
+    bits = (bits << 5) | v
+    n += 5
+    if n >= 8
+      n -= 8
+      out.push (bits >> n)
+      bits = bits & ((1 << n) - 1)
+  (out.length == 20).then (fn () = out |> map (fn (b) = "$b"))
+
+# --- mod tests (rs:premiumize.rs:248) ---
+# use super::*
+# rs:premiumize.rs:252
+def hashes_from_magnets -> i64
+  assert_eq_macro (magnet_hash "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&dn=x").as_deref (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert_eq_macro (magnet_hash "magnet:?xt=urn:btih:VPG66AJDIVTYTK6N54ASGRLHRGV433YB").as_deref (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert_eq_macro (magnet_hash "https://example.org/x.torrent") None
+

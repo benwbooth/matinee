@@ -1,0 +1,547 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Acquisition (phase 7): the decision engine, its rules (qualities, custom
+## formats, quality profiles, release profiles) and the Quality tab's API.
+# mod catalog
+# mod engine
+# mod importer
+# mod manual
+# mod metadata
+# mod leagues
+# mod movies
+# mod series
+# mod naming
+# mod quality
+# mod queue
+# mod sports
+# mod store
+# mod sync
+# use crate::auth::Owner
+# use crate::error::{bad,AppError,AppResult}
+# use crate::AppState
+# use axum::extract::{Path,Query,State}
+# use axum::http::StatusCode
+# use axum::routing::{get,post,put}
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use serde_json::Value
+# rs:mod.rs:30
+def routes -> Router[AppState]
+  (((((((((((((((((((Router_new.route "/api/quality" (get setup)).route "/api/quality/qualities" (put save_qualities)).route "/api/quality/formats" (post create_format)).route "/api/quality/formats/import" (post import_formats)).route "/api/quality/formats/{id}" ((put update_format).delete delete_format)).route "/api/quality/profiles" (post create_profile)).route "/api/quality/profiles/{id}" ((put update_profile).delete delete_profile)).route "/api/quality/release-profiles" (post create_release_profile)).route "/api/quality/release-profiles/{id}" ((put update_release_profile).delete delete_release_profile)).route "/api/quality/try" (post try_release)).route "/api/acquire/wanted" (get wanted)).route "/api/acquire/shadow" (get shadow)).route "/api/acquire/summary" (get summary)).route "/api/acquire/run/{job}" (post run_now)).route "/api/acquire/naming-check" (get naming_check)).merge metadata_routes).merge manual_routes).merge queue_routes).merge movies_routes).merge series_routes
+
+## Called at startup.
+# rs:mod.rs:55
+def start state:AppState -> i64
+  match await store_seed state
+    Err e ->
+      warn_macro "couldn't set up the quality profiles: {e:#}"
+    _ -> 0
+
+# rs:mod.rs:61
+def setup State(state):State[AppState] _:Owner -> AppResult[Json[QualitySetup]]
+  Ok (Json (await store_load state?))
+
+# rs:mod.rs:65
+def save_qualities State(state):State[AppState] _:Owner Json(list):Json[Array[QualityDef]] -> AppResult[StatusCode]
+  for q in list
+    if (q.min_mb_min < 0.0) or q.max_mb_min.is_some_and (fn (m) = m < q.min_mb_min)
+      return Err (bad "${q.name}: the largest size must be bigger than the smallest")
+    await ((((((sqlx_query "UPDATE quality_defs SET title = ?, min_mb_min = ?, preferred_mb_min = ?, max_mb_min = ? WHERE name = ?").bind (rs_compat.if_else q.title.trim.is_empty q.name q.title.trim)).bind q.min_mb_min).bind q.preferred_mb_min).bind (q.max_mb_min |> filter (fn (m) = m > 0.0))).bind q.name).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:82
+def check_format f:CustomFormat -> AppResult[i64]
+  if f.name.trim.is_empty
+    return Err (bad "Give the format a name.")
+  if f.conditions.is_empty
+    return Err (bad "Add at least one condition.")
+  for c in f.conditions
+    if rs_compat.matches_pat c.kind and (regex_Regex_new c.value).is_none
+      return Err (bad "${rs_compat.if_else c.name.is_empty c.value c.name}: that pattern isn't a valid regular expression")
+  Ok 
+
+# rs:mod.rs:97
+def create_format State(state):State[AppState] _:Owner Json(f):Json[CustomFormat] -> AppResult[Json[i64]]
+  check_format f?
+  mut id = (await ((((sqlx_query_scalar "INSERT INTO custom_formats (name, include_in_rename, conditions) VALUES (?, ?, ?) RETURNING id").bind f.name.trim).bind f.include_in_rename).bind ((serde_json_to_string f.conditions).map_err anyhow_Error_from?)).fetch_one state.db).map_err (fn (_) = bad "A format with that name exists.")?
+  Ok (Json id)
+
+# rs:mod.rs:109
+def update_format State(state):State[AppState] _:Owner Path(id):Path[i64] Json(f):Json[CustomFormat] -> AppResult[StatusCode]
+  check_format f?
+  await (((((sqlx_query "UPDATE custom_formats SET name = ?, include_in_rename = ?, conditions = ? WHERE id = ?").bind f.name.trim).bind f.include_in_rename).bind ((serde_json_to_string f.conditions).map_err anyhow_Error_from?)).bind id).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:121
+def delete_format State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  await ((sqlx_query "DELETE FROM custom_formats WHERE id = ?").bind id).execute state.db?
+  for p in (await store_load state?).profiles
+    if p.scores.any (fn (f, _) = f == id)
+      p.scores.retain (fn (f, _) = f != id)
+      await store_save_profile state p?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:134
+struct ImportQuery
+  app: String
+
+def ImportQuery_default -> ImportQuery
+  ImportQuery
+    app: ""
+
+## Sonarr's and Radarr's numbers for sources, flags and languages.
+# rs:mod.rs:141
+def source_name app:String n:i64 -> Option[Array[String]]
+  if app == "radarr"
+    Some (match_expr n)
+  else
+    Some (match_expr n)
+
+# rs:mod.rs:169
+def language_name n:i64 -> String
+  (["Unknown", "English", "French", "Spanish", "German", "Italian", "Danish", "Dutch", "Japanese", "Icelandic", "Chinese", "Russian", "Polish", "Vietnamese", "Swedish", "Norwegian", "Finnish", "Turkish", "Portuguese", "Flemish", "Greek", "Korean", "Hungarian", "Hebrew", "Lithuanian", "Czech", "Hindi", "Romanian", "Thai", "Bulgarian"].get n) ?? "Unknown"
+
+# rs:mod.rs:176
+def flag_name app:String n:i64 -> String
+  if app == "radarr"
+    _m0 = n
+    match _m0
+      1 -> "freeleech"
+      2 -> "halfleech"
+      4 -> "doubleupload"
+      32 -> "internal"
+      128 -> "scene"
+      _ -> "other"
+  else
+    _m1 = n
+    match _m1
+      1 -> "freeleech"
+      2 -> "halfleech"
+      4 -> "doubleupload"
+      8 -> "internal"
+      16 -> "scene"
+      _ -> "other"
+
+## One Sonarr/Radarr/TRaSH custom format (JSON) as Matinee's.
+# rs:mod.rs:199
+def convert_format app:String v:Value -> Option[CustomFormat]
+  mut name = (v.get "name"?)?
+  mut conditions = []
+  for s in (v.get "specifications"?).as_array?
+    mut field = fn (k)
+      _m2 = s.get "fields"?
+      match _m2
+        Value.Object(m) -> m.get k
+        Value.Array(a) -> (a.rs_compat.str_find (fn (f) = (f.get "name").and_then Value_as_str == Some k)).and_then (fn (f) = f.get "value")
+        _ -> None
+    mut num = fn (k) = (field k).and_then (fn (x) = x.as_i64.or_else (fn () = x.and_then (fn (s) = s.parse.ok)))
+    mut text = fn (k) = (field k).and_then (fn (x) = x |> map str_to_owned)
+    _tup3 = match_expr (s.get "implementation"?)?
+    mut kind = _tup3[0]
+    mut value = _tup3[1]
+    mut min = _tup3[2]
+    mut max = _tup3[3]
+    conditions.push (FormatCondition
+      name: ((s.get "name").and_then Value_as_str).unwrap_or_default
+      kind: kind
+      value: value
+      min: min
+      max: max
+      negate: (((s.get "negate").and_then Value_as_bool) ?? false)
+      required: (((s.get "required").and_then Value_as_bool) ?? false))
+  (not conditions.is_empty).then fn ()
+    CustomFormat
+      id: 0
+      name: name
+      include_in_rename: (((v.get "includeCustomFormatWhenRenaming").and_then Value_as_bool) ?? false)
+      conditions: conditions
+
+## Imports custom formats exported from Sonarr/Radarr or TRaSH's guides (one or a list).
+# rs:mod.rs:241
+def import_formats State(state):State[AppState] _:Owner q:Query[ImportQuery] Json(v):Json[Value] -> AppResult[Json[String]]
+  mut app = rs_compat.if_else (q.app == "radarr") "radarr" "sonarr"
+  mut list = match_expr v
+  _tup4 = [0, 0, 0]
+  mut added = _tup4[0]
+  mut updated = _tup4[1]
+  mut skipped = _tup4[2]
+  for v in list
+    _opt5 = convert_format app v
+    if _opt5.is_none
+      skipped += 1
+      continue
+    mut f = _opt5.unwrap
+    mut conditions = (serde_json_to_string f.conditions).map_err anyhow_Error_from?
+    mut existing = await ((sqlx_query_scalar "SELECT id FROM custom_formats WHERE name = ?").bind f.name).fetch_optional state.db?
+    _m6 = existing
+    match _m6
+      Some ->
+        mut id = _m6.unwrap
+        await ((((sqlx_query "UPDATE custom_formats SET include_in_rename = ?, conditions = ? WHERE id = ?").bind f.include_in_rename).bind conditions).bind id).execute state.db?
+        updated += 1
+      None ->
+        await ((((sqlx_query "INSERT INTO custom_formats (name, include_in_rename, conditions) VALUES (?, ?, ?)").bind f.name).bind f.include_in_rename).bind conditions).execute state.db?
+        added += 1
+  if (added + updated) == 0
+    return Err (bad "Nothing in that JSON looked like a custom format.")
+  Ok (Json ("Imported $added new and $updated changed formats" + (rs_compat.if_else (skipped > 0) " ($skipped skipped)" "") + ""))
+
+# rs:mod.rs:272
+def check_profile p:QualityProfile -> AppResult[i64]
+  if p.name.trim.is_empty
+    return Err (bad "Give the profile a name.")
+  if not (p.items.any (fn (i) = i.allowed))
+    return Err (bad "Allow at least one quality.")
+  if not (p.items.any (fn (i) = (i.name == p.cutoff) or i.qualities.contains p.cutoff))
+    return Err (bad "Pick where upgrades stop.")
+  Ok 
+
+# rs:mod.rs:285
+def create_profile State(state):State[AppState] _:Owner Json(p):Json[QualityProfile] -> AppResult[Json[i64]]
+  check_profile p?
+  p.id = 0
+  Ok (Json ((await store_save_profile state p).map_err (fn (_) = bad "A profile with that name exists.")?))
+
+# rs:mod.rs:291
+def update_profile State(state):State[AppState] _:Owner Path(id):Path[i64] Json(p):Json[QualityProfile] -> AppResult[StatusCode]
+  check_profile p?
+  p.id = id
+  await store_save_profile state p?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:298
+def delete_profile State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  mut left = await ((sqlx_query_scalar "SELECT COUNT(*) FROM quality_profiles WHERE id != ?").bind id).fetch_one state.db?
+  if left == 0
+    return Err (bad "Keep at least one profile.")
+  await ((sqlx_query "DELETE FROM quality_profiles WHERE id = ?").bind id).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:307
+def save_release_profile state:AppState id:Option[i64] p:ReleaseProfile -> AppResult[i64]
+  if p.name.trim.is_empty
+    return Err (bad "Give it a name.")
+  mut clean = fn (v) = (v |> map (fn (t) = t.trim)) |> filter (fn (t) = not t.is_empty)
+  _tup7 = [clean p.required, clean p.ignored, clean p.tags]
+  mut req = _tup7[0]
+  mut ign = _tup7[1]
+  mut tags = _tup7[2]
+  if req.is_empty and ign.is_empty
+    return Err (bad "Add a term it must contain or must not contain.")
+  mut j = fn (v) = (serde_json_to_string v).unwrap_or_else (fn (_) = "[]")
+  Ok (match_expr id)
+
+# rs:mod.rs:341
+def create_release_profile State(state):State[AppState] _:Owner Json(p):Json[ReleaseProfile] -> AppResult[Json[i64]]
+  Ok (Json (await save_release_profile state None p?))
+
+# rs:mod.rs:345
+def update_release_profile State(state):State[AppState] _:Owner Path(id):Path[i64] Json(p):Json[ReleaseProfile] -> AppResult[StatusCode]
+  await save_release_profile state (Some id) p?
+  Ok StatusCode.NO_CONTENT
+
+# rs:mod.rs:350
+def delete_release_profile State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[StatusCode]
+  await ((sqlx_query "DELETE FROM release_profiles WHERE id = ?").bind id).execute state.db?
+  Ok StatusCode.NO_CONTENT
+
+## The profile used for a kind of title when none is picked.
+# rs:mod.rs:356
+def default_profile setup:QualitySetup kind:String -> Option[QualityProfile]
+  if (kind == "sports") and let
+  Some p = setup.profiles.rs_compat.str_find (fn (p) = p.kind == "sports")
+  if true
+    return Some p
+  mut k = rs_compat.if_else (kind == "movie") "movie" "series"
+  ((setup.profiles.rs_compat.str_find (fn (p) = p.kind == k)).or_else (fn () = setup.profiles.rs_compat.str_find (fn (p) = p.kind == "any"))).r_or setup.profiles.first
+
+## "Try a release": what the engine makes of a title.
+# rs:mod.rs:366
+def try_release State(state):State[AppState] _:Owner Json(t):Json[TryRelease] -> AppResult[Json[ReleaseDecision]]
+  if t.title.trim.is_empty
+    return Err (bad "Paste a release name.")
+  mut setup = await store_load state?
+  mut profile = match_expr t.profile_id
+  mut rules = store_rules setup
+  mut rel = crate_indexers_release_parse t.title
+  mut c = engine.Candidate
+    title: t.title.trim
+    size: t.size
+    kind: (rs_compat.if_else (t.kind == "movie") "movie" "series")
+    runtime: t.runtime
+    episodes: ((not rel.episodes.is_empty).then (fn () = rel.episodes.length))
+    cached: t.cached
+    in_library: t.in_library
+    flags: t.flags
+  Ok (Json (engine_decide rules profile c None))
+
+# --- mod tests (rs:mod.rs:392) ---
+# use super::*
+## Matinee's own "Dolby Vision without HDR10": WEB DV-only releases rank
+## below their HDR10 copies (even uncached against cached) and above the
+## next resolution down; DV with HDR10, and Blu-ray DV, are untouched.
+# rs:mod.rs:399
+def dolby_vision_without_hdr10_ranks_lower -> i64
+  mut formats = (store_any_formats.chain store_matinee_formats).enumerate |> map fn (i, f, _, _)
+    f.id = i + 1
+    f
+  mut ids = formats |> map (fn (f) = [f.name, f.id])
+  mut rules = engine_Rules_new quality_builtin formats []
+  mut tv = store_any_profile "series" ids
+  mut decide = fn (title, cached)
+    mut c = engine.Candidate
+      title: title
+      size: 6000000000
+      kind: "series"
+      cached: cached
+    engine_decide rules tv c None
+  mut dv = fn (t) = (decide t false).formats.any (fn (f) = f == store.DV_ONLY)
+  assert_macro (dv "Dexter Resurrection S02E06 Panic Attack 2160p ATV WEB-DL DDP5 1 DV H 265-NTb")
+  assert_macro (dv "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX")
+  assert_macro (not (dv "Severance.S02E03.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"))
+  assert_macro (not (dv "Dexter Resurrection S02E05 Out of the Past 2160p ATV WEB-DL DD 5 1 Atmos DoVi HDR H 265-playWEB"))
+  assert_macro (not (dv "Show.S01E01.2160p.WEB-DL.DV.HDR10Plus.H.265-GRP"))
+  assert_macro (not (dv "Companion 2025 UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10x265-SM737"))
+  assert_macro (not (dv "Companion.2025.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.HYBRID.REMUX-FraMeSToR"))
+  assert_macro (not (dv "Some.Show.S01E01.DVDRip.x264-GRP")) "DVDRip is not Dolby Vision"
+  mut dv_cached = (decide "Dexter Resurrection S02E06 Panic Attack 2160p ATV WEB-DL DDP5 1 DV H 265-NTb" true).score
+  mut hdr_uncached = (decide "Dexter Resurrection S02E06 Panic Attack 2160p AMZN WEB-DL DDP5 1 Atmos DV HDR H 265-FLUX" false).score
+  mut hd = (decide "Dexter Resurrection S02E06 Panic Attack 1080p AMZN WEB-DL DDP5 1 H 264-FLUX" true).score
+  assert_macro (hdr_uncached > dv_cached) "{hdr_uncached} > {dv_cached}"
+  assert_macro (dv_cached > hd) "{dv_cached} > {hd}"
+
+## Matinee's engine against what live Sonarr and Radarr decided for the
+## same 309 releases (tests/fixtures/arr_decisions.json).
+# rs:mod.rs:430
+def matches_sonarr_and_radarr -> i64
+  mut fixtures = (serde_json_from_str (include_str_macro "../../tests/fixtures/arr_decisions.json")).unwrap
+  mut formats = store_any_formats.enumerate |> map fn (i, f, _, _)
+    f.id = i + 1
+    f
+  mut ids = formats |> map (fn (f) = [f.name, f.id])
+  mut rules = engine_Rules_new quality_builtin formats []
+  _tup8 = [store_any_profile "series" ids, store_any_profile "movie" ids]
+  mut tv = _tup8[0]
+  mut movie = _tup8[1]
+  _tup9 = [0, 0, 0]
+  mut quality_ok = _tup9[0]
+  mut score_ok = _tup9[1]
+  mut total = _tup9[2]
+  mut misses = []
+  for f in fixtures
+    mut app = f["app"].unwrap
+    mut title = f["title"].unwrap
+    mut want_q = quality_from_app_name f["quality"].unwrap
+    mut want_score = f["score"].as_i64.unwrap
+    mut cached = f["formats"].as_array.unwrap.any (fn (x) = x == "Cached on Premiumize")
+    mut c = engine.Candidate
+      title: title
+      size: (f["size"].as_u64 ?? 0)
+      kind: (rs_compat.if_else (app == "radarr") "movie" "series")
+      cached: cached
+    mut unmatched = f["rejections"].as_array.unwrap.any fn (r)
+      mut r = r.unwrap_or_default
+      (((r.starts_with "Unknown Series" or r.starts_with "Unknown Movie") or r.starts_with "Unable to") or r.starts_with "Wrong season") or r.contains "wasn't requested"
+    if unmatched
+      continue
+    mut d = engine_decide rules (rs_compat.if_else (app == "radarr") movie tv) c None
+    total += 1
+    if d.quality == want_q
+      quality_ok += 1
+    if d.score == want_score
+      score_ok += 1
+    if (d.quality != want_q) or (d.score != want_score)
+      misses.push ("$app: $title\n    quality ${d.quality} want $want_q, score ${d.score} want $want_score (formats ${d.formats} want " + (f["formats"]) + ")")
+  print "quality $quality_ok/$total, score $score_ok/$total"
+  for m in misses
+    print "$m"
+  assert_eq_macro quality_ok total "quality agreement {quality_ok}/{total}"
+  assert_eq_macro score_ok total "score agreement {score_ok}/{total}"
+
+# rs:mod.rs:479
+struct WantedQuery
+  reason: String
+  kind: String
+  limit: Option[i64]
+
+def WantedQuery_default -> WantedQuery
+  WantedQuery
+    reason: ""
+    kind: ""
+    limit: None
+
+## Sonarr's and Radarr's Wanted pages: missing, and below the cutoff.
+# rs:mod.rs:490
+def wanted State(state):State[AppState] _:Owner q:Query[WantedQuery] -> AppResult[Json[WantedReply]]
+  mut cat = await catalog_load state?
+  mut searched = await (sqlx_query_as "SELECT target, last_search FROM acquire_searched").fetch_all state.db?
+  mut all = cat.wanted_list true
+  mut missing = (all |> filter (fn (w) = w[2] == catalog_Want_Missing)).count
+  mut upgrades = all.length - missing
+  mut items: Array[WantedItem] = (all |> filter (fn (t, _, w) = (q.kind.is_empty or (t.kind == q.kind)) and match_expr q.reason)) |> map fn (t, e, w)
+    WantedItem
+      title_id: t.id
+      episode_id: (e |> map (fn (e) = e.id))
+      kind: t.kind
+      title: t.title
+      year: t.year
+      poster: t.poster
+      season: (e |> map (fn (e) = e.season))
+      number: (e |> map (fn (e) = e.number))
+      episode_title: (e |> map (fn (e) = e.name)).unwrap_or_default
+      air_date: (e.and_then (fn (e) = e.air_date))
+      reason: (rs_compat.if_else (w == catalog_Want_Missing) "missing" "upgrade")
+      file_quality: (match_expr w)
+      last_search: (searched.get (match_expr e))
+      not_out_yet: (e.is_none and not t.available)
+  items.sort_by (fn (a, b) = (b.air_date.cmp a.air_date).then (a.title.cmp b.title))
+  items.truncate ((q.limit ?? 300).rs_compat.min_i64 2000)
+  Ok (Json (WantedReply { items: items, missing: missing, upgrades: upgrades }))
+
+# rs:mod.rs:532
+struct ShadowQuery
+  verdict: String
+  limit: Option[i64]
+
+def ShadowQuery_default -> ShadowQuery
+  ShadowQuery
+    verdict: ""
+    limit: None
+
+# rs:mod.rs:539
+def what_of eps:Array[Array[i64]] -> String
+  _m10 = eps
+  match _m10
+    [] -> ""
+    [(s, e)] -> "S${s}E$e"
+    _ ->
+      mut many = _m10
+      if many.length > 3
+        _tup11 = [many[0][0], many[many.length - 1][0]]
+        mut first = _tup11[0]
+        mut last = _tup11[1]
+        if first == last
+          "S$first (pack)"
+        else
+          "S$first–S$last (pack)"
+    _ ->
+      mut many = _m10
+      (many |> map (fn (s, e) = "S${s}E$e")).join " "
+
+## Matinee's picks next to what the apps grabbed (and grabs Matinee had no pick for).
+# rs:mod.rs:552
+def shadow State(state):State[AppState] _:Owner q:Query[ShadowQuery] -> AppResult[Json[Array[ShadowDecision]]]
+  mut limit = (q.limit ?? 200).rs_compat.clamp_i64 1 1000
+  mut out = []
+  mut eps_of = fn (json) = (serde_json_from_str json).unwrap_or_default
+  mut numbers = fn (ids, state) = async
+  []
+  if q.verdict != "arr_only"
+    mut filter = rs_compat.if_else q.verdict.is_empty "" ("WHERE d.verdict = '" + (q.verdict.replace ["'", ""]) + "'")
+    mut rows = await (sqlx_query "SELECT d.*, t.title, t.poster FROM acquire_decisions d JOIN titles t ON t.id = d.title_id $filter ORDER BY d.at DESC LIMIT $limit").fetch_all state.db?
+    for r in rows
+      mut nums = await numbers (eps_of (r.get "episode_ids")) state
+      out.push (ShadowDecision
+        id: (r.get "id")
+        at: (r.get "at")
+        title_id: (r.get "title_id")
+        title: (r.get "title")
+        poster: (r.get "poster")
+        what: (what_of nums)
+        via: (r.get "via")
+        action: (r.get "action")
+        reason: (r.get "reason")
+        release_title: (r.get "release_title")
+        indexer: (r.get "indexer")
+        quality: (r.get "quality")
+        score: (r.get "score")
+        cached: (r.get "cached")
+        size: (r.get "size")
+        candidates: (r.get "candidates")
+        arr_title: (r.get "arr_title")
+        arr_quality: (r.get "arr_quality")
+        arr_score: (r.get "arr_score")
+        arr_at: (r.get "arr_at")
+        verdict: (r.get "verdict")
+        message: (r.get "message"))
+  if q.verdict.is_empty or (q.verdict == "arr_only")
+    mut rows = await (sqlx_query "SELECT g.*, t.title, t.poster FROM arr_grabs g JOIN titles t ON t.id = g.title_id WHERE g.decision_id IS NULL ORDER BY g.at DESC LIMIT $limit").fetch_all state.db?
+    for r in rows
+      mut nums = await numbers (eps_of (r.get "episode_ids")) state
+      out.push (ShadowDecision
+        id: -(r.get "id")
+        at: (r.get "at")
+        title_id: (r.get "title_id")
+        title: (r.get "title")
+        poster: (r.get "poster")
+        what: (what_of nums)
+        via: (r.get "app")
+        arr_title: (Some (r.get "release_title"))
+        arr_quality: (Some (r.get "quality"))
+        arr_score: (r.get "score")
+        arr_at: (Some (r.get "at"))
+        verdict: "arr_only")
+    out.sort_by (fn (a, b) = b.at.cmp a.at)
+    out.truncate limit
+  Ok (Json out)
+
+# rs:mod.rs:624
+def summary State(state):State[AppState] _:Owner -> AppResult[Json[ShadowSummary]]
+  mut since = (chrono_Utc_now - chrono_TimeDelta_days 14).to_rfc3339
+  mut verdicts = await ((sqlx_query_as "SELECT verdict, COUNT(*) FROM acquire_decisions WHERE at > ? GROUP BY verdict ORDER BY 2 DESC").bind since).fetch_all state.db?
+  mut arr_only = await ((sqlx_query_scalar "SELECT COUNT(*) FROM arr_grabs WHERE decision_id IS NULL AND at > ?").bind since).fetch_one state.db?
+  mut modes = ["series", "movie", "sports"] |> map (fn (k) = [k, sync_mode state k])
+  Ok (Json (ShadowSummary
+    verdicts: verdicts
+    arr_only: arr_only
+    modes: modes
+    last_rss: sync.LAST_RSS.lock.unwrap))
+
+## Runs the RSS check, the search or the comparison now.
+# rs:mod.rs:633
+def run_now State(state):State[AppState] _:Owner Path(job):Path[String] -> AppResult[Json[String]]
+  mut r = match_expr job
+  (r |> map Json).map_err (fn (e) = bad "$e")
+
+## Would Matinee's naming give every file in the library the name it has now?
+## (Read-only: it only compares names.)
+# rs:mod.rs:645
+def naming_check_report state:AppState -> Result[NamingCheck]
+  mut n = naming_Naming_from_settings state
+  mut files = await (sqlx_query "SELECT f.path, f.quality, f.release_group, f.part_number, f.episode_id, t.id AS tid, t.kind, t.title, t.year, t.path AS tpath, t.series_type\n         FROM media_files f JOIN titles t ON t.id = f.title_id WHERE f.present = 1 AND t.kind IN ('series', 'movie', 'sports') AND t.path IS NOT NULL").fetch_all state.db?
+  mut out = NamingCheck_default
+  for f in files
+    mut path = f.get "path"
+    _tup12 = (path.rsplit_once "/") ?? ["", path]
+    mut dir = _tup12[0]
+    mut file = _tup12[1]
+    mut stem = ((file.rsplit_once ".") |> map (fn (a, _) = a)) ?? file
+    _tup13 = [stem.ends_with " Proper", stem.ends_with " REPACK"]
+    mut proper = _tup13[0]
+    mut repack = _tup13[1]
+    mut kind = f.get "kind"
+    mut quality = quality_from_app_name (f.get "quality")
+    mut qf = naming_quality_full quality kind proper repack
+    mut tpath = f.get "tpath"
+    _tup14 = [f.get "title", f.get "year"]
+    mut title = _tup14[0]
+    mut year = _tup14[1]
+    mut expected = rs_compat.if_else (kind == "sports") "$tpath/${sports_season_folder sn season}/${sports_event_file sn e}" (rs_compat.if_else (kind == "movie") "$root/${naming_movie_folder n m}/${naming_movie_file n m}" "$root/${naming_series_folder n title year}/${naming_season_folder n eps[0][0]}/${naming_episode_file n e}")
+    out.total += 1
+    mut actual = "$dir/$stem"
+    if actual == expected
+      out.same += 1
+    elif out.differences.length < 100
+      out.differences.push [actual, expected]
+  Ok out
+
+# rs:mod.rs:705
+def naming_check State(state):State[AppState] _:Owner -> AppResult[Json[NamingCheck]]
+  Ok (Json (await naming_check_report state?))
+

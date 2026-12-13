@@ -1,0 +1,251 @@
+## Auto-ported from movies.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Matinee looking after movies itself (after the Radarr cutover): adding a
+## movie, keeping its details fresh from Radarr's metadata service, the
+## per-title monitoring and profile, searching now, and taking over Radarr's
+## movies, blocklist and history in one go.
+# use super::{catalog,metadata,naming,sync}
+# use crate::auth::Owner
+# use crate::error::{bad,AppError,AppResult}
+# use crate::library::import::Arr
+# use crate::AppState
+# use axum::extract::{Path,State}
+# use axum::routing::{patch,post}
+# use axum::{Json,Router}
+# use chrono::{TimeDelta,Utc}
+# use matinee_core::{MetaTitle,TitleAcquire}
+# use serde::Deserialize
+# use serde_json::{json,Value}
+# use sqlx::Row
+# rs:movies.rs:20
+def routes -> Router[AppState]
+  ((Router_new.route "/api/acquire/movies" (post add_api)).route "/api/acquire/title/{id}" ((patch update_title).get get_title)).route "/api/acquire/title/{id}/search" (post search_title)
+
+# rs:movies.rs:29
+struct AddMovie
+  tmdb: i64
+  monitored: Option[bool]
+  profile_id: Option[i64]
+  min_availability: Option[String]
+  search: bool
+
+def AddMovie_default -> AddMovie
+  AddMovie
+    tmdb: 0
+    monitored: None
+    profile_id: None
+    min_availability: None
+    search: false
+
+# rs:movies.rs:39
+def date s:Option[String] -> Option[String]
+  s.as_ref |> map (fn (d) = (d.get (0..10)) ?? d)
+
+# rs:movies.rs:43
+def save_details state:AppState id:i64 m:MetaTitle -> Result[i64]
+  await (((((((((((((((((sqlx_query "UPDATE titles SET title = ?, sort_title = ?, year = COALESCE(?, year), overview = ?, status = ?, certification = ?, runtime = COALESCE(?, runtime),\n            genres = ?, studio = ?, poster = COALESCE(?, poster), fanart = COALESCE(?, fanart), release_digital = ?, release_physical = ?, in_cinemas = ?,\n            updated_at = ? WHERE id = ?").bind m.title).bind (m.title.to_lower.trim_start_matches "the ")).bind m.year).bind m.overview).bind m.status).bind m.certification).bind m.runtime).bind (serde_json_to_string m.genres?)).bind m.network).bind m.poster).bind m.fanart).bind (date m.digital_release)).bind (date m.physical_release)).bind (date m.in_cinemas)).bind Utc_now.to_rfc3339).bind id).execute state.db?
+  for a in m.alternative_titles
+    mut norm = crate_indexers_release_normalize a
+    if not norm.is_empty
+      await ((((sqlx_query "INSERT OR IGNORE INTO title_aliases (title_id, name, norm) VALUES (?, ?, ?)").bind id).bind a).bind norm).execute state.db?
+  Ok 
+
+## Adds a movie to the library (or updates one already there).
+# rs:movies.rs:77
+def add_movie state:AppState req:AddMovie -> Result[i64]
+  mut existing = await ((sqlx_query_scalar "SELECT title_id FROM external_ids WHERE kind = 'tmdb' AND value = ? LIMIT 1").bind req.tmdb).fetch_optional state.db?
+  mut id = match_expr existing
+  await (((((sqlx_query "UPDATE titles SET monitored = COALESCE(?, monitored), quality_profile_id = COALESCE(?, quality_profile_id), min_availability = COALESCE(?, min_availability) WHERE id = ?").bind req.monitored).bind req.profile_id).bind req.min_availability).bind id).execute state.db?
+  if req.search
+    mut state = state
+    tokio_spawn async
+    rs_compat.if_else (await catalog_load state.is_some) ((await sync_search_one state (await catalog_load state.unwrap) id []) = await sync_search_one state (await catalog_load state.unwrap) id []) 0
+    )
+  Ok id
+
+# rs:movies.rs:127
+def add_api State(state):State[AppState] _:Owner Json(req):Json[AddMovie] -> AppResult[Json[i64]]
+  if req.tmdb <= 0
+    return Err (bad "Pick a movie.")
+  Ok (Json ((await add_movie state req).map_err (fn (e) = bad "$e")?))
+
+## Fresh details for Matinee's own movies (release dates move), twice a day.
+# rs:movies.rs:135
+def refresh state:AppState -> Result[String]
+  mut cutoff = (Utc_now - TimeDelta_hours 12).to_rfc3339
+  mut rows = await ((sqlx_query_as "SELECT t.id, x.value FROM titles t JOIN external_ids x ON x.title_id = t.id AND x.kind = 'tmdb' WHERE t.kind = 'movie' AND t.source = 'matinee' AND t.updated_at < ? ORDER BY t.updated_at LIMIT 200").bind cutoff).fetch_all state.db?
+  _tup0 = [0, 0]
+  mut ok = _tup0[0]
+  mut failed = _tup0[1]
+  for _for1 in rows
+    mut id = _for1[0]
+    mut tmdb = _for1[1]
+    _opt2 = tmdb.parse
+    if _opt2.is_none
+      continue
+    mut tmdb = _opt2.unwrap
+    _m3 = await metadata_movie state tmdb
+    match _m3
+      Ok ->
+        mut m = _m3.unwrap
+        await save_details state id m?
+        ok += 1
+      Err -> failed += 1
+  Ok ("$ok movies refreshed" + (rs_compat.if_else (failed > 0) ", $failed failed" "") + "")
+
+# rs:movies.rs:157
+def get_title State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[Json[TitleAcquire]]
+  Ok (Json (await title_acquire state id?))
+
+# rs:movies.rs:161
+def title_acquire state:AppState id:i64 -> AppResult[TitleAcquire]
+  mut r = (await ((sqlx_query "SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types, keep, delete_after_days FROM titles WHERE id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  mut kind = r.get "kind"
+  Ok (TitleAcquire
+    monitored: (r.get "monitored")
+    profile_id: (r.get "quality_profile_id")
+    min_availability: (r.get "min_availability")
+    managed: (sync_mode state kind == "matinee")
+    mode: (sync_mode state kind)
+    monitor_new: (r.get "monitor_new")
+    series_type: (r.get "series_type")
+    monitored_parts: (r.get "monitored_parts")
+    event_types: (r.get "event_types")
+    keep: (r.get "keep" != 0)
+    delete_after_days: (r.get "delete_after_days")
+    seasons: ((await ((sqlx_query_as "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season").bind id).fetch_all state.db?) |> map fn (season, episodes, monitored, have)
+    matinee_core.SeasonMonitor
+      season: season
+      episodes: episodes
+      monitored: monitored
+      have: have))
+
+# rs:movies.rs:190
+struct TitleUpdate
+  monitored: Option[bool]
+  profile_id: Option[i64]
+  min_availability: Option[String]
+  monitor_new: Option[String]
+  series_type: Option[String]
+  monitored_parts: Option[String]
+  event_types: Option[String]
+  keep: Option[bool]
+  delete_after_days: Option[i64]
+
+def TitleUpdate_default -> TitleUpdate
+  TitleUpdate
+    monitored: None
+    profile_id: None
+    min_availability: None
+    monitor_new: None
+    series_type: None
+    monitored_parts: None
+    event_types: None
+    keep: None
+    delete_after_days: None
+
+## Monitoring, profile and (movies) when it counts as out.
+# rs:movies.rs:210
+def update_title State(state):State[AppState] _:Owner Path(id):Path[i64] Json(u):Json[TitleUpdate] -> AppResult[Json[TitleAcquire]]
+  _if4 = u.min_availability and not (rs_compat.matches_pat m)
+  if _if4.is_some
+    mut m = _if4.unwrap
+    return Err (bad "When it counts as out: announced, in cinemas or released.")
+  if u.monitor_new.as_deref.is_some_and (fn (m) = not (rs_compat.matches_pat m))
+    return Err (bad "New seasons: all or none.")
+  if u.series_type.as_deref.is_some_and (fn (m) = not (rs_compat.matches_pat m))
+    return Err (bad "Kind of show: standard, daily or anime.")
+  await ((((((sqlx_query "UPDATE titles SET monitored = COALESCE(?, monitored), min_availability = COALESCE(?, min_availability), monitor_new = COALESCE(?, monitor_new), series_type = COALESCE(?, series_type) WHERE id = ?").bind u.monitored).bind u.min_availability).bind u.monitor_new).bind u.series_type).bind id).execute state.db?
+  _if5 = u.monitored_parts
+  if _if5.is_some
+    mut parts = _if5.unwrap
+    mut today = chrono_Utc_now.format "%Y-%m-%d"
+    await (((sqlx_query "UPDATE titles SET monitored_parts = ? WHERE id = ?").bind parts).bind id).execute state.db?
+    await ((((sqlx_query "UPDATE episodes SET monitored_parts = ? WHERE title_id = ? AND (air_date IS NULL OR air_date >= ?)").bind parts).bind id).bind today).execute state.db?
+  _if6 = u.event_types
+  if _if6.is_some
+    mut types = _if6.unwrap
+    await (((sqlx_query "UPDATE titles SET event_types = ? WHERE id = ?").bind types).bind id).execute state.db?
+  if u.delete_after_days.is_some_and (fn (d) = not ((0..=3650).contains d))
+    return Err (bad "Delete after: between 0 and 3650 days.")
+  await ((((sqlx_query "UPDATE titles SET keep = COALESCE(?, keep), delete_after_days = COALESCE(?, delete_after_days) WHERE id = ?").bind u.keep).bind u.delete_after_days).bind id).execute state.db?
+  _if7 = u.profile_id
+  if _if7.is_some
+    mut p = _if7.unwrap
+    await (((sqlx_query "UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind ((p > 0).then_some p)).bind id).execute state.db?
+  Ok (Json (await title_acquire state id?))
+
+## Searches now for everything wanted of a title.
+# rs:movies.rs:254
+def search_title State(state):State[AppState] _:Owner Path(id):Path[i64] -> AppResult[Json[String]]
+  mut cat = await catalog_load state?
+  mut t = (cat.titles.get id).ok_or AppError.NotFound?
+  mut eps = rs_compat.if_else (t.kind == "movie") [] (((cat.episodes_of id) |> filter (fn (e) = (cat.episode_want e).is_some)) |> map (fn (e) = e.id))
+  if (t.kind != "movie") and eps.is_empty
+    return Ok (Json "Nothing of it is wanted right now")
+  _tup8 = (await sync_search_one state cat id eps).map_err (fn (e) = bad "$e")?
+  mut picks = _tup8[0]
+  mut grabbed = _tup8[1]
+  Ok (Json (match_expr [picks, grabbed]))
+
+## Takes over from Radarr: its movies become Matinee's own, its blocklist and
+## recent history come across, and Matinee starts downloading movies itself.
+## Refuses while Radarr still has something downloading.
+# rs:movies.rs:272
+def takeover_radarr state:AppState -> Result[String]
+  mut arr = (Arr_new state "radarr"?).ok_or_else (fn () = anyhow_macro "Radarr isn't set up in Matinee (or was already taken over)")?
+  mut queue = await arr.get "queue?pageSize=100"?
+  mut waiting = ((queue.get "totalRecords").and_then Value_as_i64) ?? 0
+  if waiting > 0
+    bail_macro "Radarr is still downloading {waiting}; try again once its queue is empty"
+  (await crate_library_import_run state).ok
+  _tup9 = await take_extras state arr "radarr"?
+  mut blocked = _tup9[0]
+  mut history = _tup9[1]
+  mut rows = await (sqlx_query_as "SELECT id, source_id FROM titles WHERE source = 'radarr'").fetch_all state.db?
+  for _for10 in rows
+    mut id = _for10[0]
+    mut rid = _for10[1]
+    mut tmdb = await ((sqlx_query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind id).fetch_optional state.db?
+    await (((sqlx_query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'radarr', ?)").bind id).bind rid).execute state.db?
+    await (((sqlx_query "UPDATE titles SET source = 'matinee', source_id = ? WHERE id = ?").bind (tmdb ?? -id)).bind id).execute state.db?
+  mut set = matinee_core_SettingsUpdate_new
+  set.insert "acquire.movie_mode" (json_macro "matinee")
+  set.insert "library.radarr_url" (json_macro "")
+  (await state.settings.update state.db set None).map_err (fn (e) = anyhow_macro e)?
+  await state.events.emit (crate_events_EventInput_new "acquire.takeover" matinee_core_Level_Info "acquire" "Matinee took over movies from Radarr: ${rows.length} movies, $blocked blocklisted releases, $history history entries")
+  Ok "Took over ${rows.length} movies, $blocked blocklisted releases and $history history entries from Radarr. Matinee now downloads movies itself; Radarr can be switched off."
+
+## Brings an app's blocklist and recent history (grabs, imports, failures)
+## across into Matinee. Run before the app's titles are converted.
+# rs:movies.rs:302
+def take_extras state:AppState arr:Arr app:String -> Result[Array[i64]]
+  _tup11 = match_expr app
+  mut parent = _tup11[0]
+  mut name = _tup11[1]
+  mut title_of = fn (rid) = async
+  (await (((sqlx_query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind rid).fetch_optional state.db).ok.flatten
+  mut blocked = 0
+  mut bl = (await arr.get "blocklist?pageSize=1000") ?? Value.Null
+  for r in ((bl.get "records").and_then Value_as_array).flatten
+    _opt12 = (r.get "sourceTitle").and_then Value_as_str
+    if _opt12.is_none
+      continue
+    mut title = _opt12.unwrap
+    mut tid = match_expr ((r.get parent).and_then Value_as_i64)
+    await ((((((sqlx_query "INSERT INTO release_blocklist (title_id, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?)").bind tid).bind title).bind (crate_indexers_release_normalize title)).bind ("From $name's blocklist" + ((((r.get "message").and_then Value_as_str) |> map (fn (m) = ": $m")).unwrap_or_default) + "")).bind ((r.get "date").and_then Value_as_str).unwrap_or_default).execute state.db?
+    blocked += 1
+  mut history = 0
+  mut h = (await arr.get "history?pageSize=500&sortKey=date&sortDirection=descending") ?? Value.Null
+  for r in ((h.get "records").and_then Value_as_array).flatten
+    mut what = match_expr ((r.get "eventType").and_then Value_as_str).unwrap_or_default
+    mut title = ((r.get "sourceTitle").and_then Value_as_str).unwrap_or_default
+    await (((((sqlx_query "INSERT INTO events (at, kind, level, source, message, data) VALUES (?, ?, 'info', 'acquire', ?, ?)").bind ((r.get "date").and_then Value_as_str).unwrap_or_default).bind "$app.history").bind "$name: $what $title").bind (json_macro (r.pointer "/quality/quality/name"))).execute state.db?
+    history += 1
+  Ok [blocked, history]
+

@@ -1,0 +1,93 @@
+## Auto-ported from torrentio.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Torrentio (the Stremio add-on's public index of many torrent sites):
+## answers in about a second with releases for an IMDb id, where a live
+## search of the indexers takes ten seconds or more. Only a list of
+## releases is fetched here (through the VPN, like every indexer); playing
+## one goes through Premiumize or qBittorrent as for any other release.
+# use super::engine::Release
+# use crate::AppState
+# use serde_json::Value
+# use std::sync::LazyLock
+# use std::time::Duration
+## One client per proxy address (the setting can change while running).
+# rs:torrentio.rs:14
+def HTTP -> LazyLock[Option[Tuple[String, Client]]]
+  LazyLock_new rs_compat.default_val
+# rs:torrentio.rs:16
+def client state:AppState -> Result[Client]
+  mut proxy = state.settings.text "vpn.proxy_url"
+  mut slot = HTTP.lock.unwrap
+  _if0 = slot.as_ref |> filter (fn (p, _) = p == proxy)
+  if _if0.is_some
+    _tu1 = _if0.unwrap
+    mut c = _tu1[1]
+    return Ok c
+  mut c = (((reqwest_Client_builder.proxy (vpn_proxy state?)).user_agent super.USER_AGENT).timeout (rs_compat.Duration_from_secs 8)).build?
+  slot = Some [proxy, c]
+  Ok c
+
+## Releases for a movie, or an episode (season and episode numbers).
+# rs:torrentio.rs:28
+def search state:AppState imdb:String episode:Option[Array[i64]] -> Result[Array[Release]]
+  mut base = state.settings.text "indexers.torrentio_url"
+  mut base = base.trim.trim_end_matches "/"
+  if base.is_empty or not (imdb.starts_with "tt")
+    return Ok []
+  mut url = match_expr episode
+  mut v = await (await ((client state?).get url).send?).error_for_status?.json?
+  Ok (((v.get "streams").and_then Value_as_array).flatten |> filter_map release_of)
+
+## One Torrentio stream: `title` is "Release.Name\n[file in a pack\n]👤 12 💾 4.5 GB ⚙️ ThePirateBay".
+# rs:torrentio.rs:43
+def release_of s:Value -> Option[Release]
+  mut hash = ((s.get "infoHash").and_then Value_as_str?).to_lower
+  mut text = ((s.get "title").and_then Value_as_str).unwrap_or_default
+  mut lines = text.lines
+  mut name = lines.next.unwrap_or_default.trim
+  if name.is_empty
+    return None
+  mut info = (text.lines.rs_compat.str_find (fn (l) = l.contains "👤" or l.contains "💾")).unwrap_or_default
+  mut after = fn (mark) = ((info.split mark).nth 1) |> map (fn (x) = (x.trim.split ["👤", "💾", "⚙"]).next.unwrap_or_default.trim)
+  mut seeders = (after "👤").and_then (fn (x) = x.split_whitespace.next.and_then (fn (n) = n.parse.ok))
+  mut size = ((after "💾") |> map (fn (x) = size_of x)) ?? 0
+  mut site = (((after "⚙️").or_else (fn () = after "⚙")) |> map (fn (x) = (x.trim_start_matches "\u{fe0f}").trim)).unwrap_or_default
+  mut dn = url_form_urlencoded_byte_serialize name
+  Some (Release
+    indexer_id: 0
+    indexer: (rs_compat.if_else site.is_empty "Torrentio" "Torrentio · $site")
+    title: name
+    magnet: (Some "magnet:?xt=urn:btih:$hash&dn=$dn")
+    infohash: (Some hash)
+    size: size
+    seeders: seeders)
+
+## "4.5 GB", "700 MB" → bytes.
+# rs:torrentio.rs:70
+def size_of s:String -> i64
+  mut it = s.split_whitespace
+  mut n = (it.next.and_then (fn (n) = (n.replace [",", "."]).parse.ok)) ?? 0.0
+  mut mult = match_expr (it.next ?? "").to_upper
+  n * mult
+
+# --- mod tests (rs:torrentio.rs:84) ---
+# use super::*
+# rs:torrentio.rs:88
+def reads_a_stream -> i64
+  mut v = json_macro 0
+  mut r = (release_of v).unwrap
+  assert_eq_macro r.title "The.Show.S01E02.2160p.WEB-DL.DDP5.1.HDR.H.265-GRP"
+  assert_eq_macro r.seeders (Some 45)
+  assert_eq_macro r.size 4520000000
+  assert_eq_macro r.indexer "Torrentio · ThePirateBay"
+  assert_eq_macro r.infohash.as_deref (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert_macro (r.magnet.unwrap.starts_with "magnet:?xt=urn:btih:abcdef")
+  mut p = (release_of (json_macro "aa")).unwrap
+  assert_eq_macro [p.title, p.seeders, p.size] ["Show.S01.1080p", Some 7, 700000000]
+

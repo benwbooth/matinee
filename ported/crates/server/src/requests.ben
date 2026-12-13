@@ -1,0 +1,590 @@
+## Auto-ported from requests.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import term
+
+## Requests: a kid asks to watch something (or anyone asks to get it), the
+## parent approves or denies from the inbox or straight from the phone
+## notification. Approving allows it for the kid (optionally for 24 hours)
+## and can download it ("Follow"). Until Matinee's own acquisition lands
+## (phase 7), downloads go through Sonarr and Radarr, and titles not in the
+## catalog are found with their lookup.
+# use crate::auth::User
+# use crate::error::{bad,AppError,AppResult}
+# use crate::events::EventInput
+# use crate::library::import::Arr
+# use crate::notify::{self,Payload,PayloadAction}
+# use crate::AppState
+# use axum::extract::{Path,Query,State}
+# use axum::routing::{get,post}
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use serde_json::{json,Value}
+# use sqlx::Row
+# rs:requests.rs:22
+def routes -> Router[AppState]
+  ((((((((((Router_new.route "/api/requests" ((get list).post create)).route "/api/requests/lookup" (get lookup)).route "/api/requests/{id}/approve" (post approve)).route "/api/requests/{id}/deny" (post deny)).route "/api/requests/{id}/cancel" (post cancel)).route "/api/requests/act/{id}/{token}/{action}" (post act)).route "/api/requests/{id}" (axum_routing_delete delete_request)).route "/api/requests/{id}/retry" (post retry)).route "/api/requests/quota" (get quota)).route "/api/requests/import-seerr" (post import_seerr)).route "/api/badges" (get badges)
+
+## The owner, and adults allowed to approve.
+# rs:requests.rs:39
+def approvers state:AppState except:i64 -> AppResult[Array[i64]]
+  Ok (await ((sqlx_query_scalar "SELECT u.id FROM users u LEFT JOIN user_rules r ON r.user_id = u.id\n         WHERE u.disabled = 0 AND u.id != ? AND (u.role = 'owner' OR (u.role = 'adult' AND COALESCE(r.can_approve, 0) = 1))").bind except).fetch_all state.db?)
+
+# rs:requests.rs:49
+def may_approve state:AppState user:User -> AppResult[bool]
+  Ok (match_expr user.role)
+
+# rs:requests.rs:57
+def row_dto r:SqliteRow -> MediaRequest
+  MediaRequest
+    id: (r.get "id")
+    user_id: (r.get "user_id")
+    user_name: (r.get "user_name")
+    user_avatar: (r.get "user_avatar")
+    title_id: (r.get "title_id")
+    kind: (r.get "kind")
+    name: (r.get "name")
+    year: (r.get "year")
+    poster: (r.get "poster")
+    overview: (r.get "overview")
+    certification: (r.get "certification")
+    seasons: (serde_json_from_str (r.get "seasons")).unwrap_or_default
+    note: (r.get "note")
+    status: (r.get "status")
+    follow: (r.get "follow")
+    reason: (r.get "reason")
+    decided_by_name: (r.get "decided_by_name")
+    decided_at: (r.get "decided_at")
+    created_at: (r.get "created_at")
+    for_kid: (r.get "user_role" == "kid")
+
+# rs:requests.rs:82
+def SELECT -> String
+  "SELECT q.*, u.display_name AS user_name, u.avatar AS user_avatar, u.role AS user_role, d.display_name AS decided_by_name\n    FROM requests q JOIN users u ON u.id = q.user_id LEFT JOIN users d ON d.id = q.decided_by"
+# rs:requests.rs:85
+def one state:AppState id:i64 -> AppResult[MediaRequest]
+  mut r = (await ((sqlx_query "$SELECT WHERE q.id = ?").bind id).fetch_optional state.db?).ok_or AppError.NotFound?
+  Ok (row_dto r)
+
+# rs:requests.rs:91
+struct ListQuery
+  scope: String
+  status: String
+  kind: String
+  user: Option[i64]
+
+def ListQuery_default -> ListQuery
+  ListQuery
+    scope: ""
+    status: ""
+    kind: ""
+    user: None
+
+# rs:requests.rs:105
+def list State(state):State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[MediaRequest]]]
+  mut approver = await may_approve state user?
+  mut filter = match_expr [q.scope, approver]
+  if rs_compat.matches_pat q.status
+    filter += " AND q.status = '${q.status}'"
+  if rs_compat.matches_pat q.kind
+    filter += " AND q.kind = '${q.kind}'"
+  mut rows = await (sqlx_query "$SELECT WHERE $filter ORDER BY q.status = 'pending' DESC, q.created_at DESC LIMIT 300").fetch_all state.db?
+  Ok (Json (rows |> map row_dto))
+
+## The catalog title a lookup result is, if any.
+# rs:requests.rs:123
+def catalog_id state:AppState r:NewRequest -> AppResult[Option[i64]]
+  _if0 = r.title_id
+  if _if0.is_some
+    mut t = _if0.unwrap
+    return Ok (Some t)
+  for _for1 in [["tmdb", r.tmdb_id |> map (fn (x) = x)], ["tvdb", r.tvdb_id |> map (fn (x) = x)], ["imdb", r.imdb_id]]
+    mut kind = _for1[0]
+    mut v = _for1[1]
+    _if2 = v |> filter (fn (v) = not v.is_empty and (v != "0"))
+    if _if2.is_some
+      mut v = _if2.unwrap
+      _if3 = await (((sqlx_query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ? LIMIT 1").bind kind).bind v).fetch_optional state.db?
+      if _if3.is_some
+        mut t = _if3.unwrap
+        return Ok (Some t)
+  Ok None
+
+# rs:requests.rs:137
+def create State(state):State[AppState] user:User Json(r):Json[NewRequest] -> AppResult[Json[MediaRequest]]
+  if user.role == Role.Guest
+    return Err AppError.Forbidden
+  r.title_id = await catalog_id state r?
+  _if4 = r.title_id
+  if _if4.is_some
+    mut t = _if4.unwrap
+    mut row = (await ((sqlx_query "SELECT kind, title, year, poster, overview, certification FROM titles WHERE id = ?").bind t).fetch_optional state.db?).ok_or AppError.NotFound?
+    mut kind = row.get "kind"
+    r.kind = rs_compat.if_else (kind == "movie") "movie" "series"
+    r.name = row.get "title"
+    r.year = row.get "year"
+    r.poster = r.poster.r_or (row.get "poster")
+    r.overview = row.get "overview"
+    r.certification = row.get "certification"
+  if not (rs_compat.matches_pat r.kind) or r.name.trim.is_empty
+    return Err (bad "Say what you'd like.")
+  mut note = r.note.trim.rs_compat.str_chars.take 300
+  mut dup = await (((((sqlx_query_scalar "SELECT id FROM requests WHERE user_id = ? AND status = 'pending' AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?))").bind user.id).bind r.title_id).bind r.tmdb_id).bind r.tvdb_id).fetch_optional state.db?
+  _if5 = dup
+  if _if5.is_some
+    mut id = _if5.unwrap
+    return Ok (Json (await one state id?))
+  if await crate_lists_is_blocked state r.title_id r.tmdb_id r.imdb_id.as_deref?
+    return Err (bad "That one can't be requested.")
+  mut quota = (await ((sqlx_query_scalar "SELECT weekly_requests FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db?).flatten
+  _if6 = quota |> filter (fn (_) = user.role != Role.Owner)
+  if _if6.is_some
+    mut q = _if6.unwrap
+    mut used = await ((sqlx_query_scalar "SELECT COUNT(*) FROM requests WHERE user_id = ? AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')").bind user.id).fetch_one state.db?
+    if used >= q
+      return Err (bad "That's all $q requests for this week. More can be asked for in a few days.")
+  mut qu = await quota_for state user?
+  if not qu.unlimited
+    if (r.kind == "movie") and qu.movie_limit.is_some_and (fn (l) = qu.movies_used >= l)
+      return Err (bad "That's all ${qu.movie_limit ?? 0} movie requests for ${qu.days} days.")
+    mut asking = rs_compat.if_else r.seasons.is_empty 1 r.seasons.length
+    if (r.kind == "series") and qu.season_limit.is_some_and (fn (l) = (qu.seasons_used + asking) > l)
+      return Err (bad "Not enough season requests left: ${qu.seasons_used} of ${qu.season_limit ?? 0} used in the last ${qu.days} days.")
+  mut token = crate_auth_new_token[0:24]
+  mut id = await ((((((((((((((((sqlx_query_scalar "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, overview, certification, seasons, note, created_at, action_token)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind user.id).bind r.title_id).bind r.kind).bind r.tmdb_id).bind r.tvdb_id).bind r.imdb_id).bind r.name.trim).bind r.year).bind r.poster).bind r.overview).bind r.certification).bind ((serde_json_to_string r.seasons).map_err anyhow_Error_from?)).bind note).bind crate_family_now_text).bind token).fetch_one state.db?
+  mut who = await ((sqlx_query_scalar "SELECT display_name FROM users WHERE id = ?").bind user.id).fetch_one state.db?
+  await state.events.emit ((EventInput_new "request.created" Level.Info "requests" "$who requested ${r.name}").by user.id)
+  mut auto = (user.role == Role.Owner) or ((user.role == Role.Adult) and (await ((sqlx_query_scalar "SELECT auto_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db?) ?? false)
+  if auto
+    await decide state id user.id true (Decision { follow: true })?
+  else
+    await notify_approvers state id token
+  Ok (Json (await one state id?))
+
+# rs:requests.rs:226
+def rating_line cert:String -> String
+  if cert.is_empty
+    "Not rated"
+  else
+    "Rated $cert"
+
+# rs:requests.rs:230
+def notify_approvers state:AppState id:i64 token:String -> i64
+  _opt7 = await one state id
+  if _opt7.is_none
+    return 0
+  mut q = _opt7.unwrap
+  _opt8 = await approvers state q.user_id
+  if _opt8.is_none
+    return 0
+  mut to = _opt8.unwrap
+  mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+  mut act = fn (a) = "$base/api/requests/act/$id/$token/$a"
+  mut title = "${q.user_name} wants to watch ${q.name}"
+  mut body = "${q.name}" + ((q.year |> map (fn (y) = " ($y)")).unwrap_or_default) + " · ${rating_line q.certification}"
+  if not q.note.is_empty
+    body += "\n“${q.note}”"
+  mut page = "$base/#requests"
+  mut poster = q.poster.as_ref |> map (fn (p) = "$base/api/img?src=${url_form_urlencoded_byte_serialize p}&w=300")
+  mut payload = Payload
+    title: title
+    body: body
+    url: page
+    tag: (Some "request-$id")
+    image: poster
+    actions: (rs_compat.if_else q.for_kid [PayloadAction { title: "Approve", url: (act "approve") }, PayloadAction { title: "Deny", url: (act "deny") }] [PayloadAction { title: "Approve", url: (act "follow") }, PayloadAction { title: "Deny", url: (act "deny") }])
+  await notify_send state to "request_pending" payload
+  mut reply = fn (a) = "req:$id:$token:$a"
+  mut actions = rs_compat.if_else q.for_kid [["Approve", reply "approve"], ["For 24 h", reply "day"], ["Deny", reply "deny"]] [["Approve", reply "follow"], ["Deny", reply "deny"]]
+  await notify_ntfy state title body (Some page) actions "high"
+
+## Approve or deny. Approving a kid's request allows it for them (optionally
+## for a while); Follow (or a title not on the drive) also downloads it.
+# rs:requests.rs:266
+def decide state:AppState id:i64 by:i64 approve:bool d:Decision -> AppResult[MediaRequest]
+  mut q = await one state id?
+  if q.status != "pending"
+    return Err (bad "Already ${q.status}.")
+  mut now = crate_family_now_text
+  if not approve
+    await (((((sqlx_query "UPDATE requests SET status = 'denied', reason = ?, decided_by = ?, decided_at = ? WHERE id = ?").bind d.reason.trim).bind by).bind now).bind id).execute state.db?
+  else
+    if q.for_kid
+      _if9 = q.title_id
+      if _if9.is_some
+        mut t = _if9.unwrap
+        mut seasons = rs_compat.if_else q.seasons.is_empty [None] (q.seasons |> map (fn (s) = Some s))
+        for s in seasons
+          await crate_family_grant state by (Some q.user_id) t s d.hours (Some id)?
+    mut on_drive = match_expr q.title_id
+    mut follow = d.follow or not on_drive
+    mut status = "approved"
+    mut reason = ""
+    if follow
+      match await acquire state q
+        Err e ->
+          warn_macro "request {id}: couldn't start the download: {e:#}"
+          reason = "Couldn't start the download: $e"
+          if not q.for_kid or q.title_id.is_none
+            status = "failed"
+          _if10 = await approvers state -1
+          if _if10.is_some
+            mut to = _if10.unwrap
+            mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+            await notify_send state to "request_failed" (Payload { title: "${q.name}: download didn't start", body: reason, url: "$base/#requests" })
+        _ -> 0
+    elif on_drive
+      status = "available"
+    await (((((((sqlx_query "UPDATE requests SET status = ?, follow = ?, reason = ?, decided_by = ?, decided_at = ? WHERE id = ?").bind status).bind follow).bind reason).bind by).bind now).bind id).execute state.db?
+  mut after = await one state id?
+  mut who = await ((sqlx_query_scalar "SELECT display_name FROM users WHERE id = ?").bind by).fetch_one state.db?
+  await state.events.emit ((EventInput_new "request.decided" Level.Info "requests" ("$who " + (rs_compat.if_else approve "approved" "denied") + " ${after.user_name}'s request for ${after.name}")).by by)
+  if after.user_id != by
+    mut body = match_expr [approve, after.status]
+    mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+    await notify_send state [after.user_id] (rs_compat.if_else approve "request_approved" "request_denied") (Payload
+      title: ("${after.name}: " + (rs_compat.if_else approve "yes!" "no") + "")
+      body: body
+      url: "$base/#requests"
+      tag: (Some "request-$id"))
+  Ok after
+
+# rs:requests.rs:340
+def approve State(state):State[AppState] user:User Path(id):Path[i64] Json(d):Json[Decision] -> AppResult[Json[MediaRequest]]
+  if not (await may_approve state user?)
+    return Err AppError.Forbidden
+  Ok (Json (await decide state id user.id true d?))
+
+# rs:requests.rs:347
+def deny State(state):State[AppState] user:User Path(id):Path[i64] Json(d):Json[Decision] -> AppResult[Json[MediaRequest]]
+  if not (await may_approve state user?)
+    return Err AppError.Forbidden
+  Ok (Json (await decide state id user.id false d?))
+
+# rs:requests.rs:354
+def cancel State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[i64]]
+  mut n = (await (((sqlx_query "DELETE FROM requests WHERE id = ? AND user_id = ? AND status = 'pending'").bind id).bind user.id).execute state.db?).rows_affected
+  if n == 0
+    return Err (bad "Only a waiting request can be taken back.")
+  Ok (Json )
+
+## The notification buttons: the request's secret stands in for signing in.
+## The decision is recorded as the owner's.
+# rs:requests.rs:364
+def act_with_token state:AppState id:i64 token:String action:String -> AppResult[String]
+  mut ok = await (((sqlx_query_scalar "SELECT COUNT(*) > 0 FROM requests WHERE id = ? AND action_token = ?").bind id).bind token).fetch_one state.db?
+  if not ok
+    return Err AppError.NotFound
+  mut owner = await (sqlx_query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_one state.db?
+  _tup11 = match_expr action
+  mut approve = _tup11[0]
+  mut d = _tup11[1]
+  mut q = await decide state id owner approve d?
+  Ok ("" + (rs_compat.if_else approve "Approved" "Denied") + " ${q.user_name}'s request for ${q.name}")
+
+# rs:requests.rs:381
+def act State(state):State[AppState] Path(id, token, action):Path[Tuple[i64, String, String]] -> AppResult[Json[String]]
+  Ok (Json (await act_with_token state id token action?))
+
+# rs:requests.rs:387
+def acquire state:AppState q:MediaRequest -> Result[i64]
+  if (q.kind == "movie") and (crate_acquire_sync_mode state "movie" == "matinee")
+    mut from_request = await ((sqlx_query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one state.db?
+    mut from_title = match_expr q.title_id
+    mut tmdb = (from_title.r_or from_request).ok_or_else (fn () = anyhow_macro "no TMDB id for {}" q.name)?
+    mut id = await crate_acquire_movies_add_movie state (crate_acquire_movies_AddMovie { tmdb: tmdb, monitored: (Some true), search: true })?
+    await (((sqlx_query "UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind id).bind q.id).execute state.db?
+    return Ok 
+  if (q.kind == "series") and (crate_acquire_sync_mode state "series" == "matinee")
+    mut from_request = await ((sqlx_query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one state.db?
+    mut from_title = match_expr q.title_id
+    mut tvdb = (from_title.r_or from_request).ok_or_else (fn () = anyhow_macro "no TVDB id for {}" q.name)?
+    mut id = await crate_acquire_series_add_series state (crate_acquire_series_AddSeries
+      tvdb: tvdb
+      monitored: (Some true)
+      seasons: q.seasons
+      search: true)?
+    await (((sqlx_query "UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind id).bind q.id).execute state.db?
+    return Ok 
+  mut app = rs_compat.if_else (q.kind == "movie") "radarr" "sonarr"
+  mut arr = (Arr_new state app?).ok_or_else (fn () = anyhow_macro "{app} isn't set up")?
+  mut source = match_expr q.title_id
+  _if12 = source |> filter (fn (s, _) = s == app)
+  if _if12.is_some
+    _tu13 = _if12.unwrap
+    mut src = _tu13[0]
+    mut sid = _tu13[1]
+    mut path = rs_compat.if_else (app == "radarr") "movie/$sid" "series/$sid"
+    mut item = await arr.get path?
+    item["monitored"] = json_macro true
+    if app == "sonarr"
+      _if14 = (item.get_mut "seasons").and_then Value_as_array_mut
+      if _if14.is_some
+        mut seasons = _if14.unwrap
+        for _s in seasons.iter_mut
+          mut s = _s
+          mut n = ((s.get "seasonNumber").and_then Value_as_i64) ?? 0
+          if (n > 0) and (q.seasons.is_empty or q.seasons.contains n)
+            s["monitored"] = json_macro true
+    await arr.put path item?
+    mut cmd = rs_compat.if_else (app == "radarr") (json_macro :[sid]) (json_macro sid)
+    await arr.post "command" cmd?
+    src
+    return Ok 
+  mut term = match_expr [q.kind, await ((sqlx_query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one state.db?, await ((sqlx_query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one state.db?]
+  mut found = await arr.get ("" + (rs_compat.if_else (app == "radarr") "movie" "series") + "/lookup?term=${url_form_urlencoded_byte_serialize term}")?
+  mut item = (found.as_array.and_then (fn (a) = a.first)).ok_or_else (fn () = anyhow_macro "{app} couldn't find {}" q.name)?
+  mut profiles = await arr.get "qualityprofile"?
+  mut roots = await arr.get "rootfolder"?
+  mut want_profile = state.settings.text "requests.${app}_profile"
+  mut want_root = state.settings.text "requests.${app}_root"
+  mut list = fn (v) = v.as_array.unwrap_or_default
+  mut profile = ((((list profiles).rs_compat.str_find (fn (p) = not want_profile.is_empty and ((p.get "name").and_then Value_as_str).is_some_and (fn (n) = n.eq_ignore_ascii_case want_profile))).r_or (list profiles).first).and_then (fn (p) = p.get "id")).ok_or_else (fn () = anyhow_macro "{app} has no quality profile")?
+  mut root = ((((list roots).rs_compat.str_find (fn (r) = not want_root.is_empty and ((r.get "path").and_then Value_as_str == Some want_root))).r_or (list roots).first).and_then (fn (r) = r.get "path")).ok_or_else (fn () = anyhow_macro "{app} has no root folder")?
+  if state.settings.bool "requests.tag_requests"
+    mut who = await ((sqlx_query_scalar "SELECT username FROM users WHERE id = ?").bind q.user_id).fetch_one state.db?
+    mut label = "matinee-${who.to_lower}"
+    mut tags = await arr.get "tag"?
+    mut id = match_expr (((list tags).rs_compat.str_find (fn (t) = (t.get "label").and_then Value_as_str == Some label)).and_then (fn (t) = t.get "id"))
+    if not id.is_null
+      item["tags"] = json_macro [id]
+  item["qualityProfileId"] = profile
+  item["rootFolderPath"] = root
+  item["monitored"] = json_macro true
+  if app == "radarr"
+    item["addOptions"] = json_macro true
+    mut min = state.settings.text "requests.radarr_min_availability"
+    item["minimumAvailability"] = json_macro (rs_compat.if_else min.is_empty "released" min)
+  else
+    item["seasonFolder"] = json_macro true
+    _if15 = (item.get_mut "seasons").and_then Value_as_array_mut
+    if _if15.is_some
+      mut seasons = _if15.unwrap
+      for _s in seasons.iter_mut
+        mut s = _s
+        mut n = ((s.get "seasonNumber").and_then Value_as_i64) ?? 0
+        s["monitored"] = json_macro ((n > 0) and (q.seasons.is_empty or q.seasons.contains n))
+    item["addOptions"] = json_macro (rs_compat.if_else q.seasons.is_empty "all" "none")
+    item["monitorNewItems"] = json_macro (rs_compat.if_else (state.settings.bool "requests.sonarr_monitor_new") "all" "none")
+  await arr.post (rs_compat.if_else (app == "radarr") "movie" "series") item?
+  state.scheduler.run_now "library_import"
+  Ok 
+
+## Links approved requests to catalog titles as they appear (allowing them for
+## the kid who asked), and marks them available when files arrive.
+# rs:requests.rs:506
+def follow_up state:AppState -> Result[String]
+  mut failed = await (sqlx_query "$SELECT WHERE q.status = 'failed' AND q.attempts < 3").fetch_all state.db?
+  for r in failed
+    mut q = row_dto r
+    await ((sqlx_query "UPDATE requests SET attempts = attempts + 1 WHERE id = ?").bind q.id).execute state.db?
+    if (await acquire state q).is_some
+      await ((sqlx_query "UPDATE requests SET status = 'approved', reason = '' WHERE id = ?").bind q.id).execute state.db?
+  mut rows = await (sqlx_query "$SELECT WHERE q.status = 'approved'").fetch_all state.db?
+  mut ready = 0
+  for r in rows
+    mut q = row_dto r
+    mut title = q.title_id
+    if title.is_none
+      mut nr = NewRequest { tmdb_id: (r.get "tmdb_id"), tvdb_id: (r.get "tvdb_id"), imdb_id: (r.get "imdb_id") }
+      title = (await catalog_id state nr).ok.flatten
+      _if16 = title
+      if _if16.is_some
+        mut t = _if16.unwrap
+        await (((sqlx_query "UPDATE requests SET title_id = ? WHERE id = ?").bind t).bind q.id).execute state.db?
+        if q.for_kid
+          mut by = (r.get "decided_by") ?? q.user_id
+          (await crate_family_grant state by (Some q.user_id) t None None (Some q.id)).map_err (fn (e) = anyhow_macro "{e:?}")?
+    _opt17 = title
+    if _opt17.is_none
+      continue
+    mut t = _opt17.unwrap
+    mut has = await ((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM media_files WHERE title_id = ? AND present = 1)").bind t).fetch_one state.db?
+    if has
+      await ((sqlx_query "UPDATE requests SET status = 'available' WHERE id = ?").bind q.id).execute state.db?
+      ready += 1
+      mut base = (state.settings.text "general.public_url").trim_end_matches "/"
+      await notify_send state [q.user_id] "request_available" (Payload
+        title: "${q.name} is ready"
+        body: "It's ready to watch."
+        url: "$base/#title/$t"
+        tag: (Some "request-${q.id}"))
+  Ok "$ready requests became available"
+
+# rs:requests.rs:552
+struct LookupQuery
+  q: String
+
+def LookupQuery_default -> LookupQuery
+  LookupQuery
+    q: ""
+
+# rs:requests.rs:556
+def lookup State(state):State[AppState] user:User q:Query[LookupQuery] -> AppResult[Json[Array[LookupResult]]]
+  if user.role == Role.Guest
+    return Err AppError.Forbidden
+  mut term = q.q.trim
+  if term.length < 2
+    return Ok (Json [])
+  mut out: Array[LookupResult] = []
+  for _for18 in [["radarr", "movie"], ["sonarr", "series"]]
+    mut app = _for18[0]
+    mut kind = _for18[1]
+    _opt19 = Arr_new state app
+    if _opt19.is_none
+      _opt20 = await crate_acquire_metadata_search_titles state kind term
+      if _opt20.is_none
+        continue
+      mut found = _opt20.unwrap
+      for m in found.take 12
+        out.push (LookupResult
+          kind: kind
+          name: m.title
+          year: m.year
+          overview: m.overview
+          poster: m.poster
+          certification: m.certification
+          tmdb_id: m.tmdb_id
+          tvdb_id: m.tvdb_id
+          imdb_id: m.imdb_id
+          seasons: (m.seasons |> filter (fn (n) = n > 0)))
+      continue
+    mut path = "" + (rs_compat.if_else (kind == "movie") "movie" "series") + "/lookup?term=${url_form_urlencoded_byte_serialize term}"
+    _opt21 = await arr.get path
+    if _opt21.is_none
+      continue
+    mut found = _opt21.unwrap
+    for v in found.as_array.flatten.take 12
+      mut s = fn (k) = ((v.get k).and_then Value_as_str).unwrap_or_default
+      mut poster = ((((v.get "images").and_then Value_as_array).and_then (fn (a) = a.rs_compat.str_find (fn (i) = (i.get "coverType").and_then Value_as_str == Some "poster"))).and_then (fn (i) = (i.get "remoteUrl").and_then Value_as_str)) |> map str_to_owned
+      out.push (LookupResult
+        kind: kind
+        name: (s "title")
+        year: (((v.get "year").and_then Value_as_i64) |> filter (fn (y) = y > 0))
+        overview: (s "overview")
+        poster: poster
+        certification: (s "certification")
+        tmdb_id: (((v.get "tmdbId").and_then Value_as_i64) |> filter (fn (x) = x > 0))
+        tvdb_id: (((v.get "tvdbId").and_then Value_as_i64) |> filter (fn (x) = x > 0))
+        imdb_id: ((((v.get "imdbId").and_then Value_as_str) |> filter (fn (x) = not x.is_empty)) |> map str_to_owned)
+        seasons: (((v.get "seasons").and_then Value_as_array) |> map (fn (a) = (a |> filter_map (fn (x) = (x.get "seasonNumber").and_then Value_as_i64)) |> filter (fn (n) = n > 0))).unwrap_or_default)
+  mut viewer = await crate_family_viewer state user?
+  for _r in out.iter_mut
+    mut r = _r
+    mut nr = NewRequest { tmdb_id: r.tmdb_id, tvdb_id: r.tvdb_id, imdb_id: r.imdb_id }
+    r.title_id = await catalog_id state nr?
+    r.allowed = match_expr [viewer.filter, r.title_id]
+    r.pending = await (((((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM requests WHERE user_id = ? AND status IN ('pending', 'approved') AND ((tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?) OR (title_id IS NOT NULL AND title_id = ?)))").bind user.id).bind r.tmdb_id).bind r.tvdb_id).bind r.title_id).fetch_one state.db?
+  Ok (Json out)
+
+# --- mod tests (rs:requests.rs:631) ---
+# rs:requests.rs:633
+def rating_text -> i64
+  assert_eq_macro (rating_line "") "Not rated"
+  assert_eq_macro (rating_line "PG") "Rated PG"
+
+## Someone's limits and what they've used (Seerr-style: per so many days).
+# rs:requests.rs:642
+def quota_for state:AppState user:User -> AppResult[Quota]
+  mut r = await ((sqlx_query "SELECT movie_limit, season_limit, quota_days FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db?
+  mut own = fn (k) = r.as_ref.and_then (fn (r) = r.get k)
+  mut global = fn (k) = (Some (state.settings.number k)) |> filter (fn (n) = n > 0)
+  mut movie_limit = (own "movie_limit").r_or (global "requests.movie_limit")
+  mut season_limit = (own "season_limit").r_or (global "requests.season_limit")
+  mut days = (((own "quota_days").r_or (global "requests.quota_days")) ?? 7).rs_compat.max_i64 1
+  mut since = "-$days days"
+  mut movies_used = await (((sqlx_query_scalar "SELECT COUNT(*) FROM requests WHERE user_id = ? AND kind = 'movie' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)").bind user.id).bind since).fetch_one state.db?
+  mut seasons_used = await (((sqlx_query_scalar "SELECT COALESCE(SUM(MAX(1, json_array_length(seasons))), 0) FROM requests WHERE user_id = ? AND kind = 'series' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)").bind user.id).bind since).fetch_one state.db?
+  mut unlimited = (user.role == Role.Owner) or (movie_limit.is_none and season_limit.is_none)
+  Ok (Quota
+    days: days
+    movies_used: movies_used
+    movie_limit: movie_limit
+    seasons_used: seasons_used
+    season_limit: season_limit
+    unlimited: unlimited)
+
+# rs:requests.rs:666
+def quota State(state):State[AppState] user:User -> AppResult[Json[Quota]]
+  Ok (Json (await quota_for state user?))
+
+## Waiting requests and open problem reports (for the sidebar).
+# rs:requests.rs:671
+def badges State(state):State[AppState] user:User -> AppResult[Json[Badges]]
+  mut manager = await may_approve state user?
+  mut pending = rs_compat.if_else manager (await (sqlx_query_scalar "SELECT COUNT(*) FROM requests WHERE status = 'pending'").fetch_one state.db?) 0
+  mut issues = rs_compat.if_else manager (await (sqlx_query_scalar "SELECT COUNT(*) FROM issues WHERE status = 'open'").fetch_one state.db?) 0
+  Ok (Json (Badges { pending_requests: pending, open_issues: issues }))
+
+# rs:requests.rs:686
+def delete_request State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[i64]]
+  if user.role != Role.Owner
+    return Err AppError.Forbidden
+  await ((sqlx_query "DELETE FROM requests WHERE id = ?").bind id).execute state.db?
+  Ok (Json )
+
+## Send an approved or failed request to the download again.
+# rs:requests.rs:695
+def retry State(state):State[AppState] user:User Path(id):Path[i64] -> AppResult[Json[MediaRequest]]
+  if not (await may_approve state user?)
+    return Err AppError.Forbidden
+  mut q = await one state id?
+  if not (rs_compat.matches_pat q.status)
+    return Err (bad "Only approved or failed requests can be tried again.")
+  _m22 = await acquire state q
+  match _m22
+    Ok ->
+      _mb23 = _m22.unwrap
+      await ((sqlx_query "UPDATE requests SET status = 'approved', reason = '', attempts = 0 WHERE id = ?").bind id).execute state.db?
+    Err ->
+      mut e = _m22.unwrap
+      await (((sqlx_query "UPDATE requests SET status = 'failed', reason = ? WHERE id = ?").bind "Couldn't start the download: $e").bind id).execute state.db?
+  Ok (Json (await one state id?))
+
+## Brings Seerr's requests and watchlist across, as the owner's.
+# rs:requests.rs:717
+def import_seerr State(state):State[AppState] user:User -> AppResult[Json[String]]
+  if user.role != Role.Owner
+    return Err AppError.Forbidden
+  mut path = (Path (state.settings.text "requests.seerr_dir")).join "db/db.sqlite3"
+  mut opts = ((sqlx_sqlite_SqliteConnectOptions_new.filename path).read_only true).immutable true
+  mut conn = (await sqlx_ConnectOptions_connect opts).map_err (fn (e) = bad "Can't open Seerr's database (${path.display}): $e")?
+  mut rows = (await (sqlx_query "SELECT r.id, r.status, r.type, r.createdAt, m.tmdbId, m.tvdbId, m.imdbId, m.status AS media_status,\n                (SELECT group_concat(s.seasonNumber) FROM season_request s WHERE s.requestId = r.id) AS seasons\n         FROM media_request r JOIN media m ON m.id = r.mediaId").fetch_all conn).map_err (fn (e) = bad "Seerr's database looks different: $e")?
+  mut watch = (await (sqlx_query "SELECT w.title, w.mediaType, w.tmdbId, w.createdAt FROM watchlist w").fetch_all conn).unwrap_or_default
+  _tup24 = [0, 0]
+  mut added = _tup24[0]
+  mut skipped = _tup24[1]
+  for r in rows
+    mut kind = rs_compat.if_else (r.get "type" == "movie") "movie" "series"
+    mut tmdb = r.get "tmdbId"
+    mut tvdb = r.get "tvdbId"
+    mut imdb = r.get "imdbId"
+    mut exists = await (((sqlx_query_scalar "SELECT EXISTS (SELECT 1 FROM requests WHERE kind = ? AND tmdb_id IS ? AND source = 'seerr')").bind kind).bind tmdb).fetch_one state.db?
+    if exists
+      skipped += 1
+      continue
+    mut nr = NewRequest { tmdb_id: tmdb, tvdb_id: tvdb, imdb_id: imdb }
+    mut title_id = await catalog_id state nr?
+    _tup25 = match_expr title_id
+    mut name = _tup25[0]
+    mut year = _tup25[1]
+    mut poster = _tup25[2]
+    mut media = r.get "media_status"
+    mut status = match_expr [r.get "status", media]
+    mut seasons = ((r.get "seasons").unwrap_or_default.split ",") |> filter_map (fn (x) = x.parse.ok)
+    await ((((((((((((((sqlx_query "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, seasons, status, follow, created_at, action_token, source)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'seerr')").bind user.id).bind title_id).bind kind).bind tmdb).bind tvdb).bind imdb).bind name).bind year).bind poster).bind ((serde_json_to_string seasons).map_err anyhow_Error_from?)).bind status).bind ((r.get "createdAt").unwrap_or_else crate_family_now_text)).bind crate_auth_new_token[0:24]).execute state.db?
+    added += 1
+  mut watched = 0
+  for w in watch
+    mut kind = rs_compat.if_else (w.get "mediaType" == "movie") "movie" "series"
+    mut tmdb = w.get "tmdbId"
+    mut nr = NewRequest { tmdb_id: tmdb }
+    mut title_id = await catalog_id state nr?
+    mut n = (await (((((((sqlx_query "INSERT OR IGNORE INTO watchlist (user_id, title_id, kind, tmdb_id, name, added_at) VALUES (?, ?, ?, ?, ?, ?)").bind user.id).bind title_id).bind kind).bind tmdb).bind (w.get "title").unwrap_or_default).bind ((w.get "createdAt").unwrap_or_else crate_family_now_text)).execute state.db?).rows_affected
+    watched += n
+  Ok (Json "Imported $added requests ($skipped already here) and $watched watchlist titles from Seerr")
+

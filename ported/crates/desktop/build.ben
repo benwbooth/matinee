@@ -1,0 +1,55 @@
+## Ported from crates/desktop/build.rs into pure BenLang.
+import fs
+import process
+import string
+
+def _query_qmake qmake:String key:String -> String
+  r = process.run_cmd qmake ["-query", key]
+  if r.is_ok
+    return (r.value_or "").trim
+  ""
+
+def _find_qpa_headers qmake:String -> Array[String]
+  mut out: Array[String] = []
+  ver = _query_qmake qmake "QT_VERSION"
+  if ver.is_empty
+    return out
+  mut roots: Array[Array[String]] = []
+  inst_h = _query_qmake qmake "QT_INSTALL_HEADERS"
+  if not inst_h.is_empty
+    roots.push ["$inst_h/QtGui", "$inst_h/QtCore"]
+  inst_l = _query_qmake qmake "QT_INSTALL_LIBS"
+  if not inst_l.is_empty
+    roots.push ["$inst_l/QtGui.framework/Headers", "$inst_l/QtCore.framework/Headers"]
+  for pair in roots
+    gui = "${pair[0]}/$ver"
+    core = "${pair[1]}/$ver"
+    if fs.path_exists "$gui/QtGui/qpa/qplatformmenu.h"
+      out = ["$gui/QtGui", gui, "$core/QtCore", core]
+      return out
+  out
+
+## Ben's rule: native text everywhere (catches controls that override it).
+def check_text_rendering qml_dir:String -> i64
+  if not (fs.path_exists qml_dir)
+    return 0
+  entries = fs.list_dir qml_dir ?? []
+  for name in entries
+    if name.ends_with ".qml"
+      src = (fs.read_text "$qml_dir/$name") ?? ""
+      if (src.contains "Text.QtRendering") or (src.contains "Text.CurveRendering")
+        print "error: $name: use Text.NativeRendering (native text rendering is required)"
+        return 1
+  0
+
+def run_build_probe -> i64
+  qmake = "qmake6"
+  qml_dir = _query_qmake qmake "QT_INSTALL_QML"
+  if not qml_dir.is_empty
+    print "MATINEE_QT_QML=$qml_dir"
+  plug_dir = _query_qmake qmake "QT_INSTALL_PLUGINS"
+  if not plug_dir.is_empty
+    print "MATINEE_QT_PLUGINS=$plug_dir"
+  _ = check_text_rendering "qml"
+  _ = _find_qpa_headers qmake
+  0

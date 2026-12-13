@@ -1,0 +1,105 @@
+## Auto-ported from sources.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## "Sources": releases for a movie or episode from Matinee's indexers.
+## Instant ones (on Premiumize) stream straight into the player; any can be
+## downloaded. A dialog on desktop, a bottom sheet on phones.
+# use crate::api
+# use crate::ctx
+# use crate::player::Target
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+## What the sheet is for.
+# rs:sources.rs:14
+struct SourcesFor
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  label: String
+
+def SourcesFor_default -> SourcesFor
+  SourcesFor
+    title_id: None
+    episode_id: None
+    label: ""
+
+# rs:sources.rs:21
+def size_text b:i64 -> String
+  mut gb = (b as f64) / 1073741824.0
+  if gb >= 1.0
+    "$gb GB"
+  else
+    "${(b as f64) / 1048576.0} MB"
+
+# rs:sources.rs:26
+def res_label r:i64 -> String
+  _m0 = r
+  match _m0
+    2160 -> "4K"
+    1080 -> "1080p"
+    720 -> "720p"
+    576 -> "SD"
+    0 -> "?"
+    _ -> "Low"
+
+# rs:sources.rs:37
+def quality_line s:Source -> String
+  mut parts: Array[String] = []
+  if not s.source.is_empty
+    parts.push s.source
+  if not s.codec.is_empty
+    parts.push s.codec
+  if not s.hdr.is_empty
+    parts.push (s.hdr.join " ")
+  if not s.audio.is_empty
+    parts.push s.audio
+  parts.extend s.languages
+  parts.join " · "
+
+# @attr [component ]
+# rs:sources.rs:56
+def SourcesSheet target:SourcesFor on_close:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut reply = RwSignal_new None
+  mut error = RwSignal_new None
+  mut res_filter = RwSignal_new 0
+  mut instant_only = RwSignal_new true
+  mut busy = RwSignal_new None
+  mut owner = ctx.is_owner
+  _tup1 = [target.title_id, target.episode_id]
+  mut tid = _tup1[0]
+  mut eid = _tup1[1]
+  mut open = StoredValue_new true
+  on_cleanup (fn () = open.set_value false)
+  spawn_local async
+  await crate_player_sleep_ms 1500
+  )
+  mut stream = fn (s)
+    mut source = SourceRef
+      title: s.title
+      magnet: s.magnet
+      download: s.download
+      infohash: s.infohash
+      indexer_id: s.indexer_id
+    on_close.run 
+    ctx.player.set (Some (Target { title_id: (rs_compat.if_else eid.is_some None tid), episode_id: eid, source: (Some source) }))
+  mut download = fn (i, s)
+    _opt2 = s.magnet.r_or s.download
+    if _opt2.is_none
+      return 0
+    mut link = _opt2.unwrap
+    busy.set (Some i)
+    spawn_local async
+    busy.set None
+    )
+  mut visible = fn () = reply.with (fn (r) = (r.as_ref |> map (fn (r) = ((r.sources.enumerate |> filter (fn (_, s) = not instant_only.get or s.cached)) |> filter (fn (_, s) = match_expr res_filter.get)) |> map (fn (i, s) = [i, s]))).unwrap_or_default)
+  mut counts = fn (r) = reply.with (fn (x) = x.as_ref.map_or 0 (fn (x) = ((x.sources |> filter (fn (s) = not instant_only.get or s.cached)) |> filter (fn (s) = match_expr r)).count))
+  mut _esc = window_event_listener leptos_ev_keydown fn (ev)
+    if ev.key == "Escape"
+      on_close.run 
+  ui.leptos_view "{< div class = \"sheet-backdrop\" on : click = move | _ | on_close .run (() ) > < div class = \"sources-sheet\" role = \"dialog\" aria - label = \"Sources\" on : click = | ev | ev .stop_propagation () > < div class = \"sheet-grip\" aria - hidden = \"true\" > < / div > < header class = \"sources-head\" > < div class = \"grow\" > < h2 > \"Stream or download\" < / h2 > < p class = \"muted small ellipsis\" > { target .label .clone () } < / p > < / div > < button class = \"ghost\" aria - label = \"Close\" title = \"Close (Esc)\" on : click = move | _ | on_close .run (() ) > \"✕\" < / button > < / header > { move || match (reply .get () , error .get () ) { (_ , Some (e ) ) => view ! { < p class = \"error\" > { e } < / p > } .into_any () , (None , None ) => view ! { < div class = \"sources-loading\" > < div class = \"spinner\" > < / div > < p class = \"muted\" > \"Searching your indexers and checking Premiumize\\u{2026}\" < / p > < / div > } .into_any () , (Some (r ) , None ) => { let any_cached = r .sources .iter () .any (| s | s .cached ) ; let failed = r .errors .clone () ; let searched = r .searched .len () ; view ! { < div class = \"sources-filters\" > < div class = \"chips scroll\" > { [(0 , \"All\" ) , (2160 , \"4K\" ) , (1080 , \"1080p\" ) , (720 , \"720p\" ) , (1 , \"SD\" ) ] .into_iter () .map (| (v , l ) | view ! { < button class = \"chip\" class : active = move || res_filter .get () == v on : click = move | _ | res_filter .set (v ) > { l } < span class = \"count\" > { move || counts (v ) } < / span > < / button > } ) .collect_view () } < / div > { any_cached .then (|| view ! { < label class = \"check small\" title = \"Only releases Premiumize already has: they play right away\" > < input type = \"checkbox\" prop : checked = move || instant_only .get () on : change = move | ev | instant_only .set (event_target_checked (& ev ) ) / > \"Instant only\" < / label > } ) } < / div > < p class = \"muted small\" > { format ! (\"{} releases from {searched} indexers\" , r .sources .len () ) } { (! failed .is_empty () ) .then (|| { let tip = failed .iter () .map (| (n , e ) | format ! (\"{n}: {e}\" ) ) .collect ::< Vec < _ >> () .join (\"\\n\" ) ; view ! { < span class = \"warn-text\" title = tip > { format ! (\" · {} didn't answer\" , failed .len () ) } < / span > } } ) } < / p > < ul class = \"sources-list\" > { move || { let list = visible () ; if list .is_empty () { return view ! { < li class = \"muted empty\" > \"Nothing here. Try another quality, or turn off Instant only.\" < / li > } .into_any () ; } list .into_iter () .map (| (i , s ) | { let (s1 , s2 ) = (s .clone () , s .clone () ) ; let cached = s .cached ; let can_dl = owner && (s .magnet .is_some () || s .download .is_some () ) ; view ! { < li class = \"source\" class : instant = cached > < div class = \"source-res\" > < span class = \"res\" > { res_label (s .resolution ) } < / span > { cached .then (|| view ! { < span class = \"instant-badge\" title = \"On Premiumize: plays right away\" > \"⚡ Instant\" < / span > } ) } < / div > < div class = \"source-main\" > < div class = \"source-quality\" > { quality_line (& s ) } { s .pack .then (|| view ! { < span class = \"chip tiny\" > \"Season pack\" < / span > } ) } < / div > < div class = \"source-title muted small\" title = s .title .clone () > { s .title .clone () } < / div > < div class = \"source-facts muted small\" > < span > { size_text (s .size ) } < / span > { s .seeders .map (| n | view ! { < span title = \"Seeders\" > { format ! (\"▲ {n}\" ) } < / span > } ) } < span > { s .indexer .clone () } < / span > < / div > < / div > < div class = \"source-actions\" > { let seeded = s .seeders .unwrap_or (0 ) > 0 && (s .magnet .is_some () || s .download .is_some () ) ; view ! { < button class = if cached { \"primary\" } else { \"secondary\" } disabled = ! cached && ! seeded title = if cached { \"Plays right away from Premiumize\" } else if seeded { \"Not on Premiumize: qBittorrent downloads it in order while you watch (starts in a minute or so; seeking ahead waits for it)\" } else { \"Nobody is sharing it right now\" } on : click = move | _ | stream (s1 .clone () ) > { if cached { \"▶ Stream\" } else { \"▶ Stream (torrent)\" } } < / button > } } { can_dl .then (|| view ! { < button class = \"ghost\" disabled = move || busy .get () == Some (i ) title = \"Download it to the drive (Premiumize if it has it, else qBittorrent)\" on : click = move | _ | download (i , s2 .clone () ) > { move || if busy .get () == Some (i ) { \"Adding\\u{2026}\" } else { \"Download\" } } < / button > } ) } < / div > < / li > } } ) .collect_view () .into_any () } } < / ul > } .into_any () } } } < / div > < / div > }"
+

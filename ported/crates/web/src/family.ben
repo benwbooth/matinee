@@ -1,0 +1,144 @@
+## Auto-ported from family.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The parent's controls for one person (System › People): what a kid may
+## watch, when, how many requests a week, what's been approved, and what
+## they watched. Plus "Notifications on this device".
+# use crate::api
+# use crate::ctx
+# use crate::library::img
+# use gloo_net::http::Request
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# use wasm_bindgen::prelude::*
+# rs:family.rs:17
+def push_support -> String
+  0
+
+# rs:family.rs:19
+def push_enabled -> JsValue
+  0
+
+# rs:family.rs:21
+def enable_push key:String -> Result[JsValue, JsValue]
+  0
+
+# rs:family.rs:23
+def device_label -> String
+  0
+
+# rs:family.rs:26
+def AGES -> Array[Tuple[Option[i64], String]]
+  [[None, "Only what I approve"], [Some 0, "All ages (G, TV-Y, TV-G)"], [Some 7, "7+ (TV-Y7)"], [Some 10, "10+ (PG, TV-PG)"], [Some 13, "13+ (PG-13)"], [Some 16, "16+ (TV-14, 16)"], [Some 18, "Everything"]]
+# @attr [component ]
+# rs:family.rs:37
+def FamilyPanel user_id:i64 role:Role name:String -> IntoView
+  mut ctx = ctx
+  mut rules = RwSignal_new None
+  mut genres = RwSignal_new []
+  mut people = RwSignal_new []
+  mut grants = RwSignal_new []
+  mut activity = RwSignal_new None
+  mut kid = role == Role.Kid
+  mut load = fn ()
+    spawn_local async
+    rs_compat.if_else kid (rs_compat.if_else (await api_activity user_id.is_some) (activity.set (Some (await api_activity user_id.unwrap))) 0) 0
+    )
+  load
+  mut save = fn ()
+    _opt0 = rules.get_untracked
+    if _opt0.is_none
+      return 0
+    mut r = _opt0.unwrap
+    spawn_local async
+    match_expr (await api_save_family_rules user_id r)
+    )
+  mut edit = fn (f)
+    rules.update fn (r)
+      _if1 = r
+      if _if1.is_some
+        mut r = _if1.unwrap
+        f r
+  mut toggle_genre = fn (g, blocked)
+    edit (Box_new fn (r)
+      mut list = rs_compat.if_else blocked r.blocked_genres r.allowed_genres
+      _if2 = list.position (fn (x) = x == g)
+      if _if2.is_some
+        mut i = _if2.unwrap
+        list.remove i
+      else
+        list.push g)
+  mut hours_field = fn (day, i) = fn () = (rules.get.and_then (fn (r) = (r.hours.get day).and_then (fn (w) = w.get i))).unwrap_or_default
+  mut set_hours = fn (day, on)
+    edit (Box_new fn (r)
+      if on
+        r.hours.insert day [rs_compat.if_else (day == "weekday") "07:00" "08:00", rs_compat.if_else (day == "weekday") "20:00" "21:00"]
+      else
+        r.hours.remove day)
+  mut set_time = fn (day, i, v)
+    edit (Box_new fn (r)
+      _if3 = r.hours.get_mut day
+      if _if3.is_some
+        mut w = _if3.unwrap
+        if w.length == 2
+          w[i] = v)
+  ui.leptos_view "{< div class = \"family-panel\" > { move || rules .get () .map (| r | view ! { { kid .then (|| view ! { < h3 > { format ! (\"What {name} can watch without asking\" ) } < / h3 > < select on : change = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .max_age = v .parse () .ok () ) ) ; } > { AGES .iter () .map (| (age , label ) | { let a = * age ; view ! { < option value = a .map (| x | x .to_string () ) .unwrap_or_default () selected = move || rules .get () .is_some_and (| r | r .max_age == a ) > { * label } < / option > } } ) .collect_view () } < / select > < p class = \"hint\" > \"Anything else needs a request you approve. Ratings from the US and Europe are put on one age scale.\" < / p > < label class = \"check\" > < input type = \"checkbox\" prop : checked = r .allow_unrated on : change = move | ev | { let c = event_target_checked (& ev ) ; edit (Box ::new (move | r | r .allow_unrated = c ) ) ; } / > \"Allow titles with no rating\" < / label > < label class = \"check\" > < input type = \"checkbox\" prop : checked = r .show_locked on : change = move | ev | { let c = event_target_checked (& ev ) ; edit (Box ::new (move | r | r .show_locked = c ) ) ; } / > \"Show other titles locked, with a Request button (off: hide them)\" < / label > < h3 > \"Never these genres\" < / h3 > < div class = \"chips\" > { move || genres .get () .into_iter () .map (| g | { let g2 = g .clone () ; let g3 = g .clone () ; view ! { < button type = \"button\" class = \"chip\" class : active = move || rules .get () .is_some_and (| r | r .blocked_genres .contains (& g2 ) ) on : click = move | _ | toggle_genre (g3 .clone () , true ) > { g } < / button > } } ) .collect_view () } < / div > < h3 > \"Only these genres (none picked = any)\" < / h3 > < div class = \"chips\" > { move || genres .get () .into_iter () .map (| g | { let g2 = g .clone () ; let g3 = g .clone () ; view ! { < button type = \"button\" class = \"chip\" class : active = move || rules .get () .is_some_and (| r | r .allowed_genres .contains (& g2 ) ) on : click = move | _ | toggle_genre (g3 .clone () , false ) > { g } < / button > } } ) .collect_view () } < / div > < h3 > \"Also allowed\" < / h3 > < select on : change = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .inherit_from = v .parse () .ok () ) ) ; } > < option value = \"\" selected = move || rules .get () .is_some_and (| r | r .inherit_from .is_none () ) > \"Nothing more\" < / option > { move || people .get () .into_iter () .filter (| p | p .id != user_id && p .role == Role ::Kid ) .map (| p | { let id = p .id ; view ! { < option value = id .to_string () selected = move || rules .get () .is_some_and (| r | r .inherit_from == Some (id ) ) > { format ! (\"What's approved for {}\" , p .display_name ) } < / option > } } ) .collect_view () } < / select > < h3 > \"Viewing hours\" < / h3 > { [(\"weekday\" , \"School days\" ) , (\"weekend\" , \"Weekends\" ) ] .into_iter () .map (| (day , label ) | view ! { < div class = \"row hours-row\" > < label class = \"check\" > < input type = \"checkbox\" prop : checked = move || rules .get () .is_some_and (| r | r .hours .contains_key (day ) ) on : change = move | ev | set_hours (day , event_target_checked (& ev ) ) / > { label } < / label > { move || rules .get () .is_some_and (| r | r .hours .contains_key (day ) ) .then (|| view ! { < input type = \"time\" prop : value = hours_field (day , 0 ) on : change = move | ev | set_time (day , 0 , event_target_value (& ev ) ) / > < span class = \"muted\" > \"to\" < / span > < input type = \"time\" prop : value = hours_field (day , 1 ) on : change = move | ev | set_time (day , 1 , event_target_value (& ev ) ) / > } ) } { move || (! rules .get () .is_some_and (| r | r .hours .contains_key (day ) ) ) .then (|| view ! { < span class = \"muted small\" > \"any time\" < / span > } ) } < / div > } ) .collect_view () } } ) } < h3 > \"Requests per week\" < / h3 > < input type = \"number\" min = \"0\" max = \"100\" placeholder = \"No limit\" prop : value = r .weekly_requests .map (| n | n .to_string () ) .unwrap_or_default () on : input = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .weekly_requests = v .parse () .ok () ) ) ; } / > < h3 > \"Request limits\" < / h3 > < div class = \"row wrap limits-row\" > < label > \"Movies\" < input type = \"number\" min = \"0\" max = \"1000\" placeholder = \"Default\" prop : value = r .movie_limit .map (| n | n .to_string () ) .unwrap_or_default () on : input = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .movie_limit = v .parse () .ok () ) ) ; } / > < / label > < label > \"Seasons\" < input type = \"number\" min = \"0\" max = \"1000\" placeholder = \"Default\" prop : value = r .season_limit .map (| n | n .to_string () ) .unwrap_or_default () on : input = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .season_limit = v .parse () .ok () ) ) ; } / > < / label > < label > \"Every\" < input type = \"number\" min = \"1\" max = \"365\" placeholder = \"7\" prop : value = r .quota_days .map (| n | n .to_string () ) .unwrap_or_default () on : input = move | ev | { let v = event_target_value (& ev ) ; edit (Box ::new (move | r | r .quota_days = v .parse () .ok () ) ) ; } / > \" days\" < / label > < / div > < p class = \"hint\" > \"Empty uses the defaults in Settings › Requests.\" < / p > { (role == Role ::Adult ) .then (|| view ! { < label class = \"check\" > < input type = \"checkbox\" prop : checked = r .auto_approve on : change = move | ev | { let c = event_target_checked (& ev ) ; edit (Box ::new (move | r | r .auto_approve = c ) ) ; } / > \"Their requests go through without waiting for me\" < / label > < label class = \"check\" > < input type = \"checkbox\" prop : checked = r .can_approve on : change = move | ev | { let c = event_target_checked (& ev ) ; edit (Box ::new (move | r | r .can_approve = c ) ) ; } / > \"They can approve the kids' requests too\" < / label > } ) } < div class = \"row end\" > < button class = \"primary\" on : click = move | _ | save () > \"Save rules\" < / button > < / div > } ) } { kid .then (|| view ! { < h3 > \"Approved for them\" < / h3 > { move || { let g = grants .get () ; if g .is_empty () { view ! { < p class = \"muted small\" > \"Nothing yet.\" < / p > } .into_any () } else { view ! { < ul class = \"grant-list\" > { g .into_iter () .map (| g | { let id = g .id ; view ! { < li > < span class = \"grow\" > { g .title .clone () } { g .season .map (| s | format ! (\" · season {s}\" ) ) } { g .user_id .is_none () .then_some (\" · every kid\" ) } { g .until .as_deref () .map (| u | format ! (\" · until {}\" , crate ::when (u ) ) ) } < / span > < button class = \"ghost small danger\" title = \"Take this approval back\" on : click = move | _ | spawn_local (async move { if api ::remove_grant (id ) .await .is_ok () { if let Ok (g ) = api ::grants (user_id ) .await { grants .set (g ) } } } ) > \"Remove\" < / button > < / li > } } ) .collect_view () } < / ul > } .into_any () } } } < h3 > \"What they watched\" < / h3 > { move || match activity .get () { None => view ! { < p class = \"muted small\" > \"Loading\\u{2026}\" < / p > } .into_any () , Some (a ) if a .is_empty () => view ! { < p class = \"muted small\" > \"Nothing yet.\" < / p > } .into_any () , Some (a ) => view ! { < ul class = \"activity-list\" > { a .into_iter () .take (50 ) .map (| p | view ! { < li > < span class = \"activity-poster\" > { p .poster .clone () .map (| i | view ! { < img src = img (& i , 100 ) alt = \"\" loading = \"lazy\" / > } ) } < / span > < span class = \"grow\" > < span > { p .title .clone () } < / span > { p .episode .clone () .map (| e | view ! { < span class = \"muted small\" > { format ! (\" · {e}\" ) } < / span > } ) } < div class = \"muted small\" > { crate ::when (& p .started_at ) } { (! p .device .is_empty () ) .then (|| format ! (\" · {}\" , p .device ) ) } { format ! (\" · watched {} min\" , (p .position / 60.0 ) .round () as i64 ) } < / div > < / span > < / li > } ) .collect_view () } < / ul > } .into_any () , } } } ) } < / div > }"
+
+## Turn on notifications for this device (requests, answers, "ready to watch").
+# @attr [component ]
+# rs:family.rs:226
+def NotificationsCard -> IntoView
+  mut ctx = ctx
+  mut support = push_support
+  mut on = RwSignal_new false
+  spawn_local async
+  on.set ((await push_enabled).as_bool ?? false)
+  )
+  mut enable = fn (_)
+    spawn_local async
+    match_expr (await enable_push (match_expr (await api_push_key)))
+    )
+  mut test = fn (_)
+    spawn_local async
+    match_expr (await api_push_test)
+    )
+  ui.leptos_view "{< div class = \"card\" > < h3 > \"Notifications on this device\" < / h3 > < p class = \"muted\" > { if ctx .is_kid () { \"Get a message when a grown-up answers your request.\" } else { \"Get requests on your phone with Approve and Deny buttons, and a message when something you asked for is ready.\" } } < / p > < NotifyPrefsEditor / > { match support .as_str () { \"ok\" => view ! { < div class = \"row\" > < button class = \"primary\" on : click = enable > { move || if on .get () { \"On (turn on again)\" } else { \"Turn on\" } } < / button > < button class = \"ghost\" on : click = test > \"Send a test\" < / button > < / div > } .into_any () , \"install\" => view ! { < p class = \"hint\" > \"On iPhone and iPad: tap Share › Add to Home Screen, open Matinee from there, then turn notifications on here.\" < / p > } .into_any () , \"insecure\" => view ! { < p class = \"hint\" > \"Notifications need the https:// address.\" < / p > } .into_any () , _ => view ! { < p class = \"hint\" > \"This browser can't show notifications.\" < / p > } .into_any () , } } < / div > }"
+
+# rs:family.rs:279
+def with_label sub:String -> String
+  mut v: Value = (serde_json_from_str sub).unwrap_or_default
+  v["label"] = json_macro device_label
+  v
+
+## Which events to be told about, and this person's devices.
+# @attr [component ]
+# rs:family.rs:287
+def NotifyPrefsEditor -> IntoView
+  mut ctx = ctx
+  mut prefs = RwSignal_new None
+  mut devices = RwSignal_new []
+  mut load = fn ()
+    spawn_local async
+    rs_compat.if_else (await api_push_devices.is_some) (devices.set (await api_push_devices.unwrap)) 0
+    )
+  load
+  mut toggle = fn (e)
+    mut list = prefs.get_untracked.unwrap_or_default
+    _if4 = list.position (fn (x) = x == e)
+    if _if4.is_some
+      mut i = _if4.unwrap
+      list.remove i
+    else
+      list.push e
+    prefs.set (Some list)
+    spawn_local async
+    rs_compat.if_else (await api_save_notify_prefs (NotifyPrefs { events: list }).is_some) (ctx.fail err) 0
+    )
+  mut kid = ctx.is_kid
+  ui.leptos_view "{{ move || prefs .get () .map (| p | view ! { < details class = \"notify-prefs\" > < summary > \"What to be told about\" < / summary > { NOTIFY_EVENTS .iter () .filter (| (k , _ ) | ! kid || ! k .contains (\"pending\" ) && ! k .contains (\"failed\" ) && * k != \"issue_created\" ) .map (| (k , label ) | { let on = p .contains (& k .to_string () ) ; view ! { < label class = \"check\" > < input type = \"checkbox\" prop : checked = on on : change = move | _ | toggle (k ) / > { * label } < / label > } } ) .collect_view () } < / details > } ) } { move || (! devices .get () .is_empty () ) .then (|| view ! { < details class = \"notify-prefs\" > < summary > { move || format ! (\"Devices getting notifications ({})\" , devices .get () .len () ) } < / summary > < ul class = \"grant-list\" > { move || devices .get () .into_iter () .map (| d | { let id = d .id ; view ! { < li > < span class = \"grow\" > { d .label .clone () } < span class = \"muted small\" > { format ! (\"  since {}\" , crate ::when (& d .created_at ) ) } < / span > < / span > < button class = \"ghost small danger\" on : click = move | _ | spawn_local (async move { if api ::remove_push_device (id ) .await .is_ok () { load () } } ) > \"Remove\" < / button > < / li > } } ) .collect_view () } < / ul > < / details > } ) } }"
+

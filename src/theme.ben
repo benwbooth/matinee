@@ -1,0 +1,172 @@
+## Matinee Theme & Formatting Helpers (1-to-1 with crates/desktop/qml/Theme.qml + Hearth light/dark)
+import env
+import fs
+import string
+import ui
+
+struct MatineeTheme
+  dark: bool
+  accent: Color
+  accent_bright: Color
+  blue: Color
+  accent_text: Color
+  window: Color
+  content: Color
+  sidebar: Color
+  toolbar: Color
+  card: Color
+  card_hover: Color
+  selected_row: Color
+  glass: Color
+  glass_menu: Color
+  glass_rim: Color
+  fg: Color
+  fg_secondary: Color
+  fg_tertiary: Color
+  fg_disabled: Color
+  separator: Color
+  hover: Color
+  pressed: Color
+  field: Color
+  danger: Color
+  good: Color
+  warning: Color
+  transparent: Color
+
+def matinee_dark_theme -> MatineeTheme
+  MatineeTheme
+    dark: true
+    accent: ui.rgb 192 23 47
+    accent_bright: ui.rgb 224 36 63
+    blue: ui.rgb 58 123 255
+    accent_text: ui.rgb 255 255 255
+    window: ui.rgb 11 11 15
+    content: ui.rgb 11 11 15
+    sidebar: ui.rgb 16 16 22
+    toolbar: ui.rgb 13 13 18
+    card: ui.rgb 21 21 28
+    card_hover: ui.rgb 30 30 38
+    selected_row: ui.rgb 55 18 28
+    glass: ui.rgba 22 22 28 242
+    glass_menu: ui.rgba 19 19 26 235
+    glass_rim: ui.rgba 255 255 255 34
+    fg: ui.rgb 243 243 246
+    fg_secondary: ui.rgb 160 162 170
+    fg_tertiary: ui.rgb 105 108 118
+    fg_disabled: ui.rgb 82 84 92
+    separator: ui.rgb 28 28 35
+    hover: ui.rgb 30 31 38
+    pressed: ui.rgb 42 44 52
+    field: ui.rgb 28 29 35
+    danger: ui.rgb 255 77 94
+    good: ui.rgb 47 191 113
+    warning: ui.rgb 245 166 35
+    transparent: ui.rgba 0 0 0 0
+
+def matinee_light_theme -> MatineeTheme
+  MatineeTheme
+    dark: false
+    accent: ui.rgb 192 23 47
+    accent_bright: ui.rgb 224 36 63
+    blue: ui.rgb 34 102 235
+    accent_text: ui.rgb 255 255 255
+    window: ui.rgb 244 245 248
+    content: ui.rgb 244 245 248
+    sidebar: ui.rgb 235 236 240
+    toolbar: ui.rgb 250 250 252
+    card: ui.rgb 255 255 255
+    card_hover: ui.rgb 242 243 247
+    selected_row: ui.rgb 244 220 225
+    glass: ui.rgba 248 248 252 242
+    glass_menu: ui.rgba 250 250 254 238
+    glass_rim: ui.rgba 0 0 0 28
+    fg: ui.rgb 24 24 30
+    fg_secondary: ui.rgb 98 102 112
+    fg_tertiary: ui.rgb 142 146 156
+    fg_disabled: ui.rgb 176 180 188
+    separator: ui.rgb 218 220 226
+    hover: ui.rgb 228 230 236
+    pressed: ui.rgb 212 215 224
+    field: ui.rgb 230 232 238
+    danger: ui.rgb 215 44 62
+    good: ui.rgb 28 158 88
+    warning: ui.rgb 214 136 12
+    transparent: ui.rgba 0 0 0 0
+
+def resolve_ui_theme mode:String -> Theme
+  if mode == "light"
+    return ui.hearth_light
+  ui.hearth_dark
+
+def resolve_theme mode:String -> MatineeTheme
+  if mode == "light"
+    return matinee_light_theme
+  matinee_dark_theme
+
+def detect_hearth_mode forced_mode:String -> String
+  if forced_mode == "light" or forced_mode == "dark"
+    return forced_mode
+  hearth_env = env.get "MATINEE_HEARTH" ?? ""
+  if hearth_env.contains "light"
+    return "light"
+  if hearth_env.contains "dark"
+    return "dark"
+  xdg = env.get "XDG_CONFIG_HOME" ?? ""
+  mut cfg_base = "${env.get "HOME" ?? "/tmp"}/.config"
+  if not xdg.is_empty
+    cfg_base = xdg
+  hp = "$cfg_base/hearth/settings.json"
+  if fs.path_exists hp
+    txt = (fs.read_text hp) ?? ""
+    if txt.contains "\"light\""
+      return "light"
+  "dark"
+
+def fmt_clock secs:i64 -> String
+  mut s = secs
+  if s < 0
+    s = 0
+  h = s / 3600
+  m = (s % 3600) / 60
+  rem = s % 60
+  mut ss = "$rem"
+  if rem < 10
+    ss = "0$rem"
+  if h > 0
+    mut mm = "$m"
+    if m < 10
+      mm = "0$m"
+    return "$h:$mm:$ss"
+  "$m:$ss"
+
+def fmt_size bytes:i64 -> String
+  if bytes <= 0
+    return "0 B"
+  if bytes >= 1073741824
+    g10 = (bytes * 10) / 1073741824
+    return "${g10 / 10}.${g10 % 10} GB"
+  if bytes >= 1048576
+    m10 = (bytes * 10) / 1048576
+    return "${m10 / 10}.${m10 % 10} MB"
+  if bytes >= 1024
+    return "${bytes / 1024} KB"
+  "$bytes B"
+
+def episode_code season:i64 number:i64 -> String
+  mut ss = "$season"
+  if season < 10
+    ss = "0$season"
+  mut ee = "$number"
+  if number < 10
+    ee = "0$number"
+  "S${ss}E${ee}"
+
+def str_hash s:String -> i64
+  mut h: i64 = 5381
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    h = ((h * 33) + b) & 2147483647
+    i += 1
+  h

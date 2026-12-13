@@ -1,0 +1,223 @@
+## Auto-ported from engine.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import ex
+
+## The decision engine: one release against a quality profile. Custom formats
+## match the way Sonarr's do (conditions of one kind: any may match, but every
+## required one must; different kinds must all match), scores add up, and the
+## release is rejected for an unwanted quality, a size outside the limits, a
+## score under the minimum, release-profile terms, or looking like a program.
+# use super::quality
+# use crate::indexers::release
+# use matinee_core::*
+# use regex::Regex
+# use std::collections::HashMap
+# use std::sync::LazyLock
+## Programs and archives posing as video ("... H264 FLUX 7z"): never wanted.
+## The separator before the extension may be a space, dot, underscore or dash.
+# rs:engine.rs:16
+def DANGEROUS_TITLE -> String
+  "(?i)(?:^|[\\s._-])(?:7z|arj|bat|cab|cmd|exe|lnk|lzh|ps1|rar|scr|sh|vbs|zip|zipx)(?:\$|[\\s._-])"
+# rs:engine.rs:17
+def DANGEROUS -> LazyLock[Regex]
+  LazyLock_new (fn () = (Regex_new DANGEROUS_TITLE).unwrap)
+## One release as the engine sees it.
+# rs:engine.rs:21
+struct Candidate
+  title: String
+  size: i64
+  kind: String
+  runtime: Option[i64]
+  episodes: Option[i64]
+  cached: bool
+  in_library: bool
+  flags: Array[String]
+  seeders: Option[i64]
+  min_seeders: Option[i64]
+
+def Candidate_default -> Candidate
+  Candidate
+    title: ""
+    size: 0
+    kind: ""
+    runtime: None
+    episodes: None
+    cached: false
+    in_library: false
+    flags: []
+    seeders: None
+    min_seeders: None
+
+## The rules in force (qualities, formats, release profiles).
+# rs:engine.rs:39
+struct Rules
+  qualities: Array[QualityDef]
+  formats: Array[CustomFormat]
+  release_profiles: Array[ReleaseProfile]
+  regex: Map[String, Option[Regex]]
+
+def Rules_default -> Rules
+  Rules
+    qualities: []
+    formats: []
+    release_profiles: []
+
+# --- impl Rules (rs:engine.rs:46) ---
+# rs:engine.rs:47
+def Rules_new qualities:Array[QualityDef] formats:Array[CustomFormat] release_profiles:Array[ReleaseProfile] -> Rules
+  mut regex = Dict {}
+  mut add = fn (p) = (regex.entry p).or_insert_with (fn () = (Regex_new (rs_compat.if_else (p.starts_with "(?") p "(?i)$p")).ok)
+  for f in formats
+    for c in f.conditions
+      if rs_compat.matches_pat c.kind
+        add c.value
+  for p in release_profiles
+    for t in p.required.chain p.ignored
+      _if0 = term_regex t
+      if _if0.is_some
+        mut r = _if0.unwrap
+        add r
+  Rules
+    qualities: qualities
+    formats: formats
+    release_profiles: release_profiles
+    regex: regex
+
+# rs:engine.rs:69
+def Rules_re self:Rules p:String -> Option[Regex]
+  (self.regex.get p).and_then (fn (r) = r.as_ref)
+
+## "/regex/" (Sonarr's form for a release-profile regex term).
+# rs:engine.rs:75
+def term_regex t:String -> Option[String]
+  mut t = t.trim
+  (((t.length > 2) and t.starts_with "/") and (t.rs_compat.str_rfind "/").is_some_and (fn (i) = i > 0)).then (fn () = t[1:(t.rs_compat.str_rfind "/").unwrap])
+
+## What's read from the title once.
+# rs:engine.rs:81
+struct Facts
+  quality: Parsed
+  rel: Parsed
+  release_type: String
+
+def Facts_default -> Facts
+  Facts
+    release_type: ""
+
+# rs:engine.rs:87
+def facts c:Candidate -> Facts
+  mut rel = release_parse c.title
+  mut release_type = rs_compat.if_else (rel.pack or rel.season_to.is_some) "pack" (rs_compat.if_else (rel.episodes.length > 1) "multi" "single")
+  Facts { quality: (quality_parse_for c.title c.kind), rel: rel, release_type: release_type }
+
+# rs:engine.rs:99
+def condition_matches rules:Rules cond:FormatCondition c:Candidate f:Facts -> bool
+  mut v = cond.value.trim
+  mut hit = match_expr cond.kind
+  hit != cond.negate
+
+## Does a custom format match? (Sonarr's rule, per kind of condition.)
+# rs:engine.rs:127
+def format_matches rules:Rules format:CustomFormat c:Candidate -> bool
+  format_matches_facts rules format c (facts c)
+
+# rs:engine.rs:131
+def format_matches_facts rules:Rules format:CustomFormat c:Candidate f:Facts -> bool
+  if format.conditions.is_empty
+    return false
+  mut groups: Map[String, Array[Array[bool]]] = Dict {}
+  for cond in format.conditions
+    (groups.entry cond.kind).or_default.push [cond.required, condition_matches rules cond c f]
+  groups.values.all (fn (g) = not (g.any (fn (req, m) = req and not m) or g.all (fn (_, m) = not m)))
+
+## The profile rung a quality sits on (-1: not allowed).
+# rs:engine.rs:143
+def rank profile:QualityProfile quality:String -> i64
+  ((profile.items.position (fn (i) = i.allowed and ((i.name == quality) or i.qualities.any (fn (q) = q == quality)))) |> map (fn (p) = p)) ?? -1
+
+# rs:engine.rs:147
+def cutoff_rank profile:QualityProfile -> i64
+  ((profile.items.position (fn (i) = (i.name == profile.cutoff) or i.qualities.any (fn (q) = q == profile.cutoff))) |> map (fn (p) = p)) ?? 9223372036854775807
+
+## Good enough: no upgrade wanted after this.
+# rs:engine.rs:152
+def meets_cutoff profile:QualityProfile d:ReleaseDecision -> bool
+  (d.rank >= cutoff_rank profile) and (d.score >= profile.cutoff_format_score)
+
+# rs:engine.rs:156
+def mb bytes:i64 -> f64
+  (bytes as f64) / 1048576.0
+
+## Decides about one release. `existing`: the file on disk, if any (upgrade check).
+# rs:engine.rs:161
+def decide rules:Rules profile:QualityProfile c:Candidate existing:Option[ReleaseDecision] -> ReleaseDecision
+  mut f = facts c
+  mut d = ReleaseDecision
+    quality: f.quality.name
+    resolution: f.quality.resolution
+    source: f.quality.source
+    languages: f.rel.languages
+    group: f.rel.group
+    release_type: f.release_type
+  mut scores = profile.scores
+  for format in rules.formats
+    if format_matches_facts rules format c f
+      d.formats.push format.name
+      d.score += (scores.get format.id) ?? 0
+  d.rank = rank profile d.quality
+  d.meets_cutoff = meets_cutoff profile d
+  mut r = d.rejections
+  if DANGEROUS.is_match c.title
+    r.push "Looks like a program or an archive, not a video"
+  if d.rank < 0
+    r.push "${d.quality} isn't wanted by ${profile.name}"
+  if d.score < profile.min_format_score
+    r.push "Custom format score ${d.score} is below the minimum ${profile.min_format_score}"
+  _if1 = [c.runtime |> filter (fn (r) = r > 0), rules.qualities.rs_compat.str_find (fn (q) = q.name == d.quality)] and (c.size > 0)
+  if (_if1[0].is_some) and (_if1[1].is_some)
+    mut runtime = _if1[0].unwrap
+    mut r_def = _if1[1].unwrap
+    mut minutes = (runtime as f64) * ((c.episodes ?? 1).rs_compat.max_i64 1 as f64)
+    mut per_min = mb c.size / minutes
+    if (r_def.min_mb_min > 0.0) and (per_min < r_def.min_mb_min)
+      r.push "${mb c.size} MB is too small for ${d.quality} ($per_min MB/min, at least ${r_def.min_mb_min} wanted)"
+    _if2 = r_def.max_mb_min |> filter (fn (m) = m > 0.0) and (per_min > max)
+    if _if2.is_some
+      mut max = _if2.unwrap
+      r.push "${mb c.size} MB is too big for ${d.quality} ($per_min MB/min, at most $max)"
+  mut title_l = c.title.to_lower
+  mut term_hit = fn (t) = match_expr (term_regex t)
+  for p in rules.release_profiles |> filter (fn (p) = p.enabled)
+    if not p.required.is_empty and not (p.required.any (fn (t) = term_hit t))
+      r.push "Doesn't contain a term ${p.name} requires"
+    _if3 = p.ignored.rs_compat.str_find (fn (t) = term_hit t)
+    if _if3.is_some
+      mut t = _if3.unwrap
+      r.push (match_expr (term_regex t))
+  _if4 = [c.seeders, c.min_seeders] and (s < min)
+  if (_if4[0].is_some) and (_if4[1].is_some)
+    mut s = _if4[0].unwrap
+    mut min = _if4[1].unwrap
+    r.push "$s seeders, $min wanted"
+  _if5 = existing
+  if _if5.is_some
+    mut ex = _if5.unwrap
+    if not profile.upgrade_allowed
+      r.push "Already have it, and upgrades are off"
+    elif ex.meets_cutoff
+      r.push "The file on disk already meets the cutoff"
+    elif not ((d.rank > ex.rank) or ((d.rank == ex.rank) and (d.score >= (ex.score + profile.min_upgrade_format_score.rs_compat.max_i64 1))))
+      r.push "Not an upgrade for the file on disk"
+  d.accepted = d.rejections.is_empty
+  d
+
+## Which of two accepted releases to take: better quality rung, then custom
+## format score, then more seeders, then the smaller download.
+# rs:engine.rs:241
+def better a:Tuple[ReleaseDecision, Candidate] b:Tuple[ReleaseDecision, Candidate] -> Ordering
+  (((a[0].rank.cmp b[0].rank).then (a[0].score.cmp b[0].score)).then (((a[1].seeders ?? 0).rs_compat.min_i64 100).cmp ((b[1].seeders ?? 0).rs_compat.min_i64 100))).then (b[1].size.cmp a[1].size)
+

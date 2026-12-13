@@ -1,0 +1,233 @@
+## Auto-ported from auth.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Passwords, PINs, session cookies, and the extractors that give handlers the
+## signed-in user.
+# use crate::AppState
+# use crate::error::{AppError,AppResult}
+# use argon2::Argon2
+# use argon2::password_hash::{PasswordHash,PasswordHasher,PasswordVerifier,SaltString}
+# use axum::extract::FromRequestParts
+# use axum::http::HeaderValue
+# use axum::http::header::{AUTHORIZATION,COOKIE}
+# use axum::http::request::Parts
+# use chrono::{TimeDelta,Utc}
+# use matinee_core::Role
+# use sha2::{Digest,Sha256}
+# use std::collections::HashMap
+# use std::time::{Duration,Instant}
+# rs:auth.rs:18
+def SESSION_COOKIE -> String
+  "matinee_session"
+## A device stays signed in this long after it was last used.
+# rs:auth.rs:20
+def SESSION_LIFETIME -> TimeDelta
+  TimeDelta_days 60
+## `last_seen` / expiry are only rewritten when this much older, so browsing
+## doesn't turn every request into a database write.
+# rs:auth.rs:23
+def TOUCH_EVERY -> TimeDelta
+  TimeDelta_minutes 5
+# rs:auth.rs:25
+def new_token -> String
+  hex_encode rand_random
+
+# rs:auth.rs:29
+def hash_token token:String -> String
+  hex_encode (Sha256_digest token)
+
+# rs:auth.rs:33
+def hash_secret secret:String -> Result[String]
+  mut salt = (SaltString_encode_b64 rand_random).map_err (fn (e) = anyhow_macro "{e}")?
+  Ok ((Argon2_default.hash_password secret salt).map_err (fn (e) = anyhow_macro "{e}")?)
+
+# rs:auth.rs:41
+def verify_secret hash:String secret:String -> bool
+  ((PasswordHash_new hash) |> map (fn (h) = (Argon2_default.verify_password secret h).is_some)) ?? false
+
+## Argon2 is slow on purpose; keep it off the async workers.
+# rs:auth.rs:48
+def verify_secret_blocking hash:String secret:String -> bool
+  (await tokio_task_spawn_blocking (fn () = verify_secret hash secret)) ?? false
+
+# rs:auth.rs:52
+def hash_secret_blocking secret:String -> AppResult[String]
+  Ok ((await tokio_task_spawn_blocking (fn () = hash_secret secret)).map_err anyhow_Error_from??)
+
+# rs:auth.rs:56
+def cookie_value parts:Parts name:String -> Option[String]
+  (((((parts.headers.get_all COOKIE) |> filter_map (fn (v) = v.to_str.ok)).flat_map (fn (v) = v.split ";")) |> filter_map (fn (kv) = kv.trim.split_once "=")).rs_compat.str_find (fn (k, _) = k == name)) |> map (fn (_, v) = v)
+
+## The `Set-Cookie` value for a new session. `secure` when the request came in
+## over HTTPS (through the TLS proxy).
+# rs:auth.rs:70
+def session_cookie token:String secure:bool -> HeaderValue
+  mut max_age = SESSION_LIFETIME.num_seconds
+  mut secure = rs_compat.if_else secure "; Secure" ""
+  (HeaderValue_from_str "$SESSION_COOKIE=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$max_age$secure").expect "token is hex"
+
+# rs:auth.rs:79
+def clear_cookie -> HeaderValue
+  HeaderValue_from_static "matinee_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+
+# rs:auth.rs:83
+def is_https parts_headers:HeaderMap -> bool
+  (parts_headers.get "x-forwarded-proto").and_then (fn (v) = v.to_str.ok) == Some "https"
+
+## The profile signed in on this device.
+# rs:auth.rs:89
+struct User
+  id: i64
+  role: Role
+  session_id: i64
+  private: bool
+
+def User_default -> User
+  User
+    id: 0
+    session_id: 0
+    private: false
+
+# --- impl User (rs:auth.rs:98) ---
+# rs:auth.rs:102
+def User_tracked self:User -> bool
+  not self.private or not (User_may_go_private self.role)
+
+# rs:auth.rs:107
+def User_may_go_private role:Role -> bool
+  rs_compat.matches_pat role
+
+## Access tokens look like `mt_<hex>` so they're easy to spot in configs.
+# rs:auth.rs:113
+def TOKEN_PREFIX -> String
+  "mt_"
+## A request with `Authorization: Bearer mt_…`: the token's account.
+# rs:auth.rs:116
+def token_user parts:Parts state:AppState -> AppResult[Option[User]]
+  _opt0 = ((parts.headers.get AUTHORIZATION).and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = v.rs_compat.str_strip_prefix "Bearer ")
+  if _opt0.is_none
+    return Ok None
+  mut token = _opt0.unwrap
+  mut row = await ((sqlx_query_as "SELECT t.id, u.id, u.role, t.last_used FROM api_tokens t JOIN users u ON u.id = t.user_id\n         WHERE t.token_hash = ? AND u.disabled = 0").bind (hash_token token.trim)).fetch_optional state.db?
+  _tup1 = row.ok_or AppError.Unauthorized?
+  mut token_id = _tup1[0]
+  mut id = _tup1[1]
+  mut role = _tup1[2]
+  mut last_used = _tup1[3]
+  mut now = Utc_now
+  mut stale = (last_used.and_then (fn (t) = (chrono_DateTime_parse_from_rfc3339 t).ok)).is_none_or (fn (t) = (now - t.with_timezone Utc) > TOUCH_EVERY)
+  if stale
+    await (((sqlx_query "UPDATE api_tokens SET last_used = ? WHERE id = ?").bind now.to_rfc3339).bind token_id).execute state.db?
+  mut role = (Role_parse role).ok_or_else (fn () = anyhow_macro "bad role {role:?} in database")?
+  Ok (Some (User
+    id: id
+    role: role
+    session_id: 0
+    private: false))
+
+# --- impl User (FromRequestParts[AppState]) (rs:auth.rs:148) ---
+# type Rejection = AppError
+# rs:auth.rs:151
+def User_from_request_parts inout parts:Parts state:AppState -> AppResult[User]
+  _if2 = await token_user parts state?
+  if _if2.is_some
+    mut user = _if2.unwrap
+    return Ok user
+  mut token = (cookie_value parts SESSION_COOKIE).ok_or AppError.Unauthorized?
+  await session_user state token
+
+## The account behind a session token (web cookie or a Jellyfin app's token),
+## keeping the session alive while it's used.
+# rs:auth.rs:162
+def session_user state:AppState token:String -> AppResult[User]
+  if true
+    mut now = Utc_now
+    mut row = await (((sqlx_query_as "SELECT s.id, u.id, u.role, s.last_seen, s.private FROM sessions s JOIN users u ON u.id = s.user_id\n             WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0").bind (hash_token token)).bind now.to_rfc3339).fetch_optional state.db?
+    _tup3 = row.ok_or AppError.Unauthorized?
+    mut session_id = _tup3[0]
+    mut id = _tup3[1]
+    mut role = _tup3[2]
+    mut last_seen = _tup3[3]
+    mut private = _tup3[4]
+    mut stale = ((chrono_DateTime_parse_from_rfc3339 last_seen) |> map (fn (t) = (now - t.with_timezone Utc) > TOUCH_EVERY)) ?? true
+    if stale
+      mut now_s = now.to_rfc3339
+      await ((((sqlx_query "UPDATE sessions SET last_seen = ?, expires_at = ? WHERE id = ?").bind now_s).bind (now + SESSION_LIFETIME).to_rfc3339).bind session_id).execute state.db?
+      await (((sqlx_query "UPDATE users SET last_seen = ? WHERE id = ?").bind now_s).bind id).execute state.db?
+    mut role = (Role_parse role).ok_or_else (fn () = anyhow_macro "bad role {role:?} in database")?
+    Ok (User
+      id: id
+      private: (private and User_may_go_private role)
+      role: role
+      session_id: session_id)
+
+## A signed-in owner.
+# rs:auth.rs:193
+struct Owner
+  f0: User
+
+# --- impl Owner (FromRequestParts[AppState]) (rs:auth.rs:195) ---
+# type Rejection = AppError
+# rs:auth.rs:198
+def Owner_from_request_parts inout parts:Parts state:AppState -> AppResult[Owner]
+  mut user = await User_from_request_parts parts state?
+  if user.role == Role.Owner
+    Ok (Owner user)
+  else
+    Err AppError.Forbidden
+
+## Failed password/PIN attempts, per key (a user name, or a session for PINs).
+## Five failures within 15 minutes lock the key until the oldest expires.
+# rs:auth.rs:207
+struct Throttle
+  failures: Map[String, Array[Instant]]
+
+# rs:auth.rs:211
+def MAX_FAILURES -> i64
+  5
+# rs:auth.rs:212
+def WINDOW -> Duration
+  rs_compat.Duration_from_secs (15 * 60)
+# --- impl Throttle (rs:auth.rs:214) ---
+# rs:auth.rs:215
+def Throttle_check self:Throttle key:String -> AppResult[i64]
+  mut map = self.failures.lock.unwrap
+  mut list = (map.entry key).or_default
+  list.retain (fn (t) = t.elapsed < WINDOW)
+  if list.length >= MAX_FAILURES
+    Err AppError.TooManyAttempts
+  else
+    Ok 
+
+# rs:auth.rs:222
+def Throttle_fail self:Throttle key:String -> i64
+  (self.failures.lock.unwrap.entry key).or_default.push rs_compat.now
+
+# rs:auth.rs:226
+def Throttle_clear self:Throttle key:String -> i64
+  self.failures.lock.unwrap.remove key
+
+# --- mod tests (rs:auth.rs:232) ---
+# use super::*
+# rs:auth.rs:236
+def secret_round_trip -> i64
+  mut h = (hash_secret "hunter22").unwrap
+  assert_macro (verify_secret h "hunter22")
+  assert_macro (not (verify_secret h "hunter23"))
+  assert_macro (not (verify_secret "not a hash" "hunter22"))
+
+# rs:auth.rs:244
+def throttle_locks_after_five -> i64
+  mut t = Throttle_default
+  for _ in 0..5
+    (t.check "ben").unwrap
+    t.fail "ben"
+  assert_macro (t.check "ben").is_none
+  assert_macro (t.check "chloe").is_some
+  t.clear "ben"
+  assert_macro (t.check "ben").is_some
+

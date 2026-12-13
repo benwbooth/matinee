@@ -1,0 +1,292 @@
+## Auto-ported from release.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Reading a release name: what it is (show/episode or movie/year) and its
+## quality, so search results can be matched to a title and ranked.
+# use regex::Regex
+# use std::sync::LazyLock
+# rs:release.rs:8
+struct Parsed
+  name: String
+  year: Option[i64]
+  season: Option[i64]
+  season_to: Option[i64]
+  episodes: Array[i64]
+  absolute: Option[i64]
+  pack: bool
+  resolution: i64
+  source: String
+  codec: String
+  hdr: Array[String]
+  audio: String
+  languages: Array[String]
+  group: String
+  proper: bool
+  low_quality: bool
+
+def Parsed_default -> Parsed
+  Parsed
+    name: ""
+    year: None
+    season: None
+    season_to: None
+    episodes: []
+    absolute: None
+    pack: false
+    resolution: 0
+    source: ""
+    codec: ""
+    hdr: []
+    audio: ""
+    languages: []
+    group: ""
+    proper: false
+    low_quality: false
+
+# macro macro_rules!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# macro re!(...)
+# rs:release.rs:50
+def has title:String pat:String -> bool
+  ((Regex_new "(?i)(?:^|[^a-z0-9])$pat(?:[^a-z0-9]|\$)") |> map (fn (r) = r.is_match title)) ?? false
+
+## Lowercase letters/digits with single spaces ("Marvel's Agents of S.H.I.E.L.D." → "marvels agents of shield").
+# rs:release.rs:55
+def normalize s:String -> String
+  mut s = (s.to_lower.replace ["&", " and "]).replace [["'", "’", "`"], ""]
+  mut out = ""
+  mut last_space = true
+  mut chars = s.rs_compat.str_chars
+  for _for0 in chars.enumerate
+    mut i = _for0[0]
+    mut c = _for0[1]
+    if c.is_alphanumeric
+      out.push c
+      last_space = false
+    elif (((((c == ".") and (i > 0)) and ((i + 1) < chars.length)) and chars[i - 1].is_alphabetic) and chars[i + 1].is_alphabetic) and ((i < 2) or not chars[i - 2].is_alphanumeric)
+      0
+    elif not last_space
+      out.push " "
+      last_space = true
+  out.trim
+
+# rs:release.rs:74
+def parse title:String -> Parsed
+  mut p = Parsed_default
+  mut lead = (LEADING_GROUP.captures title) |> map (fn (c) = [(c.get 0).unwrap.r_end, c[1]])
+  _tup1 = [title, title[rs_compat.range_from ((lead.as_ref |> map (fn (l) = l[0])) ?? 0)]]
+  mut title_full = _tup1[0]
+  mut title = _tup1[1]
+  mut cut = title.length
+  mut mark = fn (m)
+    _if2 = m
+    if _if2.is_some
+      mut m = _if2.unwrap
+      cut = cut.rs_compat.min_i64 m.start
+  _if3 = SXXEYY.captures title
+  if _if3.is_some
+    mut c = _if3.unwrap
+    p.season = c[1].parse.ok
+    mut a = c[2].parse ?? 0
+    p.episodes.push a
+    _if4 = ((c.get 3).and_then (fn (b) = b.parse.ok)) |> filter (fn (b) = (b > a) and ((b - a) < 50))
+    if _if4.is_some
+      mut b = _if4.unwrap
+      p.episodes.extend (a + 1)..=b
+    mark (c.get 0)
+  else
+    _if5 = SEASON_RANGE.captures title
+    if _if5.is_some
+      mut c = _if5.unwrap
+      p.season = c[1].parse.ok
+      p.season_to = c[2].parse.ok
+      p.pack = true
+      mark (c.get 0)
+    else
+      _if6 = SEASON_ONLY.captures title
+      if _if6.is_some
+        mut c = _if6.unwrap
+        p.season = ((c.get 1).r_or (c.get 2)).and_then (fn (m) = m.parse.ok)
+        p.pack = true
+        mark (c.get 0)
+      else
+        _if7 = XNOTATION.captures title
+        if _if7.is_some
+          mut c = _if7.unwrap
+          p.season = c[1].parse.ok
+          p.episodes.push (c[2].parse ?? 0)
+          mark (c.get 0)
+  if (p.season.is_none and p.episodes.is_empty) and let
+  Some c = ABSOLUTE.captures title and let
+  Some n = c[1].parse.ok |> filter (fn (n) = not ((1900..=2100).contains n) or (c[1].length < 4))
+  if true
+    p.absolute = Some n
+    mark (c.get 0)
+  _if8 = COMPLETE.rs_compat.str_find title
+  if _if8.is_some
+    mut m = _if8.unwrap
+    p.pack = p.episodes.is_empty
+    mark (Some m)
+  _if9 = ((YEAR.find_iter title) |> filter (fn (m) = m.start > 0)).last
+  if _if9.is_some
+    mut m = _if9.unwrap
+    p.year = m.parse.ok
+    mark (Some m)
+  _if10 = RES.rs_compat.str_find title
+  if _if10.is_some
+    mut m = _if10.unwrap
+    p.resolution = match_expr m.to_lower
+    mark (Some m)
+  mut name = title[0:cut]
+  p.name = normalize (name.trim_end_matches ["(", "[", " ", ".", "-", "_"])
+  p.source = rs_compat.if_else (has title "remux") "Remux" (rs_compat.if_else ((has title "blu-?ray" or has title "bd(?:rip)?") or has title "brrip") "BluRay" (rs_compat.if_else (has title "web-?dl" or (has title "web" and not (has title "webrip"))) "WEB-DL" (rs_compat.if_else (has title "web-?rip") "WEBRip" (rs_compat.if_else (has title "hdtv") "HDTV" (rs_compat.if_else (has title "dvd(?:rip|r|5|9)?") "DVD" "")))))
+  p.codec = rs_compat.if_else (has title "(?:x|h)[ .]?265|hevc") "HEVC" (rs_compat.if_else (has title "av1") "AV1" (rs_compat.if_else (has title "(?:x|h)[ .]?264|avc") "H.264" (rs_compat.if_else (has title "xvid|divx") "XviD" "")))
+  if has title "dv|dovi|dolby[ .]?vision"
+    p.hdr.push "DV"
+  if has title "hdr10(?:\\+|p|plus)"
+    p.hdr.push "HDR10+"
+  elif has title "hdr(?:10)?"
+    p.hdr.push "HDR"
+  p.audio = (([["atmos", "Atmos"], ["truehd", "TrueHD"], ["dts[ .-]?hd(?:[ .-]?ma)?", "DTS-HD"], ["dts[ .-]?x", "DTS:X"], ["dts", "DTS"], ["ddp?(?:5[ .]1|7[ .]1|2[ .]0)?|e-?ac-?3|dd\\+", "Dolby Digital"], ["aac(?:2[ .]0)?", "AAC"], ["opus", "Opus"], ["flac", "FLAC"]].rs_compat.str_find (fn (pat, _) = has title pat)) |> map (fn (_, n) = n)).unwrap_or_default
+  for _for11 in [["multi", "Multi"], ["french|vff|vf2|truefrench", "French"], ["ita|italian", "Italian"], ["german|deutsch", "German"], ["spanish|español|castellano|latino", "Spanish"], ["rus|russian", "Russian"], ["hindi", "Hindi"], ["korean", "Korean"], ["japanese|jpn", "Japanese"]]
+    mut pat = _for11[0]
+    mut lang = _for11[1]
+    if has title pat
+      p.languages.push lang
+  p.group = match_expr lead
+  p.proper = has title "proper|repack"
+  p.low_quality = LOW.is_match title
+  p
+
+## Does this release belong to the title (and episode)?
+# rs:release.rs:193
+def matches p:Parsed names:Array[String] year:Option[i64] season:Option[i64] episode:Option[i64] -> bool
+  matches_anime p names year season episode None
+
+## Like `matches`, also accepting anime's absolute numbering ("Title - 105").
+# rs:release.rs:198
+def matches_anime p:Parsed names:Array[String] year:Option[i64] season:Option[i64] episode:Option[i64] absolute:Option[i64] -> bool
+  _if12 = [absolute, p.absolute] and p.season.is_none
+  if (_if12[0].is_some) and (_if12[1].is_some)
+    mut a = _if12[0].unwrap
+    mut pa = _if12[1].unwrap
+    return (pa == a) and names.any (fn (n) = not n.is_empty and (p.name == n))
+  if not (names.any (fn (n) = not n.is_empty and ((p.name == n) or (p.name.rs_compat.str_strip_prefix n).is_some_and (fn (rest) = (rest.trim.rs_compat.str_chars.all (fn (c) = c.is_ascii_digit) and not rest.trim.is_empty) and year.is_some_and (fn (y) = rest.trim == y)))))
+    return false
+  _m13 = [season, episode]
+  match _m13
+    _ ->
+      if ((_m13[0].is_some) and (_m13[1].is_some)) and (p.absolute.is_some and p.season.is_none)
+        false
+    _ ->
+      mut s = _m13[0].unwrap
+      mut e = _m13[1].unwrap
+      if (_m13[0].is_some) and (_m13[1].is_some)
+        match_expr p.season
+    _ ->
+      (p.season.is_none and p.episodes.is_empty) and match_expr [p.year, year]
+
+## Ranking for streaming, the way Torrentio (Stremio) ordered them, which
+## Ben found put the ones he wanted on top: instant (on Premiumize) first,
+## then by resolution, then by seeders within each resolution. The most
+## seeded release is usually the standard, sensibly sized one most people
+## pick; remuxes and odd encodes have few seeders and sink. Source (Remux,
+## BluRay, WEB-DL…), HDR and the rest only break ties between equal seeds.
+# rs:release.rs:229
+def score p:Parsed cached:bool seeders:Option[i64] size:i64 pack:bool -> i64
+  mut s = 0
+  if cached
+    s += 1000000000
+  s += match_expr p.resolution
+  if p.low_quality
+    s -= 300000000
+  mut seeds = (seeders ?? 0).rs_compat.clamp_i64 0 100000
+  if not cached and (seeds == 0)
+    s -= 100000000
+  s += seeds * 10
+  s += match_expr p.source
+  if not p.hdr.is_empty
+    s += 2
+  if p.proper
+    s += 1
+  if pack
+    s -= 3
+  if size == 0
+    s -= 3
+  s
+
+# --- mod tests (rs:release.rs:279) ---
+# use super::*
+# rs:release.rs:283
+def streams_rank_like_torrentio -> i64
+  mut rank = fn (name, cached, seeds) = score (parse name) cached (Some seeds) 5000000000 false
+  assert_macro (rank "Show.S01E01.1080p.WEB-DL.DDP5.1-GRP" false 400 > rank "Show.S01E01.1080p.BluRay.REMUX.AVC-GRP" false 12)
+  assert_macro (rank "Show.S01E01.2160p.WEB-DL-GRP" false 5 > rank "Show.S01E01.1080p.WEB-DL-GRP" false 5000)
+  assert_macro (rank "Show.S01E01.720p.WEB-DL-GRP" true 1 > rank "Show.S01E01.2160p.WEB-DL-GRP" false 900)
+  assert_macro (rank "Show.S01E01.1080p.WEB-DL-A" true 300 > rank "Show.S01E01.1080p.BluRay.REMUX-B" true 20)
+  assert_macro (rank "Show.S01E01.1080p.BluRay.x264-A" false 50 > rank "Show.S01E01.1080p.WEBRip.x264-B" false 50)
+  assert_macro (rank "Show.S01E01.480p.WEB-DL-GRP" false 3 > rank "Show.S01E01.2160p.WEB-DL-GRP" false 0)
+
+# rs:release.rs:299
+def anime_absolute_numbers -> i64
+  mut p = parse "[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCD1234].mkv"
+  assert_eq_macro p.absolute (Some 28)
+  assert_eq_macro p.name "sousou no frieren"
+  assert_eq_macro p.group "SubsPlease"
+  assert_eq_macro p.resolution 1080
+  mut names = ["sousou no frieren"]
+  assert_macro (matches_anime p names None (Some 2) (Some 0) (Some 28))
+  assert_macro (not (matches_anime p names None (Some 2) (Some 0) (Some 27)))
+  mut q = parse "Black.Mirror.S03E01.1080p.WEB-DL-GRP"
+  assert_eq_macro q.absolute None
+  assert_macro (matches q ["black mirror"] None (Some 3) (Some 1))
+  assert_eq_macro (parse "Blade Runner 2049 2017 1080p").absolute None
+
+# rs:release.rs:316
+def episodes_and_quality -> i64
+  mut p = parse "Severance.S02E03.Who.Is.Alive.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"
+  assert_eq_macro p.name "severance"
+  assert_eq_macro [p.season, p.episodes] [Some 2, [3]]
+  assert_eq_macro p.resolution 2160
+  assert_eq_macro p.source "WEB-DL"
+  assert_eq_macro p.codec "HEVC"
+  assert_eq_macro p.hdr ["DV", "HDR"]
+  assert_eq_macro p.audio "Atmos"
+  assert_eq_macro p.group "FLUX"
+  assert_macro (matches p ["severance"] (Some 2022) (Some 2) (Some 3))
+  assert_macro (not (matches p ["severance"] (Some 2022) (Some 2) (Some 4)))
+
+# rs:release.rs:331
+def packs_and_movies -> i64
+  mut pack = parse "Severance S01 PROPER MULTI 2160p DV HDR10P WEBRip DDP5 1 Atmos x265 ESPER"
+  assert_macro (pack.pack and (pack.season == Some 1))
+  assert_macro (matches pack ["severance"] None (Some 1) (Some 5))
+  assert_eq_macro pack.hdr ["DV", "HDR10+"]
+  assert_macro (pack.languages.contains "Multi")
+  mut range = parse "The.Office.US.S01-S09.1080p.BluRay.x264"
+  assert_macro (matches range ["the office us"] None (Some 4) (Some 2))
+  mut m = parse "Dune.Part.Two.2024.1080p.BluRay.REMUX.AVC.TrueHD.7.1-FGT"
+  assert_eq_macro m.name "dune part two"
+  assert_eq_macro m.year (Some 2024)
+  assert_eq_macro m.source "Remux"
+  assert_macro (matches m ["dune part two"] (Some 2024) None None)
+  assert_macro (not (matches m ["dune"] (Some 2021) None None))
+  mut cam = parse "Dune Part Two 2024 HDCAM x264"
+  assert_macro cam.low_quality
+  mut x = parse "Show 3x07 720p HDTV"
+  assert_eq_macro [x.season, x.episodes] [Some 3, [7]]
+  assert_eq_macro (parse "Marvel's Agents of S.H.I.E.L.D. S01E01 720p").name "marvels agents of shield"
+

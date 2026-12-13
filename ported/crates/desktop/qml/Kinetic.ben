@@ -1,0 +1,58 @@
+## Auto-ported from Kinetic.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml:Kinetic.qml:16 (QtObject)
+ui.QtObject
+  id = k
+  mut target: Flickable = None
+  mut horizontal: bool = false
+  mut notch: i64 = 60
+  mut enabled: bool = Theme.reduceMotion != = true
+  mut velocity: i64 = 0
+  mut maximumVelocity: i64 = 9000
+  mut deceleration: i64 = 2300
+  mut wheelAnimating: bool = false
+  mut wheelTarget: i64 = 0
+  mut wheelStart: i64 = 0
+  mut wheelStartVelocity: i64 = 0
+  mut wheelElapsed: i64 = 0
+  mut wheelDuration: i64 = 0.2
+  mut lastPixelTime: f64 = 0
+  mut pixelVelocity: i64 = 0
+  # qml:Kinetic.qml:36
+  def pos -> Any
+    { return horizontal ? target.contentX : target.contentY }
+  # qml:Kinetic.qml:37
+  def minPos -> Any
+    { return horizontal ? target.originX : target.originY }
+  # qml:Kinetic.qml:38
+  def maxPos -> Any
+    { return horizontal ? target.originX + Math.max(0, target.contentWidth - target.width) : target.originY + Math.max(0, target.contentHeight - target.height) }
+  # qml:Kinetic.qml:42
+  def moveTo p:Any -> Any
+    { const c = Math.max(minPos(), Math.min(maxPos(), p)) if(horizontal) target.contentX = c; else target.contentY = c }
+  # qml:Kinetic.qml:46
+  def stop -> Any
+    { velocity = 0; wheelAnimating = false; anim.stop(); release.stop() lastPixelTime = 0; pixelVelocity = 0 }
+  mut debugLeft: i64 = Theme.wheelDebug ? 40 : 4
+  # qml:Kinetic.qml:54
+  def wheel e:Any -> Any
+    { if(!target) return if(debugLeft > 0) { debugLeft - - console.warn("matinee wheel: device", e.device ? e.device.name : "?", "type", e.device ? e.device.type : - 1, "angle", e.angleDelta.x, e.angleDelta.y, "pixel", e.pixelDelta.x, e.pixelDelta.y, "phase", e.phase, "end", e.isEndEvent == = true) } const ang = horizontal ? e.angleDelta.x : e.angleDelta.y const pix = horizontal ? e.pixelDelta.x : e.pixelDelta.y const touchpad = pix != = 0 or(e.device and e.device.type == = PointerDevice.TouchPad) if(touchpad) { if(pix == = 0 and ang == = 0) { if(e.isEndEvent == = true or e.phase == = Qt.ScrollEnd) { release.stop(); finishPixels() } return } applyPixels(pix != = 0 ? pix : ang / 8, e.phase != = Qt.ScrollMomentum) if(e.isEndEvent == = true or e.phase == = Qt.ScrollEnd) { release.stop(); finishPixels() } return } const steps =(ang != = 0 ? ang : pix * 8) / 120 if(steps != = 0) start(steps) }
+  # qml:Kinetic.qml:80
+  def applyPixels px:Any synthesize:Any -> Any
+    { if(maxPos() <= minPos()) return const now = Date.now() const delta = - px const dt = lastPixelTime > 0 ?(now - lastPixelTime) / 1000 : 0 anim.stop(); wheelAnimating = false; velocity = 0 moveTo(pos() + delta) if(!synthesize or !enabled) { release.stop(); lastPixelTime = 0; pixelVelocity = 0; return } if(dt >= 0.004 and dt <= 0.08) { const inst = delta / dt pixelVelocity = pixelVelocity == = 0 ? inst : pixelVelocity * 0.65 + inst * 0.35 } else { pixelVelocity = delta * 60 } pixelVelocity = Math.max(- maximumVelocity, Math.min(maximumVelocity, pixelVelocity)) lastPixelTime = now release.restart() }
+  # qml:Kinetic.qml:98
+  def finishPixels -> Any
+    { lastPixelTime = 0 velocity = pixelVelocity pixelVelocity = 0 if(Math.abs(velocity) < 40) { stop(); return } anim.start() }
+  # qml:Kinetic.qml:106
+  def start steps:Any -> Any
+    { const delta = - steps * notch const cur = pos() if(!enabled) { stop(); moveTo(cur + delta); return } const pending = wheelAnimating ? wheelTarget - cur : 0 const origin = pending * delta > 0 ? wheelTarget : cur wheelTarget = Math.max(minPos(), Math.min(maxPos(), origin + delta)) release.stop(); lastPixelTime = 0; pixelVelocity = 0 if(wheelTarget == = cur) { stop(); return } const dist = Math.abs(wheelTarget - cur) wheelDuration = Math.max(6, Math.min(12, 14 - dist / 60)) / 60 wheelStartVelocity = wheelAnimating and velocity *(wheelTarget - cur) > 0 ? velocity : 0 wheelStart = cur wheelElapsed = 0 wheelAnimating = true anim.start() }
+  # qml:Kinetic.qml:124
+  def curve t:Any -> Any
+    { const span = wheelTarget - wheelStart const v0 = wheelStartVelocity * wheelDuration const t2 = t * t, t3 = t2 * t return { position : wheelStart + v0 *(t3 - 2 * t2 + t) + span *(3 * t2 - 2 * t3), velocity :(v0 *(3 * t2 - 4 * t + 1) + span *(6 * t - 6 * t2)) / wheelDuration } }
+  # qml:Kinetic.qml:131
+  def advance frameTime:Any -> Any
+    { if(!target) { stop(); return } if(wheelAnimating) { wheelElapsed += Math.max(0, frameTime) const t = Math.min(1, wheelElapsed / wheelDuration) const c = curve(t) moveTo(c.position) velocity = t == = 1 ? 0 : c.velocity if(t == = 1 or pos() == = minPos() or pos() == = maxPos()) stop() return } const dt = Math.min(0.05, frameTime) if(dt <= 0) return const next = Math.max(minPos(), Math.min(maxPos(), pos() + velocity * dt)) const hit = next == = pos() and((velocity < 0 and next <= minPos()) or(velocity > 0 and next >= maxPos())) moveTo(next) const speed = Math.max(0, Math.abs(velocity) - deceleration * dt) velocity = Math.sign(velocity) * speed if(hit or speed < 1) stop() }
+  mut release: Timer = Timer { interval : 45; onTriggered : k.finishPixels() }
+  mut anim: FrameAnimation = FrameAnimation { onTriggered : k.advance(frameTime) }

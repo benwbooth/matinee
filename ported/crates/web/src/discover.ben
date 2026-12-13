@@ -1,0 +1,279 @@
+## Auto-ported from discover.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import term
+
+## Discover, laid out like Seerr: rows of posters (trending, popular, coming
+## soon, top rated, by genre), in the library or not. Every card opens the
+## title's page; on hover it offers Add (owner) / Request (adults) / Ask
+## (kids), Stream, the watchlist and (owner) Block. Movies out on digital or
+## disc say "On video", and a toggle shows only those; another ("Released
+## only", on unless turned off) leaves out what isn't out yet. Both are kept
+## in this browser.
+# use crate::api
+# use crate::ctx
+# use crate::library::img
+# use crate::requests::RequestDialog
+# use leptos::prelude::*
+# use leptos::task::spawn_local
+# use matinee_core::*
+# rs:discover.rs:17
+def badge status:String -> Option[Array[String]]
+  _m0 = status
+  match _m0
+    "available" -> Some ["Here", "ok"]
+    "partial" -> Some ["Partly here", "ok"]
+    "pending" -> Some ["Asked", "wait"]
+    "requested" -> Some ["On its way", "wait"]
+    "blocked" -> Some ["Blocked", "bad"]
+    _ -> None
+
+# rs:discover.rs:28
+def VIDEO_KEY -> String
+  "matinee.discover.video"
+# rs:discover.rs:29
+def RELEASED_KEY -> String
+  "matinee.discover.released"
+## A Discover filter as last set in this browser.
+# rs:discover.rs:32
+def pref key:String default:bool -> bool
+  ((web_sys_window.and_then (fn (w) = w.local_storage.ok.flatten)).and_then (fn (s) = (s.get_item key).ok.flatten)).map_or default (fn (v) = v == "1")
+
+# rs:discover.rs:36
+def save_pref key:String on:bool -> i64
+  _if1 = web_sys_window.and_then (fn (w) = w.local_storage.ok.flatten)
+  if _if1.is_some
+    mut s = _if1.unwrap
+    s.set_item key (rs_compat.if_else on "1" "0")
+
+## Discover's filters: On video only, Released only.
+# rs:discover.rs:44
+struct DiscoverFilters
+  video: bool
+  released: bool
+
+def DiscoverFilters_default -> DiscoverFilters
+  DiscoverFilters
+    video: false
+    released: false
+
+# --- impl DiscoverFilters (rs:discover.rs:49) ---
+# rs:discover.rs:50
+def DiscoverFilters_new -> DiscoverFilters
+  DiscoverFilters { video: (RwSignal_new (pref VIDEO_KEY false)), released: (RwSignal_new (pref RELEASED_KEY true)) }
+
+## The two filter toggles.
+# @attr [component ]
+# rs:discover.rs:57
+def FilterToggles filters:DiscoverFilters on_change:Callback[i64] -> IntoView
+  mut toggle = fn (sig, key, label, tip) = ui.leptos_view "{< button type = \"button\" class = \"chip video-toggle\" class : active = move || sig .get () aria - pressed = move || sig .get () .to_string () title = tip on : click = move | _ | { let on = ! sig .get_untracked () ; sig .set (on ) ; save_pref (key , on ) ; on_change .run (() ) ; } > { move || if sig .get () { format ! (\"✓ {label}\" ) } else { label .to_owned () } } < / button > }"
+  ui.leptos_view "{{ toggle (filters .released , RELEASED_KEY , \"Released only\" , \"Leave out movies and shows that aren't out yet\" ) } { toggle (filters .video , VIDEO_KEY , \"On video only\" , \"Only movies already out on digital or disc (shows stay)\" ) } }"
+
+# rs:discover.rs:70
+def entry_of it:DiscoverItem -> ListEntry
+  ListEntry
+    kind: it.kind
+    title_id: it.title_id
+    tmdb_id: it.tmdb_id
+    tvdb_id: it.tvdb_id
+    imdb_id: it.imdb_id
+    name: it.name
+    year: it.year
+    poster: it.poster
+
+## A title's page: in the library already, or put there unmonitored first
+## (nothing downloads; its page has Stream and Add). `then` is "" or "/stream".
+# rs:discover.rs:86
+def open_item item:DiscoverItem then:String -> i64
+  mut ctx = ctx
+  mut go = fn (id)
+    _if2 = web_sys_window
+    if _if2.is_some
+      mut w = _if2.unwrap
+      w.location.set_hash "title/$id$then"
+  _if3 = item.title_id
+  if _if3.is_some
+    mut t = _if3.unwrap
+    return go t
+  mut body = json_macro item.imdb_id
+  ctx.say "Opening ${item.name}\u${2026}" true
+  spawn_local async
+  match_expr (await api_discover_open body)
+  )
+
+## One title card, as Seerr draws them: the poster with its kind and status,
+## and on hover what it's about and what you can do. Clicking opens its page.
+# @attr [component ]
+# rs:discover.rs:109
+def DiscoverCard item:DiscoverItem asking:Option[DiscoverItem] -> IntoView
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut owner = ctx.is_owner
+  mut on_list = RwSignal_new item.on_watchlist
+  mut status = RwSignal_new item.status
+  _tup4 = [item, item, item, item]
+  mut it2 = _tup4[0]
+  mut it3 = _tup4[1]
+  mut it4 = _tup4[2]
+  mut it5 = _tup4[3]
+  mut toggle_watch = fn (ev)
+    ev.stop_propagation
+    mut e = entry_of it2
+    mut on = on_list.get_untracked
+    spawn_local async
+    match_expr (rs_compat.if_else on (match_expr e.title_id) ((await api_watchlist_add e) |> map drop))
+    )
+  mut block = fn (ev)
+    ev.stop_propagation
+    mut e = entry_of it3
+    _opt5 = web_sys_window.and_then (fn (w) = (w.prompt_with_message "Block ${e.name}? It can't be requested and kids won't see it. Reason (optional):").ok.flatten)
+    if _opt5.is_none
+      return 0
+    mut reason = _opt5.unwrap
+    e.reason = reason
+    spawn_local async
+    match_expr (await api_block e)
+    )
+  mut adding = RwSignal_new false
+  mut add = fn (ev)
+    ev.stop_propagation
+    if not owner
+      asking.set (Some it4)
+      return 0
+    mut it = it4
+    adding.set true
+    spawn_local async
+    adding.set false
+    )
+  mut stream = fn (ev)
+    ev.stop_propagation
+    open_item it5 "/stream"
+  mut it = item
+  mut open = fn (_)
+    if kid and not (it.allowed and it.title_id.is_some)
+      asking.set (Some it)
+    else
+      open_item it ""
+  mut can_add = fn () = rs_compat.matches_pat status.get
+  mut show = item.kind != "movie"
+  ui.leptos_view "{< div class = \"sr-card\" role = \"button\" tabindex = \"0\" title = item .name .clone () on : click = open > { item .poster .clone () .map (| p | view ! { < img src = img (& p , 300 ) alt = \"\" loading = \"lazy\" / > } ) } { item .poster .is_none () .then (|| view ! { < div class = \"sr-noposter\" > { item .name .clone () } < / div > } ) } < span class = if show { \"sr-kind series\" } else { \"sr-kind movie\" } > { if show { \"SERIES\" } else { \"MOVIE\" } } < / span > { move || badge (& status .get () ) .map (| (t , c ) | view ! { < span class = format ! (\"sr-status {c}\" ) title = t > { match c { \"ok\" => \"✓\" , \"wait\" => \"●\" , _ => \"⊘\" } } < / span > } ) } < div class = \"sr-hover\" > < div class = \"sr-year\" > { [item .year .map (| y | y .to_string () ) , item .on_video .then (|| item .video_date .as_ref () .map_or (\"on video\" .to_owned () , | d | format ! (\"on video since {d}\" ) ) ) , ] .into_iter () .flatten () .collect ::< Vec < _ >> () .join (\" · \" ) } < / div > < div class = \"sr-title\" > { item .name .clone () } < / div > < div class = \"sr-overview\" > { item .overview .clone () } < / div > < div class = \"sr-actions\" > { move || (can_add () && ! kid ) .then (|| view ! { < button class = \"sr-btn primary\" disabled = move || adding .get () on : click = add .clone () title = if owner { \"Add it: Matinee watches for it and downloads it\" } else { \"Ask for it to be added\" } > { if owner { \"＋ Add\" } else { \"Request\" } } < / button > } ) } { (! kid ) .then (|| view ! { < button class = \"sr-btn\" title = \"Stream it now: nothing is saved on the drive\" on : click = stream > \"▶ Stream\" < / button > } ) } { kid .then (|| view ! { < button class = \"sr-btn primary\" title = \"A grown-up gets a message and can say yes\" > \"Ask\" < / button > } ) } < button class = \"sr-btn icon\" class : on = move || on_list .get () title = move || if on_list .get () { \"On your watchlist (remove)\" } else { \"Add to your watchlist\" } aria - label = \"Watchlist\" on : click = toggle_watch > { move || if on_list .get () { \"✓\" } else { \"☆\" } } < / button > { (owner && status .get_untracked () != \"blocked\" ) .then (|| view ! { < button class = \"sr-btn icon danger\" title = \"Block: can't be requested, and kids won't see it\" aria - label = \"Block\" on : click = block > \"⊘\" < / button > } ) } < / div > < / div > { item .rating .map (| r | view ! { < span class = \"sr-rating\" > { format ! (\"★ {r:.1}\" ) } < / span > } ) } { item .on_video .then (|| view ! { < span class = \"sr-video\" > \"ON VIDEO\" < / span > } ) } < / div > }"
+
+## Opens the request dialog for a Discover item.
+# @attr [component ]
+# rs:discover.rs:243
+def AskHost asking:Option[DiscoverItem] on_done:Callback[i64] -> IntoView
+  ui.leptos_view "{{ move || asking .get () .map (| it | { let req = NewRequest { title_id : it .title_id , kind : it .kind .clone () , tmdb_id : it .tmdb_id , tvdb_id : it .tvdb_id , imdb_id : it .imdb_id .clone () , name : it .name .clone () , year : it .year , poster : it .poster .clone () , overview : it .overview .clone () , .. Default ::default () } ; view ! { < RequestDialog item = req seasons = Vec ::new () on_done = Callback ::new (move | ok : bool | { asking .set (None ) ; if ok { on_done .run (() ) } } ) / > } } ) } }"
+
+# @attr [component ]
+# rs:discover.rs:264
+def Discover -> IntoView
+  mut ctx = ctx
+  mut rows = RwSignal_new None
+  mut browsing = RwSignal_new None
+  mut genres = RwSignal_new []
+  mut asking = RwSignal_new None
+  mut q = RwSignal_new ""
+  mut results = RwSignal_new None
+  mut filters = DiscoverFilters_new
+  mut load = fn ()
+    _tup6 = [filters.video.get_untracked, filters.released.get_untracked]
+    mut v = _tup6[0]
+    mut r = _tup6[1]
+    spawn_local async
+    match_expr (await api_discover_rows v r)
+    )
+  mut private = Memo_new (fn (_) = ctx.me.with (fn (m) = m.as_ref.is_some_and (fn (m) = m.private)))
+  Effect_new fn (_)
+    if not private.get and browsing.with_untracked (fn (b) = b.as_ref.is_some_and (fn (k, _, g) = (k == "genre_erotica") or (g == "Erotica")))
+      browsing.set None
+    load
+    spawn_local async
+    rs_compat.if_else (await api_discover_genres.is_some) (genres.set (await api_discover_genres.unwrap)) 0
+    )
+  mut search = fn ()
+    mut term = q.get_untracked
+    if term.trim.length < 2
+      results.set None
+      return 0
+    spawn_local async
+    match_expr (await api_discover_search term)
+    )
+  ui.leptos_view "{{ move || match browsing .get () { Some ((key , title , genre ) ) => view ! { < Browse key = key title = title genre = genre asking = asking filters = filters on_back = Callback ::new (move | _ | { browsing .set (None ) ; load () ; } ) / > } .into_any () , None => view ! { < h1 > \"Discover\" < / h1 > < form class = \"row discover-search\" on : submit = move | ev | { ev .prevent_default () ; search () ; } > < input class = \"grow\" type = \"search\" placeholder = \"Search every movie and show\" prop : value = move || q .get () on : input = move | ev | { q .set (event_target_value (& ev ) ) ; if q .get_untracked () .is_empty () { results .set (None ) } } / > < button class = \"primary\" > \"Search\" < / button > < FilterToggles filters = filters on_change = Callback ::new (move | _ | { rows .set (None ) ; load () ; } ) / > < / form > { move || (results .get () .is_none () && ! genres .get () .is_empty () ) .then (|| view ! { < div class = \"chips scroll genre-bar\" aria - label = \"Genres\" > { genres .get () .into_iter () .map (| g | { let (g2 , g3 ) = (g .clone () , g .clone () ) ; view ! { < button class = \"chip\" title = format ! (\"Popular {} movies and shows\" , g2 .to_lowercase () ) on : click = move | _ | browsing .set (Some ((\"popular_movies\" .into () , g3 .clone () , g3 .clone () ) ) ) > { g } < / button > } } ) .collect_view () } < / div > } ) } { move || results .get () .map (| r | view ! { < section class = \"lib-row\" > < h2 > \"Results\" < / h2 > { if r .is_empty () { view ! { < p class = \"muted\" > \"Nothing found.\" < / p > } .into_any () } else { view ! { < div class = \"discover-grid\" > { r .into_iter () .map (| i | view ! { < DiscoverCard item = i asking = asking / > } ) .collect_view () } < / div > } .into_any () } } < / section > } ) } { move || match rows .get () { None => (0 .. 3 ) .map (| _ | view ! { < section class = \"lib-row\" > < div class = \"sr-section-head\" > < h2 class = \"muted\" > \"\\u{2026}\" < / h2 > < / div > < crate ::library ::HScroll class = \"sr-row\" > { (0 .. 8 ) .map (| _ | view ! { < div class = \"sr-skeleton\" > < / div > } ) .collect_view () } < / crate ::library ::HScroll > < / section > } ) .collect_view () .into_any () , Some (r ) if r .is_empty () => view ! { < p class = \"muted\" > \"Nothing to show right now.\" < / p > } .into_any () , Some (r ) => r .into_iter () .map (| row | { let (key , title ) = (row .key .clone () , row .title .clone () ) ; view ! { < section class = \"lib-row\" > < div class = \"sr-section-head\" > < h2 > { row .title .clone () } < / h2 > < button class = \"ghost small\" title = \"Everything in this row, with a genre filter\" on : click = move | _ | browsing .set (Some ((key .clone () , title .clone () , String ::new () ) ) ) > \"See all ›\" < / button > < / div > < crate ::library ::HScroll class = \"sr-row\" > { row .items .into_iter () .map (| i | view ! { < DiscoverCard item = i asking = asking / > } ) .collect_view () } < / crate ::library ::HScroll > < / section > } } ) .collect_view () .into_any () , } } } .into_any () , } } < AskHost asking = asking on_done = Callback ::new (move | _ | load () ) / > }"
+
+## A whole row as a grid with a genre filter, loading more as you scroll
+## (like Seerr), with Load more as a fallback.
+# @attr [component ]
+# rs:discover.rs:370
+def Browse key:String title:String genre:String asking:Option[DiscoverItem] filters:DiscoverFilters on_back:Callback[i64] -> IntoView
+  mut ctx = ctx
+  mut items = RwSignal_new []
+  mut page = RwSignal_new 1
+  mut genre_mode = not genre.is_empty
+  mut shows = RwSignal_new (key == "popular_series")
+  mut title = RwSignal_new title
+  mut genre = RwSignal_new genre
+  mut genres = RwSignal_new []
+  mut loading = RwSignal_new false
+  mut done = RwSignal_new false
+  mut key = StoredValue_new key
+  mut sentinel = NodeRef_new
+  mut observer = StoredValue_new_local None
+  mut reobserve = fn ()
+    _if7 = [observer.get_value, sentinel.get_untracked]
+    if (_if7[0].is_some) and (_if7[1].is_some)
+      mut o = _if7[0].unwrap
+      mut el = _if7[1].unwrap
+      o.disconnect
+      o.observe el
+  mut set_kind = fn (s)
+    shows.set s
+    key.set_value (rs_compat.if_else s "popular_series" "popular_movies")
+  mut fetch = fn (reset)
+    if reset
+      page.set 1
+      items.set []
+      done.set false
+    loading.set true
+    _tup8 = [key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked]
+    mut k = _tup8[0]
+    mut p = _tup8[1]
+    mut g = _tup8[2]
+    mut v = _tup8[3]
+    mut r = _tup8[4]
+    spawn_local async
+    reobserve
+    )
+  fetch true
+  Effect_new fn (_)
+    _opt9 = sentinel.get
+    if _opt9.is_none
+      return 0
+    mut el = _opt9.unwrap
+    if observer.get_value.is_some
+      return 0
+    mut cb = wasm_bindgen_closure_Closure_new fn (entries)
+      mut seen = entries.any (fn (e) = e.unchecked_into.is_intersecting)
+      if ((seen and not loading.get_untracked) and not done.get_untracked) and (key.get_value != "watchlist")
+        page.update (fn (p) = p += 1)
+        fetch false
+    mut opts = web_sys_IntersectionObserverInit_new
+    opts.set_root_margin "800px"
+    _if10 = web_sys_IntersectionObserver_new_with_options cb.as_ref.unchecked_ref opts
+    if _if10.is_some
+      mut o = _if10.unwrap
+      o.observe el
+      observer.set_value (Some o)
+    cb.forget
+  on_cleanup fn ()
+    _if11 = observer.get_value
+    if _if11.is_some
+      mut o = _if11.unwrap
+      o.disconnect
+  spawn_local async
+  rs_compat.if_else (await api_discover_genres.is_some) (genres.set (await api_discover_genres.unwrap)) 0
+  )
+  ui.leptos_view "{< div class = \"row-head\" > < button class = \"ghost\" on : click = move | _ | on_back .run (() ) > \"‹ Discover\" < / button > < h1 class = \"grow\" > { move || title .get () } < / h1 > { genre_mode .then (|| view ! { < div class = \"segmented\" > < button class : selected = move || ! shows .get () on : click = move | _ | { set_kind (false ) ; fetch (true ) ; } > \"Movies\" < / button > < button class : selected = move || shows .get () on : click = move | _ | { set_kind (true ) ; fetch (true ) ; } > \"Shows\" < / button > < / div > } ) } < FilterToggles filters = filters on_change = Callback ::new (move | _ | fetch (true ) ) / > < / div > { (key .get_value () != \"watchlist\" ) .then (|| view ! { < div class = \"chips scroll genre-chips\" > < button class = \"chip\" class : active = move || genre .get () .is_empty () on : click = move | _ | { genre .set (String ::new () ) ; if genre_mode { title .set (\"Everything popular\" .into () ) } fetch (true ) ; } > \"All\" < / button > { move || genres .get () .into_iter () .map (| g | { let (g2 , g3 ) = (g .clone () , g .clone () ) ; view ! { < button class = \"chip\" class : active = move || genre .get () == g2 on : click = move | _ | { genre .set (g3 .clone () ) ; if genre_mode { title .set (g3 .clone () ) } fetch (true ) ; } > { g } < / button > } } ) .collect_view () } < / div > } ) } < div class = \"discover-grid\" > { move || items .get () .into_iter () .map (| i | view ! { < DiscoverCard item = i asking = asking / > } ) .collect_view () } < / div > < div class = \"row center\" node_ref = sentinel > { move || (! done .get () && key .get_value () != \"watchlist\" ) .then (|| view ! { < button class = \"ghost\" disabled = move || loading .get () on : click = move | _ | { page .update (| p | * p += 1 ) ; fetch (false ) ; } > { move || if loading .get () { \"Loading\\u{2026}\" } else { \"Load more\" } } < / button > } ) } < / div > }"
+

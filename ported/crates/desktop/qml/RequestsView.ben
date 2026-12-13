@@ -1,0 +1,147 @@
+## Auto-ported from RequestsView.qml via ben-port (QML -> BenUI).
+import ui
+
+# qml_import QtQuick
+# qml_import QtQuick . Controls . Basic
+# qml:RequestsView.qml:6 (Item)
+ui.Box
+  id = rv
+  mut list: Any = null
+  mut scope: String = "all"
+  approver: bool = App.role == = "owner"
+  # qml:RequestsView.qml:11
+  def reload -> Any
+    { Async.get(App.m, "/api/requests?scope=" +(approver ? scope : "mine"), r => rv.list = r or[]) }
+  onVisibleChanged = if(visible and App.m and App.m.signedIn) reload()
+  # qml:RequestsView.qml:13
+  def decide q:Any approve:Any -> Any
+    { Async.send(App.m, "POST", "/api/requests/" + q.id + "/" +(approve ? "approve" : "deny"), { follow : true, reason : "" },() => { App.toast((approve ? "Approved " : "Denied ") + q.name + ".") reload() }) }
+  # qml:RequestsView.qml:19
+  def statusText s:Any -> Any
+    { return({ pending : "Waiting", approved : "Approved", denied : "Denied", available : "Available", failed : "Couldn't get it" })[s] or s }
+  # qml:RequestsView.qml:20
+  def statusColor s:Any -> Any
+    { return s == = "pending" ? Theme.blue : s == = "available" ? Theme.good : s == = "denied" or s == = "failed" ? Theme.danger : Theme.fgSecondary }
+  # qml:RequestsView.qml:22 (Segmented)
+  ui.Segmented
+    id = seg
+    x = 24
+    y = 14
+    visible = rv.approver
+    model = [{ text : "Everyone's", tip : "Every request, waiting ones first" }
+    ,:
+      text = "Waiting", tip : "Only the ones waiting for a yes or no"
+    current = rv.scope == = "pending" ? 1 : 0
+    onPicked = i => { rv.scope = i == = 1 ? "pending" : "all"; rv.reload() }
+  # qml:RequestsView.qml:30 (ListView)
+  ui.List
+    id = list
+    leftMargin = 24
+    rightMargin = 24
+    anchors.top = seg.bottom
+    anchors.topMargin = 12
+    anchors.bottom = parent.bottom
+    width = parent.width
+    clip = true
+    spacing = 8
+    bottomMargin = 20
+    model = rv.list or[]
+    delegate:
+      # qml:RequestsView.qml:42 (Rectangle)
+      ui.Rect
+        mut modelData: Any = None
+        width = list.width - 48
+        height = Math.max(Math.round(96 * Theme.pt), info.implicitHeight + 20)
+        radius = 12
+        color = Theme.card
+        border.width = 1
+        border.color = Qt.rgba(1, 1, 1, 0.05)
+        # qml:RequestsView.qml:50 (Rectangle)
+        ui.Rect
+          id = poster
+          x = 10
+          anchors.verticalCenter = parent.verticalCenter
+          width = Math.round(52 * Theme.pt)
+          height = Math.round(width * 1.5)
+          radius = 6
+          color = Theme.field
+          clip = true
+          # qml:RequestsView.qml:57 (Image)
+          ui.Image
+            anchors.fill = parent
+            source = App.img(modelData.poster, 185)
+            fillMode = Image.PreserveAspectCrop
+            asynchronous = true
+        # qml:RequestsView.qml:59 (Column)
+        ui.Column
+          id = info
+          anchors.left = poster.right
+          anchors.leftMargin = 14
+          anchors.right = actions.left
+          anchors.rightMargin = 12
+          anchors.verticalCenter = parent.verticalCenter
+          spacing = 3
+          # qml:RequestsView.qml:67 (GLabel)
+          ui.GLabel
+            width = parent.width
+            text = modelData.name +(modelData.year ? " (" + modelData.year + ")" : ""); font.weight : Font.DemiBold
+          # qml:RequestsView.qml:68 (GLabel)
+          ui.GLabel
+            width = parent.width
+            color = Theme.fgSecondary
+            font.pixelSize = Theme.small
+            text = [modelData.user_name, modelData.kind == = "movie" ? "Movie" : "Show",(modelData.seasons or[]).length ? "Seasons " + modelData.seasons.join(", ") : "", Qt.formatDate(new Date(modelData.created_at), "d MMM")].filter(x => x).join("  ·  ")
+          # qml:RequestsView.qml:76 (GLabel)
+          ui.GLabel
+            width = parent.width
+            visible = modelData.note != = ""
+            text = "“" + modelData.note + "”"
+            color = Theme.fgSecondary
+            font.italic = true
+            wrapMode = Text.Wrap
+            elide = Text.ElideNone
+          # qml:RequestsView.qml:77 (GLabel)
+          ui.GLabel
+            text = rv.statusText(modelData.status) +(modelData.reason ? ": " + modelData.reason : "")
+            color = rv.statusColor(modelData.status)
+            font.pixelSize = Theme.small
+            font.bold = true
+        # qml:RequestsView.qml:79 (Row)
+        ui.Row
+          id = actions
+          anchors.right = parent.right
+          anchors.rightMargin = 12
+          anchors.verticalCenter = parent.verticalCenter
+          spacing = 8
+          # qml:RequestsView.qml:85 (PushButton)
+          ui.PushButton
+            visible = rv.approver and modelData.status == = "pending"
+            primary = true
+            text = "Approve"
+            tip = modelData.for_kid ? "Let them watch it (and download it)" : "Download it"
+            onClicked = rv.decide(modelData, true)
+          # qml:RequestsView.qml:86 (PushButton)
+          ui.PushButton
+            visible = rv.approver and modelData.status == = "pending"
+            text = "Deny"
+            onClicked = rv.decide(modelData, false)
+    ScrollBar.vertical:
+      # qml:RequestsView.qml:89 (ScrollBar)
+      ui.ScrollBar
+        policy = ScrollBar.AsNeeded
+  # qml:RequestsView.qml:91 (KineticWheel)
+  ui.KineticWheel
+    anchors.fill = list
+    flickable = list
+    notch = 100
+  # qml:RequestsView.qml:92 (GLabel)
+  ui.GLabel
+    anchors.centerIn = list
+    visible = rv.list != = null and rv.list.length == = 0
+    text = rv.scope == = "pending" ? "Nothing waiting." : "No requests yet."
+    color = Theme.fgSecondary
+    font.pixelSize = Theme.title
+  # qml:RequestsView.qml:93 (BusyDots)
+  ui.BusyDots
+    anchors.centerIn = parent
+    running = rv.list == = null

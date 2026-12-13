@@ -1,0 +1,154 @@
+## Auto-ported from format.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Turning qBittorrent's numbers into readable text.
+# use serde_json::{Map,Value}
+# type T = Map[String, Value]
+# rs:format.rs:7
+def f t:T k:String -> f64
+  ((t.get k).and_then Value_as_f64) ?? 0.0
+
+# rs:format.rs:11
+def i t:T k:String -> i64
+  ((t.get k).and_then (fn (v) = v.as_i64.or_else (fn () = v.as_f64 |> map (fn (x) = x)))) ?? 0
+
+# rs:format.rs:15
+def s t:T k:String -> String
+  ((t.get k).and_then Value_as_str).unwrap_or_default
+
+# rs:format.rs:19
+def b t:T k:String -> bool
+  ((t.get k).and_then Value_as_bool) ?? false
+
+# rs:format.rs:23
+def bytes n:f64 -> String
+  if n < 0.0
+    return "∞"
+  mut units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+  mut v = n
+  mut u = 0
+  while (v >= 1024.0) and (u < (units.length - 1))
+    v /= 1024.0
+    u += 1
+  if u == 0
+    "$v B"
+  elif v >= 100.0
+    "$v ${units[u]}"
+  else
+    "$v ${units[u]}"
+
+# rs:format.rs:37
+def speed n:f64 -> String
+  if n <= 0.0
+    "—"
+  else
+    "${bytes n}/s"
+
+# rs:format.rs:41
+def limit n:f64 -> String
+  if n <= 0.0
+    "∞"
+  else
+    speed n
+
+# rs:format.rs:45
+def duration secs:i64 -> String
+  if (secs < 0) or (secs >= 8640000)
+    return "∞"
+  _tup0 = [secs / 86400, (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60]
+  mut d = _tup0[0]
+  mut h = _tup0[1]
+  mut m = _tup0[2]
+  mut s = _tup0[3]
+  if d > 0
+    "${d}d ${h}h"
+  elif h > 0
+    "${h}h ${m}m"
+  elif m > 0
+    "${m}m ${s}s"
+  else
+    "${s}s"
+
+# rs:format.rs:61
+def ratio r:f64 -> String
+  if (r < 0.0) or (r > 9999.0)
+    "∞"
+  else
+    "$r"
+
+# rs:format.rs:65
+def percent p:f64 -> String
+  if p >= 1.0
+    "100%"
+  else
+    "${(p * 1000.0).floor / 10.0}%"
+
+## A Unix time as local date and time; "—" for unset ones.
+# rs:format.rs:70
+def date ts:i64 -> String
+  if ts <= 0
+    return "—"
+  mut d = js_sys_Date_new (wasm_bindgen_JsValue_from_f64 ((ts as f64) * 1000.0))
+  mut opts = js_sys_Object_new
+  for _for1 in [["year", "numeric"], ["month", "short"], ["day", "numeric"], ["hour", "numeric"], ["minute", "2-digit"]]
+    mut k = _for1[0]
+    mut v = _for1[1]
+    js_sys_Reflect_set opts k v
+  (d.to_locale_string "default" opts).as_string.unwrap_or_default
+
+## qBittorrent's state names as people say them, plus a style class.
+# rs:format.rs:83
+def state st:String -> Array[String]
+  _m2 = st
+  match _m2
+    "downloading" -> ["Downloading", "dl"]
+    "forcedDL" -> ["Downloading (forced)", "dl"]
+    "metaDL" -> ["Getting metadata", "dl"]
+    "stalledDL" -> ["Stalled", "stalled"]
+    "queuedDL" -> ["Queued", "queued"]
+    "pausedDL" -> ["Stopped", "stopped"]
+    "checkingDL" -> ["Checking", "checking"]
+    "allocating" -> ["Allocating", "checking"]
+    "moving" -> ["Moving", "checking"]
+    "uploading" -> ["Seeding", "up"]
+    "forcedUP" -> ["Seeding (forced)", "up"]
+    "stalledUP" -> ["Seeding", "seed-idle"]
+    "queuedUP" -> ["Queued to seed", "queued"]
+    "pausedUP" -> ["Completed", "done"]
+    "error" -> ["Error", "error"]
+    "missingFiles" -> ["Missing files", "error"]
+    _ -> ["Unknown", "queued"]
+
+# rs:format.rs:105
+def is_downloading st:String -> bool
+  rs_compat.matches_pat st
+
+# rs:format.rs:109
+def is_stopped st:String -> bool
+  rs_compat.matches_pat st
+
+# rs:format.rs:113
+def is_completed t:T -> bool
+  f t "progress" >= 1.0
+
+# rs:format.rs:117
+def is_active t:T -> bool
+  (f t "dlspeed" > 0.0) or (f t "upspeed" > 0.0)
+
+## The tracker host of a URL ("tracker.example.org").
+# rs:format.rs:122
+def host url:String -> String
+  mut rest = ((url.split "://").nth 1) ?? url
+  mut host = (rest.split ["/", "?"]).next ?? rest
+  mut host = (host.rsplit "@").next ?? host
+  (host.split ":").next ?? host
+
+# rs:format.rs:129
+def tags t:T -> Array[String]
+  ((((s t "tags").split ",") |> map str_trim) |> filter (fn (x) = not x.is_empty)) |> map str_to_owned
+

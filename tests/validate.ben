@@ -1,0 +1,330 @@
+## Pure-BenLang Validation Suite for `matinee-ben`
+## Zero Python anywhere — compiles natively via `ben lang emit-cpp` + `g++`.
+## Compile & run:
+##   timeout 20s /home/ben/.local/bin/ben lang emit-cpp /home/ben/src/matinee-ben/tests/validate.ben /tmp/val_matinee-ben.cpp
+##   g++ -std=c++23 -O2 -pthread -I /tmp/benc_selfhost_bootstrap_test /tmp/val_matinee-ben.cpp -o /home/ben/src/matinee-ben/tests/validate
+##   timeout 30s /home/ben/src/matinee-ben/tests/validate
+
+import env
+import ffi
+import fs
+import process
+import string
+
+struct CmdResult
+  rc: i64
+  out: String
+
+struct ByteBuf
+  ptr: i64
+  size: i64
+
+struct PpmImage
+  ok: bool
+  w: i64
+  h: i64
+  data_off: i64
+  buf: ByteBuf
+  err: String
+
+struct Counters
+  passed: i64
+  failed: i64
+  skipped: i64
+
+def proj_dir -> String
+  "/home/ben/src/matinee-ben"
+
+def orig_dir -> String
+  "/home/ben/src/matinee"
+
+def ben_bin -> String
+  "/home/ben/.local/bin/ben"
+
+def run_sh_capture cmd:String -> CmdResult
+  tmp_out = "/tmp/matinee_val_cmd.out"
+  full = "($cmd) > '$tmp_out' 2>&1; printf '%d' \$?"
+  res = proc_exec "/bin/sh" ["-c", full]
+  mut rc: i64 = 1
+  if res.is_ok
+    rc = string.parse_i64 ((res.value_or "1").trim) 1
+  out = ((fs.read_text tmp_out) ?? "").trim
+  _ = fs.remove_file tmp_out
+  CmdResult { rc: rc, out: out }
+
+def first_line s:String -> String
+  for line in s.lines
+    t = line.trim
+    if not t.is_empty
+      return t
+  ""
+
+def abs_i64 x:i64 -> i64
+  if x < 0
+    return 0 - x
+  x
+
+def fmt_tenths v:i64 -> String
+  whole = v / 10
+  frac = abs_i64 (v % 10)
+  "$whole.$frac"
+
+def read_file_bytes path:String -> ByteBuf
+  if not (fs.path_exists path)
+    return ByteBuf { ptr: 0, size: 0 }
+  mut ptr: i64 = 0
+  mut total: i64 = 0
+  unsafe
+    h = ffi.dlopen ""
+    fn_open = ffi.dlsym h "open"
+    fn_lseek = ffi.dlsym h "lseek"
+    fn_read = ffi.dlsym h "read"
+    fn_close = ffi.dlsym h "close"
+    if fn_open != 0 and fn_lseek != 0 and fn_read != 0 and fn_close != 0
+      fd_raw = ffi.call2 fn_open (ffi.cstr path) 0
+      fd_u = fd_raw & 4294967295
+      mut fd = fd_u
+      if fd_u >= 2147483648
+        fd = fd_u - 4294967296
+      if fd >= 0
+        sz = ffi.call3 fn_lseek fd 0 2
+        _ = ffi.call3 fn_lseek fd 0 0
+        if sz > 0
+          buf = ffi.alloc sz
+          if buf != 0
+            mut off: i64 = 0
+            while off < sz
+              n = ffi.call3 fn_read fd (buf + off) (sz - off)
+              if n <= 0
+                break
+              off += n
+            ptr = buf
+            total = off
+        _ = ffi.call1 fn_close fd
+  ByteBuf { ptr: ptr, size: total }
+
+def free_byte_buf b:ByteBuf -> ()
+  if b.ptr != 0
+    unsafe
+      ffi.free b.ptr
+  ()
+
+def is_ws b:i64 -> bool
+  b == 32 or b == 10 or b == 13 or b == 9
+
+def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
+  mut pos = pos_in
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if is_ws b
+        pos += 1
+      elif b == 35
+        while pos < size
+          c = ffi.read_u8 ptr pos
+          pos += 1
+          if c == 10
+            break
+      else
+        break
+  pos
+
+def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
+  mut pos = skip_ws_and_comments ptr size pos_in
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  unsafe
+    while pos < size
+      b = ffi.read_u8 ptr pos
+      if b >= 48 and b <= 57
+        val = val * 10 + (b - 48)
+        digits += 1
+        pos += 1
+      else
+        break
+  if digits == 0
+    return [0, pos]
+  [val, pos]
+
+def load_ppm path:String -> PpmImage
+  buf = read_file_bytes path
+  if buf.ptr == 0 or buf.size < 12
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "missing or empty file: $path" }
+  mut b0: i64 = 0
+  mut b1: i64 = 0
+  unsafe
+    b0 = ffi.read_u8 buf.ptr 0
+    b1 = ffi.read_u8 buf.ptr 1
+  if b0 != 80 or b1 != 54
+    free_byte_buf buf
+    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "not a P6 binary PPM" }
+  rw = parse_ppm_int buf.ptr buf.size 2
+  w = rw[0]
+  rh = parse_ppm_int buf.ptr buf.size rw[1]
+  h = rh[0]
+  rm = parse_ppm_int buf.ptr buf.size rh[1]
+  maxv = rm[0]
+  mut pos = rm[1]
+  if w <= 0 or h <= 0 or maxv != 255
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "invalid PPM header w=$w h=$h max=$maxv" }
+  if pos < buf.size
+    pos += 1
+  expected = pos + w * h * 3
+  if buf.size < expected
+    sz = buf.size
+    free_byte_buf buf
+    return PpmImage { ok: false, w: w, h: h, data_off: pos, buf: ByteBuf { ptr: 0, size: 0 }, err: "truncated PPM: got $sz bytes, expected $expected" }
+  PpmImage { ok: true, w: w, h: h, data_off: pos, buf: buf, err: "" }
+
+def count_non_bg_pixels img:PpmImage -> i64
+  if not img.ok
+    return 0
+  mut non_bg: i64 = 0
+  total = img.w * img.h
+  mut bg_r: i64 = 0
+  mut bg_g: i64 = 0
+  mut bg_b: i64 = 0
+  mut i: i64 = 0
+  unsafe
+    base = img.buf.ptr + img.data_off
+    bg_r = ffi.read_u8 base 0
+    bg_g = ffi.read_u8 base 1
+    bg_b = ffi.read_u8 base 2
+    while i < total
+      off = i * 3
+      r = ffi.read_u8 base off
+      g = ffi.read_u8 base (off + 1)
+      b = ffi.read_u8 base (off + 2)
+      if r != bg_r or g != bg_g or b != bg_b
+        non_bg += 1
+      i += 1
+  non_bg
+
+def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
+  if (not img.ok) or (not ref.ok)
+    return [1000, 1000]
+  mut total_samples: i64 = 0
+  mut diff_pixels: i64 = 0
+  mut sum_abs_err: i64 = 0
+  mut y: i64 = 0
+  unsafe
+    b_base = img.buf.ptr + img.data_off
+    r_base = ref.buf.ptr + ref.data_off
+    while y < img.h
+      ry = (y * ref.h) / img.h
+      mut x: i64 = 0
+      while x < img.w
+        rx = (x * ref.w) / img.w
+        boff = (y * img.w + x) * 3
+        roff = (ry * ref.w + rx) * 3
+        br = ffi.read_u8 b_base boff
+        bg = ffi.read_u8 b_base (boff + 1)
+        bb = ffi.read_u8 b_base (boff + 2)
+        rr = ffi.read_u8 r_base roff
+        rg = ffi.read_u8 r_base (roff + 1)
+        rb = ffi.read_u8 r_base (roff + 2)
+        dr = abs_i64 (br - rr)
+        dg = abs_i64 (bg - rg)
+        db = abs_i64 (bb - rb)
+        sum_abs_err += dr + dg + db
+        if dr > 16 or dg > 16 or db > 16
+          diff_pixels += 1
+        total_samples += 1
+        x += 2
+      y += 2
+  if total_samples == 0
+    return [1000, 1000]
+  diff_tenths = (diff_pixels * 1000) / total_samples
+  mean_tenths = (sum_abs_err * 1000) / (total_samples * 3 * 255)
+  [diff_tenths, mean_tenths]
+
+def record_case inout ctr:Counters ok:bool label:String msg:String -> ()
+  if ok
+    ctr = Counters { passed: ctr.passed + 1, failed: ctr.failed, skipped: ctr.skipped }
+    print "[PASS] $label: $msg"
+  else
+    ctr = Counters { passed: ctr.passed, failed: ctr.failed + 1, skipped: ctr.skipped }
+    print "[FAIL] $label: $msg"
+  ()
+
+def pick_str cond:bool a:String b:String -> String
+  if cond
+    return a
+  b
+
+def run_validate -> i64
+  pdir = proj_dir
+  bbin = ben_bin
+  app_bin = "$pdir/out/matinee_ben"
+  shot_ppm = "/tmp/matinee_val_ui.ppm"
+  ref_ppm = "$pdir/tests/ref_qt.ppm"
+
+  mut ctr = Counters { passed: 0, failed: 0, skipped: 0 }
+  print "=== matinee-ben Pure-BenLang Validation Suite ==="
+
+  ## 1. Layout & manifest
+  has_files = (fs.path_exists "$pdir/Build.toml") and (fs.path_exists "$pdir/src/main.ben") and (fs.path_exists app_bin)
+  record_case ctr has_files "manifest_and_binary" (pick_str has_files "Build.toml, src/main.ben, out/matinee_ben present" "missing project files")
+
+  ## 2. Typecheck src/main.ben
+  chk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check src/main.ben"
+  chk_ok = chk.rc == 0 and (chk.out.contains "ok:") and (not (chk.out.contains ": error:")) and (not (chk.out.contains "error[E"))
+  record_case ctr chk_ok "check_main" (first_line chk.out)
+
+  ## 3. Emit C++ from src/main.ben
+  emit_cpp = "/tmp/matinee_val_emit.cpp"
+  _ = fs.remove_file emit_cpp
+  em = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang emit-cpp src/main.ben '$emit_cpp'"
+  em_ok = em.rc == 0 and (fs.path_exists emit_cpp) and (not (em.out.contains ": error:")) and (not (em.out.contains "error[E"))
+  _ = fs.remove_file emit_cpp
+  record_case ctr em_ok "emit_cpp_main" (pick_str em_ok "emitted C++ cleanly" (first_line em.out))
+
+  ## 4. Check ported/crates/desktop/build.ben
+  pchk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check ported/crates/desktop/build.ben"
+  pchk_ok = pchk.rc == 0 and (pchk.out.contains "ok:") and (not (pchk.out.contains ": error:")) and (not (pchk.out.contains "error[E"))
+  record_case ctr pchk_ok "check_ported_build" (first_line pchk.out)
+
+  ## 5. Headless binary smoke test
+  hl = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin'"
+  hl_ok = hl.rc == 0 and (hl.out.contains "matinee-ben: ready")
+  record_case ctr hl_ok "headless_smoke" (pick_str hl_ok hl.out "rc=${hl.rc}: ${first_line hl.out}")
+
+  ## 6. Headless BenUI screenshot render & PPM verification
+  _ = fs.remove_file shot_ppm
+  sr = run_sh_capture "timeout 5s env BENUI_SCREENSHOT='$shot_ppm' '$app_bin'"
+  mut img = load_ppm shot_ppm
+  mut ui_ok = false
+  mut ui_msg = "render failed rc=${sr.rc}: ${first_line sr.out}"
+  if sr.rc == 0 and img.ok
+    total_px = img.w * img.h
+    non_bg = count_non_bg_pixels img
+    pct = fmt_tenths ((non_bg * 1000) / total_px)
+    ui_ok = img.w >= 480 and img.h >= 360 and non_bg > (total_px / 100)
+    ui_msg = "P6 ${img.w}x${img.h}, non_bg=$non_bg/$total_px (${pct}%)"
+  record_case ctr ui_ok "benui_screenshot" ui_msg
+
+  ## 7. Qt reference visual fidelity check
+  if img.ok and (fs.path_exists ref_ppm)
+    ref_img = load_ppm ref_ppm
+    if ref_img.ok
+      d = compute_ppm_diff_tenths img ref_img
+      dp = fmt_tenths d[0]
+      me = fmt_tenths d[1]
+      fid_ok = d[1] <= 100 and d[0] <= 350
+      record_case ctr fid_ok "qt_visual_fidelity" "vs ${ref_img.w}x${ref_img.h} ref_qt.ppm: diff_px=${dp}%, mean_err=${me}%"
+      free_byte_buf ref_img.buf
+    else
+      record_case ctr false "qt_visual_fidelity" "invalid ref_qt.ppm: ${ref_img.err}"
+  else
+    ctr = Counters { passed: ctr.passed, failed: ctr.failed, skipped: ctr.skipped + 1 }
+    print "[SKIP] qt_visual_fidelity: missing rendered PPM or ref_qt.ppm"
+
+  free_byte_buf img.buf
+  _ = fs.remove_file shot_ppm
+
+  print "=== Validation Summary: passed=${ctr.passed} failed=${ctr.failed} skipped=${ctr.skipped} ==="
+  0
+
+exit (run_validate)

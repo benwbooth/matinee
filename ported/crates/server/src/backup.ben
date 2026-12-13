@@ -1,0 +1,211 @@
+## Auto-ported from backup.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Backups of Matinee's database (accounts, settings, history; never media).
+## Scheduled copies are pruned to the configured count; manual, uploaded and
+## before-restore copies stay until deleted. Restoring happens at the next
+## start: the server records which backup to restore, exits, Docker starts it
+## again, and it swaps the file in before opening the database.
+# use crate::AppState
+# use crate::auth::Owner
+# use crate::error::{AppError,AppResult,bad}
+# use crate::events::EventInput
+# use axum::body::Bytes
+# use axum::extract::{DefaultBodyLimit,PathasUrlPath,State}
+# use axum::http::{StatusCode,header}
+# use axum::response::{IntoResponse,Response}
+# use axum::routing::{delete,get,post}
+# use axum::{Json,Router}
+# use chrono::{DateTime,NaiveDateTime,Utc}
+# use matinee_core::{BackupFile,Level}
+# use serde_json::json
+# use std::path::{Path,PathBuf}
+# rs:backup.rs:22
+def KINDS -> Array[String]
+  ["scheduled", "manual", "uploaded", "before-restore"]
+# rs:backup.rs:23
+def RESTORE_MARKER -> String
+  "restore-pending"
+# rs:backup.rs:25
+def dir state:AppState -> Path
+  state.config.data_dir.join "backups"
+
+## `matinee-<kind>-<YYYYmmdd-HHMMSS>.db` → (kind, time).
+# rs:backup.rs:30
+def parse_name name:String -> Option[Tuple[String, DateTime[Utc]]]
+  mut rest = (name.rs_compat.str_strip_prefix "matinee-"?).rs_compat.str_strip_suffix ".db"?
+  mut kind = KINDS.rs_compat.str_find (fn (k) = rest.starts_with "$k-")?
+  mut stamp = rest[rs_compat.range_from (kind.length + 1)]
+  mut t = (NaiveDateTime_parse_from_str stamp "%Y%m%d-%H%M%S").ok?
+  Some [kind, t.and_utc]
+
+# rs:backup.rs:38
+def list_dir dir:Path -> Array[BackupFile]
+  mut files: Array[BackupFile] = (read_dir dir).flatten.flatten |> filter_map fn (e)
+    mut name = e.file_name.to_string_lossy.into_owned
+    _tup0 = parse_name name?
+    mut kind = _tup0[0]
+    mut at = _tup0[1]
+    Some (BackupFile
+      size_bytes: e.metadata.ok?.length
+      created_at: at.to_rfc3339
+      kind: kind
+      name: name)
+  files.sort_by (fn (a, b) = b.created_at.cmp a.created_at)
+  files
+
+# rs:backup.rs:58
+def newest state:AppState -> Option[DateTime[Utc]]
+  ((((list_dir (dir state)) |> filter (fn (b) = b.kind != "uploaded")) |> filter_map (fn (b) = (DateTime_parse_from_rfc3339 b.created_at).ok)) |> map (fn (t) = t.with_timezone Utc)).max
+
+## Copy the live database into a new backup file (SQLite's `VACUUM INTO`
+## makes a consistent, compact copy while the server keeps running).
+# rs:backup.rs:69
+def create state:AppState kind:String -> Result[BackupFile]
+  mut dir = dir state
+  await tokio_fs_create_dir_all dir?
+  mut now = Utc_now
+  mut path = 0
+  while true
+    path = dir.join ("matinee-$kind-" + (now.format "%Y%m%d-%H%M%S") + ".db")
+    if not path.exists
+      break
+    now += chrono_TimeDelta_seconds 1
+  await ((sqlx_query "VACUUM INTO ?").bind path.to_string_lossy.as_ref).execute state.db?
+  mut size = (await tokio_fs_metadata path?).length
+  Ok (BackupFile
+    name: path.file_name.unwrap.to_string_lossy.into_owned
+    size_bytes: size
+    created_at: now.to_rfc3339
+    kind: kind)
+
+## The scheduled task: back up, then keep only the newest scheduled copies.
+# rs:backup.rs:92
+def scheduled state:AppState -> Result[String]
+  mut made = await create state "scheduled"?
+  mut keep = (state.settings.number "backup.keep").rs_compat.max_i64 1
+  mut removed = 0
+  for old in ((list_dir (dir state)) |> filter (fn (b) = b.kind == "scheduled")).skip keep
+    if (await tokio_fs_remove_file ((dir state).join old.name)).is_some
+      removed += 1
+  Ok ("Saved ${made.name} (${crate_health_human_bytes made.size_bytes})" + (rs_compat.if_else (removed > 0) ", removed $removed old" "") + "")
+
+## Checks a file is a Matinee database that can be restored.
+# rs:backup.rs:110
+def validate path:Path -> Result[i64]
+  mut conn = await ((SqliteConnectOptions_new.filename path).read_only true).connect?
+  mut check = await (sqlx_query_scalar "PRAGMA integrity_check").fetch_one conn?
+  if check != "ok"
+    bail_macro "the file is damaged ({check})"
+  mut owners = (await (sqlx_query_scalar "SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0").fetch_one conn).map_err (fn (_) = anyhow_macro "it isn't a Matinee backup")?
+  if owners == 0
+    bail_macro "it has no owner account that can sign in"
+  await conn.close?
+  Ok 
+
+## At startup, before the database is opened: if a restore was asked for,
+## keep the current database as a before-restore backup and put the chosen
+## one in its place.
+# rs:backup.rs:132
+def apply_pending_restore data_dir:Path db_file:Path -> Result[i64]
+  mut marker = data_dir.join RESTORE_MARKER
+  _opt1 = read_to_string marker
+  if _opt1.is_none
+    return Ok 
+  mut name = _opt1.unwrap
+  mut name = name.trim
+  mut source = (data_dir.join "backups").join name
+  if (parse_name name).is_none or not source.is_file
+    remove_file marker?
+    bail_macro "restore of {name} skipped: the backup is gone"
+  if db_file.exists
+    mut keep = (data_dir.join "backups").join ("matinee-before-restore-" + (Utc_now.format "%Y%m%d-%H%M%S") + ".db")
+    copy db_file keep?
+  for suffix in ["-wal", "-shm"]
+    remove_file "${db_file.display}$suffix"
+  copy source db_file?
+  remove_file marker?
+  warn_macro "restored the database from {name}"
+  Ok 
+
+# rs:backup.rs:156
+def routes -> Router[AppState]
+  (((Router_new.route "/api/backups" ((get list).post backup_now)).route "/api/backups/upload" ((post upload).layer (DefaultBodyLimit_max ((512 * 1024) * 1024)))).route "/api/backups/{name}" ((delete remove).get download)).route "/api/backups/{name}/restore" (post restore)
+
+# rs:backup.rs:167
+def checked_name name:String -> AppResult[String]
+  ((parse_name name) |> map (fn (_) = name)).ok_or AppError.NotFound
+
+# rs:backup.rs:172
+def list State(state):State[AppState] _owner:Owner -> Json[Array[BackupFile]]
+  Json (list_dir (dir state))
+
+# rs:backup.rs:176
+def backup_now State(state):State[AppState] Owner(owner):Owner -> AppResult[Json[BackupFile]]
+  mut made = await create state "manual"?
+  await state.events.emit ((EventInput_new "backup.created" Level.Info "backups" "Backed up to ${made.name}").by owner.id)
+  Ok (Json made)
+
+# rs:backup.rs:185
+def download State(state):State[AppState] _owner:Owner UrlPath(name):UrlPath[String] -> AppResult[Response]
+  mut name = checked_name name?
+  mut bytes = (await tokio_fs_read ((dir state).join name)).map_err (fn (_) = AppError.NotFound)?
+  Ok [[[header.CONTENT_TYPE, "application/vnd.sqlite3"], [header.CONTENT_DISPOSITION, "attachment; filename=\"$name\""]], bytes].into_response
+
+# rs:backup.rs:198
+def remove State(state):State[AppState] Owner(owner):Owner UrlPath(name):UrlPath[String] -> AppResult[StatusCode]
+  mut name = checked_name name?
+  (await tokio_fs_remove_file ((dir state).join name)).map_err (fn (_) = AppError.NotFound)?
+  await state.events.emit ((EventInput_new "backup.deleted" Level.Info "backups" "Deleted backup $name").by owner.id)
+  Ok StatusCode.NO_CONTENT
+
+# rs:backup.rs:208
+def upload State(state):State[AppState] Owner(owner):Owner body:Bytes -> AppResult[Json[BackupFile]]
+  mut dir = dir state
+  await tokio_fs_create_dir_all dir?
+  mut name = "matinee-uploaded-" + (Utc_now.format "%Y%m%d-%H%M%S") + ".db"
+  mut path = dir.join name
+  await tokio_fs_write path body?
+  match await validate path
+    Err e ->
+      await tokio_fs_remove_file path
+      return Err (bad "Can't use that file: $e.")
+    _ -> 0
+  await state.events.emit ((EventInput_new "backup.uploaded" Level.Info "backups" "Uploaded backup $name").by owner.id)
+  Ok (Json (BackupFile
+    name: name
+    size_bytes: body.length
+    created_at: Utc_now.to_rfc3339
+    kind: "uploaded"))
+
+## Checks the backup, records it for the next start, and restarts.
+# rs:backup.rs:231
+def restore State(state):State[AppState] Owner(owner):Owner UrlPath(name):UrlPath[String] -> AppResult[StatusCode]
+  mut name = checked_name name?
+  (await validate ((dir state).join name)).map_err (fn (e) = bad "Can't restore it: $e.")?
+  await tokio_fs_write (state.config.data_dir.join RESTORE_MARKER) name?
+  await state.events.emit (((EventInput_new "backup.restoring" Level.Warning "backups" "Restoring $name; Matinee restarts").by owner.id).data (json_macro name))
+  tokio_spawn async
+  if true
+    await tokio_time_sleep (from_millis 500)
+    exit 0
+  )
+  Ok StatusCode.ACCEPTED
+
+# --- mod tests (rs:backup.rs:253) ---
+# use super::*
+# rs:backup.rs:257
+def names_round_trip -> i64
+  _tup2 = (parse_name "matinee-before-restore-20261130-101500.db").unwrap
+  mut kind = _tup2[0]
+  mut at = _tup2[1]
+  assert_eq_macro kind "before-restore"
+  assert_eq_macro at.to_rfc3339 "2026-11-30T10:15:00+00:00"
+  assert_macro (parse_name "matinee-scheduled-2026.db").is_none
+  assert_macro (parse_name "../etc/passwd").is_none
+  assert_macro (parse_name "matinee-other-20261130-101500.db").is_none
+

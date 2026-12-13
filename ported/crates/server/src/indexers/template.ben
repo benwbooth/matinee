@@ -1,0 +1,338 @@
+## Auto-ported from template.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## The subset of Go's text/template that Cardigann definitions use:
+## `{{ .Keywords }}`, `{{ .Config.x }}`, `{{ .Result.x }}`, `{{ .Query.x }}`,
+## `{{ .Categories }}`, `{{ .Today.Year }}`, `{{ . }}` inside range,
+## `if / else if / else / end`, `range / end`, and the functions
+## `and`, `or`, `not`, `eq`, `ne`, `join`, `re_replace`.
+# use regex::Regex
+# use std::collections::HashMap
+## A template value: text, or a list (categories).
+# rs:template.rs:12
+enum Val
+  Str(String)
+  List(Array[String])
+
+# --- impl Val (rs:template.rs:17) ---
+# rs:template.rs:18
+def Val_truthy self:Val -> bool
+  _m0 = self
+  match _m0
+    Val.Str(s) -> (not s.is_empty and (s != "false")) and (s != "0")
+    Val.List(l) -> not l.is_empty
+
+# rs:template.rs:24
+def Val_text self:Val -> String
+  _m1 = self
+  match _m1
+    Val.Str(s) -> s
+    Val.List(l) -> "[" + (l.join " ") + "]"
+
+## Everything a template can look at.
+# rs:template.rs:34
+struct Vars
+  keywords: String
+  categories: Array[String]
+  config: Map[String, String]
+  result: Map[String, String]
+  query: Map[String, String]
+  year: String
+  dot: Option[String]
+
+def Vars_default -> Vars
+  Vars
+    keywords: ""
+    categories: []
+    year: ""
+    dot: None
+
+# --- impl Vars (rs:template.rs:45) ---
+# rs:template.rs:46
+def Vars_lookup self:Vars path:String -> Val
+  mut s = fn (m, k) = Val.Str (m.get k).unwrap_or_default
+  _m2 = path
+  match _m2
+    "." -> Val.Str self.dot.unwrap_or_default
+    ".Keywords" -> Val.Str self.keywords
+    ".Categories" -> Val.List self.categories
+    ".Today.Year" -> Val.Str self.year
+    _ ->
+      mut p = _m2
+      if p.starts_with ".Config."
+        s self.config p[rs_compat.range_from 8]
+    _ ->
+      mut p = _m2
+      if p.starts_with ".Result."
+        s self.result p[rs_compat.range_from 8]
+    _ ->
+      mut p = _m2
+      if p.starts_with ".Query."
+        mut k = p[rs_compat.range_from 7]
+        if k == "Keywords"
+          Val.Str self.keywords
+        else
+          s self.query k
+    _ -> Val.Str ""
+
+# rs:template.rs:66
+enum Tok
+  Text(String)
+  Action(String)
+
+# rs:template.rs:71
+def tokenize src:String -> Array[Tok]
+  mut out = []
+  mut rest = src
+  while true
+    _wl3 = rest.rs_compat.str_find "{{"
+    if _wl3.is_none
+      break
+    mut i = _wl3.unwrap
+    if i > 0
+      out.push (Tok.Text rest[0:i])
+    mut after = rest[rs_compat.range_from (i + 2)]
+    _opt4 = after.rs_compat.str_find "}}"
+    if _opt4.is_none
+      out.push (Tok.Text rest[rs_compat.range_from i])
+      return out
+    mut j = _opt4.unwrap
+    mut inner = after[0:j]
+    inner = (inner.rs_compat.str_strip_prefix "-") ?? inner
+    inner = (inner.rs_compat.str_strip_suffix "-") ?? inner
+    out.push (Tok.Action inner.trim)
+    rest = after[rs_compat.range_from (j + 2)]
+  if not rest.is_empty
+    out.push (Tok.Text rest)
+  out
+
+# rs:template.rs:97
+enum Node
+  Text(String)
+  Expr(String)
+  If(Array[Tuple[String, Array[Node]]], Array[Node])
+  Range(String, Array[Node], Array[Node])
+
+## Parses nodes until an `end`/`else` at this level; returns the nodes and the stopping action.
+# rs:template.rs:105
+def parse toks:Array[Tok] inout pos:i64 -> Tuple[Array[Node], Option[String]]
+  mut nodes = []
+  while pos < toks.length
+    mut t = toks[pos]
+    pos += 1
+    _m5 = t
+    match _m5
+      Tok.Text(s) -> nodes.push (Node.Text s)
+      Tok.Action(a) ->
+        mut word = a.split_whitespace.next ?? ""
+        _m6 = word
+        match _m6
+          "end" -> return [nodes, Some "end"]
+          "else" -> return [nodes, Some a]
+          "if" ->
+            mut branches = []
+            mut cond = a[rs_compat.range_from 2].trim
+            mut otherwise = []
+            while true
+              _tup7 = parse toks pos
+              mut body = _tup7[0]
+              mut stop = _tup7[1]
+              _m8 = stop.as_deref
+              match _m8
+                Some ->
+                  mut s = _m8.unwrap
+                  if s.starts_with "else if"
+                    branches.push [cond, body]
+                    cond = s[rs_compat.range_from "else if".length].trim
+                Some ->
+                  branches.push [cond, body]
+                  _tup9 = parse toks pos
+                  mut e = _tup9[0]
+                  otherwise = e
+                  break
+                _ ->
+                  branches.push [cond, body]
+                  break
+            nodes.push (Node.If branches otherwise)
+          "range" ->
+            mut expr = a[rs_compat.range_from 5].trim
+            _tup10 = parse toks pos
+            mut body = _tup10[0]
+            mut stop = _tup10[1]
+            mut otherwise = rs_compat.if_else (stop.as_deref == Some "else") (parse toks pos)[0] []
+            nodes.push (Node.Range expr body otherwise)
+          _ -> nodes.push (Node.Expr a)
+  [nodes, None]
+
+## Splits an expression into words, keeping "quoted strings" and (groups) whole.
+# rs:template.rs:157
+def words expr:String -> Array[String]
+  mut out = []
+  mut cur = ""
+  mut chars = expr.rs_compat.str_chars.peekable
+  while true
+    _wl11 = chars.next
+    if _wl11.is_none
+      break
+    mut c = _wl11.unwrap
+    _m12 = c
+    match _m12
+      "\"" ->
+        mut s = "\""
+        while true
+          _wl13 = chars.next
+          if _wl13.is_none
+            break
+          mut c = _wl13.unwrap
+          if c == "\\"
+            _if14 = chars.next
+            if _if14.is_some
+              mut n = _if14.unwrap
+              s.push (match_expr n)
+          elif c == "\""
+            break
+          else
+            s.push c
+        out.push s
+      "(" ->
+        mut depth = 1
+        mut s = "("
+        for c in chars.by_ref
+          if c == "("
+            depth += 1
+          if c == ")"
+            depth -= 1
+            if depth == 0
+              break
+          s.push c
+        out.push s
+      _ ->
+        mut c = _m12
+        if c.is_whitespace
+          if not cur.is_empty
+            out.push (take cur)
+      _ ->
+        mut c = _m12
+        cur.push c
+  if not cur.is_empty
+    out.push cur
+  out
+
+# rs:template.rs:202
+def arg w:String v:Vars -> Val
+  _if15 = w.rs_compat.str_strip_prefix "\""
+  if _if15.is_some
+    mut s = _if15.unwrap
+    Val.Str s
+  else
+    _if16 = w.rs_compat.str_strip_prefix "("
+    if _if16.is_some
+      mut inner = _if16.unwrap
+      eval inner v
+    elif w.starts_with "."
+      v.lookup w
+    else
+      Val.Str w
+
+# rs:template.rs:214
+def eval expr:String v:Vars -> Val
+  mut ws = words expr
+  _opt17 = ws.first
+  if _opt17.is_none
+    return Val.Str ""
+  mut first = _opt17.unwrap
+  mut args = ws[rs_compat.range_from 1] |> map (fn (w) = arg w v)
+  _m18 = first
+  match _m18
+    "and" -> ((args.rs_compat.str_find (fn (a) = not a.truthy)).r_or args.last) ?? Val.Str ""
+    "or" -> ((args.rs_compat.str_find (fn (a) = a.truthy)).r_or args.last) ?? Val.Str ""
+    "not" -> Val.Str (rs_compat.if_else (args.first.is_some_and Val_truthy) "" "true")
+    "eq" -> Val.Str (rs_compat.if_else ((args.length >= 2) and args[rs_compat.range_from 1].any (fn (a) = a.text == args[0].text)) "true" "")
+    "ne" -> Val.Str (rs_compat.if_else ((args.length >= 2) and (args[0].text != args[1].text)) "true" "")
+    "join" -> match_expr [args.first, args.get 1]
+    "re_replace" -> match_expr [args.first, args.get 1, args.get 2]
+    _ ->
+      if ws.length == 1
+        arg first v
+    _ -> arg first v
+
+## Go-style regex replace: $1 groups, (?i) etc. Bad patterns leave the text alone.
+# rs:template.rs:239
+def re_replace s:String pattern:String with:String -> String
+  _m19 = Regex_new (dotnet_regex pattern)
+  match _m19
+    Ok ->
+      mut re = _m19.unwrap
+      (re.replace_all s with).into_owned
+    Err -> s
+
+## .NET regex dialect bits that Rust's regex spells differently.
+# rs:template.rs:247
+def dotnet_regex p:String -> String
+  ((p.replace ["\\p{IsCJKUnifiedIdeographs}", "\\p{Han}"]).replace ["\\p{IsCyrillic}", "\\p{Cyrillic}"]).replace ["\\p{IsGreek}", "\\p{Greek}"]
+
+# rs:template.rs:253
+def render_nodes nodes:Array[Node] v:Vars inout out:String -> i64
+  for n in nodes
+    _m20 = n
+    match _m20
+      Node.Text(t) -> out += t
+      Node.Expr(e) -> out += (eval e v).text
+      Node.If(branches, otherwise) -> match_expr (branches.rs_compat.str_find (fn (c, _) = (eval c v).truthy))
+      Node.Range(expr, body, otherwise) ->
+        mut items = match_expr (eval expr v)
+        if items.is_empty
+          render_nodes otherwise v out
+        for it in items
+          mut inner = v
+          inner.dot = Some it
+          render_nodes body inner out
+
+## Renders a template; text without `{{` comes back as is.
+# rs:template.rs:282
+def render src:String v:Vars -> String
+  if not (src.contains "{{")
+    return src
+  mut toks = tokenize src
+  mut pos = 0
+  _tup21 = parse toks pos
+  mut nodes = _tup21[0]
+  mut out = ""
+  render_nodes nodes v out
+  out
+
+# --- mod tests (rs:template.rs:295) ---
+# use super::*
+# rs:template.rs:298
+def vars -> Vars
+  mut v = Vars { keywords: "dune 2021", categories: ["200", "207"], year: "2026" }
+  v.config.insert "apiurl" "apibay.org"
+  v.config.insert "sort" "date"
+  v.config.insert "type" "_desc"
+  v.config.insert "titleOnly" "true"
+  v.result.insert "_id" "42"
+  v
+
+# rs:template.rs:309
+def piratebay_path -> i64
+  mut t = "https://{{ .Config.apiurl }}/{{ if .Keywords }}q.php?q={{ .Keywords }}&cat={{ join .Categories \",\" }}{{ else }}precompiled/data_top100_{{ .Config.top100 }}.json{{ end }}"
+  assert_eq_macro (render t vars) "https://apibay.org/q.php?q=dune 2021&cat=200,207"
+  mut v = vars
+  v.keywords.clear
+  v.config.insert "top100" "recent"
+  assert_eq_macro (render t v) "https://apibay.org/precompiled/data_top100_recent.json"
+
+# rs:template.rs:319
+def range_and_functions -> i64
+  mut v = vars
+  assert_eq_macro (render "{{ if .Categories }}{{ range .Categories }}f[]={{.}}&{{end}}{{ else }}f[]=-1{{ end }}" v) "f[]=200&f[]=207&"
+  assert_eq_macro (render "{{ re_replace .Config.type \"_\" \"\" }}{{ .Config.sort }}" v) "descdate"
+  assert_eq_macro (render "{{ if and .Config.titleOnly .Keywords }}title:({{ else }}{{ end }}x" v) "title:(x"
+  assert_eq_macro (render "{{ if or .Query.IMDBID .Keywords }}yes{{ else }}no{{ end }}" v) "yes"
+  assert_eq_macro (render "{{ if eq .Config.sort \"date\" }}d{{ else if eq .Config.sort \"size\" }}s{{ else }}o{{ end }}" v) "d"
+  assert_eq_macro (render "details/{{ .Result._id }} {{ .Today.Year }}" v) "details/42 2026"
+

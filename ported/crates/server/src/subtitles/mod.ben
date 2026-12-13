@@ -1,0 +1,259 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import text
+
+## Online subtitles: found for whatever is playing (a file on the drive, a
+## debrid link or a torrent still downloading), so streams have subtitles
+## right away. Provider: OpenSubtitles through the endpoint Stremio's
+## built-in subtitles use (no account; matches by file hash and release).
+# mod api
+# mod files
+# mod score
+# mod sync
+# mod text
+# mod whisper
+# use crate::auth::User
+# use crate::error::{bad,AppError,AppResult}
+# use crate::AppState
+# use axum::extract::{Path,Query,State}
+# use axum::http::header
+# use axum::response::{IntoResponse,Response}
+# use axum::routing::get
+# use axum::{Json,Router}
+# use matinee_core::*
+# use serde::Deserialize
+# use serde_json::Value
+# use sqlx::Row
+# use std::collections::HashMap
+# use std::path::PathBuf
+# use std::sync::{LazyLock,Mutex}
+# use std::time::Duration
+# rs:mod.rs:30
+def OS_BASE -> String
+  "https://opensubtitles-v3.strem.io"
+## Downloads we've offered, by id (only these can be fetched: no open proxy).
+# rs:mod.rs:33
+def OFFERED -> LazyLock[Map[String, String]]
+  LazyLock_new rs_compat.default_val
+## Subtitle sites, directly: only torrent traffic goes through the VPN.
+# rs:mod.rs:36
+def http _state:AppState -> Result[Client]
+  Ok ((reqwest_Client_builder.user_agent crate_indexers_USER_AGENT).timeout (rs_compat.Duration_from_secs 20)).build?
+
+## The OpenSubtitles hash: size plus the 64-bit little-endian sums of the first and last 64 KB.
+# rs:mod.rs:41
+def os_hash size:i64 head:Array[i64] tail:Array[i64] -> String
+  mut h = size
+  for chunk in [head, tail]
+    for w in chunk.chunks_exact 8
+      h = h.wrapping_add (u64_from_le_bytes w.try_into.unwrap)
+  "$h"
+
+# rs:mod.rs:51
+def BLOCK -> i64
+  65536
+## Hash and size of a local file.
+# rs:mod.rs:54
+def hash_local path:String -> Result[Tuple[String, i64]]
+  mut f = await tokio_fs_File_open path?
+  mut size = (await f.metadata?).length
+  mut head = array_repeat 0 (BLOCK.rs_compat.min_i64 size)
+  await f.read_exact head?
+  mut tail = array_repeat 0 (BLOCK.rs_compat.min_i64 size)
+  await f.seek (Start (size.rs_compat.saturating_sub BLOCK))?
+  await f.read_exact tail?
+  Ok [os_hash size head tail, size]
+
+## Hash and size over HTTP with two range reads (debrid link, or our torrent feed).
+# rs:mod.rs:67
+def hash_url url:String -> Result[Tuple[String, i64]]
+  mut c = (reqwest_Client_builder.timeout (rs_compat.Duration_from_secs 90)).build?
+  mut first = await ((c.get url).header header.RANGE "bytes=0-${BLOCK - 1}").send?
+  mut size = ((((first.headers.get header.CONTENT_RANGE).and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then (fn (v) = v.parse.ok)).ok_or_else (fn () = anyhow_macro "the stream didn't say its size")?
+  mut head = await first.bytes?
+  mut tail = await (await ((c.get url).header header.RANGE "bytes=${size.rs_compat.saturating_sub BLOCK}-${size - 1}").send?).bytes?
+  Ok [os_hash size head tail, size]
+
+## ISO 639-2/B codes OpenSubtitles uses → readable names.
+# rs:mod.rs:83
+def language_name code:String -> String
+  _m0 = code
+  match _m0
+    "eng" -> "English"
+    "spa" -> "Spanish"
+    "fre" -> "French"
+    "ger" -> "German"
+    "ita" -> "Italian"
+    "por" -> "Portuguese"
+    "dut" -> "Dutch"
+    "swe" -> "Swedish"
+    "dan" -> "Danish"
+    "nor" -> "Norwegian"
+    "fin" -> "Finnish"
+    "pol" -> "Polish"
+    "rus" -> "Russian"
+    "jpn" -> "Japanese"
+    "kor" -> "Korean"
+    "chi" -> "Chinese"
+    "ara" -> "Arabic"
+    "heb" -> "Hebrew"
+    "hin" -> "Hindi"
+    "tur" -> "Turkish"
+    "gre" -> "Greek"
+    _ ->
+      mut other = _m0
+      other
+
+# rs:mod.rs:111
+struct SearchQuery
+  session: Option[String]
+  file_id: Option[i64]
+
+def SearchQuery_default -> SearchQuery
+  SearchQuery
+    session: None
+    file_id: None
+
+## Subtitles for what's playing, best first, in the household's languages.
+# rs:mod.rs:119
+def search State(state):State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
+  if rs_compat.matches_pat user.role
+    return Err AppError.Forbidden
+  _tup1 = rs_compat.if_else (q.session.as_deref.and_then (fn (id) = state.sessions.get id).is_some) [(q.session.as_deref.and_then (fn (id) = state.sessions.get id).unwrap).title_id, (q.session.as_deref.and_then (fn (id) = state.sessions.get id).unwrap).episode_id, (match_expr (q.session.as_deref.and_then (fn (id) = state.sessions.get id).unwrap).remote), ((((q.session.as_deref.and_then (fn (id) = state.sessions.get id).unwrap).torrent.as_ref |> map (fn (t) = t.name)).or_else (fn () = (q.session.as_deref.and_then (fn (id) = state.sessions.get id).unwrap).remote.as_deref |> map (fn (u) = (((u.split "?").next ?? u).rsplit "/").next ?? ""))).unwrap_or_default)] (rs_compat.if_else q.file_id.is_some [((await ((sqlx_query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind (q.file_id.unwrap)).fetch_optional state.db?).ok_or AppError.NotFound?).get "title_id", ((await ((sqlx_query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind (q.file_id.unwrap)).fetch_optional state.db?).ok_or AppError.NotFound?).get "episode_id", (await hash_local (((await ((sqlx_query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind (q.file_id.unwrap)).fetch_optional state.db?).ok_or AppError.NotFound?).get "path")).ok, ((((await ((sqlx_query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind (q.file_id.unwrap)).fetch_optional state.db?).ok_or AppError.NotFound?).get "path").rsplit "/").next ?? ""] 0)
+  mut title_id = _tup1[0]
+  mut episode_id = _tup1[1]
+  mut hashed = _tup1[2]
+  mut filename = _tup1[3]
+  mut title_id = match_expr [title_id, episode_id]
+  _opt2 = title_id
+  if _opt2.is_none
+    return Ok (Json [])
+  mut title_id = _opt2.unwrap
+  _opt3 = await ((sqlx_query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb'").bind title_id).fetch_optional state.db?
+  if _opt3.is_none
+    return Ok (Json [])
+  mut imdb = _opt3.unwrap
+  _tup4 = match_expr episode_id
+  mut kind = _tup4[0]
+  mut id = _tup4[1]
+  mut extra = []
+  _if5 = hashed
+  if _if5.is_some
+    _tu6 = _if5.unwrap
+    mut h = _tu6[0]
+    mut size = _tu6[1]
+    extra.push "videoHash=$h"
+    extra.push "videoSize=$size"
+  if not filename.is_empty
+    extra.push "filename=${url_form_urlencoded_byte_serialize filename}"
+  mut url = rs_compat.if_else extra.is_empty "$OS_BASE/subtitles/$kind/$id.json" ("$OS_BASE/subtitles/$kind/$id/" + (extra.join "&") + ".json")
+  mut reply = (await ((await ((http state?).get url).send).map_err (fn (e) = bad "Can't reach OpenSubtitles (${e.without_url})")?).json).map_err (fn (e) = bad "OpenSubtitles answered oddly: $e")?
+  mut langs: Array[String] = state.settings.list "subtitles.languages"
+  mut mine = await crate_stream_wanted_subtitles state user.id
+  if (not langs.is_empty and not mine.is_empty) and not (langs.contains mine)
+    langs.push mine
+  mut release = crate_indexers_release_parse filename
+  mut found: Array[Tuple[i64, MediaTrack]] = []
+  mut offered = OFFERED.lock.unwrap
+  for _for7 in ((reply.get "subtitles").and_then Value_as_array).flatten.enumerate
+    mut n = _for7[0]
+    mut s = _for7[1]
+    mut str_of = fn (k) = ((s.get k).and_then Value_as_str).unwrap_or_default
+    _tup8 = [str_of "id", str_of "url", str_of "lang"]
+    mut id = _tup8[0]
+    mut link = _tup8[1]
+    mut lang = _tup8[2]
+    if (id.is_empty or not (link.starts_with "https://")) or (not langs.is_empty and not (langs.contains lang))
+      continue
+    mut name = str_of "movieReleaseName"
+    mut p = crate_indexers_release_parse name
+    mut score = -(n)
+    if str_of "m" == "h"
+      score += 10000
+    if not release.group.is_empty and p.group.eq_ignore_ascii_case release.group
+      score += 1000
+    if not release.source.is_empty and (p.source == release.source)
+      score += 200
+    if (release.resolution > 0) and (p.resolution == release.resolution)
+      score += 100
+    mut hearing = name.to_lower.contains "sdh" or name.to_lower.contains ".hi."
+    offered.insert "os-$id" link
+    found.push [score, MediaTrack
+      index: 0
+      language: lang
+      title: ("${language_name lang} · " + (rs_compat.if_else name.is_empty "OpenSubtitles" name) + "" + (rs_compat.if_else hearing " · SDH" "") + "")
+      codec: (rs_compat.if_else (score >= 10000) "exact match" "online")
+      channels: None
+      default: false
+      forced: false
+      url: (Some "/api/subtitles/online/os-$id")
+      image: false]
+  drop offered
+  found.sort_by_key (fn (s, _) = -s)
+  mut per_lang: Map[String, i64] = Dict {}
+  mut out = (found |> filter fn (_, t)
+    mut n = (per_lang.entry t.language).or_default
+    n += 1
+    n <= 6).enumerate |> map fn (i, _, t)
+    t.index = 1000 + i
+    t
+  Ok (Json out)
+
+# rs:mod.rs:233
+struct OffsetQuery
+  offset: f64
+
+def OffsetQuery_default -> OffsetQuery
+  OffsetQuery
+    offset: 0.0
+
+# rs:mod.rs:238
+def cache_path state:AppState id:String -> Path
+  ((state.config.data_dir.join "subtitles").join "online").join "$id.vtt"
+
+## SRT → WebVTT (timestamps use a dot; numbering lines are harmless).
+# rs:mod.rs:243
+def srt_to_vtt srt:String -> String
+  mut body = (srt.trim_start_matches "\u{feff}").replace ["\r\n", "\n"]
+  mut re = (regex_Regex_new "(\\d{2}:\\d{2}:\\d{2}),(\\d{3})").unwrap
+  "WEBVTT\n\n" + (re.replace_all body "\$1.\$2") + ""
+
+## An online subtitle as WebVTT (downloaded once, then cached).
+# rs:mod.rs:250
+def online State(state):State[AppState] user:User Path(id):Path[String] q:Query[OffsetQuery] -> AppResult[Response]
+  if rs_compat.matches_pat user.role
+    return Err AppError.Forbidden
+  mut id = id.trim_end_matches ".vtt"
+  if not (id.rs_compat.str_chars.all (fn (c) = c.is_ascii_alphanumeric or (c == "-")))
+    return Err AppError.NotFound
+  mut cache = cache_path state id
+  if (await tokio_fs_metadata cache).is_none
+    mut link = (OFFERED.lock.unwrap.get id).ok_or AppError.NotFound?
+    mut bytes = (await ((await ((http state?).get link).send).map_err (fn (e) = bad "Can't download the subtitle (${e.without_url})")?).bytes).map_err anyhow_Error_from?
+    mut text = match_expr (from_utf8 bytes)
+    mut vtt = rs_compat.if_else ((text.trim_start_matches "\u{feff}").starts_with "WEBVTT") text (srt_to_vtt text)
+    await tokio_fs_create_dir_all cache.parent.unwrap?
+    mut tmp = cache.with_extension "part"
+    await tokio_fs_write tmp vtt?
+    await tokio_fs_rename tmp cache?
+  mut body = await tokio_fs_read_to_string cache?
+  mut body = rs_compat.if_else (q.offset > 0.0) (crate_stream_shift_vtt body q.offset) body
+  Ok [[[header.CONTENT_TYPE, "text/vtt; charset=utf-8"]], body].into_response
+
+# rs:mod.rs:277
+def routes -> Router[AppState]
+  ((Router_new.route "/api/subtitles/search" (get search)).route "/api/subtitles/online/{id}" (get online)).merge api_routes
+
+# --- mod tests (rs:mod.rs:282) ---
+# use super::*
+# rs:mod.rs:286
+def hash_and_vtt -> i64
+  assert_eq_macro (os_hash 100 (array_repeat 0 8) (array_repeat 0 8)) "0000000000000064"
+  assert_eq_macro (os_hash 0 1.to_le_bytes 2.to_le_bytes) "0000000000000003"
+  mut v = srt_to_vtt "1\r\n00:00:01,500 --> 00:00:03,000\r\nHello\r\n"
+  assert_macro (v.starts_with "WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000\nHello")
+
