@@ -1,5 +1,6 @@
 ## Matinee Core Domain Engine & SQLite Persistence (100% pure BenLang)
 import env
+import ffi
 import fs
 import json
 import process
@@ -469,8 +470,7 @@ def whisper_sync_offset audio_path:String srt_path:String -> i64
   srt_ms = _first_srt_cue_ms srt_path
   if srt_ms < 0
     return 0
-  r = process.run_cmd "which" ["whisper-cli"]
-  if r.is_err or (r.value_or "").trim.is_empty
+  if (process.which "whisper-cli").is_empty
     return 0
   model = env.get "MATINEE_WHISPER_MODEL" ?? "/usr/share/whisper/ggml-base.en.bin"
   mut wargs: Array[String] = ["-f", audio_path, "-d", "15000"]
@@ -620,10 +620,83 @@ def check_vpn_health -> VpnHealth
     connectable: vpn_up
     qbit_status: qbit_status
 
+def _format_local_time fmt:String -> String
+  mut out = ""
+  unsafe
+    h = ffi.dlopen ""
+    fn_cgt = ffi.dlsym h "clock_gettime"
+    fn_lt = ffi.dlsym h "localtime_r"
+    fn_sf = ffi.dlsym h "strftime"
+    if fn_cgt != 0 and fn_lt != 0 and fn_sf != 0
+      ts = ffi.alloc 16
+      tm_buf = ffi.alloc 64
+      str_buf = ffi.alloc 64
+      if ts != 0 and tm_buf != 0 and str_buf != 0
+        ffi.memset ts 0 16
+        ffi.memset tm_buf 0 64
+        ffi.memset str_buf 0 64
+        rc = (ffi.call2 fn_cgt 0 ts) & 4294967295
+        if rc == 0
+          tm_ptr = ffi.call2 fn_lt ts tm_buf
+          if tm_ptr != 0
+            n = ffi.call4 fn_sf str_buf 64 (ffi.cstr fmt) tm_buf
+            if n > 0
+              out = ffi.read_cstr str_buf
+      if ts != 0
+        ffi.free ts
+      if tm_buf != 0
+        ffi.free tm_buf
+      if str_buf != 0
+        ffi.free str_buf
+  out
+
+def _now_unix_nanos_str -> String
+  mut out = ""
+  unsafe
+    h = ffi.dlopen ""
+    fn_cgt = ffi.dlsym h "clock_gettime"
+    if fn_cgt != 0
+      ts = ffi.alloc 16
+      if ts != 0
+        ffi.memset ts 0 16
+        rc = (ffi.call2 fn_cgt 0 ts) & 4294967295
+        if rc == 0
+          sec = ffi.read_i64 ts 0
+          nsec = ffi.read_i64 ts 8
+          mut ns_s = "$nsec"
+          while ns_s.length < 9
+            ns_s = "0$ns_s"
+          out = "$sec$ns_s"
+        ffi.free ts
+  if out.is_empty
+    ms = time_unix_millis
+    return "$ms"
+  out
+
+def _file_size path:String -> i64
+  if not (fs.path_exists path)
+    return 0
+  mut sz: i64 = 0
+  unsafe
+    h = ffi.dlopen ""
+    fn_open = ffi.dlsym h "open"
+    fn_lseek = ffi.dlsym h "lseek"
+    fn_close = ffi.dlsym h "close"
+    if fn_open != 0 and fn_lseek != 0 and fn_close != 0
+      fd_u = (ffi.call2 fn_open (ffi.cstr path) 0) & 4294967295
+      mut fd = fd_u
+      if fd_u >= 2147483648
+        fd = fd_u - 4294967296
+      if fd >= 0
+        off = ffi.call3 fn_lseek fd 0 2
+        if off > 0
+          sz = off
+        _ = ffi.call1 fn_close fd
+  sz
+
 def today_ymd -> Array[i64]
-  r = process.run_cmd "date" ["+%Y-%m-%d"]
-  if r.is_ok
-    s = (r.value_or "").trim
+  s = _format_local_time "%Y-%m-%d"
+  if not s.is_empty
     parts = s.split "-"
     if parts.length == 3
       y = parts[0].to_i64 ?? 0
@@ -1278,10 +1351,7 @@ def authenticate_user store:MatineeStore username:String password:String -> Opti
   None
 
 def create_session store:MatineeStore user:UserAccount -> String
-  mut ts = "1"
-  r = process.run_cmd "date" ["+%s%N"]
-  if r.is_ok
-    ts = (r.value_or "1").trim
+  ts = _now_unix_nanos_str
   tok = "mt_${user.id}_${user.username}_$ts"
   if sqlite.is_open store.db
     _ = sqlite.exec store.db "INSERT OR REPLACE INTO sessions (token, user_id, username, created_at) VALUES (${sqlite.sql_quote tok}, ${user.id}, ${sqlite.sql_quote user.username}, ${sqlite.sql_quote ts});"
@@ -1375,24 +1445,18 @@ def list_backups store:MatineeStore -> Array[BackupEntry]
   out
 
 def create_backup store:MatineeStore -> BackupEntry
-  mut ts = "2026-12-13_0000"
-  mut nice_ts = "2026-12-13 00:00"
-  r = process.run_cmd "date" ["+%Y-%m-%d_%H%M%S"]
-  if r.is_ok
-    ts = (r.value_or ts).trim
-  r2 = process.run_cmd "date" ["+%Y-%m-%d %H:%M"]
-  if r2.is_ok
-    nice_ts = (r2.value_or nice_ts).trim
+  mut ts = _format_local_time "%Y-%m-%d_%H%M%S"
+  if ts.is_empty
+    ts = "2026-12-13_0000"
+  mut nice_ts = _format_local_time "%Y-%m-%d %H:%M"
+  if nice_ts.is_empty
+    nice_ts = "2026-12-13 00:00"
   bdir = "${store.data_dir}/backups"
   _ = fs.mkdir_p bdir
   fname = "matinee-$ts.db"
   dst = "$bdir/$fname"
-  _ = process.run_cmd "cp" [store.db_path, dst]
-  mut sz: i64 = 0
-  if fs.path_exists dst
-    sr = process.run_cmd "stat" ["-c", "%s", dst]
-    if sr.is_ok
-      sz = (sr.value_or "0").trim.to_i64 ?? 0
+  _ = fs.copy_file store.db_path dst
+  sz = _file_size dst
   if sqlite.is_open store.db
     _ = sqlite.exec store.db "INSERT INTO backups (filename, created_at, size_bytes) VALUES (${sqlite.sql_quote fname}, ${sqlite.sql_quote nice_ts}, $sz);"
   BackupEntry { id: 0, filename: fname, created_at: nice_ts, size_bytes: sz }

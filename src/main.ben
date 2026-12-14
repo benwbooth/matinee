@@ -148,7 +148,7 @@ def _start_playback inout st:AppState store:MatineeStore tid:i64 ep_id:i64 -> ()
     sub_line = t.subtitle
   if dur <= 0
     dur = 3600
-  note = player.launch_mpv_if_present fpath pos st.player_st.auto_crop
+  note = player.launch_mpv_if_present st.player_st fpath pos st.player_st.auto_crop
   st.player_st.active = true
   st.player_st.title_id = tid
   st.player_st.episode_id = ep_id
@@ -290,6 +290,7 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
     return ()
 
   if act == "player:close"
+    player.mpv_close_ctx st.player_st
     if st.player_st.title_id > 0
       core.save_playback_position store st.player_st.title_id st.player_st.episode_id st.player_st.position (not st.me.private_mode)
       st.titles = core.list_titles store "" "" false "id"
@@ -303,21 +304,28 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
     return ()
   if act == "player:toggle_pause"
     st.player_st.paused = not st.player_st.paused
+    mut pv = "no"
+    if st.player_st.paused
+      pv = "yes"
+    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "pause" pv
     return ()
   if act == "player:seek:-10"
     st.player_st.position = st.player_st.position - 10
     if st.player_st.position < 0
       st.player_st.position = 0
+    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "-10", "relative"]
     return ()
   if act == "player:seek:10"
     st.player_st.position = st.player_st.position + 10
     if st.player_st.position > st.player_st.duration
       st.player_st.position = st.player_st.duration
+    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "10", "relative"]
     return ()
   if act == "player:vol:-10"
     st.player_st.volume = st.player_st.volume - 10
     if st.player_st.volume < 0
       st.player_st.volume = 0
+    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "volume" "${st.player_st.volume}"
     st.player_st.status_note = "Volume ${st.player_st.volume}%"
     return ()
   if act == "player:vol:10"
@@ -325,10 +333,16 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
     st.player_st.volume = st.player_st.volume + 10
     if st.player_st.volume > 100
       st.player_st.volume = 100
+    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "mute" "no"
+    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "volume" "${st.player_st.volume}"
     st.player_st.status_note = "Volume ${st.player_st.volume}%"
     return ()
   if act == "player:mute"
     st.player_st.muted = not st.player_st.muted
+    mut mv = "no"
+    if st.player_st.muted
+      mv = "yes"
+    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "mute" mv
     if st.player_st.muted
       st.player_st.status_note = "Muted"
     else
@@ -358,13 +372,16 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
     return ()
   if act == "player:skip_intro"
     st.player_st.position = 84
+    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "84", "absolute"]
     st.player_st.status_note = "Skipped intro"
     return ()
   if act == "player:autocrop"
     st.player_st.auto_crop = not st.player_st.auto_crop
     if st.player_st.auto_crop
+      _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "vf" "lavfi=[cropdetect=24:16:0]"
       st.player_st.status_note = "Auto Crop active (cropdetect)"
     else
+      _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "vf" ""
       st.player_st.status_note = "Auto Crop off"
     return ()
   if act == "player:subpanel:toggle"
@@ -955,7 +972,7 @@ def run_matinee -> i64
           st.toast_msg = "Reloaded."
         elif st.player_st.active
           if kc == 57 or ch == "k"
-            st.player_st.paused = not st.player_st.paused
+            _handle_action st store "player:toggle_pause"
           elif kc == 105 or ch == "j"
             _handle_action st store "player:seek:-10"
           elif kc == 106 or ch == "l"

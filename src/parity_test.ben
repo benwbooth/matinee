@@ -316,6 +316,27 @@ def run_parity -> i64
   r_queue = server.handle_raw_http_request store "GET /api/acquire/queue HTTP/1.1\r\nHost: localhost\r\n\r\n"
   check_case ctr (r_queue.contains "The Institute") "http_acquire_queue" "GET /api/acquire/queue returns active downloads"
 
+  ## 12. Native libc backup (fs.copy_file + lseek size + strftime) & native libmpv.so.2 FFI
+  bkp = core.create_backup store
+  check_case ctr (bkp.size_bytes > 0 and (bkp.filename.starts_with "matinee-") and (bkp.created_at.contains ":")) "native_backup_libc" "backup=${bkp.filename} size=${bkp.size_bytes}B at=${bkp.created_at}"
+  _ = fs.remove_file "${store.data_dir}/backups/${bkp.filename}"
+
+  mpv_avail = player.mpv_library_available
+  check_case ctr mpv_avail "libmpv_so_probe" "libmpv.so.2 loaded natively via dlopen"
+  if mpv_avail
+    env.set_env "MATINEE_HEADLESS_MPV" "1"
+    tmp_vid = "/tmp/matinee_mpv_ffi_test.mkv"
+    _ = fs.write_text tmp_vid "dummy"
+    mut mpv_ps = player.player_state_new
+    mpv_note = player.launch_mpv_if_present mpv_ps tmp_vid 0 false
+    check_case ctr (mpv_ps.mpv_ctx != 0 and (mpv_note.starts_with "libmpv.so.2")) "libmpv_create_and_loadfile" "$mpv_note (ctx=${mpv_ps.mpv_ctx})"
+    p_rc = player.mpv_set_prop_str mpv_ps.mpv_lib mpv_ps.mpv_ctx "pause" "yes"
+    c_rc = player.mpv_command_async_args mpv_ps.mpv_lib mpv_ps.mpv_ctx ["stop"]
+    check_case ctr (p_rc == 0 and c_rc == 0) "libmpv_prop_and_cmd_async" "set_prop pause rc=$p_rc, command_async stop rc=$c_rc"
+    player.mpv_close_ctx mpv_ps
+    check_case ctr (mpv_ps.mpv_ctx == 0) "libmpv_terminate_destroy" "mpv context cleanly destroyed"
+    _ = fs.remove_file tmp_vid
+
   _ = fs.remove_file tmp_db
   _ = fs.remove_file "$tmp_db-wal"
   _ = fs.remove_file "$tmp_db-shm"

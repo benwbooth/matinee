@@ -1,6 +1,7 @@
-## Matinee PlayerView, mpv Launcher, AutoCrop, Trickplay & SubtitlePanel (100% pure BenLang)
+## Matinee PlayerView, native libmpv.so.2 FFI Engine, AutoCrop, Trickplay & SubtitlePanel (100% pure BenLang)
+import env
+import ffi
 import fs
-import process
 import string
 import ui
 import theme
@@ -31,6 +32,8 @@ struct PlayerState
   motion_mode: String
   vaapi_active: bool
   status_note: String
+  mpv_lib: i64
+  mpv_ctx: i64
 
 def player_state_new -> PlayerState
   PlayerState
@@ -56,21 +59,161 @@ def player_state_new -> PlayerState
     motion_mode: "off"
     vaapi_active: fs.path_exists "/dev/dri/renderD128"
     status_note: ""
+    mpv_lib: 0
+    mpv_ctx: 0
 
-def launch_mpv_if_present file_path:String start_pos:i64 auto_crop:bool -> String
+def _mpv_sext32 v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _mpv_alloc_cstr s:String -> i64
+  mut ptr: i64 = 0
+  unsafe
+    ptr = ffi.alloc (s.length + 1)
+    if ptr != 0
+      mut i: i64 = 0
+      while i < s.length
+        ffi.write_u8 ptr i (str_byte_at s i)
+        i += 1
+      ffi.write_u8 ptr s.length 0
+  ptr
+
+def _open_libmpv -> i64
+  mut candidates: Array[String] = []
+  override_lib = env.get "MATINEE_LIBMPV" ?? ""
+  if not override_lib.is_empty
+    candidates.push override_lib
+  candidates.push "libmpv.so.2"
+  candidates.push "libmpv.so.1"
+  candidates.push "libmpv.so"
+  candidates.push "/run/current-system/sw/lib/libmpv.so.2"
+  candidates.push "/usr/lib/libmpv.so.2"
+  candidates.push "/usr/lib64/libmpv.so.2"
+  candidates.push "/usr/lib/x86_64-linux-gnu/libmpv.so.2"
+  unsafe
+    for nm in candidates
+      h = ffi.dlopen nm
+      if h != 0
+        if (ffi.dlsym h "mpv_create") != 0
+          return h
+  ## Fallback: locate sibling lib/libmpv.so.2 from PATH entries (e.g. Nix store)
+  path_env = env.get "PATH" ?? ""
+  if not path_env.is_empty
+    for dir in path_env.split ":"
+      if dir.is_empty
+        continue
+      bin_p = "$dir/mpv"
+      if fs.path_exists bin_p
+        real_p = fs.realpath bin_p
+        mut base = fs.parent_dir (fs.parent_dir real_p)
+        if base.is_empty
+          base = fs.parent_dir dir
+        for so_name in ["libmpv.so.2", "libmpv.so.1", "libmpv.so"]
+          so_p = "$base/lib/$so_name"
+          if fs.path_exists so_p
+            unsafe
+              h = ffi.dlopen so_p
+              if h != 0 and (ffi.dlsym h "mpv_create") != 0
+                return h
+  0
+
+def mpv_library_available -> bool
+  _open_libmpv != 0
+
+def mpv_command_async_args lib:i64 ctx:i64 args:Array[String] -> i64
+  if lib == 0 or ctx == 0 or args.is_empty
+    return -1
+  mut rc: i64 = -1
+  unsafe
+    fn_cmd = ffi.dlsym lib "mpv_command_async"
+    if fn_cmd == 0
+      return -1
+    argc = args.length
+    argv = ffi.alloc ((argc + 1) * 8)
+    if argv == 0
+      return -1
+    ffi.memset argv 0 ((argc + 1) * 8)
+    mut ptrs: Array[i64] = []
+    mut i: i64 = 0
+    while i < argc
+      p = _mpv_alloc_cstr args[i]
+      ffi.write_i64 argv (i * 8) p
+      ptrs.push p
+      i += 1
+    ffi.write_i64 argv (argc * 8) 0
+    rc = _mpv_sext32 (ffi.call3 fn_cmd ctx 0 argv)
+    for p in ptrs
+      if p != 0
+        ffi.free p
+    ffi.free argv
+  rc
+
+def mpv_set_prop_str lib:i64 ctx:i64 name:String val:String -> i64
+  if lib == 0 or ctx == 0
+    return -1
+  mut rc: i64 = -1
+  unsafe
+    fn_set = ffi.dlsym lib "mpv_set_property_string"
+    if fn_set != 0
+      rc = _mpv_sext32 (ffi.call3 fn_set ctx (ffi.cstr name) (ffi.cstr val))
+  rc
+
+def mpv_close_ctx inout ps:PlayerState -> ()
+  if ps.mpv_ctx != 0 and ps.mpv_lib != 0
+    unsafe
+      mut fn_destroy = ffi.dlsym ps.mpv_lib "mpv_terminate_destroy"
+      if fn_destroy == 0
+        fn_destroy = ffi.dlsym ps.mpv_lib "mpv_destroy"
+      if fn_destroy != 0
+        _ = ffi.call1 fn_destroy ps.mpv_ctx
+  ps.mpv_ctx = 0
+  ()
+
+def launch_mpv_if_present inout ps:PlayerState file_path:String start_pos:i64 auto_crop:bool -> String
+  mpv_close_ctx ps
   if file_path.is_empty or (not (fs.path_exists file_path))
     return "In-app BenUI Player (stream ready)"
-  r = process.run_cmd "which" ["mpv"]
-  if r.is_err or (r.value_or "").trim.is_empty
-    return "In-app BenUI Player (mpv not installed)"
-  mut args: Array[String] = ["--hwdec=auto-safe", "--start=$start_pos"]
-  if auto_crop
-    args.push "--vf=lavfi=[cropdetect=24:16:0]"
-  args.push file_path
-  _ = spawn fn () -> ()
-    _ = proc_exec "mpv" args
-    ()
-  "Launched libmpv/mpv ($file_path)"
+  lib = _open_libmpv
+  if lib == 0
+    return "In-app BenUI Player (libmpv.so.2 not found)"
+  mut ctx: i64 = 0
+  mut init_rc: i64 = -1
+  mut cmd_rc: i64 = -1
+  wl = env.get "WAYLAND_DISPLAY" ?? ""
+  x11 = env.get "DISPLAY" ?? ""
+  headless = (wl.is_empty and x11.is_empty) or ((env.get "MATINEE_HEADLESS_MPV" ?? "") == "1")
+  unsafe
+    fn_create = ffi.dlsym lib "mpv_create"
+    fn_opt = ffi.dlsym lib "mpv_set_option_string"
+    fn_init = ffi.dlsym lib "mpv_initialize"
+    fn_destroy = ffi.dlsym lib "mpv_terminate_destroy"
+    if fn_create == 0 or fn_init == 0
+      return "In-app BenUI Player (libmpv symbols missing)"
+    ctx = ffi.call0 fn_create
+    if ctx == 0
+      return "In-app BenUI Player (mpv_create failed)"
+    if fn_opt != 0
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "hwdec") (ffi.cstr "auto-safe")
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "keep-open") (ffi.cstr "yes")
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "start") (ffi.cstr "$start_pos")
+      if auto_crop
+        _ = ffi.call3 fn_opt ctx (ffi.cstr "vf") (ffi.cstr "lavfi=[cropdetect=24:16:0]")
+      if headless
+        _ = ffi.call3 fn_opt ctx (ffi.cstr "vo") (ffi.cstr "null")
+        _ = ffi.call3 fn_opt ctx (ffi.cstr "ao") (ffi.cstr "null")
+    init_rc = _mpv_sext32 (ffi.call1 fn_init ctx)
+    if init_rc < 0
+      if fn_destroy != 0
+        _ = ffi.call1 fn_destroy ctx
+      return "In-app BenUI Player (mpv_initialize failed: $init_rc)"
+  cmd_rc = mpv_command_async_args lib ctx ["loadfile", file_path]
+  ps.mpv_lib = lib
+  ps.mpv_ctx = ctx
+  if cmd_rc < 0
+    return "libmpv.so.2 loaded (loadfile rc=$cmd_rc)"
+  "libmpv.so.2 active ($file_path)"
 
 def _sub_pill lbl:String active:bool action:String th:MatineeTheme -> El
   mut bg = th.field
