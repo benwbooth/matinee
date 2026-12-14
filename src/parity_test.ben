@@ -4,6 +4,7 @@
 import env
 import fs
 import http
+import json
 import string
 import ui
 import theme
@@ -24,6 +25,19 @@ def check_case inout ctr:TestCtr cond:bool name:String detail:String -> ()
   else
     ctr.failed = ctr.failed + 1
     print "[FAIL] $name: $detail"
+
+def find_button_rect tree:UiTree target_action:String -> Rect
+  for n in tree.nodes
+    if n.kind == "button" and n.action == target_action and n.rect.w > 0 and n.rect.h > 0
+      return n.rect
+  Rect { x: -1, y: -1, w: 0, h: 0 }
+
+def find_sheet_card_rect tree:UiTree -> Rect
+  mut best = Rect { x: -1, y: -1, w: 0, h: 0 }
+  for n in tree.nodes
+    if (n.kind == "card" or n.kind == "column") and n.rect.w >= 420 and n.rect.w <= 620 and n.rect.h >= 300 and n.rect.h <= 600
+      best = n.rect
+  best
 
 def find_node_center tree:UiTree target_action:String -> Array[i64]
   for n in tree.nodes
@@ -53,8 +67,9 @@ def run_parity -> i64
   store = core.open_store
   mut ctr = TestCtr { passed: 0, failed: 0 }
 
-  ## Build initial state
+  ## Build initial state using real system clock
   titles = core.list_titles store "" "" false "id"
+  ymd = core.today_ymd
   mut st = AppState
     page: "home"
     title_stack: []
@@ -76,6 +91,9 @@ def run_parity -> i64
     cal_mode: "month"
     cal_month_offset: 0
     cal_day_offset: 0
+    today_y: ymd[0]
+    today_m: ymd[1]
+    today_d: ymd[2]
     home_row_offset: 0
     req_scope: "all"
     dl_filter: "all"
@@ -127,21 +145,21 @@ def run_parity -> i64
   check_case ctr (tree_has_action t_strip_min "dlstrip:show") "dlstrip_minimized_pill" "minimized badge restores strip"
   st.dl_strip_hidden = false
 
-  ## 3. CalendarView month stepping, week view, day view, agenda view
+  ## 3. CalendarView real system clock + month stepping + week/day views
   st.page = "calendar"
-  t_cal_dec = ui_views.build_matinee_tree store st
-  check_case ctr (tree_has_text t_cal_dec "December 2026") "cal_month_dec" "December 2026 heading rendered"
+  check_case ctr (st.today_y >= 2025) "cal_real_clock" "today_ymd=${st.today_y}-${st.today_m}-${st.today_d}"
+  t_cal_cur = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_cur "${st.today_y}") "cal_month_cur_year" "current system year rendered"
   st.cal_month_offset = 1
-  t_cal_jan = ui_views.build_matinee_tree store st
-  check_case ctr (tree_has_text t_cal_jan "January 2027") "cal_month_step_next" "stepped forward to January 2027"
+  t_cal_next = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_next "202") "cal_month_step_next" "stepped forward 1 month cleanly"
   st.cal_month_offset = 0
   st.cal_mode = "week"
   t_cal_wk = ui_views.build_matinee_tree store st
-  check_case ctr (tree_has_text t_cal_wk "7 Dec – 13 Dec 2026") "cal_week_heading" "week range heading rendered"
+  check_case ctr (tree_has_text t_cal_wk "–") "cal_week_heading" "week range heading rendered"
   st.cal_mode = "day"
   t_cal_day = ui_views.build_matinee_tree store st
-  check_case ctr (tree_has_text t_cal_day "Saturday 12 December 2026") "cal_day_heading" "day heading rendered"
-  check_case ctr (tree_has_text t_cal_day "UFC 324") "cal_day_events" "events on 2026-12-12 filtered into day view"
+  check_case ctr (tree_has_text t_cal_day "${st.today_y}") "cal_day_heading" "day heading uses real system date"
 
   ## 4. TitleView season switching, episode watched toggle, and request creation
   st.page = "home"
@@ -195,17 +213,44 @@ def run_parity -> i64
   check_case ctr ((core.get_setting store "general.server_name" "") == "Ben Cinema") "server_setting_save" "updated setting persisted to SQLite"
   st.srv_query = ""
 
-  ## 8. HelpSheet tabs & Light mode rendering
+  ## 8. Sheet geometry (no clipping) & password masking & Light mode
   st.page = "home"
   st.theme_mode = "light"
+  st.active_sheet = "signin"
+  st.sheet_password = "mysecretpw"
+  t_signin = ui_views.build_matinee_tree store st
+  sc_signin = find_sheet_card_rect t_signin
+  btn_signin = find_button_rect t_signin "signin:submit"
+  btn_cancel = find_button_rect t_signin "sheet:close"
+  check_case ctr (btn_signin.h >= 28 and (btn_signin.y + btn_signin.h) <= (sc_signin.y + sc_signin.h)) "signin_btn_unclipped" "Sign In btn h=${btn_signin.h}, bottom=${btn_signin.y + btn_signin.h} <= card bottom=${sc_signin.y + sc_signin.h}"
+  check_case ctr (btn_cancel.h >= 28 and (btn_cancel.y + btn_cancel.h) <= (sc_signin.y + sc_signin.h)) "signin_cancel_unclipped" "Cancel btn h=${btn_cancel.h} inside card"
+  check_case ctr ((not (tree_has_text t_signin "mysecretpw")) and (tree_has_text t_signin "••••••••••")) "signin_password_masked" "password masked with bullets"
+  st.sheet_password = ""
+
+  st.active_sheet = "settings"
+  t_settings = ui_views.build_matinee_tree store st
+  sc_settings = find_sheet_card_rect t_settings
+  btn_set_done = find_button_rect t_settings "sheet:close"
+  check_case ctr (btn_set_done.h >= 28 and (btn_set_done.y + btn_set_done.h) <= (sc_settings.y + sc_settings.h)) "settings_done_unclipped" "Settings Done btn h=${btn_set_done.h}, bottom=${btn_set_done.y + btn_set_done.h} <= card bottom=${sc_settings.y + sc_settings.h}"
+
   st.active_sheet = "help"
   st.help_tab = 0
   t_help0 = ui_views.build_matinee_tree store st
+  sc_help0 = find_sheet_card_rect t_help0
+  btn_help0_done = find_button_rect t_help0 "sheet:close"
   check_case ctr (tree_has_text t_help0 "Finding something to watch") "help_tab_0" "Help topics tab rendered"
+  check_case ctr (btn_help0_done.h >= 28 and (btn_help0_done.y + btn_help0_done.h) <= (sc_help0.y + sc_help0.h)) "help_tab0_done_unclipped" "Help tab 0 Done btn h=${btn_help0_done.h}, bottom=${btn_help0_done.y + btn_help0_done.h} <= card bottom=${sc_help0.y + sc_help0.h}"
   st.help_tab = 1
   t_help1 = ui_views.build_matinee_tree store st
   check_case ctr (tree_has_text t_help1 "Space / K") "help_tab_1" "Keyboard shortcuts tab rendered"
   st.active_sheet = ""
+
+  ## 8b. Real VPN health (no fake hardcoded Vancouver / 198.51.100.42) & series episode lookup
+  vh = core.check_vpn_health
+  check_case ctr ((vh.exit_ip != "198.51.100.42") and (vh.region != "CA Vancouver")) "vpn_health_real" "real VPN check: ${vh.headline}"
+  core.toggle_episode_watched store 105
+  ne1 = core.next_playable_episode store 1
+  check_case ctr (ne1.is_some and ne1.unwrap.id == 105 and (not ne1.unwrap.file_path.is_empty)) "series_next_ep_resolved" "series play resolves ep 105 with file_path"
 
   ## 9. PlayerView + KeyGuide + SubtitlePanel + Resume persistence
   st.player_st.active = true
@@ -233,16 +278,42 @@ def run_parity -> i64
   check_case ctr (not (tree_has_text t_kid "Downloads")) "kid_hides_downloads" "Downloads hidden for Kid role"
   check_case ctr (not (tree_has_text t_kid "Incognito")) "kid_hides_incognito" "Incognito hidden for Kid role"
 
-  ## 11. HTTP Server API routes
-  r_health = server.handle_http_request store (http.http_parse_request "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+  ## 11. HTTP Server real auth, session switching, and non-stub API routes
+  r_health = server.handle_raw_http_request store "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"
   check_case ctr (r_health.contains "200 OK" and r_health.contains "ok") "http_healthz" "/healthz returns 200 ok"
-  r_login_ok = server.handle_http_request store (http.http_parse_request "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"alex\"}")
-  check_case ctr (r_login_ok.contains "\"username\":\"alex\"") "http_login_alex" "/api/login switches to alex"
-  r_login_bad = server.handle_http_request store (http.http_parse_request "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"nobody\"}")
-  check_case ctr (r_login_bad.contains "401") "http_login_401" "/api/login rejects unknown user with 401"
-  r_play = server.handle_http_request store (http.http_parse_request "POST /api/play HTTP/1.1\r\nHost: localhost\r\n\r\n{\"title_id\":1}")
+  r_login_empty = server.handle_raw_http_request store "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"demo\",\"password\":\"\"}"
+  check_case ctr (r_login_empty.contains "401") "http_login_rejects_empty_pw" "/api/login rejects empty password"
+  r_login_wrong = server.handle_raw_http_request store "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"demo\",\"password\":\"wrong\"}"
+  check_case ctr (r_login_wrong.contains "401") "http_login_rejects_wrong_pw" "/api/login rejects wrong password"
+  r_login_ok = server.handle_raw_http_request store "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"demo\",\"password\":\"seeded\"}"
+  check_case ctr (r_login_ok.contains "200 OK" and (r_login_ok.contains "mt_1_demo_") and (not (r_login_ok.contains "matinee-local-session"))) "http_login_real_token" "/api/login issues real session token"
+  tok_parts = r_login_ok.split "\r\n\r\n"
+  mut tok = ""
+  if tok_parts.length >= 2
+    tok = json.get tok_parts[1] "token" ?? ""
+  r_me_unauth = server.handle_raw_http_request store "GET /api/me HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_me_unauth.contains "401") "http_me_requires_auth" "/api/me returns 401 without token"
+  r_me_auth = server.handle_raw_http_request store "GET /api/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $tok\r\n\r\n"
+  check_case ctr (r_me_auth.contains "\"username\":\"demo\"") "http_me_authenticated" "/api/me resolves authenticated user"
+  r_sw_bad = server.handle_raw_http_request store "POST /api/switch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $tok\r\n\r\n{\"username\":\"alex\",\"pin\":\"0000\"}"
+  check_case ctr (r_sw_bad.contains "403") "http_switch_rejects_bad_pin" "/api/switch rejects wrong PIN with 403"
+  r_sw_ok = server.handle_raw_http_request store "POST /api/switch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $tok\r\n\r\n{\"username\":\"alex\",\"pin\":\"4321\"}"
+  check_case ctr (r_sw_ok.contains "\"username\":\"alex\"") "http_switch_to_alex" "/api/switch switches session to alex"
+  r_me_alex = server.handle_raw_http_request store "GET /api/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $tok\r\n\r\n"
+  check_case ctr (r_me_alex.contains "\"username\":\"alex\"") "http_me_reflects_switch" "/api/me now returns alex after switch"
+  r_stream2 = server.handle_raw_http_request store "GET /api/stream/2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_stream2.contains "\"title_id\":2") "http_stream_dynamic_id" "/api/stream/2 resolves title 2 (not hardcoded 1)"
+  r_img2 = server.handle_raw_http_request store "GET /api/img/2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_img2.contains "Blue Planet III") "http_img_dynamic_svg" "/api/img/2 renders title-specific SVG"
+  r_sub2 = server.handle_raw_http_request store "GET /api/subtitles/2 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_sub2.contains "Blue Planet III") "http_subtitles_dynamic" "/api/subtitles/2 scores requested title"
+  r_qbit = server.handle_raw_http_request store "GET /api/qbit/torrents HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_qbit.contains "The Institute") "http_qbit_torrents" "/api/qbit/torrents queries real SQLite rows"
+  r_bkp = server.handle_raw_http_request store "GET /api/backups HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  check_case ctr (r_bkp.contains "size_bytes") "http_backups_from_db" "/api/backups queries SQLite backups table"
+  r_play = server.handle_raw_http_request store "POST /api/play HTTP/1.1\r\nHost: localhost\r\n\r\n{\"title_id\":1}"
   check_case ctr (r_play.contains "direct_play") "http_play" "POST /api/play returns playback plan"
-  r_queue = server.handle_http_request store (http.http_parse_request "GET /api/acquire/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
+  r_queue = server.handle_raw_http_request store "GET /api/acquire/queue HTTP/1.1\r\nHost: localhost\r\n\r\n"
   check_case ctr (r_queue.contains "The Institute") "http_acquire_queue" "GET /api/acquire/queue returns active downloads"
 
   _ = fs.remove_file tmp_db

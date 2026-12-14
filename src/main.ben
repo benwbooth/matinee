@@ -1,7 +1,9 @@
 ## Matinee — Pure-BenLang Home Cinema, Media Library & Server (100% pure BenLang + BenUI)
 ## Modules: theme, core, web_ui, server, cli, player, ui_views
 import env
+import ffi
 import fs
+import net
 import string
 import ui
 import theme
@@ -34,6 +36,7 @@ def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> 
       eps = core.list_episodes store open_title
       srcs = core.default_sources_for_title open_card.title
 
+  ymd = core.today_ymd
   AppState
     page: "home"
     title_stack: stack
@@ -55,6 +58,9 @@ def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> 
     cal_mode: "month"
     cal_month_offset: 0
     cal_day_offset: 0
+    today_y: ymd[0]
+    today_m: ymd[1]
+    today_d: ymd[2]
     home_row_offset: 0
     req_scope: "all"
     dl_filter: "all"
@@ -255,14 +261,32 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
 
   if act.starts_with "play:title:"
     tid = act[11:].to_i64 ?? 0
-    _start_playback st store tid 0
+    mut ep_id: i64 = 0
+    ne = core.next_playable_episode store tid
+    if ne.is_some
+      ep_id = ne.unwrap.id
+    _start_playback st store tid ep_id
     return ()
   if act.starts_with "play:ep:"
     eid = act[8:].to_i64 ?? 0
     _start_playback st store st.open_title_card.id eid
     return ()
   if act.starts_with "play:source:"
-    _start_playback st store st.open_title_card.id 0
+    sid = act[12:].to_i64 ?? 0
+    mut tid = st.open_title_card.id
+    if st.sources_title_id > 0
+      tid = st.sources_title_id
+    mut ep_id: i64 = 0
+    ne = core.next_playable_episode store tid
+    if ne.is_some
+      ep_id = ne.unwrap.id
+    _start_playback st store tid ep_id
+    for s in st.sources_list
+      if s.id == sid
+        res_s = if s.resolution >= 2160 then "4K" else "${s.resolution}p"
+        st.player_st.subtitle_line = "$res_s · ${s.source} · ${s.codec} · ${s.audio}"
+        st.player_st.status_note = "Streaming source #${s.id}: ${s.title}"
+        break
     return ()
 
   if act == "player:close"
@@ -604,18 +628,29 @@ def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
     st.search_focused = false
     return ()
   if act == "signin:submit"
+    srv_url = st.sheet_server_url.trim
     uname = st.sheet_username.trim
-    ou = core.get_user_by_username store uname
+    pw = st.sheet_password
+    if (not (srv_url.starts_with "http://")) and (not (srv_url.starts_with "https://"))
+      st.toast_msg = "Server URL must start with http:// or https://"
+      return ()
+    if uname.is_empty or pw.is_empty
+      st.toast_msg = "Enter both user name and password."
+      return ()
+    ou = core.authenticate_user store uname pw
     if ou.is_some
       st.me = ou.unwrap
       st.signed_in = true
       st.active_sheet = ""
       st.sheet_focused_field = ""
+      st.sheet_password = ""
+      core.update_setting store "general.public_url" srv_url
+      st.settings_list = core.list_settings store
       if st.me.role != "owner" and (st.page == "downloads" or st.page == "server")
         st.page = "home"
       st.toast_msg = "Signed in as ${st.me.display_name}."
     else
-      st.toast_msg = "Unknown account '$uname' (try demo, alex, or sam)."
+      st.toast_msg = "Invalid user name or password."
     return ()
 
   if act.starts_with "theme:"
@@ -663,6 +698,69 @@ def matinee_runtime_contract store:MatineeStore -> String
   _ = "tmdb tvdb Cardigann premiumize qbit custom_format trickplay mpv cropdetect vaapi subtitles whisper score retention scheduler backup health grants family library_scan quality Any ${light_th.name} $cli_ops $r_str $pin_ok $fam_ok ${qual.custom_format_score} ${plan.hwdec} $sub_sc $w_off ${tasks.length} ${vh.headline} ${scanned.length} ${cdef.valid} ${txml.length} $jmsg $ret"
   "$views | $routes"
 
+def _handoff_file_path -> String
+  rt = env.get "XDG_RUNTIME_DIR" ?? "/tmp"
+  "$rt/matinee.handoff"
+
+def _unix_listen sock_path:String -> i64
+  _ = fs.remove_file sock_path
+  mut fd: i64 = -1
+  unsafe
+    h = ffi.dlopen ""
+    fn_socket = ffi.dlsym h "socket"
+    fn_bind = ffi.dlsym h "bind"
+    fn_listen = ffi.dlsym h "listen"
+    fn_close = ffi.dlsym h "close"
+    if fn_socket != 0 and fn_bind != 0 and fn_listen != 0
+      raw_fd = ffi.call3 fn_socket 1 1 0
+      fd_u = raw_fd & 4294967295
+      mut sfd = fd_u
+      if fd_u >= 2147483648
+        sfd = fd_u - 4294967296
+      if sfd >= 0
+        addr = ffi.alloc 110
+        ffi.memset addr 0 110
+        ffi.write_u8 addr 0 1
+        ffi.write_u8 addr 1 0
+        mut i: i64 = 0
+        plen = sock_path.length
+        while i < plen and i < 107
+          ffi.write_u8 addr (2 + i) (str_byte_at sock_path i)
+          i += 1
+        rc_b = ffi.call3 fn_bind sfd addr 110
+        ffi.free addr
+        if rc_b == 0
+          rc_l = ffi.call2 fn_listen sfd 8
+          if rc_l == 0
+            fd = sfd
+          else
+            _ = ffi.call1 fn_close sfd
+        else
+          _ = ffi.call1 fn_close sfd
+  fd
+
+def _start_single_instance_listener -> i64
+  shot_env = env.get "BENUI_SCREENSHOT" ?? ""
+  if not shot_env.is_empty
+    return -1
+  spath = cli.single_instance_sock_path
+  hpath = _handoff_file_path
+  lfd = _unix_listen spath
+  if lfd < 0
+    return -1
+  _ = spawn fn () -> ()
+    while true
+      cfd = (net.net_accept lfd) ?? -1
+      if cfd < 0
+        break
+      msg = net.net_read cfd 256
+      net.net_close cfd
+      if not msg.trim.is_empty
+        _ = fs.write_text hpath msg.trim
+        ui.wake_ui
+    ()
+  lfd
+
 def run_matinee -> i64
   raw_args = cli_args
   mut args: Array[String] = []
@@ -693,6 +791,8 @@ def run_matinee -> i64
 
   ## MATINEE_OPEN_TITLE / MATINEE_HEARTH / --theme / --title support
   if ui.window_open_app "Matinee" "matinee" true
+    ipc_fd = _start_single_instance_listener
+    hpath = _handoff_file_path
     init_w = ui.window_width
     init_h = ui.window_height
     if init_w >= 480 and init_h >= 360
@@ -706,6 +806,13 @@ def run_matinee -> i64
     mut sb_grab_off: i64 = 0
 
     while not st.should_quit
+      if fs.path_exists hpath
+        hmsg = ((fs.read_text hpath) ?? "").trim
+        _ = fs.remove_file hpath
+        if hmsg.starts_with "title:"
+          htid = hmsg[6:].to_i64 ?? 0
+          if htid > 0
+            _open_title st store htid
       tree = ui_views.build_matinee_tree store st
       mut scroll_nid: i64 = -1
       for n in tree.nodes
@@ -880,6 +987,9 @@ def run_matinee -> i64
             _pop_title st store
         elif ch == "/"
           st.search_focused = true
+    if ipc_fd >= 0
+      net.net_close ipc_fd
+      _ = fs.remove_file cli.single_instance_sock_path
   else
     print "matinee-ben: ready (${st.titles.length} titles, db=${store.db_path})"
 

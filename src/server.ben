@@ -98,9 +98,39 @@ def _resp_with_headers status:i64 ctype:String body:String etag:String="\"matine
   csp = content_security_policy
   "HTTP/1.1 $status $reason\r\nContent-Type: $ctype\r\nContent-Length: $blen\r\nETag: $etag\r\n$vhdr: 0.1.0\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n$body"
 
-def handle_http_request store:MatineeStore req:HttpRequest -> String
+def _extract_header_token raw:String -> String
+  for line in raw.lines
+    tr = line.trim
+    if tr.is_empty
+      break
+    low = tr.to_lower
+    if low.starts_with "authorization:"
+      val = tr[14:].trim
+      if val.to_lower.starts_with "bearer "
+        return val[7:].trim
+      return val
+    elif low.starts_with "x-matinee-token:"
+      return tr[16:].trim
+    elif low.starts_with "cookie:"
+      cval = tr[7:].trim
+      for part in cval.split ";"
+        p = part.trim
+        if p.starts_with "matinee_token="
+          return p[14:].trim
+  ""
+
+def _resolve_token req:HttpRequest header_token:String -> String
+  if not header_token.trim.is_empty
+    return header_token.trim
+  qt = _query_param req.path "token"
+  if not qt.trim.is_empty
+    return qt.trim
+  (json.get req.body "token" ?? "").trim
+
+def handle_http_request_with_token store:MatineeStore req:HttpRequest header_token:String -> String
   p = _strip_query req.path
   m = req.method.to_upper
+  tok = _resolve_token req header_token
 
   if p == "/healthz"
     return _resp_with_headers 200 "text/plain; charset=utf-8" "ok"
@@ -109,25 +139,45 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     if m == "GET"
       users = core.list_users store
       return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "needs_setup" users.is_empty])
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+    uname = (json.get req.body "username" ?? "").trim
+    dname = (json.get req.body "display_name" ?? uname).trim
+    pw = json.get req.body "password" ?? ""
+    if core.setup_owner store uname dname pw
+      ou = core.get_user_by_username store uname
+      if ou.is_some
+        u = ou.unwrap
+        new_tok = core.create_session store u
+        return _resp_with_headers 201 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "token" new_tok, json.kv "username" u.username, json.kv "role" u.role])
+    return _resp_with_headers 400 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" false, json.kv "error" "Invalid username, duplicate account, or password shorter than 8 characters"])
 
   if p == "/api/login"
-    uname = (json.get req.body "username" ?? "demo").trim
-    ou = core.get_user_by_username store uname
+    uname = (json.get req.body "username" ?? "").trim
+    pw = json.get req.body "password" ?? ""
+    ou = core.authenticate_user store uname pw
     if ou.is_none
-      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" false, json.kv "error" "Unknown user"])
+      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" false, json.kv "error" "Invalid username or password"])
     u = ou.unwrap
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "token" "matinee-local-session", json.kv "username" u.username, json.kv "role" u.role])
+    new_tok = core.create_session store u
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "token" new_tok, json.kv "username" u.username, json.kv "role" u.role])
 
   if p == "/api/me"
-    u = core.get_active_user store "demo"
+    ou = core.get_session_user store tok
+    if ou.is_none
+      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv "error" "Authentication required"])
+    u = ou.unwrap
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_int "id" u.id, json.kv "username" u.username, json.kv "display_name" u.display_name, json.kv "role" u.role, json.kv_bool "private" u.private_mode])
 
   if p == "/api/me/private" and m == "POST"
+    ou = core.get_session_user store tok
+    if ou.is_none
+      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv "error" "Authentication required"])
+    cur_u = ou.unwrap
+    if cur_u.role != "owner" and cur_u.role != "adult"
+      return _resp_with_headers 403 "application/json; charset=utf-8" (json.obj [json.kv "error" "Incognito is only available for owner and adult profiles"])
     on_b = (json.get req.body "on" ?? "false") == "true"
-    core.set_user_private store "demo" on_b
-    u = core.get_active_user store "demo"
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "private" u.private_mode])
+    core.set_user_private store cur_u.username on_b
+    u = core.get_active_user store cur_u.username
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "private" u.private_mode, json.kv "username" u.username])
 
   if p == "/api/profiles" or p == "/api/users"
     mut arr: Array[String] = []
@@ -136,7 +186,15 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
 
   if p == "/api/switch"
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+    if (core.get_session_user store tok).is_none
+      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv "error" "Authentication required"])
+    target_u = (json.get req.body "username" ?? "").trim
+    pin = json.get req.body "pin" ?? ""
+    switched = core.switch_session_user store tok target_u pin
+    if switched.is_none
+      return _resp_with_headers 403 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" false, json.kv "error" "Unknown profile or invalid PIN"])
+    su = switched.unwrap
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "username" su.username, json.kv "display_name" su.display_name, json.kv "role" su.role])
 
   if p == "/api/library/home"
     all = core.list_titles store "" "" false "title"
@@ -240,7 +298,26 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [_kv_raw "categories" (json.arr [json.quote "matinee-movies", json.quote "matinee-shows"])])
 
   if p.starts_with "/api/qbit/"
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+    sub = p[10:]
+    if sub == "torrents"
+      mut arr: Array[String] = []
+      for d in core.list_downloads store
+        if d.source == "qbittorrent"
+          arr.push (json.obj [json.kv "id" d.id, json.kv "title" d.title, json.kv "category" d.category, json.kv "state" d.state, json.kv_int "progress" d.progress_pct, json.kv_int "dl_speed" d.dl_speed])
+      return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+    if (sub == "pause" or sub == "resume") and m == "POST"
+      did = (json.get req.body "id" ?? "").trim
+      if did.is_empty
+        return _resp_with_headers 400 "application/json; charset=utf-8" (json.obj [json.kv "error" "Missing download id"])
+      core.toggle_download_pause store did
+      return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "id" did])
+    if sub == "delete" and m == "POST"
+      did = (json.get req.body "id" ?? "").trim
+      if did.is_empty
+        return _resp_with_headers 400 "application/json; charset=utf-8" (json.obj [json.kv "error" "Missing download id"])
+      core.delete_download store did
+      return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "id" did])
+    return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Unknown qbit endpoint"])
 
   if p == "/api/indexers"
     mut arr: Array[String] = []
@@ -250,23 +327,111 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
 
   if p.starts_with "/torznab/"
     q = _query_param req.path "q"
-    xml = core.torznab_xml_response 1 q (core.default_sources_for_title "Matinee")
+    mut tq = q
+    if tq.is_empty
+      tq = "Matinee"
+    xml = core.torznab_xml_response 1 q (core.default_sources_for_title tq)
     return _resp_with_headers 200 "application/xml; charset=utf-8" xml
 
   if p == "/api/stream" or p.starts_with "/api/stream/"
-    plan = core.build_playback_plan 1 105 "" 3120 1480 true
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv "method" plan.method, json.kv "hwdec" plan.hwdec, json.kv "url" plan.url])
+    mut tid: i64 = (_query_param req.path "title_id").to_i64 ?? 0
+    mut eid: i64 = (_query_param req.path "episode_id").to_i64 ?? 0
+    if p.starts_with "/api/stream/"
+      segs = p[12:].split "/"
+      if segs.length >= 1
+        last = segs[segs.length - 1].to_i64 ?? 0
+        if last > 0 and tid == 0
+          tid = last
+    if tid <= 0
+      tid = 1
+    ot = core.get_title_by_id store tid
+    if ot.is_none
+      return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Title not found"])
+    t = ot.unwrap
+    mut dur = t.runtime
+    mut pos = t.position
+    mut fpath = ""
+    if eid <= 0 and t.kind == "series"
+      ne = core.next_playable_episode store tid
+      if ne.is_some
+        ep = ne.unwrap
+        eid = ep.id
+        dur = ep.runtime
+        pos = ep.position
+        fpath = ep.file_path
+    elif eid > 0
+      for ep in core.list_episodes store tid
+        if ep.id == eid
+          dur = ep.runtime
+          pos = ep.position
+          fpath = ep.file_path
+          break
+    plan = core.build_playback_plan tid eid fpath dur pos false
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_int "title_id" plan.title_id, json.kv_int "episode_id" plan.episode_id, json.kv "method" plan.method, json.kv "hwdec" plan.hwdec, json.kv "url" plan.url, json.kv_int "duration" plan.duration, json.kv_int "position" plan.position])
 
   if p == "/api/subtitles" or p.starts_with "/api/subtitles/"
-    sc = core.score_subtitle "eng" "eng" "FLUX" "The.Institute.S02E05.FLUX.srt" false false
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr [json.obj [json.kv "lang" "eng", json.kv_int "score" sc]])
+    mut tid: i64 = (_query_param req.path "title_id").to_i64 ?? 0
+    if p.starts_with "/api/subtitles/"
+      segs = p[15:].split "/"
+      if segs.length >= 1
+        parsed = segs[0].to_i64 ?? 0
+        if parsed > 0
+          tid = parsed
+    mut want_lang = _query_param req.path "lang"
+    if want_lang.is_empty
+      want_lang = "eng"
+    if tid <= 0
+      tid = 1
+    ot = core.get_title_by_id store tid
+    if ot.is_none
+      return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Title not found"])
+    t = ot.unwrap
+    mut fpath = ""
+    if t.kind == "series"
+      ne = core.next_playable_episode store tid
+      if ne.is_some
+        fpath = ne.unwrap.file_path
+    mut arr: Array[String] = []
+    sidecars = core.find_sidecar_subtitles fpath
+    for sp in sidecars
+      sc = core.score_subtitle want_lang want_lang t.title sp false false
+      arr.push (json.obj [json.kv "lang" want_lang, json.kv "file" sp, json.kv_int "score" sc, json.kv_bool "on_disk" true])
+    if arr.is_empty
+      cand = "${t.title}.${t.year}.$want_lang.srt"
+      sc = core.score_subtitle want_lang want_lang t.title cand false false
+      arr.push (json.obj [json.kv "lang" want_lang, json.kv "file" cand, json.kv_int "score" sc, json.kv_bool "on_disk" false])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
 
   if p == "/api/img" or p.starts_with "/api/img/"
-    svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'><rect width='300' height='450' fill='#15151c'/><rect x='20' y='20' width='260' height='410' rx='12' fill='#c0172f' opacity='0.25'/></svg>"
+    mut tid: i64 = (_query_param req.path "title_id").to_i64 ?? 0
+    if p.starts_with "/api/img/"
+      segs = p[9:].split "/"
+      if segs.length >= 1
+        parsed = segs[0].to_i64 ?? 0
+        if parsed > 0
+          tid = parsed
+    if tid > 0
+      ot = core.get_title_by_id store tid
+      if ot.is_none
+        return _resp_with_headers 404 "application/json; charset=utf-8" (json.obj [json.kv "error" "Image not found"])
+      t = ot.unwrap
+      if (not t.poster.is_empty) and (fs.path_exists t.poster)
+        raw_img = (fs.read_text t.poster) ?? ""
+        if not raw_img.is_empty
+          return _resp_with_headers 200 "image/svg+xml" raw_img
+      svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'><rect width='300' height='450' fill='#15151c'/><rect x='16' y='16' width='268' height='418' rx='12' fill='rgb(${t.accent_r},${t.accent_g},${t.accent_b})' opacity='0.55'/><text x='28' y='380' fill='#f3f3f6' font-family='sans-serif' font-size='20' font-weight='bold'>${t.title}</text><text x='28' y='406' fill='#c0c4cc' font-family='sans-serif' font-size='14'>${t.year}</text></svg>"
+      return _resp_with_headers 200 "image/svg+xml" svg
+    svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'><rect width='300' height='450' fill='#15151c'/></svg>"
     return _resp_with_headers 200 "image/svg+xml" svg
 
   if p == "/api/backups"
-    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr [json.obj [json.kv "filename" "matinee-2026-12-12.db.zst", json.kv "created_at" "2026-12-12 03:00"]])
+    if m == "POST"
+      b = core.create_backup store
+      return _resp_with_headers 201 "application/json; charset=utf-8" (json.obj [json.kv "filename" b.filename, json.kv "created_at" b.created_at, json.kv_int "size_bytes" b.size_bytes])
+    mut arr: Array[String] = []
+    for b in core.list_backups store
+      arr.push (json.obj [json.kv_int "id" b.id, json.kv "filename" b.filename, json.kv "created_at" b.created_at, json.kv_int "size_bytes" b.size_bytes])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
 
   if p == "/api/health/vpn"
     vh = core.check_vpn_health
@@ -295,6 +460,14 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
   html = web_ui.render_spa_index store
   _resp_with_headers 200 "text/html; charset=utf-8" html
 
+def handle_http_request store:MatineeStore req:HttpRequest -> String
+  handle_http_request_with_token store req ""
+
+def handle_raw_http_request store:MatineeStore raw:String -> String
+  req = http.http_parse_request raw
+  htok = _extract_header_token raw
+  handle_http_request_with_token store req htok
+
 def serve_http store:MatineeStore -> i64
   listen_addr = env.get "MATINEE_LISTEN" ?? "127.0.0.1:8797"
   hp = _parse_listen listen_addr
@@ -312,8 +485,7 @@ def serve_http store:MatineeStore -> i64
       break
     raw = net.net_read cfd 65536
     if not raw.is_empty
-      req = http.http_parse_request raw
-      resp = handle_http_request store req
+      resp = handle_raw_http_request store raw
       _ = net.net_write cfd resp
     net.net_close cfd
   net.net_close lfd

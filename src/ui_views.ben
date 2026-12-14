@@ -36,6 +36,9 @@ struct AppState
   cal_mode: String
   cal_month_offset: i64
   cal_day_offset: i64
+  today_y: i64
+  today_m: i64
+  today_d: i64
   ## HomeView row scroll state
   home_row_offset: i64
   ## RequestsView state
@@ -635,11 +638,12 @@ def _build_calendar_view st:AppState th:MatineeTheme -> El
       m_idx = i
     i += 1
 
-  ## Compute active month (from base 2026-12) and active day (from base 2026-12-12)
-  total_m = (2026 * 12 + 11) + st.cal_month_offset
+  ## Compute active month and active day from real system clock (today_y/today_m/today_d)
+  today_iso = _iso_ymd st.today_y st.today_m st.today_d
+  total_m = (st.today_y * 12 + (st.today_m - 1)) + st.cal_month_offset
   cur_y = total_m / 12
   cur_m = (total_m % 12) + 1
-  anchor_ymd = _add_days_ymd 2026 12 12 st.cal_day_offset
+  anchor_ymd = _add_days_ymd st.today_y st.today_m st.today_d st.cal_day_offset
   ay = anchor_ymd[0]
   am = anchor_ymd[1]
   ad = anchor_ymd[2]
@@ -696,7 +700,7 @@ def _build_calendar_view st:AppState th:MatineeTheme -> El
         iso_day = _iso_ymd c_ymd[0] c_ymd[1] c_ymd[2]
         day_num = c_ymd[2]
         in_month = c_ymd[1] == cur_m
-        is_today = iso_day == "2026-12-12"
+        is_today = iso_day == today_iso
         mut cell_bg = th.card
         mut cell_bd = th.separator
         mut num_fg = th.fg_secondary
@@ -734,7 +738,7 @@ def _build_calendar_view st:AppState th:MatineeTheme -> El
     while di < 7
       c_ymd = _add_days_ymd wk_start[0] wk_start[1] wk_start[2] di
       iso_day = _iso_ymd c_ymd[0] c_ymd[1] c_ymd[2]
-      is_today = iso_day == "2026-12-12"
+      is_today = iso_day == today_iso
       mut cell_bg = th.card
       mut cell_bd = th.separator
       mut num_fg = th.fg
@@ -897,8 +901,13 @@ def _build_downloads_view st:AppState th:MatineeTheme -> El
     j += 1
 
   vh = core.check_vpn_health
-  vpn_pill = ui.Row spacing=6 pad=10 height=30 radius=15 has_bg=true bg=(ui.rgb 18 46 32) children=[
-    ui.Label text="● ${vh.headline}" size=12 bold=true fg=th.good height=18
+  mut vpn_bg = ui.rgb 56 38 14
+  mut vpn_fg = th.warning
+  if vh.vpn_up
+    vpn_bg = ui.rgb 18 46 32
+    vpn_fg = th.good
+  vpn_pill = ui.Row spacing=6 pad=10 height=30 radius=15 has_bg=true bg=vpn_bg children=[
+    ui.Label text="● ${vh.headline}" size=12 bold=true fg=vpn_fg height=18
   ]
 
   bar = ui.Row spacing=12 pad=0 height=34 children=[
@@ -1150,15 +1159,20 @@ def _build_overlay st:AppState th:MatineeTheme -> El
     ]
 
   if st.active_sheet == "signin"
-    c = ui.Card pad=24 spacing=12 width=420 height=360 radius=14 bg=glass_bg border=glass_rim children=[
+    mut masked_pw = ""
+    mut pi: i64 = 0
+    while pi < st.sheet_password.length
+      masked_pw += "•"
+      pi += 1
+    c = ui.Card pad=24 spacing=10 width=440 height=440 radius=14 bg=glass_bg border=glass_rim children=[
       ui.Label text="Sign in to Matinee" size=18 bold=true fg=th.fg height=26,
       ui.WrapLabel text="Use the same user name and password as on the Matinee web page." size=12 fg=th.fg_secondary,
       ui.Label text="Server" size=12 fg=th.fg_secondary height=18,
-      ui.TextField text=st.sheet_server_url placeholder="http://localhost:8797" focused=(st.sheet_focused_field == "server") width=372 action="signin:focus:server",
+      ui.TextField text=st.sheet_server_url placeholder="http://localhost:8797" focused=(st.sheet_focused_field == "server") width=392 action="signin:focus:server",
       ui.Label text="User name" size=12 fg=th.fg_secondary height=18,
-      ui.TextField text=st.sheet_username placeholder="demo" focused=(st.sheet_focused_field == "user") width=372 action="signin:focus:user",
+      ui.TextField text=st.sheet_username placeholder="demo" focused=(st.sheet_focused_field == "user") width=392 action="signin:focus:user",
       ui.Label text="Password" size=12 fg=th.fg_secondary height=18,
-      ui.TextField text=st.sheet_password placeholder="••••••••" focused=(st.sheet_focused_field == "pass") width=372 action="signin:focus:pass",
+      ui.TextField text=masked_pw placeholder="••••••••" focused=(st.sheet_focused_field == "pass") width=392 action="signin:focus:pass",
       ui.Spacer flex=1,
       ui.Row spacing=10 height=36 children=[
         ui.Spacer flex=1,
@@ -1166,7 +1180,7 @@ def _build_overlay st:AppState th:MatineeTheme -> El
         _pill_btn "Sign In" "signin:submit" true th
       ]
     ]
-    return _centered_sheet st 420 360 c
+    return _centered_sheet st 440 440 c
 
   if st.active_sheet == "settings"
     mut app_idx: i64 = 0
@@ -1179,9 +1193,9 @@ def _build_overlay st:AppState th:MatineeTheme -> El
       mot_idx = 1
     elif st.motion_mode == "framegen"
       mot_idx = 2
-    c = ui.Card pad=24 spacing=14 width=560 height=300 radius=14 bg=glass_bg border=glass_rim children=[
+    c = ui.Card pad=24 spacing=14 width=560 height=370 radius=14 bg=glass_bg border=glass_rim children=[
       ui.Label text="Settings" size=18 bold=true fg=th.fg height=26,
-      ui.Row spacing=12 height=40 children=[
+      ui.Row spacing=12 height=44 children=[
         ui.Column spacing=2 flex=1 children=[
           ui.Label text="Appearance" size=14 bold=true fg=th.fg height=20,
           ui.Label text="Automatic follows Hearth's light or dark mode." size=12 fg=th.fg_secondary height=16
@@ -1189,7 +1203,7 @@ def _build_overlay st:AppState th:MatineeTheme -> El
         _segmented ["Automatic", "Light", "Dark"] ["theme:auto", "theme:light", "theme:dark"] app_idx th
       ],
       ui.Divider,
-      ui.Row spacing=12 height=40 children=[
+      ui.Row spacing=12 height=44 children=[
         ui.Column spacing=2 flex=1 children=[
           ui.Label text="Motion" size=14 bold=true fg=th.fg height=20,
           ui.Label text="Smooth blends frames; Frame gen uses RIFE GPU." size=12 fg=th.fg_secondary height=16
@@ -1197,7 +1211,7 @@ def _build_overlay st:AppState th:MatineeTheme -> El
         _segmented ["Off", "Smooth", "Frame gen"] ["motion:off", "motion:smooth", "motion:framegen"] mot_idx th
       ],
       ui.Divider,
-      ui.Row spacing=12 height=36 children=[
+      ui.Row spacing=12 height=40 children=[
         ui.Column spacing=2 flex=1 children=[
           ui.Label text="Server" size=14 bold=true fg=th.fg height=20,
           ui.Label text=st.sheet_server_url size=12 fg=th.fg_secondary height=16
@@ -1210,7 +1224,7 @@ def _build_overlay st:AppState th:MatineeTheme -> El
         _pill_btn "Done" "sheet:close" true th
       ]
     ]
-    return _centered_sheet st 560 300 c
+    return _centered_sheet st 560 370 c
 
   if st.active_sheet == "sources"
     mut src_rows: Array[El] = [
@@ -1256,8 +1270,8 @@ def _build_overlay st:AppState th:MatineeTheme -> El
       h_kids.push hb
     h_kids.push (ui.Spacer flex=1)
     h_kids.push (ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Done" "sheet:close" true th])
-    c = ui.Card pad=24 spacing=10 width=560 height=360 radius=14 bg=glass_bg border=glass_rim children=h_kids
-    return _centered_sheet st 560 360 c
+    c = ui.Card pad=24 spacing=10 width=580 height=500 radius=14 bg=glass_bg border=glass_rim children=h_kids
+    return _centered_sheet st 580 500 c
 
   if st.active_sheet == "welcome"
     c = ui.Card pad=24 spacing=12 width=460 height=210 radius=14 bg=glass_bg border=glass_rim children=[

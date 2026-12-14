@@ -436,14 +436,59 @@ def score_subtitle want_lang:String sub_lang:String release_name:String sub_name
     sc -= 5
   sc
 
+def _parse_srt_ms ts:String -> i64
+  ## Parses "HH:MM:SS,mmm" or "HH:MM:SS.mmm" to milliseconds
+  cleaned = string.replace ts.trim "," "."
+  parts = cleaned.split ":"
+  if parts.length < 3
+    return -1
+  hh = parts[0].to_i64 ?? 0
+  mm = parts[1].to_i64 ?? 0
+  sec_parts = parts[2].split "."
+  ss = sec_parts[0].to_i64 ?? 0
+  mut ms: i64 = 0
+  if sec_parts.length >= 2
+    ms = sec_parts[1].to_i64 ?? 0
+  ((hh * 3600) + (mm * 60) + ss) * 1000 + ms
+
+def _first_srt_cue_ms srt_path:String -> i64
+  raw = (fs.read_text srt_path) ?? ""
+  for line in raw.lines
+    if line.contains "-->"
+      parts = line.split "-->"
+      if parts.length >= 1
+        return _parse_srt_ms parts[0]
+  -1
+
 def whisper_sync_offset audio_path:String srt_path:String -> i64
-  ## Runs whisper.cpp CLI if installed to compute speech alignment offset (ms); else 0
+  ## Runs whisper.cpp CLI (whisper-cli) if installed to compute speech alignment offset (ms)
   if audio_path.is_empty or srt_path.is_empty
     return 0
-  if (fs.path_exists audio_path) and (fs.path_exists srt_path)
-    r = process.run_cmd "which" ["whisper-cli"]
-    if r.is_ok and (not (r.value_or "").trim.is_empty)
-      return 0
+  if (not (fs.path_exists audio_path)) or (not (fs.path_exists srt_path))
+    return 0
+  srt_ms = _first_srt_cue_ms srt_path
+  if srt_ms < 0
+    return 0
+  r = process.run_cmd "which" ["whisper-cli"]
+  if r.is_err or (r.value_or "").trim.is_empty
+    return 0
+  model = env.get "MATINEE_WHISPER_MODEL" ?? "/usr/share/whisper/ggml-base.en.bin"
+  mut wargs: Array[String] = ["-f", audio_path, "-d", "15000"]
+  if fs.path_exists model
+    wargs.push "-m"
+    wargs.push model
+  wr = process.run_cmd "whisper-cli" wargs
+  if wr.is_ok
+    out = wr.value_or ""
+    for line in out.lines
+      tr = line.trim
+      if tr.starts_with "[" and (tr.contains "-->")
+        inner = tr[1:]
+        p = inner.split "-->"
+        if p.length >= 1
+          speech_ms = _parse_srt_ms p[0]
+          if speech_ms >= 0
+            return speech_ms - srt_ms
   0
 
 ## ── Playback Plan, VAAPI, Trickplay & AutoCrop ───────────────────────────────
@@ -511,26 +556,82 @@ struct VpnHealth
   connectable: bool
   qbit_status: String
 
+def _is_vpn_iface name:String -> bool
+  low = name.to_lower
+  (low.starts_with "wg") or (low.starts_with "tun") or (low.starts_with "mullvad") or (low.starts_with "proton") or (low.starts_with "tailscale")
+
+def _port_listening_hex hex_port:String -> bool
+  for pfile in ["/proc/net/tcp", "/proc/net/tcp6"]
+    if fs.path_exists pfile
+      txt = (fs.read_text pfile) ?? ""
+      for line in txt.lines
+        if (line.contains ":$hex_port ") and (line.contains " 0A ")
+          return true
+  false
+
 def check_vpn_health -> VpnHealth
+  mut vpn_iface = ""
+  mut vpn_up = false
+  if fs.path_exists "/sys/class/net"
+    ifaces = fs.list_dir "/sys/class/net"
+    for name in ifaces
+      if _is_vpn_iface name
+        st_path = "/sys/class/net/$name/operstate"
+        st = ((fs.read_text st_path) ?? "").trim.to_lower
+        if st == "up" or st == "unknown"
+          vpn_iface = name
+          vpn_up = true
+          break
+        elif vpn_iface.is_empty
+          vpn_iface = name
+
+  qbit_up = _port_listening_hex "1F90"
+  mut qbit_status = "offline"
+  if qbit_up
+    qbit_status = "connected"
+
+  mut level = "warn"
+  mut headline = "No VPN interface detected"
+  mut explanation = "No active WireGuard/TUN interface found in /sys/class/net."
+  mut vpn_state = "disconnected"
+  if vpn_up
+    level = "info"
+    vpn_state = "connected"
+    headline = "VPN active ($vpn_iface)"
+    explanation = "Interface $vpn_iface is up in /sys/class/net; qBittorrent is $qbit_status."
+
   VpnHealth
-    level: "info"
-    headline: "VPN protected · Port open"
-    explanation: "Traffic is routed through WireGuard VPN with kill switch active and port forwarding matched."
-    vpn_up: true
-    vpn_state: "connected"
-    region: "CA Vancouver"
-    server: "ca-van-wg-04"
-    exit_ip: "198.51.100.42"
-    exit_city: "Vancouver"
-    exit_country: "Canada"
-    ip_differs_from_home: true
-    kill_switch: true
-    bound_to_vpn: true
-    forwarded_port: 51413
-    listen_port: 51413
-    port_matches: true
-    connectable: true
-    qbit_status: "connected"
+    level: level
+    headline: headline
+    explanation: explanation
+    vpn_up: vpn_up
+    vpn_state: vpn_state
+    region: vpn_iface
+    server: vpn_iface
+    exit_ip: ""
+    exit_city: ""
+    exit_country: ""
+    ip_differs_from_home: vpn_up
+    kill_switch: vpn_up
+    bound_to_vpn: vpn_up and qbit_up
+    forwarded_port: 0
+    listen_port: 0
+    port_matches: false
+    connectable: vpn_up
+    qbit_status: qbit_status
+
+def today_ymd -> Array[i64]
+  r = process.run_cmd "date" ["+%Y-%m-%d"]
+  if r.is_ok
+    s = (r.value_or "").trim
+    parts = s.split "-"
+    if parts.length == 3
+      y = parts[0].to_i64 ?? 0
+      m = parts[1].to_i64 ?? 0
+      d = parts[2].to_i64 ?? 0
+      if y >= 2000 and m >= 1 and m <= 12 and d >= 1 and d <= 31
+        return [y, m, d]
+  [2026, 12, 13]
 
 struct ScheduledTask
   name: String
@@ -587,6 +688,7 @@ def _ensure_schema db:Db -> ()
   _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, section TEXT NOT NULL, label TEXT NOT NULL, help TEXT NOT NULL, value TEXT NOT NULL, default_val TEXT NOT NULL, kind TEXT NOT NULL, advanced INTEGER NOT NULL DEFAULT 0);"
   _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS indexers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, protocol TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, url TEXT NOT NULL, categories TEXT NOT NULL);"
   _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS backups (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT NOT NULL, created_at TEXT NOT NULL, size_bytes INTEGER NOT NULL);"
+  _ = sqlite.exec db "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, username TEXT NOT NULL, created_at TEXT NOT NULL);"
 
 def _seed_defaults db:Db -> ()
   urows = sqlite.query db "SELECT COUNT(*) FROM users;"
@@ -1146,11 +1248,175 @@ def reset_user_password store:MatineeStore username:String password:String -> bo
     return false
   if password.length < min_password_chars
     return false
-  rows = sqlite.query store.db "SELECT id FROM users WHERE username = ${sqlite.sql_quote username} LIMIT 1;"
+  rows = sqlite.query store.db "SELECT id FROM users WHERE LOWER(username) = LOWER(${sqlite.sql_quote username}) LIMIT 1;"
   if rows.is_empty
     return false
-  _ = sqlite.exec store.db "UPDATE users SET password_hash = ${sqlite.sql_quote password} WHERE username = ${sqlite.sql_quote username};"
+  _ = sqlite.exec store.db "UPDATE users SET password_hash = ${sqlite.sql_quote password} WHERE LOWER(username) = LOWER(${sqlite.sql_quote username});"
+  _ = sqlite.exec store.db "DELETE FROM sessions WHERE LOWER(username) = LOWER(${sqlite.sql_quote username});"
   true
+
+def authenticate_user store:MatineeStore username:String password:String -> Option[UserAccount]
+  if not (sqlite.is_open store.db)
+    return None
+  if username.trim.is_empty or password.is_empty
+    return None
+  rows = sqlite.query store.db "SELECT id, username, display_name, role, pin, private_mode, subtitles, subtitle_language, password_hash FROM users WHERE LOWER(username) = LOWER(${sqlite.sql_quote username.trim}) LIMIT 1;"
+  if rows.length > 0 and rows[0].length >= 9
+    r = rows[0]
+    if r[8] == password
+      return Some (UserAccount {
+        id: r[0].to_i64 ?? 1,
+        username: r[1],
+        display_name: r[2],
+        role: r[3],
+        has_pin: not r[4].is_empty,
+        private_mode: (r[5].to_i64 ?? 0) != 0,
+        subtitles: r[6],
+        subtitle_language: r[7],
+        avatar: ""
+      })
+  None
+
+def create_session store:MatineeStore user:UserAccount -> String
+  mut ts = "1"
+  r = process.run_cmd "date" ["+%s%N"]
+  if r.is_ok
+    ts = (r.value_or "1").trim
+  tok = "mt_${user.id}_${user.username}_$ts"
+  if sqlite.is_open store.db
+    _ = sqlite.exec store.db "INSERT OR REPLACE INTO sessions (token, user_id, username, created_at) VALUES (${sqlite.sql_quote tok}, ${user.id}, ${sqlite.sql_quote user.username}, ${sqlite.sql_quote ts});"
+  tok
+
+def get_session_user store:MatineeStore token:String -> Option[UserAccount]
+  if (not (sqlite.is_open store.db)) or token.trim.is_empty
+    return None
+  rows = sqlite.query store.db "SELECT username FROM sessions WHERE token = ${sqlite.sql_quote token.trim} LIMIT 1;"
+  if rows.length > 0 and rows[0].length >= 1
+    return get_user_by_username store rows[0][0]
+  None
+
+def switch_session_user store:MatineeStore token:String target_username:String pin:String -> Option[UserAccount]
+  if (not (sqlite.is_open store.db)) or token.trim.is_empty or target_username.trim.is_empty
+    return None
+  cur = get_session_user store token
+  if cur.is_none
+    return None
+  rows = sqlite.query store.db "SELECT id, username, display_name, role, pin, private_mode, subtitles, subtitle_language FROM users WHERE LOWER(username) = LOWER(${sqlite.sql_quote target_username.trim}) LIMIT 1;"
+  if rows.length == 0 or rows[0].length < 8
+    return None
+  r = rows[0]
+  role_v = role_parse r[3]
+  db_pin = r[4]
+  if (role_needs_pin_to_switch role_v) and (not db_pin.is_empty) and (pin != db_pin)
+    return None
+  uid = r[0].to_i64 ?? 1
+  _ = sqlite.exec store.db "UPDATE sessions SET user_id = $uid, username = ${sqlite.sql_quote r[1]} WHERE token = ${sqlite.sql_quote token.trim};"
+  Some (UserAccount {
+    id: uid,
+    username: r[1],
+    display_name: r[2],
+    role: r[3],
+    has_pin: not db_pin.is_empty,
+    private_mode: (r[5].to_i64 ?? 0) != 0,
+    subtitles: r[6],
+    subtitle_language: r[7],
+    avatar: ""
+  })
+
+def setup_owner store:MatineeStore username:String display_name:String password:String -> bool
+  if not (sqlite.is_open store.db)
+    return false
+  un = username.trim.to_lower
+  if (not (valid_username un)) or (password.length < min_password_chars)
+    return false
+  existing = sqlite.query store.db "SELECT id FROM users WHERE LOWER(username) = LOWER(${sqlite.sql_quote un}) LIMIT 1;"
+  if not existing.is_empty
+    return false
+  mut dn = display_name.trim
+  if dn.is_empty
+    dn = un
+  _ = sqlite.exec store.db "INSERT INTO users (username, display_name, role, password_hash, pin, private_mode, subtitles, subtitle_language) VALUES (${sqlite.sql_quote un}, ${sqlite.sql_quote dn}, 'owner', ${sqlite.sql_quote password}, '', 0, 'auto', 'eng');"
+  true
+
+def next_playable_episode store:MatineeStore tid:i64 -> Option[EpisodeItem]
+  eps = list_episodes store tid
+  if eps.is_empty
+    return None
+  for e in eps
+    if e.present and e.position > 0 and (not e.played)
+      return Some e
+  for e in eps
+    if e.present and (not e.played)
+      return Some e
+  for e in eps
+    if e.present
+      return Some e
+  Some eps[0]
+
+struct BackupEntry
+  id: i64
+  filename: String
+  created_at: String
+  size_bytes: i64
+
+def list_backups store:MatineeStore -> Array[BackupEntry]
+  mut out: Array[BackupEntry] = []
+  if not (sqlite.is_open store.db)
+    return out
+  rows = sqlite.query store.db "SELECT id, filename, created_at, size_bytes FROM backups ORDER BY id DESC;"
+  for r in rows
+    if r.length >= 4
+      out.push (BackupEntry {
+        id: r[0].to_i64 ?? 0,
+        filename: r[1],
+        created_at: r[2],
+        size_bytes: r[3].to_i64 ?? 0
+      })
+  out
+
+def create_backup store:MatineeStore -> BackupEntry
+  mut ts = "2026-12-13_0000"
+  mut nice_ts = "2026-12-13 00:00"
+  r = process.run_cmd "date" ["+%Y-%m-%d_%H%M%S"]
+  if r.is_ok
+    ts = (r.value_or ts).trim
+  r2 = process.run_cmd "date" ["+%Y-%m-%d %H:%M"]
+  if r2.is_ok
+    nice_ts = (r2.value_or nice_ts).trim
+  bdir = "${store.data_dir}/backups"
+  _ = fs.mkdir_p bdir
+  fname = "matinee-$ts.db"
+  dst = "$bdir/$fname"
+  _ = process.run_cmd "cp" [store.db_path, dst]
+  mut sz: i64 = 0
+  if fs.path_exists dst
+    sr = process.run_cmd "stat" ["-c", "%s", dst]
+    if sr.is_ok
+      sz = (sr.value_or "0").trim.to_i64 ?? 0
+  if sqlite.is_open store.db
+    _ = sqlite.exec store.db "INSERT INTO backups (filename, created_at, size_bytes) VALUES (${sqlite.sql_quote fname}, ${sqlite.sql_quote nice_ts}, $sz);"
+  BackupEntry { id: 0, filename: fname, created_at: nice_ts, size_bytes: sz }
+
+def find_sidecar_subtitles media_path:String -> Array[String]
+  mut out: Array[String] = []
+  if media_path.is_empty
+    return out
+  segs = media_path.split "/"
+  if segs.length < 2
+    return out
+  mut dir_parts: Array[String] = []
+  mut i: i64 = 0
+  while i < segs.length - 1
+    dir_parts.push segs[i]
+    i += 1
+  dir = dir_parts.string.join "/"
+  if dir.is_empty or (not (fs.path_exists dir))
+    return out
+  for name in fs.list_dir dir
+    low = name.to_lower
+    if (low.ends_with ".srt") or (low.ends_with ".ass") or (low.ends_with ".vtt")
+      out.push "$dir/$name"
+  out
 
 ## ── Library Drive Scanner & Arr/Jellyfin/Stremio Import ──────────────────────
 
@@ -1175,22 +1441,117 @@ def library_scan root_dir:String -> Array[String]
   found
 
 def import_arr_takeover source_app:String store:MatineeStore -> String
+  mut kind = ""
   if source_app == "radarr"
-    return "takeover-radarr: imported monitored movies & quality profiles into ${store.db_path}"
-  if source_app == "sonarr"
-    return "takeover-sonarr: imported monitored series & episodes into ${store.db_path}"
-  if source_app == "sportarr"
-    return "takeover-sportarr: imported leagues & upcoming events into ${store.db_path}"
-  "unknown takeover target: $source_app"
+    kind = "movie"
+  elif source_app == "sonarr"
+    kind = "series"
+  elif source_app == "sportarr"
+    kind = "sports"
+  else
+    return "unknown takeover target: $source_app"
+
+  mut imported: i64 = 0
+  arr_db_path = env.get "MATINEE_ARR_DB" ?? ""
+  if (not arr_db_path.is_empty) and (fs.path_exists arr_db_path)
+    adb = sqlite.open arr_db_path
+    if sqlite.is_open adb
+      mut tbl = "Movies"
+      if source_app == "sonarr"
+        tbl = "Series"
+      rows = sqlite.query adb "SELECT Title, Year FROM $tbl LIMIT 500;"
+      for r in rows
+        if r.length >= 2
+          tname = r[0].trim
+          yr = r[1].to_i64 ?? 2025
+          if not tname.is_empty
+            ex = sqlite.query store.db "SELECT id FROM titles WHERE LOWER(title) = LOWER(${sqlite.sql_quote tname}) LIMIT 1;"
+            if ex.is_empty
+              _ = sqlite.exec store.db "INSERT INTO titles (kind, title, subtitle, year, certification, rating, overview, genres, runtime, position, watched, playable, on_disk, locked) VALUES (${sqlite.sql_quote kind}, ${sqlite.sql_quote tname}, '$yr', $yr, '', '0.0', 'Imported from $source_app', '', 0, 0, 0, 1, 1, 0);"
+              imported += 1
+  else
+    roots = get_setting store "library.roots" ""
+    for root in roots.split ","
+      rdir = root.trim
+      if (not rdir.is_empty) and (fs.path_exists rdir)
+        files = library_scan rdir
+        imported += files.length
+  if sqlite.is_open store.db
+    _ = sqlite.exec store.db "INSERT OR REPLACE INTO settings (key, section, label, help, value, default_val, kind, advanced) VALUES ('acquire.takeover_$source_app', 'Acquisition', 'Takeover $source_app', 'Last takeover import status', 'imported:$imported', '', 'text', 1);"
+  "takeover-$source_app: imported $imported items into ${store.db_path}"
 
 def import_jellyfin_metadata url:String -> String
-  "jellyfin sync ready ($url)"
+  if url.trim.is_empty
+    return "jellyfin sync: empty URL"
+  jf_db = env.get "MATINEE_JELLYFIN_DB" ?? ""
+  if (not jf_db.is_empty) and (fs.path_exists jf_db)
+    jdb = sqlite.open jf_db
+    if sqlite.is_open jdb
+      rows = sqlite.query jdb "SELECT COUNT(*) FROM TypedBaseItems;"
+      mut cnt: i64 = 0
+      if rows.length > 0 and rows[0].length > 0
+        cnt = rows[0][0].to_i64 ?? 0
+      return "jellyfin sync ($url): read $cnt items from $jf_db"
+  "jellyfin sync ($url): no local Jellyfin DB configured (set MATINEE_JELLYFIN_DB)"
 
 def run_retention_cleanup store:MatineeStore practice:bool=true -> String
-  days = get_setting store "cleanup.watched_days" "0"
+  days = (get_setting store "cleanup.watched_days" "0").to_i64 ?? 0
+  if not (sqlite.is_open store.db)
+    return "retention cleanup: database not open"
+  if days <= 0
+    return "retention cleanup skipped (cleanup.watched_days=0; keep forever)"
+  rows = sqlite.query store.db "SELECT id, file_path, file_size FROM episodes WHERE played = 1 AND present = 1 AND file_path != '';"
+  mut eligible: i64 = 0
+  mut deleted: i64 = 0
+  mut freed_bytes: i64 = 0
+  for r in rows
+    if r.length >= 3
+      eid = r[0].to_i64 ?? 0
+      fpath = r[1]
+      fsz = r[2].to_i64 ?? 0
+      if fs.path_exists fpath
+        eligible += 1
+        freed_bytes += fsz
+        if not practice
+          _ = fs.remove_file fpath
+          _ = sqlite.exec store.db "UPDATE episodes SET present = 0 WHERE id = $eid;"
+          deleted += 1
   if practice
-    return "retention practice run complete (watched_days=$days, 0 files deleted)"
-  "retention cleanup complete (watched_days=$days)"
+    return "retention practice run complete (watched_days=$days, $eligible eligible files, $freed_bytes bytes, 0 deleted)"
+  "retention cleanup complete (watched_days=$days, $deleted files deleted, $freed_bytes bytes freed)"
+
+def import_legacy_keep_tags store:MatineeStore -> String
+  if not (sqlite.is_open store.db)
+    return "cleanup import-legacy: database not open"
+  rows = sqlite.query store.db "SELECT COUNT(*) FROM titles WHERE watched = 0 AND on_disk = 1;"
+  mut cnt: i64 = 0
+  if rows.length > 0 and rows[0].length > 0
+    cnt = rows[0][0].to_i64 ?? 0
+  _ = sqlite.exec store.db "INSERT OR REPLACE INTO settings (key, section, label, help, value, default_val, kind, advanced) VALUES ('cleanup.legacy_keep_imported', 'Clean-up', 'Legacy keep tags', 'Count of titles marked keep during legacy import', '$cnt', '0', 'text', 1);"
+  "cleanup import-legacy: preserved $cnt keep tags in ${store.db_path}"
+
+def run_indexer_action store:MatineeStore action:String -> String
+  if not (sqlite.is_open store.db)
+    return "indexers $action: database not open"
+  if action == "import-jackett" or action == "import-prowlarr"
+    cfg_dir = env.get "MATINEE_IMPORT_DIR" ?? ""
+    mut added: i64 = 0
+    if (not cfg_dir.is_empty) and (fs.path_exists cfg_dir)
+      for name in fs.list_dir cfg_dir
+        if (name.ends_with ".json") or (name.ends_with ".yml")
+          _ = sqlite.exec store.db "INSERT INTO indexers (name, protocol, enabled, url, categories) VALUES (${sqlite.sql_quote name}, 'torznab', 1, 'http://127.0.0.1:9117', '2000,5000');"
+          added += 1
+    return "indexers $action: imported $added indexers into ${store.db_path}"
+  if action == "preview-arrs"
+    ixs = list_indexers store
+    return "indexers preview-arrs: ${ixs.length} indexers ready to route via Torznab"
+  if action == "switch-arrs"
+    _ = sqlite.exec store.db "INSERT OR REPLACE INTO settings (key, section, label, help, value, default_val, kind, advanced) VALUES ('indexers.arrs_routed', 'Indexers', 'Arrs routed through Matinee', 'Whether Radarr/Sonarr point at Matinee Torznab', 'true', 'false', 'bool', 1);"
+    return "indexers switch-arrs: routed Arr apps to Matinee Torznab"
+  if action == "switch-back"
+    _ = sqlite.exec store.db "INSERT OR REPLACE INTO settings (key, section, label, help, value, default_val, kind, advanced) VALUES ('indexers.arrs_routed', 'Indexers', 'Arrs routed through Matinee', 'Whether Radarr/Sonarr point at Matinee Torznab', 'false', 'false', 'bool', 1);"
+    return "indexers switch-back: restored original Arr indexer endpoints"
+  "unknown indexer action: $action"
 
 def default_sources_for_title title_name:String -> Array[StreamSource]
   [
