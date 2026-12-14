@@ -1,0 +1,544 @@
+## Matinee Native Artwork Engine (`src/artwork.ben`)
+## 100% pure BenLang: libturbojpeg.so.0 + libcairo.so.2 FFI decoding,
+## libcurl.so.4 async background fetching, bilinear cover-crop -> Vulkan GPU atlas (batch_draw_image).
+import env
+import ffi
+import fs
+import api_client
+import string
+import ui
+import vulkan
+
+## Global cache table: 256 slots * 32 bytes (4 i64s per slot)
+##   0: hash (i64, non-zero when occupied)
+##   1: state (0=empty, 1=pending, 2=ready, 3=failed)
+##   2: is_hero (0=poster 160x240, 1=hero 4x 256x216 tiles)
+##   3: reserved
+## Globals: 20 = table ptr, 21 = libturbojpeg, 22 = libcairo, 23 = pending count
+
+def _art_table -> i64
+  mut p: i64 = 0
+  unsafe
+    p = ffi.global_get 20
+    if p == 0
+      p = ffi.alloc (256 * 32)
+      ffi.memset p 0 (256 * 32)
+      ffi.global_set 20 p
+  p
+
+def _open_turbojpeg -> i64
+  mut h: i64 = 0
+  unsafe
+    h = ffi.global_get 21
+    if h == 0
+      h = ffi.dlopen "libturbojpeg.so.0"
+      if h == 0
+        h = ffi.dlopen "libturbojpeg.so"
+      if h != 0
+        ffi.global_set 21 h
+  h
+
+def _open_cairo -> i64
+  mut h: i64 = 0
+  unsafe
+    h = ffi.global_get 22
+    if h == 0
+      h = ffi.dlopen "libcairo.so.2"
+      if h == 0
+        h = ffi.dlopen "libcairo.so"
+      if h != 0
+        ffi.global_set 22 h
+  h
+
+def _sext32 v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _fnv64 s:String -> i64
+  mut h: i64 = 1469598103934665603
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    h = (h ^ b) * 1099511628211
+    i += 1
+  if h == 0
+    h = 1
+  h
+
+def _hex_u64 v_in:i64 -> String
+  digits = "0123456789abcdef"
+  mut v = v_in
+  if v < 0
+    v = 0 - v
+  mut out = ""
+  mut i: i64 = 0
+  while i < 16
+    nib = (v >> ((15 - i) * 4)) & 15
+    out += digits[nib:(nib + 1)]
+    i += 1
+  out
+
+def _cache_dir -> String
+  xdg = env.get "XDG_CACHE_HOME" ?? ""
+  if not xdg.is_empty
+    return "$xdg/matinee/art"
+  home = env.get "HOME" ?? "/tmp"
+  "$home/.cache/matinee/art"
+
+def _url_encode s:String -> String
+  hex = "0123456789ABCDEF"
+  mut out = ""
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    is_unreserved = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+    if is_unreserved
+      out += str_from_byte b
+    else
+      hi = (b >> 4) & 15
+      lo = b & 15
+      out += "%${hex[hi:(hi + 1)]}${hex[lo:(lo + 1)]}"
+    i += 1
+  out
+
+def build_img_url base_url:String src:String width:i64 -> String
+  if src.is_empty
+    return ""
+  if base_url.is_empty
+    if src.starts_with "http://" or src.starts_with "https://"
+      return src
+    return ""
+  enc = _url_encode src
+  mut w = width
+  if w < 92
+    w = 92
+  "$base_url/api/img?src=$enc&w=$w"
+
+def _rename_path old_p:String new_p:String -> ()
+  unsafe
+    libc = ffi.dlopen ""
+    fn_ren = ffi.dlsym libc "rename"
+    if fn_ren != 0
+      _ = ffi.call2 fn_ren (ffi.cstr old_p) (ffi.cstr new_p)
+  ()
+
+def _read_file_bytes path:String out_len_ptr:i64 -> i64
+  mut buf: i64 = 0
+  unsafe
+    libc = ffi.dlopen ""
+    fn_fopen = ffi.dlsym libc "fopen"
+    fn_fseek = ffi.dlsym libc "fseek"
+    fn_ftell = ffi.dlsym libc "ftell"
+    fn_fread = ffi.dlsym libc "fread"
+    fn_fclose = ffi.dlsym libc "fclose"
+    if fn_fopen == 0 or fn_fseek == 0 or fn_ftell == 0 or fn_fread == 0 or fn_fclose == 0
+      return 0
+    fp = ffi.call2 fn_fopen (ffi.cstr path) (ffi.cstr "rb")
+    if fp == 0
+      return 0
+    _ = ffi.call3 fn_fseek fp 0 2
+    sz = ffi.call1 fn_ftell fp
+    _ = ffi.call3 fn_fseek fp 0 0
+    if sz > 0 and sz < 33554432
+      buf = ffi.alloc sz
+      if buf != 0
+        got = ffi.call4 fn_fread buf 1 sz fp
+        if got > 0
+          ffi.write_i64 out_len_ptr 0 got
+        else
+          ffi.free buf
+          buf = 0
+    _ = ffi.call1 fn_fclose fp
+  buf
+
+def _decode_image_file path:String out_wh:i64 -> i64
+  if path.is_empty or (not (fs.path_exists path))
+    return 0
+  mut pixels: i64 = 0
+  unsafe
+    len_slot = ffi.alloc 8
+    ffi.write_i64 len_slot 0 0
+    raw = _read_file_bytes path len_slot
+    raw_len = ffi.read_i64 len_slot 0
+    ffi.free len_slot
+    if raw == 0 or raw_len < 8
+      if raw != 0
+        ffi.free raw
+      return 0
+    b0 = ffi.read_u8 raw 0
+    b1 = ffi.read_u8 raw 1
+    b2 = ffi.read_u8 raw 2
+    b3 = ffi.read_u8 raw 3
+
+    ## JPEG magic: FF D8 -> libturbojpeg.so.0 (TJPF_BGRA = 8)
+    if b0 == 255 and b1 == 216
+      tj = _open_turbojpeg
+      if tj != 0
+        fn_init = ffi.dlsym tj "tjInitDecompress"
+        fn_hdr = ffi.dlsym tj "tjDecompressHeader2"
+        fn_dec8 = ffi.dlsym tj "tj3Decompress8"
+        fn_destroy = ffi.dlsym tj "tjDestroy"
+        if fn_init != 0 and fn_hdr != 0 and fn_dec8 != 0 and fn_destroy != 0
+          handle = ffi.call0 fn_init
+          if handle != 0
+            w_p = ffi.alloc 8
+            h_p = ffi.alloc 8
+            s_p = ffi.alloc 8
+            ffi.write_i64 w_p 0 0
+            ffi.write_i64 h_p 0 0
+            ffi.write_i64 s_p 0 0
+            rc_h = _sext32 (ffi.call6 fn_hdr handle raw raw_len w_p h_p s_p)
+            iw = _sext32 (ffi.read_u32 w_p 0)
+            ih = _sext32 (ffi.read_u32 h_p 0)
+            ffi.free w_p
+            ffi.free h_p
+            ffi.free s_p
+            if rc_h == 0 and iw > 0 and ih > 0 and iw <= 8192 and ih <= 8192
+              dst = ffi.alloc (iw * ih * 4)
+              if dst != 0
+                rc_d = _sext32 (ffi.call6 fn_dec8 handle raw raw_len dst 0 8)
+                if rc_d == 0
+                  ffi.write_i64 out_wh 0 iw
+                  ffi.write_i64 out_wh 8 ih
+                  pixels = dst
+                else
+                  ffi.free dst
+            _ = ffi.call1 fn_destroy handle
+      ffi.free raw
+      return pixels
+
+    ffi.free raw
+
+    ## PNG magic: 89 50 4E 47 -> libcairo.so.2
+    if b0 == 137 and b1 == 80 and b2 == 78 and b3 == 71
+      cairo = _open_cairo
+      if cairo != 0
+        fn_from_png = ffi.dlsym cairo "cairo_image_surface_create_from_png"
+        fn_status = ffi.dlsym cairo "cairo_surface_status"
+        fn_get_w = ffi.dlsym cairo "cairo_image_surface_get_width"
+        fn_get_h = ffi.dlsym cairo "cairo_image_surface_get_height"
+        fn_get_stride = ffi.dlsym cairo "cairo_image_surface_get_stride"
+        fn_get_data = ffi.dlsym cairo "cairo_image_surface_get_data"
+        fn_destroy = ffi.dlsym cairo "cairo_surface_destroy"
+        if fn_from_png != 0 and fn_get_w != 0 and fn_get_h != 0 and fn_get_data != 0 and fn_destroy != 0
+          surf = ffi.call1 fn_from_png (ffi.cstr path)
+          if surf != 0
+            mut st: i64 = 0
+            if fn_status != 0
+              st = _sext32 (ffi.call1 fn_status surf)
+            if st == 0
+              iw = _sext32 (ffi.call1 fn_get_w surf)
+              ih = _sext32 (ffi.call1 fn_get_h surf)
+              mut stride = iw * 4
+              if fn_get_stride != 0
+                stride = _sext32 (ffi.call1 fn_get_stride surf)
+              src_data = ffi.call1 fn_get_data surf
+              if src_data != 0 and iw > 0 and ih > 0 and iw <= 8192 and ih <= 8192
+                dst = ffi.alloc (iw * ih * 4)
+                if dst != 0
+                  mut row: i64 = 0
+                  while row < ih
+                    ffi.memcpy (dst + row * iw * 4) (src_data + row * stride) (iw * 4)
+                    row += 1
+                  ffi.write_i64 out_wh 0 iw
+                  ffi.write_i64 out_wh 8 ih
+                  pixels = dst
+            _ = ffi.call1 fn_destroy surf
+  pixels
+
+## Writes a bilinear cover-cropped RGB P6 PPM file (dw x dh, both <= 256) from BGRA src_px (iw x ih).
+## When hero_scrim is true, renders tile `tile_idx` of `tile_count` across the full hero width with cinema scrim!
+def _write_scaled_ppm out_path:String src_px:i64 iw:i64 ih:i64 dw:i64 dh:i64 hero_scrim:bool tile_idx:i64 tile_count:i64 dark_mode:bool -> bool
+  if src_px == 0 or iw <= 0 or ih <= 0 or dw <= 0 or dh <= 0
+    return false
+  tot_w = dw * tile_count
+  tot_h = dh
+
+  ## Cover-crop source box for (tot_w, tot_h)
+  mut crop_x: i64 = 0
+  mut crop_y: i64 = 0
+  mut crop_w: i64 = iw
+  mut crop_h: i64 = ih
+  if iw * tot_h > tot_w * ih
+    crop_w = (ih * tot_w) / tot_h
+    if crop_w < 1
+      crop_w = 1
+    crop_x = (iw - crop_w) / 2
+  else
+    crop_h = (iw * tot_h) / tot_w
+    if crop_h < 1
+      crop_h = 1
+    crop_y = (ih - crop_h) / 3
+
+  step_x = (crop_w * 256) / tot_w
+  step_y = (crop_h * 256) / tot_h
+  max_sx = iw - 1
+  max_sy = ih - 1
+
+  mut scrim_r: i64 = 10
+  mut scrim_g: i64 = 10
+  mut scrim_b: i64 = 15
+  if not dark_mode
+    scrim_r = 242
+    scrim_g = 243
+    scrim_b = 248
+
+  mut ok = false
+  tmp_p = "$out_path.tmp"
+  unsafe
+    rgb = ffi.alloc (dw * dh * 3)
+    if rgb == 0
+      return false
+    x_base = tile_idx * dw
+    mut py: i64 = 0
+    while py < dh
+      fy_fp = (crop_y * 256) + py * step_y
+      sy0 = fy_fp >> 8
+      fy = fy_fp & 255
+      mut sy1 = sy0 + 1
+      if sy1 > max_sy
+        sy1 = max_sy
+      row0_off = sy0 * iw
+      row1_off = sy1 * iw
+
+      mut v_scrim: i64 = 0
+      if hero_scrim and py > (tot_h * 55) / 100
+        v_scrim = ((py - (tot_h * 55) / 100) * 215) / ((tot_h * 45) / 100 + 1)
+        if v_scrim > 215
+          v_scrim = 215
+
+      mut px: i64 = 0
+      while px < dw
+        gx = x_base + px
+        fx_fp = (crop_x * 256) + gx * step_x
+        sx0 = fx_fp >> 8
+        fx = fx_fp & 255
+        mut sx1 = sx0 + 1
+        if sx1 > max_sx
+          sx1 = max_sx
+
+        p00 = ffi.read_u32 src_px ((row0_off + sx0) * 4)
+        p10 = ffi.read_u32 src_px ((row0_off + sx1) * 4)
+        p01 = ffi.read_u32 src_px ((row1_off + sx0) * 4)
+        p11 = ffi.read_u32 src_px ((row1_off + sx1) * 4)
+
+        ifx = 256 - fx
+        ify = 256 - fy
+        w00 = (ifx * ify) >> 8
+        w10 = (fx * ify) >> 8
+        w01 = (ifx * fy) >> 8
+        w11 = (fx * fy) >> 8
+
+        mut sr = (((p00 >> 16) & 255) * w00 + ((p10 >> 16) & 255) * w10 + ((p01 >> 16) & 255) * w01 + ((p11 >> 16) & 255) * w11) >> 8
+        mut sg = (((p00 >> 8) & 255) * w00 + ((p10 >> 8) & 255) * w10 + ((p01 >> 8) & 255) * w01 + ((p11 >> 8) & 255) * w11) >> 8
+        mut sb = ((p00 & 255) * w00 + (p10 & 255) * w10 + (p01 & 255) * w01 + (p11 & 255) * w11) >> 8
+
+        if hero_scrim
+          mut h_scrim: i64 = 16
+          if gx < (tot_w * 58) / 100
+            h_scrim = 242 - (gx * 200) / ((tot_w * 58) / 100 + 1)
+          else
+            h_scrim = 42 - ((gx - (tot_w * 58) / 100) * 32) / ((tot_w * 42) / 100 + 1)
+          if h_scrim < 10
+            h_scrim = 10
+          mut sa = v_scrim
+          if h_scrim > sa
+            sa = h_scrim
+          isa = 255 - sa
+          sr = (scrim_r * sa + sr * isa) / 255
+          sg = (scrim_g * sa + sg * isa) / 255
+          sb = (scrim_b * sa + sb * isa) / 255
+
+        o = (py * dw + px) * 3
+        ffi.write_u8 rgb o sr
+        ffi.write_u8 rgb (o + 1) sg
+        ffi.write_u8 rgb (o + 2) sb
+        px += 1
+      py += 1
+
+    libc = ffi.dlopen ""
+    fn_fopen = ffi.dlsym libc "fopen"
+    fn_fwrite = ffi.dlsym libc "fwrite"
+    fn_fclose = ffi.dlsym libc "fclose"
+    if fn_fopen != 0 and fn_fwrite != 0 and fn_fclose != 0
+      fp = ffi.call2 fn_fopen (ffi.cstr tmp_p) (ffi.cstr "wb")
+      if fp != 0
+        hdr = "P6\n$dw $dh\n255\n"
+        _ = ffi.call4 fn_fwrite (ffi.cstr hdr) 1 hdr.length fp
+        _ = ffi.call4 fn_fwrite rgb 1 (dw * dh * 3) fp
+        _ = ffi.call1 fn_fclose fp
+        _rename_path tmp_p out_path
+        ok = true
+    ffi.free rgb
+  ok
+
+def _bake_art_ppms img_path:String base_ppm:String is_hero:bool dark_mode:bool -> bool
+  mut ok = false
+  unsafe
+    wh = ffi.alloc 16
+    ffi.write_i64 wh 0 0
+    ffi.write_i64 wh 8 0
+    px = _decode_image_file img_path wh
+    iw = ffi.read_i64 wh 0
+    ih = ffi.read_i64 wh 8
+    ffi.free wh
+    if px != 0 and iw > 0 and ih > 0
+      if is_hero
+        ok0 = _write_scaled_ppm "${base_ppm}_h0.ppm" px iw ih 256 216 true 0 4 dark_mode
+        ok1 = _write_scaled_ppm "${base_ppm}_h1.ppm" px iw ih 256 216 true 1 4 dark_mode
+        ok2 = _write_scaled_ppm "${base_ppm}_h2.ppm" px iw ih 256 216 true 2 4 dark_mode
+        ok3 = _write_scaled_ppm "${base_ppm}_h3.ppm" px iw ih 256 216 true 3 4 dark_mode
+        ok = ok0 and ok1 and ok2 and ok3
+      else
+        ok = _write_scaled_ppm "${base_ppm}_p.ppm" px iw ih 160 240 false 0 1 dark_mode
+      ffi.free px
+  ok
+
+def _find_or_alloc_slot key_hash:i64 -> i64
+  tbl = _art_table
+  mut pos_h = key_hash
+  if pos_h < 0
+    pos_h = 0 - pos_h
+  start_idx = pos_h % 256
+  mut i: i64 = 0
+  mut empty_slot: i64 = 0
+  unsafe
+    while i < 256
+      idx = (start_idx + i) % 256
+      slot = tbl + idx * 32
+      h = ffi.read_i64 slot 0
+      if h == key_hash
+        return slot
+      if h == 0 and empty_slot == 0
+        empty_slot = slot
+      i += 1
+    if empty_slot != 0
+      ffi.write_i64 empty_slot 0 key_hash
+      ffi.write_i64 empty_slot 8 0
+      return empty_slot
+    ev = tbl + start_idx * 32
+    st = ffi.read_i64 ev 8
+    if st != 1
+      ffi.write_i64 ev 0 key_hash
+      ffi.write_i64 ev 8 0
+      return ev
+  0
+
+## Ensures artwork is fetched & baked into Vulkan-ready <=256x256 PPM tile(s), then draws via vulkan.batch_draw_image!
+def draw_art_gpu c:i64 base_url:String cookie_hdr:String src:String req_w:i64 x:i64 y:i64 w:i64 h:i64 is_hero:bool dark_mode:bool sync_fetch:bool -> bool
+  if src.is_empty or w <= 0 or h <= 0
+    return false
+  mut mode_tag = "p"
+  if is_hero
+    mode_tag = "hl"
+    if dark_mode
+      mode_tag = "hd"
+  key = "$src|$req_w|$mode_tag"
+  kh = _fnv64 key
+  slot = _find_or_alloc_slot kh
+  if slot == 0
+    return false
+
+  cdir = _cache_dir
+  base_ppm = "$cdir/${_hex_u64 kh}"
+  img_path = "${base_ppm}_src.img"
+
+  mut st: i64 = 0
+  unsafe
+    st = ffi.read_i64 slot 8
+
+  if st == 0
+    ## Check if baked PPM(s) already exist on disk!
+    mut baked_ok = false
+    if is_hero
+      baked_ok = (fs.path_exists "${base_ppm}_h0.ppm") and (fs.path_exists "${base_ppm}_h3.ppm")
+    else
+      baked_ok = fs.path_exists "${base_ppm}_p.ppm"
+    if baked_ok
+      unsafe
+        ffi.write_i64 slot 8 2
+      st = 2
+    elif fs.path_exists img_path
+      if _bake_art_ppms img_path base_ppm is_hero dark_mode
+        unsafe
+          ffi.write_i64 slot 8 2
+        st = 2
+
+  if st == 2
+    if is_hero
+      t0_w = w / 4
+      t1_w = (w * 2) / 4 - t0_w
+      t2_w = (w * 3) / 4 - (t0_w + t1_w)
+      t3_w = w - (t0_w + t1_w + t2_w)
+      vulkan.batch_draw_image c "${base_ppm}_h0.ppm" x y t0_w h
+      vulkan.batch_draw_image c "${base_ppm}_h1.ppm" (x + t0_w) y t1_w h
+      vulkan.batch_draw_image c "${base_ppm}_h2.ppm" (x + t0_w + t1_w) y t2_w h
+      vulkan.batch_draw_image c "${base_ppm}_h3.ppm" (x + t0_w + t1_w + t2_w) y t3_w h
+    else
+      vulkan.batch_draw_image c "${base_ppm}_p.ppm" x y w h
+    return true
+
+  if st == 1 or st == 3
+    return false
+
+  url = build_img_url base_url src req_w
+  if url.is_empty
+    unsafe
+      ffi.write_i64 slot 8 3
+    return false
+
+  mut hdrs: Array[String] = []
+  if not cookie_hdr.is_empty
+    hdrs.push cookie_hdr
+
+  if sync_fetch
+    _ = fs.mkdir_p cdir
+    tmp_p = "$img_path.tmp"
+    code = api_client.download_file url tmp_p hdrs 12000
+    if code >= 200 and code < 300 and (fs.path_exists tmp_p)
+      _rename_path tmp_p img_path
+      if _bake_art_ppms img_path base_ppm is_hero dark_mode
+        unsafe
+          ffi.write_i64 slot 8 2
+        if is_hero
+          t0_w = w / 4
+          t1_w = (w * 2) / 4 - t0_w
+          t2_w = (w * 3) / 4 - (t0_w + t1_w)
+          t3_w = w - (t0_w + t1_w + t2_w)
+          vulkan.batch_draw_image c "${base_ppm}_h0.ppm" x y t0_w h
+          vulkan.batch_draw_image c "${base_ppm}_h1.ppm" (x + t0_w) y t1_w h
+          vulkan.batch_draw_image c "${base_ppm}_h2.ppm" (x + t0_w + t1_w) y t2_w h
+          vulkan.batch_draw_image c "${base_ppm}_h3.ppm" (x + t0_w + t1_w + t2_w) y t3_w h
+        else
+          vulkan.batch_draw_image c "${base_ppm}_p.ppm" x y w h
+        return true
+    _ = fs.remove_file tmp_p
+    unsafe
+      ffi.write_i64 slot 8 3
+    return false
+
+  ## Background async fetch & bake
+  unsafe
+    ffi.write_i64 slot 8 1
+  _ = spawn fn () -> ()
+    _ = fs.mkdir_p cdir
+    tmp_p = "$img_path.part"
+    code = api_client.download_file url tmp_p hdrs 15000
+    mut ok = false
+    if code >= 200 and code < 300 and (fs.path_exists tmp_p)
+      _rename_path tmp_p img_path
+      if _bake_art_ppms img_path base_ppm is_hero dark_mode
+        unsafe
+          ffi.write_i64 slot 8 2
+        ok = true
+    if not ok
+      _ = fs.remove_file tmp_p
+      unsafe
+        ffi.write_i64 slot 8 3
+    ui.wake_ui
+    ()
+  false

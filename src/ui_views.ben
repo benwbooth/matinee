@@ -8,6 +8,9 @@ import theme
 from theme import MatineeTheme
 import core
 from core import MatineeStore, UserAccount, TitleCard, EpisodeItem, CalendarEvent, HistoryEntry, MediaRequest, DownloadItem, StreamSource, SettingEntry
+import api_client
+from api_client import ServerSession, HomeRow, DiscoverRow, DiscoverItem
+import artwork
 import player
 from player import PlayerState
 
@@ -66,9 +69,18 @@ struct AppState
   sheet_focused_field: String
   sources_title_id: i64
   toast_msg: String
+  ## Live Server Session & Artwork Sync
+  srv_sess: ServerSession
+  sync_art: bool
   ## Active Data
   me: UserAccount
   titles: Array[TitleCard]
+  home_rows: Array[HomeRow]
+  library_items: Array[TitleCard]
+  discover_rows: Array[DiscoverRow]
+  discover_genres: Array[String]
+  discover_results: Array[DiscoverItem]
+  discover_loaded: bool
   open_title_card: TitleCard
   open_episodes: Array[EpisodeItem]
   calendar_events: Array[CalendarEvent]
@@ -279,18 +291,57 @@ def _build_home_view st:AppState th:MatineeTheme -> El
     fanart: "", poster: "", tmdb_id: 241259, tvdb_id: 442100, imdb_id: "",
     accent_r: 24, accent_g: 58, accent_b: 52
   }
-  mut cont: Array[TitleCard] = []
-  mut recent: Array[TitleCard] = []
-  for t in st.titles
-    if t.position > 0
-      cont.push t
-    recent.push t
-  if cont.length > 0
-    featured = cont[0]
-  elif recent.length > 0
-    featured = recent[0]
+  mut featured_why = "CONTINUE WATCHING"
+  mut found_feat = false
 
-  meta_line = "${featured.subtitle}  ·  ${featured.year}  ·  ${featured.certification}  ·  ★ ${featured.rating}"
+  if not st.home_rows.is_empty
+    for pref_key in ["continue", "next", "recent"]
+      if found_feat
+        break
+      for hr in st.home_rows
+        if hr.key == pref_key
+          for it in hr.items
+            if not it.fanart.is_empty
+              featured = it
+              featured_why = hr.title.to_upper
+              found_feat = true
+              break
+          if found_feat
+            break
+    if not found_feat
+      for hr in st.home_rows
+        for it in hr.items
+          if not it.fanart.is_empty
+            featured = it
+            featured_why = hr.title.to_upper
+            found_feat = true
+            break
+        if found_feat
+          break
+    if (not found_feat) and (not st.home_rows[0].items.is_empty)
+      featured = st.home_rows[0].items[0]
+      featured_why = st.home_rows[0].title.to_upper
+  else
+    mut cont_fb: Array[TitleCard] = []
+    for t in st.titles
+      if t.position > 0
+        cont_fb.push t
+    if cont_fb.length > 0
+      featured = cont_fb[0]
+    elif st.titles.length > 0
+      featured = st.titles[0]
+
+  mut meta_parts: Array[String] = []
+  if not featured.subtitle.is_empty
+    meta_parts.push featured.subtitle
+  if featured.year > 0
+    meta_parts.push "${featured.year}"
+  if not featured.certification.is_empty
+    meta_parts.push featured.certification
+  if not featured.rating.is_empty and featured.rating != "0" and featured.rating != "0.0"
+    meta_parts.push "★ ${featured.rating}"
+  meta_line = meta_parts.join "  ·  "
+
   mut play_lbl = "▶  Play"
   if featured.position > 0
     play_lbl = "▶  Resume"
@@ -299,9 +350,9 @@ def _build_home_view st:AppState th:MatineeTheme -> El
   if th.dark
     hero_bg = ui.rgb 10 10 15
 
-  hero = ui.Card pad=36 spacing=12 height=444 radius=14 bg=hero_bg border=th.separator action="hero:banner:${featured.id}" children=[
+  hero = ui.Card pad=36 spacing=12 height=420 radius=14 bg=hero_bg border=th.separator action="hero:banner:${featured.id}" children=[
     ui.Spacer flex=1,
-    ui.Label text="CONTINUE WATCHING" size=11 bold=true fg=th.blue height=16,
+    ui.Label text=featured_why size=11 bold=true fg=th.blue height=16,
     ui.Label text=featured.title size=36 bold=true fg=th.fg height=46,
     ui.Label text=meta_line size=13 fg=th.fg_secondary height=20,
     ui.Row spacing=10 pad=0 height=32 children=[
@@ -311,21 +362,33 @@ def _build_home_view st:AppState th:MatineeTheme -> El
     ui.Spacer flex=1
   ]
 
-  mut cw_items = cont
-  if cw_items.length < 7
-    for t in recent
-      if t.position == 0 and cw_items.length < 7
-        cw_items.push t
+  mut col_kids: Array[El] = [hero]
+  if not st.home_rows.is_empty
+    mut ri: i64 = 0
+    for hr in st.home_rows
+      row_off = if ri == 0 then st.home_row_offset else 0
+      col_kids.push (_poster_row hr.title hr.items (ri == 0) row_off th)
+      ri += 1
+  else
+    mut cont: Array[TitleCard] = []
+    mut recent: Array[TitleCard] = []
+    for t in st.titles
+      if t.position > 0
+        cont.push t
+      recent.push t
+    mut cw_items = cont
+    if cw_items.length < 7
+      for t in recent
+        if t.position == 0 and cw_items.length < 7
+          cw_items.push t
+    col_kids.push (_poster_row "Continue watching" cw_items true st.home_row_offset th)
+    col_kids.push (_poster_row "Recently added" recent false 0 th)
 
   ui.Scroll scroll_y=st.scroll_y pad=0 spacing=0 flex=1 children=[
     ui.Row pad=0 spacing=0 height=16 children=[],
     ui.Row pad=0 spacing=0 children=[
       ui.Column width=24 children=[],
-      ui.Column spacing=28 pad=0 flex=1 children=[
-        hero,
-        _poster_row "Continue watching" cw_items true st.home_row_offset th,
-        _poster_row "Recently added" recent false 0 th
-      ],
+      ui.Column spacing=28 pad=0 flex=1 children=col_kids,
       ui.Column width=24 children=[]
     ]
   ]
@@ -341,7 +404,11 @@ def _build_library_view store:MatineeStore st:AppState th:MatineeTheme -> El
   elif st.page == "sports"
     kind_f = "sports"
 
-  items = core.list_titles store kind_f st.search_query st.lib_on_disk st.lib_sort
+  mut items: Array[TitleCard] = []
+  if st.srv_sess.connected
+    items = st.library_items
+  else
+    items = core.list_titles store kind_f st.search_query st.lib_on_disk st.lib_sort
   mut sort_lbls = ["A–Z", "Added", "Year", "Rating"]
   mut sort_acts = ["lib:sort:title", "lib:sort:added", "lib:sort:year", "lib:sort:rating"]
   mut sort_vals = ["title", "added", "year", "rating"]
@@ -402,7 +469,7 @@ def _build_title_view store:MatineeStore st:AppState th:MatineeTheme -> El
   if not t.on_disk
     hdr_btns.push (_pill_btn "+ Request" "title:request:${t.id}" false th)
 
-  hdr_card = ui.Card pad=28 spacing=10 radius=14 bg=th.card border=th.separator children=[
+  hdr_card = ui.Card pad=28 spacing=10 radius=14 bg=th.card border=th.separator action="hero:banner:${t.id}" children=[
     ui.Label text="${t.year}  ·  ${t.certification}  ·  ★ ${t.rating}  ·  ${t.genres}" size=12 bold=true fg=th.blue height=18,
     ui.Label text=t.title size=28 bold=true fg=th.fg height=36,
     ui.WrapLabel text=t.overview size=13 fg=th.fg_secondary,
@@ -506,8 +573,35 @@ def _build_title_view store:MatineeStore st:AppState th:MatineeTheme -> El
 
 ## ── DiscoverView ─────────────────────────────────────────────────────────────
 
+def _discover_card it:DiscoverItem action_str:String card_w:i64 th:MatineeTheme -> El
+  poster_h = (card_w * 3) / 2
+  mut sub = "${it.year}"
+  if not it.rating.is_empty and it.rating != "0" and it.rating != "0.0"
+    sub = "${it.year} · ★ ${it.rating}"
+  if not it.status.is_empty
+    mut st_lbl = it.status
+    if st_lbl == "available"
+      st_lbl = "In Library"
+    elif st_lbl == "requested"
+      st_lbl = "Requested"
+    sub = "$sub · $st_lbl"
+  ui.Column spacing=2 pad=0 width=card_w children=[
+    ui.Card pad=0 spacing=0 width=card_w height=poster_h radius=9 bg=th.card border=th.separator action=action_str children=[],
+    ui.Row height=4 children=[],
+    ui.Label text=it.name size=12 bold=true fg=th.fg width=card_w height=16,
+    ui.Label text=sub size=11 fg=th.fg_secondary width=card_w height=15
+  ]
+
 def _build_discover_view st:AppState th:MatineeTheme -> El
-  genres = ["All", "Sci-Fi", "Thriller", "Crime", "Documentary", "Comedy", "Action", "Horror", "Animation"]
+  mut genres: Array[String] = ["All"]
+  if not st.discover_genres.is_empty
+    mut gi: i64 = 0
+    while gi < st.discover_genres.length and genres.length < 10
+      genres.push st.discover_genres[gi]
+      gi += 1
+  else
+    genres = ["All", "Action", "Comedy", "Drama", "Sci-Fi", "Thriller", "Crime", "Horror", "Animation", "Documentary"]
+
   mut g_pills: Array[El] = []
   for g in genres
     is_on = (g == "All" and st.disc_genre.is_empty) or (g == st.disc_genre)
@@ -524,38 +618,70 @@ def _build_discover_view st:AppState th:MatineeTheme -> El
     ui.Spacer flex=1
   ]
 
-  qlow = st.search_query.trim.to_lower
-  mut filtered: Array[TitleCard] = []
-  for t in st.titles
-    if st.disc_released_only and t.year > 2026
-      continue
-    if st.disc_video_only and (not t.playable)
-      continue
-    if (not st.disc_genre.is_empty) and (not (t.genres.to_lower.contains (st.disc_genre.to_lower)))
-      continue
-    if (not qlow.is_empty) and (not (t.title.to_lower.contains qlow)) and (not (t.genres.to_lower.contains qlow))
-      continue
-    filtered.push t
-
-  mut cards: Array[El] = []
-  for t in filtered
-    cards.push (_poster_card t 152 th)
-
-  mut heading = "Trending & Popular (${filtered.length})"
-  if not qlow.is_empty
-    heading = "Results for \"${st.search_query.trim}\" (${filtered.length})"
-
   mut body: Array[El] = [
     filters,
-    ui.Row spacing=8 pad=0 height=30 children=g_pills,
-    ui.Label text=heading size=16 bold=true fg=th.fg height=24
+    ui.Row spacing=8 pad=0 height=30 children=g_pills
   ]
-  if cards.is_empty
-    body.push (ui.Label text="No titles match these filters." size=14 fg=th.fg_secondary height=36)
-  else
-    body.push (ui.Flow spacing=16 pad=0 children=cards)
 
-  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=18 flex=1 children=body
+  qtrim = st.search_query.trim
+  if st.srv_sess.connected
+    if qtrim.length >= 2 or (not st.disc_genre.is_empty)
+      mut heading = "${st.disc_genre} (${st.discover_results.length})"
+      if qtrim.length >= 2
+        heading = "Results for \"$qtrim\" (${st.discover_results.length})"
+      body.push (ui.Label text=heading size=16 bold=true fg=th.fg height=24)
+      mut res_cards: Array[El] = []
+      mut ri: i64 = 0
+      while ri < st.discover_results.length
+        res_cards.push (_discover_card st.discover_results[ri] "disc:res:$ri" 152 th)
+        ri += 1
+      if res_cards.is_empty
+        body.push (ui.Label text="No matching titles found." size=14 fg=th.fg_secondary height=36)
+      else
+        body.push (ui.Flow spacing=16 pad=0 children=res_cards)
+    elif not st.discover_rows.is_empty
+      mut r_idx: i64 = 0
+      while r_idx < st.discover_rows.length and r_idx < 10
+        dr = st.discover_rows[r_idx]
+        mut row_cards: Array[El] = []
+        mut i_idx: i64 = 0
+        while i_idx < dr.items.length and row_cards.length < 7
+          row_cards.push (_discover_card dr.items[i_idx] "disc:open:$r_idx:$i_idx" 149 th)
+          i_idx += 1
+        if not row_cards.is_empty
+          body.push (ui.Column spacing=10 pad=0 children=[
+            ui.Label text=dr.title size=16 bold=true fg=th.fg height=22,
+            ui.Row spacing=16 pad=0 children=row_cards
+          ])
+        r_idx += 1
+    else
+      body.push (ui.Label text="Loading Discover catalog..." size=14 fg=th.fg_secondary height=36)
+  else
+    qlow = qtrim.to_lower
+    mut filtered: Array[TitleCard] = []
+    for t in st.titles
+      if st.disc_released_only and t.year > 2026
+        continue
+      if st.disc_video_only and (not t.playable)
+        continue
+      if (not st.disc_genre.is_empty) and (not (t.genres.to_lower.contains (st.disc_genre.to_lower)))
+        continue
+      if (not qlow.is_empty) and (not (t.title.to_lower.contains qlow)) and (not (t.genres.to_lower.contains qlow))
+        continue
+      filtered.push t
+    mut cards: Array[El] = []
+    for t in filtered
+      cards.push (_poster_card t 152 th)
+    mut heading = "Trending & Popular (${filtered.length})"
+    if not qlow.is_empty
+      heading = "Results for \"$qtrim\" (${filtered.length})"
+    body.push (ui.Label text=heading size=16 bold=true fg=th.fg height=24)
+    if cards.is_empty
+      body.push (ui.Label text="No titles match these filters." size=14 fg=th.fg_secondary height=36)
+    else
+      body.push (ui.Flow spacing=16 pad=0 children=cards)
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=22 flex=1 children=body
 
 ## ── CalendarView ─────────────────────────────────────────────────────────────
 
@@ -1439,36 +1565,34 @@ def _draw_icon_glyph c:i64 name:String cx:i64 cy:i64 col:Color -> ()
   else
     ui.ui_fill_rect c (cx - 5) (cy - 5) 10 10 3 r g b 220
 
-def _draw_poster_art c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
+def _draw_poster_art c:i64 st:AppState t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
   if w < 20 or h < 20
     return ()
-  ## Smooth seamless cinema poster gradient (opaque non-overlapping strips, zero banding)
-  ui.ui_fill_rect c x y w h 9 12 13 18 255
-  ui.ui_clip_set c (x + 1) (y + 1) (w - 2) (h - 2)
-  mut row: i64 = 0
-  steps: i64 = 32
-  while row < steps
-    by = y + (row * h) / steps
-    ny = y + ((row + 1) * h) / steps
-    bh = ny - by
-    if bh > 0
-      mut weight: i64 = 38 + (row * 62) / 14
-      if row > 14
-        weight = 100 - ((row - 14) * 72) / 18
-      rr = 14 + (t.accent_r * weight) / 145
-      gg = 15 + (t.accent_g * weight) / 145
-      bb = 20 + (t.accent_b * weight) / 145
-      ui.ui_fill_rect c x by w bh 0 rr gg bb 255
-    row += 1
-  ## Soft focal cinema glow in center
-  gx = x + (w * 20) / 100
-  gw = (w * 60) / 100
-  gy = y + (h * 22) / 100
-  gh = (h * 34) / 100
-  ui.ui_fill_rect c gx gy gw gh 24 (24 + t.accent_r / 2) (24 + t.accent_g / 2) (28 + t.accent_b / 2) 55
-  ui.ui_clip_clear c
+  mut drew_img = false
+  if not t.poster.is_empty
+    drew_img = artwork.draw_art_gpu c st.srv_sess.base_url (api_client.cookie_header st.srv_sess) t.poster 300 x y w h false th.dark st.sync_art
+  if not drew_img
+    ## Fallback cinema gradient while artwork loads or offline
+    ui.ui_fill_rect c x y w h 9 12 13 18 255
+    ui.ui_clip_set c (x + 1) (y + 1) (w - 2) (h - 2)
+    mut row: i64 = 0
+    steps: i64 = 24
+    while row < steps
+      by = y + (row * h) / steps
+      ny = y + ((row + 1) * h) / steps
+      bh = ny - by
+      if bh > 0
+        mut weight: i64 = 38 + (row * 62) / 11
+        if row > 11
+          weight = 100 - ((row - 11) * 72) / 13
+        rr = 14 + (t.accent_r * weight) / 145
+        gg = 15 + (t.accent_g * weight) / 145
+        bb = 20 + (t.accent_b * weight) / 145
+        ui.ui_fill_rect c x by w bh 0 rr gg bb 255
+      row += 1
+    ui.ui_clip_clear c
   ## Crisp hairline rim border
-  ui.ui_stroke_rect c x y w h 9 255 255 255 18
+  ui.ui_stroke_rect c x y w h 9 255 255 255 22
   ## Watched badge (top-right crimson circle)
   if t.watched > 0
     ui.ui_fill_rect c (x + w - 26) (y + 6) 20 20 10 th.accent.r th.accent.g th.accent.b 255
@@ -1480,14 +1604,40 @@ def _draw_poster_art c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -
       frac = 4
     if frac > w
       frac = w
-    ui.ui_fill_rect c x (y + h - 4) w 4 2 0 0 0 150
+    ui.ui_fill_rect c x (y + h - 4) w 4 2 0 0 0 160
     ui.ui_fill_rect c x (y + h - 4) frac 4 2 th.blue.r th.blue.g th.blue.b 255
 
-def _draw_hero_backdrop c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
+def _draw_discover_poster c:i64 st:AppState it:DiscoverItem x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
+  if w < 20 or h < 20
+    return ()
+  mut drew_img = false
+  if not it.poster.is_empty
+    drew_img = artwork.draw_art_gpu c st.srv_sess.base_url (api_client.cookie_header st.srv_sess) it.poster 300 x y w h false th.dark st.sync_art
+  if not drew_img
+    ui.ui_fill_rect c x y w h 9 22 24 34 255
+  ui.ui_stroke_rect c x y w h 9 255 255 255 22
+  if it.status == "available"
+    ui.ui_fill_rect c (x + w - 26) (y + 6) 20 20 10 th.good.r th.good.g th.good.b 235
+    ui.ui_draw_text c (x + w - 21) (y + 9) "✓" 11 true 255 255 255 255
+
+def _draw_hero_backdrop c:i64 tree:UiTree nid:i64 st:AppState t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeTheme -> ()
   if w < 100 or h < 100
     return ()
+  mut art_src = t.fanart
+  if art_src.is_empty
+    art_src = t.poster
+  mut drew_img = false
+  if not art_src.is_empty
+    drew_img = artwork.draw_art_gpu c st.srv_sess.base_url (api_client.cookie_header st.srv_sess) art_src 1280 x y w h true th.dark st.sync_art
+  if drew_img
+    ## Re-render hero card children (eyebrow, title, metadata, Resume/More Info buttons) crisply on top!
+    hero_node = tree.nodes[nid]
+    for cid in hero_node.children
+      ui.ui_render_node c tree cid
+    ui.ui_stroke_rect c x y w h 14 255 255 255 24
+    return ()
+
   if not th.dark
-    ## Clean soft tint atmosphere for Light mode
     start_x = x + (w * 52) / 100
     span_w = (x + w - 2) - start_x
     steps: i64 = 16
@@ -1502,44 +1652,37 @@ def _draw_hero_backdrop c:i64 t:TitleCard x:i64 y:i64 w:i64 h:i64 th:MatineeThem
       s += 1
     ui.ui_stroke_rect c x y w h 14 0 0 0 24
     return ()
-  ## Smooth seamless cinema backdrop glow on right half of hero card (zero seams)
+  ## Fallback dark glow while backdrop loads or offline
   start_x = x + (w * 44) / 100
   span_w = (x + w - 2) - start_x
-  steps: i64 = 40
+  steps: i64 = 32
   mut s: i64 = 0
   while s < steps
     sx = start_x + (s * span_w) / steps
     nsx = start_x + ((s + 1) * span_w) / steps
     sw = nsx - sx
     if sw > 0
-      mut intensity: i64 = (s * 100) / 22
-      if s > 22
-        intensity = 100 - ((s - 22) * 82) / 18
+      mut intensity: i64 = (s * 100) / 18
+      if s > 18
+        intensity = 100 - ((s - 18) * 82) / 14
       rr = 10 + ((t.accent_r / 2) * intensity) / 100
       gg = 10 + ((t.accent_g / 2) * intensity) / 100
       bb = 15 + ((t.accent_b / 2) * intensity) / 100
       ui.ui_fill_rect c sx (y + 2) sw (h - 4) 0 rr gg bb 220
     s += 1
-  ## Smooth bottom vignette fade
-  mut vb: i64 = 0
-  v_bands: i64 = 16
-  vh_tot: i64 = 135
-  while vb < v_bands
-    vy = (y + h - vh_tot) + (vb * vh_tot) / v_bands
-    nvy = (y + h - vh_tot) + ((vb + 1) * vh_tot) / v_bands
-    vh = nvy - vy
-    va = ((vb + 1) * 235) / v_bands
-    mut vrad: i64 = 0
-    if vb == v_bands - 1
-      vrad = 10
-    if vh > 0
-      ui.ui_fill_rect c start_x vy span_w vh vrad 10 10 15 va
-    vb += 1
-  ## Specular hairline border on hero
   ui.ui_stroke_rect c x y w h 14 255 255 255 18
 
-def _find_title titles:Array[TitleCard] tid:i64 -> Option[TitleCard]
-  for t in titles
+def _find_title st:AppState tid:i64 -> Option[TitleCard]
+  if st.open_title_card.id == tid
+    return Some st.open_title_card
+  for hr in st.home_rows
+    for t in hr.items
+      if t.id == tid
+        return Some t
+  for t in st.library_items
+    if t.id == tid
+      return Some t
+  for t in st.titles
     if t.id == tid
       return Some t
   None
@@ -1561,16 +1704,32 @@ def render_custom_visuals c:i64 tree:UiTree st:AppState -> ()
     r = n.rect
     if r.w <= 0 or r.h <= 0
       continue
+    ## Viewport cull artwork fetches so offscreen rows don't waste bandwidth!
+    if has_scroll and (r.y + r.h < scroll_rect.y or r.y > scroll_rect.y + scroll_rect.h)
+      continue
     if n.action.starts_with "hero:banner:"
       tid = n.action[12:].to_i64 ?? 1
-      ot = _find_title st.titles tid
+      ot = _find_title st tid
       if ot.is_some
-        _draw_hero_backdrop c ot.unwrap r.x r.y r.w r.h th
+        _draw_hero_backdrop c tree n.id st ot.unwrap r.x r.y r.w r.h th
     elif n.action.starts_with "open:poster:"
       tid = n.action[12:].to_i64 ?? 0
-      ot = _find_title st.titles tid
+      ot = _find_title st tid
       if ot.is_some
-        _draw_poster_art c ot.unwrap r.x r.y r.w r.h th
+        _draw_poster_art c st ot.unwrap r.x r.y r.w r.h th
+    elif n.action.starts_with "disc:open:"
+      parts = n.action[10:].split ":"
+      if parts.length >= 2
+        ri = parts[0].to_i64 ?? -1
+        ii = parts[1].to_i64 ?? -1
+        if ri >= 0 and ri < st.discover_rows.length
+          dr = st.discover_rows[ri]
+          if ii >= 0 and ii < dr.items.length
+            _draw_discover_poster c st dr.items[ii] r.x r.y r.w r.h th
+    elif n.action.starts_with "disc:res:"
+      ii = n.action[9:].to_i64 ?? -1
+      if ii >= 0 and ii < st.discover_results.length
+        _draw_discover_poster c st st.discover_results[ii] r.x r.y r.w r.h th
 
   if has_scroll
     ui.ui_clip_clear c

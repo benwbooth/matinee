@@ -32,6 +32,8 @@ struct PlayerState
   motion_mode: String
   vaapi_active: bool
   status_note: String
+  stream_session: String
+  stream_file_id: i64
   mpv_lib: i64
   mpv_ctx: i64
 
@@ -59,6 +61,8 @@ def player_state_new -> PlayerState
     motion_mode: "off"
     vaapi_active: fs.path_exists "/dev/dri/renderD128"
     status_note: ""
+    stream_session: ""
+    stream_file_id: 0
     mpv_lib: 0
     mpv_ctx: 0
 
@@ -171,9 +175,10 @@ def mpv_close_ctx inout ps:PlayerState -> ()
   ps.mpv_ctx = 0
   ()
 
-def launch_mpv_if_present inout ps:PlayerState file_path:String start_pos:i64 auto_crop:bool -> String
+def launch_mpv_if_present inout ps:PlayerState file_path:String start_pos:i64 auto_crop:bool auth_hdr:String="" -> String
   mpv_close_ctx ps
-  if file_path.is_empty or (not (fs.path_exists file_path))
+  is_url = file_path.starts_with "http://" or file_path.starts_with "https://"
+  if file_path.is_empty or ((not is_url) and (not (fs.path_exists file_path)))
     return "In-app BenUI Player (stream ready)"
   lib = _open_libmpv
   if lib == 0
@@ -197,7 +202,13 @@ def launch_mpv_if_present inout ps:PlayerState file_path:String start_pos:i64 au
     if fn_opt != 0
       _ = ffi.call3 fn_opt ctx (ffi.cstr "hwdec") (ffi.cstr "auto-safe")
       _ = ffi.call3 fn_opt ctx (ffi.cstr "keep-open") (ffi.cstr "yes")
-      _ = ffi.call3 fn_opt ctx (ffi.cstr "start") (ffi.cstr "$start_pos")
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "force-window") (ffi.cstr "yes")
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "title") (ffi.cstr "Matinee Player")
+      _ = ffi.call3 fn_opt ctx (ffi.cstr "osc") (ffi.cstr "yes")
+      if start_pos > 0
+        _ = ffi.call3 fn_opt ctx (ffi.cstr "start") (ffi.cstr "$start_pos")
+      if not auth_hdr.is_empty
+        _ = ffi.call3 fn_opt ctx (ffi.cstr "http-header-fields") (ffi.cstr auth_hdr)
       if auto_crop
         _ = ffi.call3 fn_opt ctx (ffi.cstr "vf") (ffi.cstr "lavfi=[cropdetect=24:16:0]")
       if headless

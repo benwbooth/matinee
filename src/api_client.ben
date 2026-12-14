@@ -1,0 +1,1168 @@
+## Matinee Live Server HTTP Client & Secret Service Keyring Auth (`src/api_client.ben`)
+## 100% pure BenLang — uses libcurl.so.4 (via http_client) + libsecret-1.so.0 FFI. Zero external CLI binaries.
+import env
+import ffi
+import fs
+import json
+import string
+import core
+from core import UserAccount, TitleCard, EpisodeItem, CalendarEvent, HistoryEntry, MediaRequest, DownloadItem, StreamSource, SettingEntry
+
+struct ApiResp
+  status: i64
+  body: String
+  error: String
+
+struct ServerSession
+  base_url: String
+  auth_server: String
+  token: String
+  connected: bool
+
+struct HomeRow
+  key: String
+  title: String
+  items: Array[TitleCard]
+
+struct DiscoverItem
+  kind: String
+  name: String
+  year: i64
+  overview: String
+  poster: String
+  status: String
+  title_id: i64
+  tmdb_id: i64
+  tvdb_id: i64
+  imdb_id: String
+  rating: String
+  on_watchlist: bool
+
+struct DiscoverRow
+  key: String
+  title: String
+  items: Array[DiscoverItem]
+
+struct TitleDetail
+  ok: bool
+  card: TitleCard
+  episodes: Array[EpisodeItem]
+  file_path: String
+  file_id: i64
+
+struct PlayInfo
+  ok: bool
+  url: String
+  session: String
+  file_id: i64
+  resume: i64
+  duration: i64
+  method: String
+  error: String
+
+## ── Exact Top-Level JSON Object/Array Parsers ────────────────────────────────
+
+def _ws b:i64 -> bool
+  b == 32 or b == 9 or b == 10 or b == 13
+
+def _skip_ws s:String pos_in:i64 -> i64
+  n = s.length
+  mut i = pos_in
+  while i < n and (_ws (str_byte_at s i))
+    i += 1
+  i
+
+def _skip_json_str s:String pos_in:i64 -> i64
+  n = s.length
+  mut i = pos_in + 1
+  while i < n
+    b = str_byte_at s i
+    if b == 92
+      i += 2
+      continue
+    if b == 34
+      return i + 1
+    i += 1
+  n
+
+def _decode_json_str s:String pos_in:i64 -> String
+  n = s.length
+  if pos_in >= n or (str_byte_at s pos_in) != 34
+    return ""
+  mut i = pos_in + 1
+  mut out = ""
+  while i < n
+    b = str_byte_at s i
+    if b == 34
+      break
+    if b == 92 and (i + 1) < n
+      i += 1
+      c = str_byte_at s i
+      if c == 110
+        out += "\n"
+      elif c == 114
+        out += "\r"
+      elif c == 116
+        out += "\t"
+      elif c == 117 and (i + 4) < n
+        ## Decode \uXXXX BMP unicode escapes (e.g. \u00b7 middle dot, \u2019 apostrophe, \u2026 ellipsis)
+        hex = s[(i + 1):(i + 5)].to_lower
+        if hex == "00b7"
+          out += "·"
+        elif hex == "2019" or hex == "2018"
+          out += "'"
+        elif hex == "201c" or hex == "201d"
+          out += "\""
+        elif hex == "2026"
+          out += "..."
+        elif hex == "2013" or hex == "2014"
+          out += "-"
+        else
+          out += " "
+        i += 4
+      else
+        out += str_from_byte c
+    else
+      out += str_from_byte b
+    i += 1
+  out
+
+def _skip_json_value s:String pos_in:i64 -> i64
+  n = s.length
+  mut i = _skip_ws s pos_in
+  if i >= n
+    return n
+  b = str_byte_at s i
+  if b == 34
+    return _skip_json_str s i
+  if b == 123 or b == 91
+    mut depth: i64 = 0
+    while i < n
+      c = str_byte_at s i
+      if c == 34
+        i = _skip_json_str s i
+        continue
+      if c == 123 or c == 91
+        depth += 1
+      elif c == 125 or c == 93
+        depth -= 1
+        if depth == 0
+          return i + 1
+      i += 1
+    return n
+  while i < n
+    c = str_byte_at s i
+    if c == 44 or c == 125 or c == 93 or (_ws c)
+      break
+    i += 1
+  i
+
+## Extracts a top-level field from a JSON object `{...}`. Returns raw JSON token (or unescaped string if quoted).
+def _jraw obj:String key:String -> String
+  n = obj.length
+  mut i = _skip_ws obj 0
+  if i >= n or (str_byte_at obj i) != 123
+    return ""
+  i += 1
+  while i < n
+    i = _skip_ws obj i
+    if i >= n or (str_byte_at obj i) == 125
+      break
+    if (str_byte_at obj i) == 44
+      i += 1
+      continue
+    if (str_byte_at obj i) != 34
+      break
+    k = _decode_json_str obj i
+    i = _skip_json_str obj i
+    i = _skip_ws obj i
+    if i >= n or (str_byte_at obj i) != 58
+      break
+    i = _skip_ws obj (i + 1)
+    vs = i
+    ve = _skip_json_value obj i
+    if k == key
+      return obj[vs:ve]
+    i = ve
+  ""
+
+def _jstr obj:String key:String -> String
+  raw = _jraw obj key
+  if raw.is_empty or raw == "null"
+    return ""
+  if (str_byte_at raw 0) == 34
+    return _decode_json_str raw 0
+  raw
+
+def _jint obj:String key:String -> i64
+  raw = (_jraw obj key).trim
+  if raw.is_empty or raw == "null"
+    return 0
+  ## Handle floats like 29.154 or 6.7 by truncating at '.'
+  dot = raw.index_of "."
+  if dot >= 0
+    return raw[0:dot].to_i64 ?? 0
+  raw.to_i64 ?? 0
+
+def _jnum_str obj:String key:String -> String
+  raw = (_jraw obj key).trim
+  if raw.is_empty or raw == "null"
+    return ""
+  if (str_byte_at raw 0) == 34
+    return _decode_json_str raw 0
+  ## Trim floats like 6.667 to 1 decimal place -> 6.7
+  dot = raw.index_of "."
+  if dot >= 0 and raw.length > dot + 2
+    return raw[0:(dot + 2)]
+  raw
+
+def _jbool obj:String key:String -> bool
+  raw = (_jraw obj key).trim
+  raw == "true"
+
+def _jsplit_array raw_in:String -> Array[String]
+  mut out: Array[String] = []
+  n = raw_in.length
+  mut i = _skip_ws raw_in 0
+  if i >= n or (str_byte_at raw_in i) != 91
+    return out
+  i += 1
+  while i < n
+    i = _skip_ws raw_in i
+    if i >= n or (str_byte_at raw_in i) == 93
+      break
+    if (str_byte_at raw_in i) == 44
+      i += 1
+      continue
+    vs = i
+    ve = _skip_json_value raw_in i
+    if ve > vs
+      out.push raw_in[vs:ve]
+    if ve <= i
+      break
+    i = ve
+  out
+
+def _url_encode_q s:String -> String
+  hex = "0123456789ABCDEF"
+  mut out = ""
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    is_ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+    if is_ok
+      out += str_from_byte b
+    else
+      hi = (b >> 4) & 15
+      lo = b & 15
+      out += "%${hex[hi:(hi + 1)]}${hex[lo:(lo + 1)]}"
+    i += 1
+  out
+
+## ── Secret Service Keyring + Config Discovery ────────────────────────────────
+
+def _desktop_config_dir -> String
+  xdg = env.get "XDG_CONFIG_HOME" ?? ""
+  if not xdg.is_empty
+    return "$xdg/matinee-desktop"
+  home = env.get "HOME" ?? "/tmp"
+  "$home/.config/matinee-desktop"
+
+def load_configured_server -> String
+  env_srv = (env.get "MATINEE_SERVER" ?? "").trim
+  if not env_srv.is_empty
+    return env_srv
+  cfg_path = "${_desktop_config_dir}/settings.json"
+  if fs.path_exists cfg_path
+    txt = (fs.read_text cfg_path) ?? ""
+    s = (_jstr txt "server").trim
+    if not s.is_empty
+      return s
+  "http://127.0.0.1:8797"
+
+def _lookup_keyring_token server_url:String -> String
+  if server_url.is_empty
+    return ""
+  mut tok = ""
+  unsafe
+    lsec = ffi.dlopen "libsecret-1.so.0"
+    if lsec == 0
+      return ""
+    lglib = ffi.dlopen "libglib-2.0.so.0"
+    if lglib == 0
+      return ""
+    fn_ht_new = ffi.dlsym lglib "g_hash_table_new"
+    fn_ht_ins = ffi.dlsym lglib "g_hash_table_insert"
+    fn_ht_unref = ffi.dlsym lglib "g_hash_table_unref"
+    fn_str_hash = ffi.dlsym lglib "g_str_hash"
+    fn_str_eq = ffi.dlsym lglib "g_str_equal"
+    fn_lookup = ffi.dlsym lsec "secret_password_lookupv_sync"
+    fn_pw_free = ffi.dlsym lsec "secret_password_free"
+    if fn_ht_new == 0 or fn_ht_ins == 0 or fn_str_hash == 0 or fn_str_eq == 0 or fn_lookup == 0
+      return ""
+    ht = ffi.call2 fn_ht_new fn_str_hash fn_str_eq
+    if ht == 0
+      return ""
+    k_app = _alloc_cstr "application"
+    v_app = _alloc_cstr "matinee-desktop"
+    k_srv = _alloc_cstr "server"
+    v_srv = _alloc_cstr server_url
+    _ = ffi.call3 fn_ht_ins ht k_app v_app
+    _ = ffi.call3 fn_ht_ins ht k_srv v_srv
+    err_slot = ffi.alloc 8
+    ffi.write_i64 err_slot 0 0
+    pw_ptr = ffi.call4 fn_lookup 0 ht 0 err_slot
+    ffi.free err_slot
+    if pw_ptr != 0
+      tok = (ffi.read_cstr pw_ptr).trim
+      if fn_pw_free != 0
+        _ = ffi.call1 fn_pw_free pw_ptr
+    if fn_ht_unref != 0
+      _ = ffi.call1 fn_ht_unref ht
+    ffi.free k_app
+    ffi.free v_app
+    ffi.free k_srv
+    ffi.free v_srv
+  tok
+
+def _load_saved_token auth_server:String -> String
+  env_tok = (env.get "MATINEE_TOKEN" ?? "").trim
+  if not env_tok.is_empty
+    return env_tok
+  tok_file = "${_desktop_config_dir}/session"
+  if fs.path_exists tok_file
+    t = ((fs.read_text tok_file) ?? "").trim
+    if not t.is_empty
+      return t
+  t_kr = _lookup_keyring_token auth_server
+  if not t_kr.is_empty
+    return t_kr
+  _lookup_keyring_token "http://127.0.0.1:8797"
+
+def cookie_header sess:ServerSession -> String
+  if sess.token.is_empty
+    return ""
+  "Cookie: matinee_session=${sess.token}"
+
+def _auth_headers sess:ServerSession is_json:bool -> Array[String]
+  mut h: Array[String] = []
+  if not sess.token.is_empty
+    h.push "Cookie: matinee_session=${sess.token}"
+  if is_json
+    h.push "Content-Type: application/json"
+  h
+
+def _sext32 v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _alloc_cstr s:String -> i64
+  mut ptr: i64 = 0
+  unsafe
+    ptr = ffi.alloc (s.length + 1)
+    if ptr != 0
+      mut i: i64 = 0
+      while i < s.length
+        ffi.write_u8 ptr i (str_byte_at s i)
+        i += 1
+      ffi.write_u8 ptr s.length 0
+  ptr
+
+def _curl_request method:String url:String body:String headers:Array[String] timeout_ms:i64 -> ApiResp
+  if url.is_empty
+    return ApiResp { status: 0, body: "", error: "empty url" }
+  mut out_status: i64 = 0
+  mut out_body = ""
+  mut out_err = ""
+  unsafe
+    mut lc = ffi.dlopen "libcurl.so.4"
+    if lc == 0
+      lc = ffi.dlopen "libcurl.so"
+    if lc == 0
+      return ApiResp { status: 0, body: "", error: "libcurl.so.4 not available" }
+    libc = ffi.dlopen ""
+    fn_global_init = ffi.dlsym lc "curl_global_init"
+    fn_init = ffi.dlsym lc "curl_easy_init"
+    fn_setopt = ffi.dlsym lc "curl_easy_setopt"
+    fn_perform = ffi.dlsym lc "curl_easy_perform"
+    fn_getinfo = ffi.dlsym lc "curl_easy_getinfo"
+    fn_strerror = ffi.dlsym lc "curl_easy_strerror"
+    fn_cleanup = ffi.dlsym lc "curl_easy_cleanup"
+    fn_slist_append = ffi.dlsym lc "curl_slist_append"
+    fn_slist_free = ffi.dlsym lc "curl_slist_free_all"
+    fn_open_memstream = ffi.dlsym libc "open_memstream"
+    fn_fwrite = ffi.dlsym libc "fwrite"
+    fn_fclose = ffi.dlsym libc "fclose"
+    fn_free = ffi.dlsym libc "free"
+    if fn_init == 0 or fn_setopt == 0 or fn_perform == 0 or fn_cleanup == 0 or fn_open_memstream == 0 or fn_fclose == 0
+      return ApiResp { status: 0, body: "", error: "missing libcurl symbols" }
+    if fn_global_init != 0
+      _ = ffi.call1 fn_global_init 3
+    eh = ffi.call0 fn_init
+    if eh == 0
+      return ApiResp { status: 0, body: "", error: "curl_easy_init failed" }
+    ptr_slot = ffi.alloc 8
+    len_slot = ffi.alloc 8
+    ffi.write_i64 ptr_slot 0 0
+    ffi.write_i64 len_slot 0 0
+    fp = ffi.call2 fn_open_memstream ptr_slot len_slot
+    if fp == 0
+      _ = ffi.call1 fn_cleanup eh
+      ffi.free ptr_slot
+      ffi.free len_slot
+      return ApiResp { status: 0, body: "", error: "open_memstream failed" }
+    _ = ffi.call3 fn_setopt eh 10002 (ffi.cstr url)
+    _ = ffi.call3 fn_setopt eh 10001 fp
+    if fn_fwrite != 0
+      _ = ffi.call3 fn_setopt eh 20011 fn_fwrite
+    _ = ffi.call3 fn_setopt eh 52 1
+    _ = ffi.call3 fn_setopt eh 99 1
+    if timeout_ms > 0
+      _ = ffi.call3 fn_setopt eh 155 timeout_ms
+    mut slist: i64 = 0
+    if fn_slist_append != 0
+      for hdr in headers
+        if not hdr.is_empty
+          slist = ffi.call2 fn_slist_append slist (ffi.cstr hdr)
+      if slist != 0
+        _ = ffi.call3 fn_setopt eh 10023 slist
+    mut body_buf: i64 = 0
+    if method == "POST"
+      _ = ffi.call3 fn_setopt eh 47 1
+      if body.length > 0
+        body_buf = _alloc_cstr body
+        _ = ffi.call3 fn_setopt eh 10015 body_buf
+        _ = ffi.call3 fn_setopt eh 60 body.length
+      else
+        _ = ffi.call3 fn_setopt eh 10015 (ffi.cstr "")
+        _ = ffi.call3 fn_setopt eh 60 0
+    elif (not method.is_empty) and method != "GET"
+      _ = ffi.call3 fn_setopt eh 10036 (ffi.cstr method)
+      if body.length > 0
+        body_buf = _alloc_cstr body
+        _ = ffi.call3 fn_setopt eh 10015 body_buf
+        _ = ffi.call3 fn_setopt eh 60 body.length
+    rc = _sext32 (ffi.call1 fn_perform eh)
+    if fn_getinfo != 0
+      cbuf = ffi.alloc 8
+      ffi.write_i64 cbuf 0 0
+      _ = ffi.call3 fn_getinfo eh 2097154 cbuf
+      out_status = ffi.read_i64 cbuf 0
+      ffi.free cbuf
+    if rc != 0
+      if fn_strerror != 0
+        ep = ffi.call1 fn_strerror rc
+        if ep != 0
+          out_err = ffi.read_cstr ep
+      if out_err.is_empty
+        out_err = "curl error $rc"
+    if slist != 0 and fn_slist_free != 0
+      _ = ffi.call1 fn_slist_free slist
+    _ = ffi.call1 fn_cleanup eh
+    if body_buf != 0
+      ffi.free body_buf
+    _ = ffi.call1 fn_fclose fp
+    buf_ptr = ffi.read_i64 ptr_slot 0
+    buf_len = ffi.read_i64 len_slot 0
+    if buf_ptr != 0 and buf_len > 0
+      out_body = ffi.read_cstr buf_ptr
+    if buf_ptr != 0 and fn_free != 0
+      _ = ffi.call1 fn_free buf_ptr
+    ffi.free ptr_slot
+    ffi.free len_slot
+  ApiResp { status: out_status, body: out_body, error: out_err }
+
+def download_file url:String dest_path:String headers:Array[String] timeout_ms:i64 -> i64
+  if url.is_empty or dest_path.is_empty
+    return -1
+  _ = fs.mkdir_p (fs.parent_dir dest_path)
+  mut status: i64 = -1
+  unsafe
+    mut lc = ffi.dlopen "libcurl.so.4"
+    if lc == 0
+      lc = ffi.dlopen "libcurl.so"
+    if lc == 0
+      return -1
+    libc = ffi.dlopen ""
+    fn_global_init = ffi.dlsym lc "curl_global_init"
+    fn_init = ffi.dlsym lc "curl_easy_init"
+    fn_setopt = ffi.dlsym lc "curl_easy_setopt"
+    fn_perform = ffi.dlsym lc "curl_easy_perform"
+    fn_getinfo = ffi.dlsym lc "curl_easy_getinfo"
+    fn_cleanup = ffi.dlsym lc "curl_easy_cleanup"
+    fn_slist_append = ffi.dlsym lc "curl_slist_append"
+    fn_slist_free = ffi.dlsym lc "curl_slist_free_all"
+    fn_fopen = ffi.dlsym libc "fopen"
+    fn_fwrite = ffi.dlsym libc "fwrite"
+    fn_fclose = ffi.dlsym libc "fclose"
+    if fn_init == 0 or fn_setopt == 0 or fn_perform == 0 or fn_cleanup == 0 or fn_fopen == 0 or fn_fclose == 0
+      return -1
+    if fn_global_init != 0
+      _ = ffi.call1 fn_global_init 3
+    fp = ffi.call2 fn_fopen (ffi.cstr dest_path) (ffi.cstr "wb")
+    if fp == 0
+      return -1
+    eh = ffi.call0 fn_init
+    if eh != 0
+      _ = ffi.call3 fn_setopt eh 10002 (ffi.cstr url)
+      _ = ffi.call3 fn_setopt eh 10001 fp
+      if fn_fwrite != 0
+        _ = ffi.call3 fn_setopt eh 20011 fn_fwrite
+      _ = ffi.call3 fn_setopt eh 52 1
+      _ = ffi.call3 fn_setopt eh 99 1
+      if timeout_ms > 0
+        _ = ffi.call3 fn_setopt eh 155 timeout_ms
+      mut slist: i64 = 0
+      if fn_slist_append != 0
+        for hdr in headers
+          if not hdr.is_empty
+            slist = ffi.call2 fn_slist_append slist (ffi.cstr hdr)
+        if slist != 0
+          _ = ffi.call3 fn_setopt eh 10023 slist
+      rc = _sext32 (ffi.call1 fn_perform eh)
+      if rc == 0 and fn_getinfo != 0
+        cbuf = ffi.alloc 8
+        ffi.write_i64 cbuf 0 0
+        _ = ffi.call3 fn_getinfo eh 2097154 cbuf
+        status = ffi.read_i64 cbuf 0
+        ffi.free cbuf
+      if slist != 0 and fn_slist_free != 0
+        _ = ffi.call1 fn_slist_free slist
+      _ = ffi.call1 fn_cleanup eh
+    _ = ffi.call1 fn_fclose fp
+  status
+
+def api_get sess:ServerSession path:String timeout_ms:i64=12000 -> ApiResp
+  if not sess.connected or sess.base_url.is_empty
+    return ApiResp { status: 0, body: "", error: "offline" }
+  _curl_request "GET" "${sess.base_url}$path" "" (_auth_headers sess false) timeout_ms
+
+def api_send sess:ServerSession method:String path:String body:String timeout_ms:i64=15000 -> ApiResp
+  if not sess.connected or sess.base_url.is_empty
+    return ApiResp { status: 0, body: "", error: "offline" }
+  _curl_request method "${sess.base_url}$path" body (_auth_headers sess (not body.is_empty)) timeout_ms
+
+def discover_session -> ServerSession
+  if (env.get "MATINEE_OFFLINE" ?? "") == "1"
+    return ServerSession { base_url: "", auth_server: "", token: "", connected: false }
+  cfg_srv = load_configured_server
+  tok = _load_saved_token cfg_srv
+  if tok.is_empty
+    return ServerSession { base_url: cfg_srv, auth_server: cfg_srv, token: "", connected: false }
+  ## Prefer local loopback 127.0.0.1:8797 if running & accepts our session token (zero latency)
+  local_s = ServerSession { base_url: "http://127.0.0.1:8797", auth_server: cfg_srv, token: tok, connected: true }
+  r_loc = api_get local_s "/api/me" 2500
+  if r_loc.status == 200 and (r_loc.body.contains "\"username\"")
+    return local_s
+  ## Otherwise connect directly to the configured remote/HTTPS server
+  rem_s = ServerSession { base_url: cfg_srv, auth_server: cfg_srv, token: tok, connected: true }
+  r_rem = api_get rem_s "/api/me" 5000
+  if r_rem.status == 200 and (r_rem.body.contains "\"username\"")
+    return rem_s
+  ServerSession { base_url: cfg_srv, auth_server: cfg_srv, token: tok, connected: false }
+
+## Sign in via POST /api/login and capture Set-Cookie: matinee_session=... via libcurl cookie list
+def login_session server_url_in:String username:String password:String -> ServerSession
+  mut srv = server_url_in.trim
+  while srv.ends_with "/"
+    srv = srv[0:(srv.length - 1)]
+  if srv.is_empty
+    srv = "http://127.0.0.1:8797"
+  body = json.obj [json.kv "username" username, json.kv "password" password, json.kv "device" "Matinee BenUI"]
+  mut tok = ""
+  mut status: i64 = 0
+  unsafe
+    mut lc = ffi.dlopen "libcurl.so.4"
+    if lc == 0
+      lc = ffi.dlopen "libcurl.so"
+    if lc != 0
+      fn_init = ffi.dlsym lc "curl_easy_init"
+      fn_setopt = ffi.dlsym lc "curl_easy_setopt"
+      fn_perform = ffi.dlsym lc "curl_easy_perform"
+      fn_getinfo = ffi.dlsym lc "curl_easy_getinfo"
+      fn_cleanup = ffi.dlsym lc "curl_easy_cleanup"
+      fn_slist_append = ffi.dlsym lc "curl_slist_append"
+      fn_slist_free = ffi.dlsym lc "curl_slist_free_all"
+      libc = ffi.dlopen ""
+      fn_fopen = ffi.dlsym libc "fopen"
+      fn_fwrite = ffi.dlsym libc "fwrite"
+      fn_fclose = ffi.dlsym libc "fclose"
+      if fn_init != 0 and fn_setopt != 0 and fn_perform != 0 and fn_cleanup != 0 and fn_fopen != 0 and fn_fclose != 0
+        eh = ffi.call0 fn_init
+        fp = ffi.call2 fn_fopen (ffi.cstr "/dev/null") (ffi.cstr "wb")
+        if eh != 0 and fp != 0
+          _ = ffi.call3 fn_setopt eh 10002 (ffi.cstr "$srv/api/login")
+          _ = ffi.call3 fn_setopt eh 10001 fp
+          if fn_fwrite != 0
+            _ = ffi.call3 fn_setopt eh 20011 fn_fwrite
+          _ = ffi.call3 fn_setopt eh 47 1
+          _ = ffi.call3 fn_setopt eh 10015 (ffi.cstr body)
+          _ = ffi.call3 fn_setopt eh 60 body.length
+          _ = ffi.call3 fn_setopt eh 52 1
+          _ = ffi.call3 fn_setopt eh 99 1
+          _ = ffi.call3 fn_setopt eh 155 10000
+          ## Enable in-memory cookie engine: CURLOPT_COOKIEFILE (10031) = ""
+          _ = ffi.call3 fn_setopt eh 10031 (ffi.cstr "")
+          mut hdrs: i64 = 0
+          if fn_slist_append != 0
+            hdrs = ffi.call2 fn_slist_append 0 (ffi.cstr "Content-Type: application/json")
+            _ = ffi.call3 fn_setopt eh 10023 hdrs
+          rc = (ffi.call1 fn_perform eh) & 4294967295
+          if rc == 0 and fn_getinfo != 0
+            cbuf = ffi.alloc 8
+            ffi.write_i64 cbuf 0 0
+            _ = ffi.call3 fn_getinfo eh 2097154 cbuf
+            status = ffi.read_i64 cbuf 0
+            ## CURLINFO_COOKIELIST = 4194332
+            ffi.write_i64 cbuf 0 0
+            _ = ffi.call3 fn_getinfo eh 4194332 cbuf
+            mut node = ffi.read_i64 cbuf 0
+            list_head = node
+            while node != 0
+              data_p = ffi.read_i64 node 0
+              if data_p != 0
+                line = ffi.read_cstr data_p
+                parts = line.split "\t"
+                if parts.length >= 7 and parts[5] == "matinee_session"
+                  tok = parts[6].trim
+              node = ffi.read_i64 node 8
+            if list_head != 0 and fn_slist_free != 0
+              _ = ffi.call1 fn_slist_free list_head
+            ffi.free cbuf
+          if hdrs != 0 and fn_slist_free != 0
+            _ = ffi.call1 fn_slist_free hdrs
+          _ = ffi.call1 fn_cleanup eh
+        if fp != 0
+          _ = ffi.call1 fn_fclose fp
+  if status >= 200 and status < 300 and (not tok.is_empty)
+    _ = fs.mkdir_p _desktop_config_dir
+    _ = fs.write_text "${_desktop_config_dir}/session" tok
+    return ServerSession { base_url: srv, auth_server: srv, token: tok, connected: true }
+  ServerSession { base_url: srv, auth_server: srv, token: "", connected: false }
+
+## ── Domain Parsers & Live Endpoints ──────────────────────────────────────────
+
+def _accent_for_id id:i64 -> Array[i64]
+  pal = [
+    [24, 58, 52],
+    [18, 66, 118],
+    [122, 42, 68],
+    [138, 78, 28],
+    [54, 46, 112],
+    [32, 84, 72],
+    [156, 36, 48]
+  ]
+  idx = (if id < 0 then (0 - id) else id) % pal.length
+  pal[idx]
+
+def _parse_title_card obj:String -> TitleCard
+  tid = _jint obj "id"
+  pal = _accent_for_id tid
+  w_raw = (_jraw obj "watched").trim
+  mut watched_i: i64 = 0
+  if w_raw == "1" or w_raw == "1.0" or (w_raw.starts_with "0.99")
+    watched_i = 1
+  files_n = _jint obj "files"
+  TitleCard
+    id: tid
+    kind: _jstr obj "kind"
+    title: _jstr obj "title"
+    subtitle: _jstr obj "subtitle"
+    year: _jint obj "year"
+    certification: _jstr obj "certification"
+    rating: _jnum_str obj "rating"
+    overview: _jstr obj "overview"
+    genres: ""
+    runtime: _jint obj "runtime"
+    position: _jint obj "position"
+    watched: watched_i
+    playable: _jbool obj "playable"
+    on_disk: files_n > 0
+    locked: _jbool obj "locked"
+    fanart: _jstr obj "fanart"
+    poster: _jstr obj "poster"
+    tmdb_id: 0
+    tvdb_id: 0
+    imdb_id: ""
+    accent_r: pal[0]
+    accent_g: pal[1]
+    accent_b: pal[2]
+
+def fetch_me sess:ServerSession -> Option[UserAccount]
+  r = api_get sess "/api/me" 6000
+  if r.status != 200 or r.body.is_empty
+    return None
+  b = r.body
+  Some UserAccount {
+    id: _jint b "id",
+    username: _jstr b "username",
+    display_name: _jstr b "display_name",
+    role: _jstr b "role",
+    has_pin: _jbool b "has_pin",
+    private_mode: _jbool b "private",
+    subtitles: _jstr b "subtitles",
+    subtitle_language: _jstr b "subtitle_language",
+    avatar: _jstr b "avatar"
+  }
+
+def fetch_home_rows sess:ServerSession -> Array[HomeRow]
+  mut rows: Array[HomeRow] = []
+  r = api_get sess "/api/library/home" 12000
+  if r.status != 200 or r.body.is_empty
+    return rows
+  for robj in _jsplit_array r.body
+    key = _jstr robj "key"
+    title = _jstr robj "title"
+    items_raw = _jraw robj "items"
+    mut items: Array[TitleCard] = []
+    for iobj in _jsplit_array items_raw
+      items.push (_parse_title_card iobj)
+    if not items.is_empty
+      rows.push (HomeRow { key: key, title: title, items: items })
+  rows
+
+def fetch_library sess:ServerSession kind:String sort:String query:String on_disk:bool -> Array[TitleCard]
+  mut out: Array[TitleCard] = []
+  mut p = "/api/library?sort=${_url_encode_q sort}&offset=0&limit=120"
+  if not kind.is_empty
+    p += "&kind=${_url_encode_q kind}"
+  if not query.trim.is_empty
+    p += "&q=${_url_encode_q query.trim}"
+  r = api_get sess p 12000
+  if r.status != 200 or r.body.is_empty
+    return out
+  items_raw = _jraw r.body "items"
+  qlow = query.trim.to_lower
+  for iobj in _jsplit_array items_raw
+    tc = _parse_title_card iobj
+    if on_disk and (not tc.on_disk)
+      continue
+    if (not qlow.is_empty) and (not (tc.title.to_lower.contains qlow))
+      continue
+    out.push tc
+  out
+
+def _parse_discover_item obj:String -> DiscoverItem
+  DiscoverItem
+    kind: _jstr obj "kind"
+    name: _jstr obj "name"
+    year: _jint obj "year"
+    overview: _jstr obj "overview"
+    poster: _jstr obj "poster"
+    status: _jstr obj "status"
+    title_id: _jint obj "title_id"
+    tmdb_id: _jint obj "tmdb_id"
+    tvdb_id: _jint obj "tvdb_id"
+    imdb_id: _jstr obj "imdb_id"
+    rating: _jnum_str obj "rating"
+    on_watchlist: _jbool obj "on_watchlist"
+
+def fetch_discover_rows sess:ServerSession video_only:bool released_only:bool -> Array[DiscoverRow]
+  mut out: Array[DiscoverRow] = []
+  mut v_s = "false"
+  if video_only
+    v_s = "true"
+  mut r_s = "false"
+  if released_only
+    r_s = "true"
+  r = api_get sess "/api/discover?video=$v_s&released=$r_s" 20000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for robj in _jsplit_array r.body
+    key = _jstr robj "key"
+    title = _jstr robj "title"
+    items_raw = _jraw robj "items"
+    mut items: Array[DiscoverItem] = []
+    for iobj in _jsplit_array items_raw
+      items.push (_parse_discover_item iobj)
+    if not items.is_empty
+      out.push (DiscoverRow { key: key, title: title, items: items })
+  out
+
+def fetch_discover_genres sess:ServerSession -> Array[String]
+  mut out: Array[String] = []
+  r = api_get sess "/api/discover/genres" 10000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for elem in _jsplit_array r.body
+    if elem.length >= 2 and (str_byte_at elem 0) == 34
+      out.push (_decode_json_str elem 0)
+  out
+
+def fetch_discover_search sess:ServerSession query:String -> Array[DiscoverItem]
+  mut out: Array[DiscoverItem] = []
+  q = query.trim
+  if q.length < 2
+    return out
+  r = api_get sess "/api/discover/search?q=${_url_encode_q q}" 15000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for iobj in _jsplit_array r.body
+    out.push (_parse_discover_item iobj)
+  out
+
+def fetch_discover_genre_items sess:ServerSession genre:String video_only:bool released_only:bool -> Array[DiscoverItem]
+  mut out: Array[DiscoverItem] = []
+  mut v_s = "false"
+  if video_only
+    v_s = "true"
+  mut r_s = "false"
+  if released_only
+    r_s = "true"
+  r = api_get sess "/api/discover/row/popular_movies?page=1&genre=${_url_encode_q genre}&video=$v_s&released=$r_s" 15000
+  if r.status == 200 and (not r.body.is_empty)
+    for iobj in _jsplit_array r.body
+      out.push (_parse_discover_item iobj)
+  r2 = api_get sess "/api/discover/row/popular_series?page=1&genre=${_url_encode_q genre}&video=$v_s&released=$r_s" 15000
+  if r2.status == 200 and (not r2.body.is_empty)
+    for iobj in _jsplit_array r2.body
+      out.push (_parse_discover_item iobj)
+  out
+
+def discover_open sess:ServerSession it:DiscoverItem -> i64
+  if it.title_id > 0
+    return it.title_id
+  mut flds: Array[String] = [json.kv "kind" it.kind]
+  if it.tmdb_id > 0
+    flds.push (json.kv_int "tmdb_id" it.tmdb_id)
+  if it.tvdb_id > 0
+    flds.push (json.kv_int "tvdb_id" it.tvdb_id)
+  if not it.imdb_id.is_empty
+    flds.push (json.kv "imdb_id" it.imdb_id)
+  r = api_send sess "POST" "/api/discover/open" (json.obj flds) 15000
+  if r.status >= 200 and r.status < 300
+    return r.body.trim.to_i64 ?? 0
+  0
+
+def fetch_title_detail sess:ServerSession tid:i64 -> TitleDetail
+  empty_tc = TitleCard {
+    id: 0, kind: "movie", title: "", subtitle: "", year: 0, certification: "",
+    rating: "", overview: "", genres: "", runtime: 0, position: 0, watched: 0,
+    playable: false, on_disk: false, locked: false, fanart: "", poster: "",
+    tmdb_id: 0, tvdb_id: 0, imdb_id: "", accent_r: 24, accent_g: 58, accent_b: 52
+  }
+  r = api_get sess "/api/titles/$tid" 12000
+  if r.status != 200 or r.body.is_empty
+    return TitleDetail { ok: false, card: empty_tc, episodes: [], file_path: "", file_id: 0 }
+  b = r.body
+  card_raw = _jraw b "card"
+  mut tc = _parse_title_card card_raw
+  tc.overview = _jstr b "overview"
+  rt_min = _jint b "runtime"
+  if rt_min > 0
+    tc.runtime = rt_min * 60
+  pos_s = _jint b "position"
+  if pos_s > 0
+    tc.position = pos_s
+  if _jbool b "played"
+    tc.watched = 1
+  ## Genres array
+  mut g_list: Array[String] = []
+  for ge in _jsplit_array (_jraw b "genres")
+    if ge.length >= 2 and (str_byte_at ge 0) == 34
+      g_list.push (_decode_json_str ge 0)
+  tc.genres = g_list.join ", "
+
+  ## Files array
+  mut fpath = ""
+  mut fid: i64 = 0
+  for fobj in _jsplit_array (_jraw b "files")
+    if _jbool fobj "present" or fpath.is_empty
+      fpath = _jstr fobj "path"
+      fid = _jint fobj "id"
+      tc.on_disk = true
+      tc.playable = true
+      break
+
+  ## Episodes array
+  mut eps: Array[EpisodeItem] = []
+  for eobj in _jsplit_array (_jraw b "episodes")
+    ep_rt = _jint eobj "runtime"
+    ep_file_raw = _jraw eobj "file"
+    mut ep_fp = ""
+    mut ep_sz: i64 = 0
+    mut ep_present = _jbool eobj "present"
+    if not ep_file_raw.is_empty and ep_file_raw != "null"
+      ep_fp = _jstr ep_file_raw "path"
+      ep_sz = _jint ep_file_raw "size"
+      if _jbool ep_file_raw "present"
+        ep_present = true
+    eps.push (EpisodeItem {
+      id: _jint eobj "id",
+      title_id: tid,
+      season: _jint eobj "season",
+      number: _jint eobj "number",
+      name: _jstr eobj "name",
+      overview: _jstr eobj "overview",
+      air_date: _jstr eobj "air_date",
+      runtime: ep_rt * 60,
+      position: _jint eobj "position",
+      played: _jbool eobj "played",
+      present: ep_present,
+      file_path: ep_fp,
+      file_size: ep_sz
+    })
+  TitleDetail { ok: true, card: tc, episodes: eps, file_path: fpath, file_id: fid }
+
+def fetch_sources sess:ServerSession tid:i64 ep_id:i64 -> Array[StreamSource]
+  mut out: Array[StreamSource] = []
+  mut p = "/api/sources?title_id=$tid"
+  if ep_id > 0
+    p += "&episode_id=$ep_id"
+  r = api_get sess p 15000
+  if r.status != 200 or r.body.is_empty
+    return out
+  mut idx: i64 = 1
+  for sobj in _jsplit_array r.body
+    t = _jstr sobj "title"
+    q = core.parse_release_quality t "Any"
+    out.push (StreamSource {
+      id: idx,
+      title: t,
+      resolution: q.resolution,
+      source: q.source,
+      codec: q.codec,
+      audio: q.audio,
+      hdr: q.hdr,
+      size_bytes: _jint sobj "size",
+      seeders: _jint sobj "seeders",
+      cached: _jbool sobj "cached",
+      score: q.custom_format_score,
+      infohash: _jstr sobj "infohash"
+    })
+    idx += 1
+  out
+
+def fetch_calendar sess:ServerSession start_iso:String end_iso:String -> Array[CalendarEvent]
+  mut out: Array[CalendarEvent] = []
+  r = api_get sess "/api/calendar?start=$start_iso&end=$end_iso" 12000
+  if r.status != 200 or r.body.is_empty
+    return out
+  mut idx: i64 = 1
+  for cobj in _jsplit_array r.body
+    st_raw = _jstr cobj "start"
+    mut day_s = st_raw
+    mut time_s = ""
+    if st_raw.length >= 10
+      day_s = st_raw[0:10]
+    if st_raw.length >= 16 and (st_raw.contains "T")
+      time_s = st_raw[11:16]
+    out.push (CalendarEvent {
+      id: idx,
+      title_id: _jint cobj "title_id",
+      title: _jstr cobj "title",
+      subtitle: _jstr cobj "subtitle",
+      day: day_s,
+      time_str: time_s,
+      status: _jstr cobj "status",
+      live: _jbool cobj "live"
+    })
+    idx += 1
+  out
+
+def fetch_history sess:ServerSession -> Array[HistoryEntry]
+  mut out: Array[HistoryEntry] = []
+  r = api_get sess "/api/me/history" 10000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for hobj in _jsplit_array r.body
+    ls = _jstr hobj "last_seen"
+    mut dg = "Earlier"
+    if ls.length >= 10
+      dg = ls[0:10]
+    out.push (HistoryEntry {
+      id: _jint hobj "id",
+      title_id: _jint hobj "title_id",
+      title: _jstr hobj "title",
+      episode: _jstr hobj "episode",
+      device: _jstr hobj "device",
+      last_seen: ls,
+      position: _jint hobj "position",
+      day_group: dg
+    })
+  out
+
+def fetch_requests sess:ServerSession scope:String -> Array[MediaRequest]
+  mut out: Array[MediaRequest] = []
+  r = api_get sess "/api/requests?scope=${_url_encode_q scope}" 10000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for robj in _jsplit_array r.body
+    out.push (MediaRequest {
+      id: _jint robj "id",
+      title_id: _jint robj "title_id",
+      user_name: _jstr robj "user_name",
+      for_kid: _jbool robj "for_kid",
+      kind: _jstr robj "kind",
+      name: _jstr robj "name",
+      year: _jint robj "year",
+      seasons: "",
+      note: _jstr robj "note",
+      status: _jstr robj "status",
+      reason: _jstr robj "reason",
+      created_at: _jstr robj "created_at"
+    })
+  out
+
+def fetch_downloads sess:ServerSession -> Array[DownloadItem]
+  mut out: Array[DownloadItem] = []
+  r = api_get sess "/api/downloads" 10000
+  if r.status != 200 or r.body.is_empty
+    return out
+  items_raw = _jraw r.body "items"
+  for dobj in _jsplit_array items_raw
+    prog_raw = (_jraw dobj "progress").trim
+    mut pct: i64 = 0
+    if prog_raw == "1" or prog_raw == "1.0"
+      pct = 100
+    elif prog_raw.starts_with "0." and prog_raw.length >= 4
+      pct = prog_raw[2:4].to_i64 ?? 0
+    elif prog_raw.starts_with "0." and prog_raw.length == 3
+      pct = (prog_raw[2:3].to_i64 ?? 0) * 10
+    out.push (DownloadItem {
+      id: _jstr dobj "id",
+      title_id: _jint dobj "title_id",
+      title: _jstr dobj "name",
+      what: _jstr dobj "category",
+      source: _jstr dobj "source",
+      category: _jstr dobj "category",
+      cls: _jstr dobj "class",
+      state: _jstr dobj "state",
+      progress_pct: pct,
+      size_bytes: _jint dobj "size",
+      dl_speed: _jint dobj "speed",
+      eta_secs: _jint dobj "eta",
+      save_path: "",
+      error: _jstr dobj "error"
+    })
+  out
+
+def fetch_settings sess:ServerSession -> Array[SettingEntry]
+  mut out: Array[SettingEntry] = []
+  r = api_get sess "/api/settings" 10000
+  if r.status != 200 or r.body.is_empty
+    return out
+  for sobj in _jsplit_array r.body
+    kobj = _jraw sobj "kind"
+    ktype = _jstr kobj "type"
+    mut kind_s = "text"
+    if ktype == "toggle" or ktype == "bool"
+      kind_s = "bool"
+    elif ktype == "secret" or ktype == "password"
+      kind_s = "secret"
+    out.push (SettingEntry {
+      key: _jstr sobj "key",
+      section: _jstr sobj "section",
+      label: _jstr sobj "label",
+      help: _jstr sobj "help",
+      value: _jstr sobj "value",
+      default_val: _jstr sobj "default",
+      kind: kind_s,
+      advanced: _jbool sobj "advanced"
+    })
+  out
+
+def start_play sess:ServerSession tid:i64 ep_id:i64 -> PlayInfo
+  mut flds: Array[String] = [json.kv_int "title_id" tid]
+  if ep_id > 0
+    flds.push (json.kv_int "episode_id" ep_id)
+  ## Tell server our native libmpv supports direct play of all containers & codecs
+  caps = "\"caps\":{\"containers\":[\"mkv\",\"mp4\",\"webm\",\"avi\",\"ts\"],\"video\":[\"h264\",\"hevc\",\"vp9\",\"av1\"],\"audio\":[\"aac\",\"ac3\",\"eac3\",\"dts\",\"flac\",\"opus\",\"truehd\"]}"
+  body = "{${flds.join ","},$caps}"
+  r = api_send sess "POST" "/api/play" body 20000
+  if r.status < 200 or r.status >= 300 or r.body.is_empty
+    mut err = r.body.trim
+    if err.is_empty
+      err = "Server returned HTTP ${r.status}"
+    return PlayInfo { ok: false, url: "", session: "", file_id: 0, resume: 0, duration: 0, method: "", error: err }
+  b = r.body
+  raw_url = _jstr b "url"
+  mut full_url = raw_url
+  if (not raw_url.is_empty) and (not (raw_url.contains "://"))
+    full_url = "${sess.base_url}$raw_url"
+  PlayInfo
+    ok: not full_url.is_empty
+    url: full_url
+    session: _jstr b "session"
+    file_id: _jint b "file_id"
+    resume: _jint b "resume"
+    duration: _jint b "duration"
+    method: _jstr b "method"
+    error: ""
+
+def report_progress sess:ServerSession file_id:i64 session_id:String pos:i64 dur:i64 ended:bool -> ()
+  if not sess.connected or file_id <= 0
+    return ()
+  body = json.obj [
+    json.kv_int "file_id" file_id,
+    json.kv_int "position" pos,
+    json.kv_int "duration" dur,
+    json.kv_bool "ended" ended,
+    json.kv "session" session_id
+  ]
+  _ = api_send sess "POST" "/api/progress" body 5000
+  ()
+
+def stop_play sess:ServerSession session_id:String -> ()
+  if not sess.connected or session_id.is_empty
+    return ()
+  _ = api_send sess "DELETE" "/api/play/$session_id" "" 5000
+  ()
+
+def post_watched sess:ServerSession tid:i64 ep_id:i64 watched:bool -> ()
+  if not sess.connected
+    return ()
+  mut flds: Array[String] = [json.kv_int "title_id" tid, json.kv_bool "watched" watched]
+  if ep_id > 0
+    flds.push (json.kv_int "episode_id" ep_id)
+  _ = api_send sess "POST" "/api/watched" (json.obj flds) 8000
+  ()
+
+def post_private_mode sess:ServerSession on:bool -> ()
+  if not sess.connected
+    return ()
+  _ = api_send sess "POST" "/api/me/private" (json.obj [json.kv_bool "on" on]) 8000
+  ()
+
+def post_request sess:ServerSession tid:i64 -> bool
+  if not sess.connected
+    return false
+  r = api_send sess "POST" "/api/requests" (json.obj [json.kv_int "title_id" tid]) 10000
+  r.status >= 200 and r.status < 300
+
+def post_request_decision sess:ServerSession rid:i64 approve:bool -> bool
+  if not sess.connected
+    return false
+  mut act = "deny"
+  if approve
+    act = "approve"
+  body = json.obj [json.kv_bool "follow" true, json.kv "reason" ""]
+  r = api_send sess "POST" "/api/requests/$rid/$act" body 10000
+  r.status >= 200 and r.status < 300
+
+def delete_history_entry sess:ServerSession hid:i64 -> ()
+  if not sess.connected
+    return ()
+  _ = api_send sess "DELETE" "/api/me/history/$hid" "" 8000
+  ()
+
+def clear_history sess:ServerSession -> ()
+  if not sess.connected
+    return ()
+  _ = api_send sess "DELETE" "/api/me/history" "" 8000
+  ()
+
+def patch_setting sess:ServerSession key:String val:String -> bool
+  if not sess.connected
+    return false
+  r = api_send sess "PATCH" "/api/settings" (json.obj [json.kv key val]) 8000
+  r.status >= 200 and r.status < 300
+
+def post_download_speed sess:ServerSession mode:String -> ()
+  if not sess.connected
+    return ()
+  _ = api_send sess "POST" "/api/downloads/speed" (json.obj [json.kv "mode" mode]) 8000
+  ()
