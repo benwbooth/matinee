@@ -139,9 +139,32 @@ def build_subtitle_panel ps:PlayerState th:MatineeTheme -> El
       _sub_pill "Smaller" false "player:subscale:-10" th,
       _sub_pill "Larger" false "player:subscale:10" th
     ],
+    ui.Row spacing=8 height=28 children=[
+      ui.Label text="Height (${ps.sub_pos}%)" size=12 fg=th.fg flex=1,
+      _sub_pill "Higher" false "player:subpos:-5" th,
+      _sub_pill "Lower" false "player:subpos:5" th
+    ],
     ui.Divider,
     ui.Label text="AUDIO" size=11 bold=true fg=th.fg_secondary height=16,
     ui.Column spacing=2 children=aud_rows
+  ]
+
+def build_key_guide_panel th:MatineeTheme -> El
+  ui.Card pad=18 spacing=8 width=340 radius=14 bg=th.glass border=th.glass_rim children=[
+    ui.Row spacing=8 height=26 children=[
+      ui.Label text="Player Shortcuts" size=15 bold=true fg=th.fg flex=1,
+      ui.Button text="✕" width=26 height=26 pad=0 radius=13 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:keyguide"
+    ],
+    ui.Divider,
+    ui.Row spacing=8 height=20 children=[ui.Label text="Play / Pause" size=12 fg=th.fg flex=1, ui.Label text="Space / K" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Seek ±10s" size=12 fg=th.fg flex=1, ui.Label text="← / → / J / L" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Volume / Mute" size=12 fg=th.fg flex=1, ui.Label text="↑ / ↓ / M" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Auto Crop" size=12 fg=th.fg flex=1, ui.Label text="C" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Subtitles Panel" size=12 fg=th.fg flex=1, ui.Label text="S" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Subtitle Size" size=12 fg=th.fg flex=1, ui.Label text="[ / ]" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Next Audio Track" size=12 fg=th.fg flex=1, ui.Label text="A" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Next Episode" size=12 fg=th.fg flex=1, ui.Label text="N" size=12 mono=true fg=th.fg_secondary width=110 align=2],
+    ui.Row spacing=8 height=20 children=[ui.Label text="Close Player" size=12 fg=th.fg flex=1, ui.Label text="Esc" size=12 mono=true fg=th.fg_secondary width=110 align=2]
   ]
 
 def build_player_view ps:PlayerState win_w:i64 win_h:i64 th:MatineeTheme -> El
@@ -159,6 +182,14 @@ def build_player_view ps:PlayerState win_w:i64 win_h:i64 th:MatineeTheme -> El
   mut hw_badge = "Software"
   if ps.vaapi_active
     hw_badge = "VAAPI · libmpv"
+  mut vol_lbl = "🔊 ${ps.volume}%"
+  if ps.muted or ps.volume == 0
+    vol_lbl = "🔇 Muted"
+  mut mot_lbl = "Motion: Off"
+  if ps.motion_mode == "smooth"
+    mot_lbl = "Motion: Smooth"
+  elif ps.motion_mode == "framegen"
+    mot_lbl = "Motion: RIFE"
 
   mut mid_kids: Array[El] = [
     ui.Column spacing=8 flex=1 children=[
@@ -178,19 +209,25 @@ def build_player_view ps:PlayerState win_w:i64 win_h:i64 th:MatineeTheme -> El
   ]
   if ps.sub_panel_open
     mid_kids.push (build_subtitle_panel ps th)
+  elif ps.key_guide_open
+    mid_kids.push (build_key_guide_panel th)
+
+  mut top_kids: Array[El] = [
+    ui.Button text="← Back" height=30 pad=14 radius=15 size=13 bold=true has_bg=true bg=th.field has_fg=true fg=th.fg action="player:close",
+    ui.Column spacing=2 flex=1 children=[
+      ui.Label text=ps.title_name size=15 bold=true fg=th.fg height=20,
+      ui.Label text=ps.subtitle_line size=11 fg=th.fg_secondary height=16
+    ],
+    ui.Button text="Skip Intro" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:skip_intro"
+  ]
+  if ps.episode_id > 0
+    top_kids.push (ui.Button text="Next Ep ›" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:next_ep")
+  top_kids.push (ui.ChromeButtons)
 
   mut root_kids: Array[El] = [
     ## Top bar
-    ui.Row spacing=10 pad=14 height=56 has_bg=true bg=(ui.rgba 10 10 14 230) children=[
-      ui.Button text="← Back" height=30 pad=14 radius=15 size=13 bold=true has_bg=true bg=th.field has_fg=true fg=th.fg action="player:close",
-      ui.Column spacing=2 flex=1 children=[
-        ui.Label text=ps.title_name size=15 bold=true fg=th.fg height=20,
-        ui.Label text=ps.subtitle_line size=11 fg=th.fg_secondary height=16
-      ],
-      ui.Button text="Skip Intro" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:skip_intro",
-      ui.ChromeButtons
-    ],
-    ## Video stage + optional SubtitlePanel
+    ui.Row spacing=10 pad=14 height=56 has_bg=true bg=(ui.rgba 10 10 14 230) children=top_kids,
+    ## Video stage + optional SubtitlePanel / KeyGuide
     ui.Row spacing=16 pad=20 flex=1 children=mid_kids,
     ## Bottom transport OSD
     ui.Column spacing=8 pad=18 has_bg=true bg=(ui.rgba 12 12 16 240) children=[
@@ -199,11 +236,15 @@ def build_player_view ps:PlayerState win_w:i64 win_h:i64 th:MatineeTheme -> El
         ui.Column flex=1 children=[ui.Progress value=pct height=8],
         ui.Label text=dur_str size=12 mono=true fg=th.fg_secondary width=56 align=2
       ],
-      ui.Row spacing=10 height=34 children=[
-        ui.Button text="-10s" height=30 pad=12 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:-10",
-        ui.Button text=play_lbl height=32 pad=18 radius=16 size=13 bold=true primary=true has_bg=true bg=th.accent has_fg=true fg=th.accent_text action="player:toggle_pause",
-        ui.Button text="+10s" height=30 pad=12 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:10",
+      ui.Row spacing=8 height=34 children=[
+        ui.Button text="-10s" height=30 pad=10 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:-10",
+        ui.Button text=play_lbl height=32 pad=16 radius=16 size=13 bold=true primary=true has_bg=true bg=th.accent has_fg=true fg=th.accent_text action="player:toggle_pause",
+        ui.Button text="+10s" height=30 pad=10 radius=15 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:seek:10",
+        ui.Button text="-" width=28 height=28 pad=0 radius=14 size=13 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:vol:-10",
+        _sub_pill vol_lbl ps.muted "player:mute" th,
+        ui.Button text="+" width=28 height=28 pad=0 radius=14 size=13 has_bg=true bg=th.field has_fg=true fg=th.fg action="player:vol:10",
         ui.Spacer flex=1,
+        _sub_pill mot_lbl (ps.motion_mode != "off") "player:motion:cycle" th,
         _sub_pill crop_lbl ps.auto_crop "player:autocrop" th,
         _sub_pill "Subtitles" ps.sub_panel_open "player:subpanel:toggle" th,
         _sub_pill "Audio" false "player:audiotrack:next" th,

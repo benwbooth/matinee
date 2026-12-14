@@ -35,6 +35,9 @@ struct AppState
   ## CalendarView state
   cal_mode: String
   cal_month_offset: i64
+  cal_day_offset: i64
+  ## HomeView row scroll state
+  home_row_offset: i64
   ## RequestsView state
   req_scope: String
   ## DownloadsView state
@@ -46,6 +49,9 @@ struct AppState
   ## ServerSettingsView state
   srv_group: String
   srv_query: String
+  srv_search_focused: bool
+  srv_edit_key: String
+  srv_edit_val: String
   srv_advanced: bool
   ## Popups, Sheets & Toast
   active_menu: String
@@ -237,19 +243,26 @@ def _poster_card t:TitleCard card_w:i64 th:MatineeTheme -> El
     ui.Label text=sub size=11 fg=th.fg_secondary width=card_w height=15
   ]
 
-def _poster_row title_txt:String items:Array[TitleCard] show_arrow:bool th:MatineeTheme -> El
+def _poster_row title_txt:String items:Array[TitleCard] show_arrow:bool row_offset:i64 th:MatineeTheme -> El
+  mut start_i = row_offset
+  if start_i < 0
+    start_i = 0
+  if start_i >= items.length
+    start_i = 0
   mut cards: Array[El] = []
-  mut i: i64 = 0
-  while i < items.length and i < 7
+  mut i: i64 = start_i
+  while i < items.length and cards.length < 7
     cards.push (_poster_card items[i] 149 th)
     i += 1
   mut hdr_kids: Array[El] = [
     ui.Label text=title_txt size=16 bold=true fg=th.fg height=21 flex=1
   ]
-  if show_arrow
-    hdr_kids.push (ui.Row width=1 height=1 action="rowarrow:movies" children=[])
+  if show_arrow and items.length > 5
+    if start_i > 0
+      hdr_kids.push (ui.Button text="‹" width=26 height=22 pad=0 radius=11 size=14 bold=true has_bg=true bg=th.field has_fg=true fg=th.fg action="home:row:prev")
+    hdr_kids.push (ui.Button text="›" width=26 height=22 pad=0 radius=11 size=14 bold=true has_bg=true bg=th.field has_fg=true fg=th.fg action="home:row:next")
   ui.Column spacing=10 pad=0 children=[
-    ui.Row spacing=0 pad=0 height=21 children=hdr_kids,
+    ui.Row spacing=6 pad=0 height=22 children=hdr_kids,
     ui.Row spacing=16 pad=0 children=cards
   ]
 
@@ -307,8 +320,8 @@ def _build_home_view st:AppState th:MatineeTheme -> El
       ui.Column width=24 children=[],
       ui.Column spacing=28 pad=0 flex=1 children=[
         hero,
-        _poster_row "Continue watching" cw_items true th,
-        _poster_row "Recently added" recent false th
+        _poster_row "Continue watching" cw_items true st.home_row_offset th,
+        _poster_row "Recently added" recent false 0 th
       ],
       ui.Column width=24 children=[]
     ]
@@ -378,20 +391,63 @@ def _build_title_view store:MatineeStore st:AppState th:MatineeTheme -> El
   if t.watched > 0
     watch_lbl = "Watched ✓"
 
+  mut hdr_btns: Array[El] = [
+    _pill_btn play_lbl "play:title:${t.id}" true th,
+    _pill_btn "Sources" "sheet:sources:${t.id}" false th,
+    _pill_btn watch_lbl "title:toggle_watched:${t.id}" false th
+  ]
+  if not t.on_disk
+    hdr_btns.push (_pill_btn "+ Request" "title:request:${t.id}" false th)
+
   hdr_card = ui.Card pad=28 spacing=10 radius=14 bg=th.card border=th.separator children=[
     ui.Label text="${t.year}  ·  ${t.certification}  ·  ★ ${t.rating}  ·  ${t.genres}" size=12 bold=true fg=th.blue height=18,
     ui.Label text=t.title size=28 bold=true fg=th.fg height=36,
     ui.WrapLabel text=t.overview size=13 fg=th.fg_secondary,
-    ui.Row spacing=10 pad=0 height=38 children=[
-      _pill_btn play_lbl "play:title:${t.id}" true th,
-      _pill_btn "Sources" "sheet:sources:${t.id}" false th,
-      _pill_btn watch_lbl "title:toggle_watched:${t.id}" false th
-    ]
+    ui.Row spacing=10 pad=0 height=38 children=hdr_btns
   ]
 
+  ## Collect unique seasons sorted ascending
+  mut seasons: Array[i64] = []
+  for ep in eps
+    mut seen = false
+    for sn in seasons
+      if sn == ep.season
+        seen = true
+        break
+    if not seen
+      seasons.push ep.season
+
+  mut active_season = st.selected_season
+  if not seasons.is_empty
+    mut has_sel = false
+    for sn in seasons
+      if sn == active_season
+        has_sel = true
+        break
+    if not has_sel
+      active_season = seasons[seasons.length - 1]
+
   mut ep_cards: Array[El] = []
-  if not eps.is_empty
+  if not seasons.is_empty
+    mut s_lbls: Array[String] = []
+    mut s_acts: Array[String] = []
+    mut s_idx: i64 = 0
+    mut si: i64 = 0
+    while si < seasons.length
+      sn = seasons[si]
+      s_lbls.push "Season $sn"
+      s_acts.push "title:season:$sn"
+      if sn == active_season
+        s_idx = si
+      si += 1
+    ep_cards.push (ui.Row spacing=10 pad=0 height=34 children=[
+      _segmented s_lbls s_acts s_idx th,
+      ui.Spacer flex=1,
+      _pill_btn "Mark Season Watched" "title:season_watched:$active_season" false th
+    ])
     for ep in eps
+      if ep.season != active_season
+        continue
       code = theme.episode_code ep.season ep.number
       mut st_txt = "On the drive"
       mut st_fg = th.good
@@ -401,16 +457,20 @@ def _build_title_view store:MatineeStore st:AppState th:MatineeTheme -> El
       elif ep.played
         st_txt = "Watched"
         st_fg = th.fg_secondary
+      mut w_btn_txt = "Mark Watched"
+      if ep.played
+        w_btn_txt = "Watched ✓"
       ep_cards.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="play:ep:${ep.id}" children=[
-        ui.Row spacing=10 height=22 children=[
+        ui.Row spacing=10 height=24 children=[
           ui.Label text="$code  ·  ${ep.name}" size=13 bold=true fg=th.fg flex=1,
-          ui.Label text=st_txt size=11 bold=true fg=st_fg width=90 align=2
+          ui.Label text=st_txt size=11 bold=true fg=st_fg width=84 align=2,
+          ui.Button text=w_btn_txt height=24 pad=10 radius=12 size=11 has_bg=true bg=th.field has_fg=true fg=th.fg_secondary action="ep:toggle_watched:${ep.id}"
         ],
         ui.WrapLabel text=ep.overview size=12 fg=th.fg_secondary
       ])
 
   mut stream_cards: Array[El] = [
-    ui.Label text="StreamsPanel" size=15 bold=true fg=th.fg height=22,
+    ui.Label text="Streams" size=15 bold=true fg=th.fg height=22,
     ui.Label text="Instant debrid & torrent releases" size=12 fg=th.fg_secondary height=18
   ]
   for s in sources
@@ -461,21 +521,38 @@ def _build_discover_view st:AppState th:MatineeTheme -> El
     ui.Spacer flex=1
   ]
 
+  qlow = st.search_query.trim.to_lower
   mut filtered: Array[TitleCard] = []
   for t in st.titles
-    if st.disc_genre.is_empty or (t.genres.to_lower.contains (st.disc_genre.to_lower))
-      filtered.push t
+    if st.disc_released_only and t.year > 2026
+      continue
+    if st.disc_video_only and (not t.playable)
+      continue
+    if (not st.disc_genre.is_empty) and (not (t.genres.to_lower.contains (st.disc_genre.to_lower)))
+      continue
+    if (not qlow.is_empty) and (not (t.title.to_lower.contains qlow)) and (not (t.genres.to_lower.contains qlow))
+      continue
+    filtered.push t
 
   mut cards: Array[El] = []
   for t in filtered
     cards.push (_poster_card t 152 th)
 
-  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=18 flex=1 children=[
+  mut heading = "Trending & Popular (${filtered.length})"
+  if not qlow.is_empty
+    heading = "Results for \"${st.search_query.trim}\" (${filtered.length})"
+
+  mut body: Array[El] = [
     filters,
     ui.Row spacing=8 pad=0 height=30 children=g_pills,
-    ui.Label text="Trending & Popular" size=16 bold=true fg=th.fg height=24,
-    ui.Flow spacing=16 pad=0 children=cards
+    ui.Label text=heading size=16 bold=true fg=th.fg height=24
   ]
+  if cards.is_empty
+    body.push (ui.Label text="No titles match these filters." size=14 fg=th.fg_secondary height=36)
+  else
+    body.push (ui.Flow spacing=16 pad=0 children=cards)
+
+  ui.Scroll scroll_y=st.scroll_y pad=24 spacing=18 flex=1 children=body
 
 ## ── CalendarView ─────────────────────────────────────────────────────────────
 
@@ -490,6 +567,65 @@ def _cal_status_color status:String live:bool th:MatineeTheme -> Color
     return th.blue
   th.fg_tertiary
 
+def _is_leap y:i64 -> bool
+  ((y % 4) == 0 and (y % 100) != 0) or ((y % 400) == 0)
+
+def _days_in_month y:i64 m:i64 -> i64
+  if m == 2
+    if _is_leap y
+      return 29
+    return 28
+  if m == 4 or m == 6 or m == 9 or m == 11
+    return 30
+  31
+
+def _month_name m:i64 -> String
+  names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+  if m >= 1 and m <= 12
+    return names[m - 1]
+  "December"
+
+def _month_short m:i64 -> String
+  names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  if m >= 1 and m <= 12
+    return names[m - 1]
+  "Dec"
+
+def _weekday_mon0 y_in:i64 m:i64 d:i64 -> i64
+  t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+  mut y = y_in
+  if m < 3
+    y -= 1
+  sun0 = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7
+  (sun0 + 6) % 7
+
+def _add_days_ymd y_in:i64 m_in:i64 d_in:i64 delta:i64 -> Array[i64]
+  mut y = y_in
+  mut m = m_in
+  mut d = d_in + delta
+  while d > (_days_in_month y m)
+    d -= _days_in_month y m
+    m += 1
+    if m > 12
+      m = 1
+      y += 1
+  while d < 1
+    m -= 1
+    if m < 1
+      m = 12
+      y -= 1
+    d += _days_in_month y m
+  [y, m, d]
+
+def _iso_ymd y:i64 m:i64 d:i64 -> String
+  mut ms = "$m"
+  if m < 10
+    ms = "0$m"
+  mut ds = "$d"
+  if d < 10
+    ds = "0$d"
+  "$y-$ms-$ds"
+
 def _build_calendar_view st:AppState th:MatineeTheme -> El
   modes = ["day", "week", "month", "agenda"]
   mut m_idx: i64 = 2
@@ -499,60 +635,78 @@ def _build_calendar_view st:AppState th:MatineeTheme -> El
       m_idx = i
     i += 1
 
-  bar = ui.Row spacing=12 pad=0 height=34 children=[
-    _segmented ["Day", "Week", "Month", "Agenda"] ["cal:mode:day", "cal:mode:week", "cal:mode:month", "cal:mode:agenda"] m_idx th,
-    ui.Row spacing=6 pad=0 height=30 children=[
+  ## Compute active month (from base 2026-12) and active day (from base 2026-12-12)
+  total_m = (2026 * 12 + 11) + st.cal_month_offset
+  cur_y = total_m / 12
+  cur_m = (total_m % 12) + 1
+  anchor_ymd = _add_days_ymd 2026 12 12 st.cal_day_offset
+  ay = anchor_ymd[0]
+  am = anchor_ymd[1]
+  ad = anchor_ymd[2]
+  anchor_iso = _iso_ymd ay am ad
+  a_dow = _weekday_mon0 ay am ad
+  wk_start = _add_days_ymd ay am ad (0 - a_dow)
+  wk_end = _add_days_ymd wk_start[0] wk_start[1] wk_start[2] 6
+
+  mut heading = "${_month_name cur_m} $cur_y"
+  if st.cal_mode == "day"
+    dow_full = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    heading = "${dow_full[a_dow]} $ad ${_month_name am} $ay"
+  elif st.cal_mode == "week"
+    heading = "${wk_start[2]} ${_month_short wk_start[1]} – ${wk_end[2]} ${_month_short wk_end[1]} ${wk_end[0]}"
+  elif st.cal_mode == "agenda"
+    heading = "Coming up"
+
+  mut bar_kids: Array[El] = [
+    _segmented ["Day", "Week", "Month", "Agenda"] ["cal:mode:day", "cal:mode:week", "cal:mode:month", "cal:mode:agenda"] m_idx th
+  ]
+  if st.cal_mode != "agenda"
+    bar_kids.push (ui.Row spacing=6 pad=0 height=30 children=[
       ui.Button text="‹" width=30 height=28 pad=0 radius=14 size=14 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:step:-1",
       ui.Button text="Today" height=28 pad=12 radius=14 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:today",
       ui.Button text="›" width=30 height=28 pad=0 radius=14 size=14 has_bg=true bg=th.field has_fg=true fg=th.fg action="cal:step:1"
-    ],
-    ui.Label text="December 2026" size=16 bold=true fg=th.fg height=24,
-    ui.Row spacing=12 pad=0 height=24 children=[
-      ui.Label text="● On the drive" size=11 fg=th.good height=18,
-      ui.Label text="● Missing" size=11 fg=th.danger height=18,
-      ui.Label text="● Coming" size=11 fg=th.fg_tertiary height=18,
-      ui.Label text="● On air" size=11 fg=th.blue height=18
-    ]
-  ]
+    ])
+  bar_kids.push (ui.Label text=heading size=16 bold=true fg=th.fg height=24)
+  bar_kids.push (ui.Spacer flex=1)
+  bar_kids.push (ui.Row spacing=12 pad=0 height=24 children=[
+    ui.Label text="● On the drive" size=11 fg=th.good height=18,
+    ui.Label text="● Missing" size=11 fg=th.danger height=18,
+    ui.Label text="● Coming" size=11 fg=th.fg_tertiary height=18,
+    ui.Label text="● On air" size=11 fg=th.blue height=18
+  ])
+  bar = ui.Row spacing=12 pad=0 height=34 children=bar_kids
 
   mut body_nodes: Array[El] = [bar]
+  dows = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
   if st.cal_mode == "month"
-    dows = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     mut dow_hdrs: Array[El] = []
     for dw in dows
       dow_hdrs.push (ui.Label text=dw size=11 bold=true fg=th.fg_secondary flex=1 height=18 align=1)
     body_nodes.push (ui.Row spacing=6 pad=0 height=20 children=dow_hdrs)
 
-    ## 5 weeks covering Nov 30 - Jan 3 (matches /tmp/matinee-ben_qt.png!)
-    week_starts = [30, 7, 14, 21, 28]
+    first_dow = _weekday_mon0 cur_y cur_m 1
+    grid_start = _add_days_ymd cur_y cur_m 1 (0 - first_dow)
     mut wi: i64 = 0
-    while wi < week_starts.length
+    while wi < 5
       mut row_cells: Array[El] = []
       mut di: i64 = 0
       while di < 7
-        mut day_num = week_starts[wi] + di
-        mut iso_day = "2026-12-01"
-        if wi == 0 and di == 0
-          day_num = 30
-          iso_day = "2026-11-30"
-        elif wi == 4 and di >= 4
-          day_num = di - 3
-          iso_day = "2027-01-0$day_num"
-        else
-          if wi == 0 and di > 0
-            day_num = di
-          if day_num < 10
-            iso_day = "2026-12-0$day_num"
-          else
-            iso_day = "2026-12-$day_num"
-
+        c_ymd = _add_days_ymd grid_start[0] grid_start[1] grid_start[2] (wi * 7 + di)
+        iso_day = _iso_ymd c_ymd[0] c_ymd[1] c_ymd[2]
+        day_num = c_ymd[2]
+        in_month = c_ymd[1] == cur_m
         is_today = iso_day == "2026-12-12"
         mut cell_bg = th.card
         mut cell_bd = th.separator
         mut num_fg = th.fg_secondary
+        if not in_month
+          num_fg = th.fg_tertiary
         if is_today
-          cell_bg = ui.rgb 36 14 20
+          if th.dark
+            cell_bg = ui.rgb 36 14 20
+          else
+            cell_bg = ui.rgb 250 232 236
           cell_bd = th.accent
           num_fg = th.accent_bright
 
@@ -574,8 +728,58 @@ def _build_calendar_view st:AppState th:MatineeTheme -> El
         di += 1
       body_nodes.push (ui.Row spacing=6 pad=0 height=126 children=row_cells)
       wi += 1
+  elif st.cal_mode == "week"
+    mut wk_cols: Array[El] = []
+    mut di: i64 = 0
+    while di < 7
+      c_ymd = _add_days_ymd wk_start[0] wk_start[1] wk_start[2] di
+      iso_day = _iso_ymd c_ymd[0] c_ymd[1] c_ymd[2]
+      is_today = iso_day == "2026-12-12"
+      mut cell_bg = th.card
+      mut cell_bd = th.separator
+      mut num_fg = th.fg
+      if is_today
+        if th.dark
+          cell_bg = ui.rgb 36 14 20
+        else
+          cell_bg = ui.rgb 250 232 236
+        cell_bd = th.accent
+        num_fg = th.accent_bright
+      mut col_items: Array[El] = [
+        ui.Label text=dows[di] size=11 bold=true fg=th.fg_secondary height=16,
+        ui.Label text="${c_ymd[2]}" size=18 bold=true fg=num_fg height=24
+      ]
+      for ev in st.calendar_events
+        if ev.day == iso_day
+          sc = _cal_status_color ev.status ev.live th
+          col_items.push (ui.Row spacing=6 pad=6 height=44 radius=6 has_bg=true bg=th.field action="open:title:${ev.title_id}" children=[
+            ui.Column width=3 height=32 has_bg=true bg=sc children=[],
+            ui.Column spacing=2 flex=1 children=[
+              ui.Label text=ev.title size=11 bold=true fg=th.fg height=15,
+              ui.Label text="${ev.time_str} · ${ev.subtitle}" size=10 fg=th.fg_secondary height=14
+            ]
+          ])
+      wk_cols.push (ui.Card pad=10 spacing=6 flex=1 height=520 radius=10 bg=cell_bg border=cell_bd children=col_items)
+      di += 1
+    body_nodes.push (ui.Row spacing=6 pad=0 height=524 children=wk_cols)
+  elif st.cal_mode == "day"
+    mut day_cnt: i64 = 0
+    for ev in st.calendar_events
+      if ev.day == anchor_iso
+        day_cnt += 1
+        sc = _cal_status_color ev.status ev.live th
+        body_nodes.push (ui.Card pad=14 spacing=4 radius=10 bg=th.card border=th.separator action="open:title:${ev.title_id}" children=[
+          ui.Row spacing=12 height=24 children=[
+            ui.Column width=4 height=20 has_bg=true bg=sc children=[],
+            ui.Label text=ev.title size=14 bold=true fg=th.fg flex=1,
+            ui.Label text="${ev.time_str}  ·  ${ev.status}" size=12 fg=th.fg_secondary width=180 align=2
+          ],
+          ui.Label text=ev.subtitle size=12 fg=th.fg_secondary height=18
+        ])
+    if day_cnt == 0
+      body_nodes.push (ui.Label text="Nothing on this day." size=15 fg=th.fg_secondary height=40)
   else
-    ## Day / Week / Agenda event cards
+    ## Agenda event cards
     for ev in st.calendar_events
       sc = _cal_status_color ev.status ev.live th
       body_nodes.push (ui.Card pad=12 spacing=4 radius=10 bg=th.card border=th.separator action="open:title:${ev.title_id}" children=[
@@ -707,6 +911,8 @@ def _build_downloads_view st:AppState th:MatineeTheme -> El
 
   mut rows: Array[El] = [bar]
   for d in st.downloads_list
+    if st.dl_mine_only and (not (d.category.starts_with "matinee-"))
+      continue
     if st.dl_filter == "active" and d.cls != "dl" and d.cls != "cloud" and d.cls != "stalled"
       continue
     if st.dl_filter == "done" and d.cls != "done"
@@ -731,12 +937,21 @@ def _build_downloads_view st:AppState th:MatineeTheme -> El
   ui.Scroll scroll_y=st.scroll_y pad=24 spacing=12 flex=1 children=rows
 
 def _build_downloads_strip st:AppState th:MatineeTheme -> El
+  if st.me.role != "owner" or st.page == "downloads"
+    return ui.Row height=0 children=[]
   mut active: Array[DownloadItem] = []
   for d in st.downloads_list
     if d.state == "downloading" or d.state == "importing"
       active.push d
-  if active.is_empty or st.dl_strip_hidden or st.page == "downloads"
+  if active.is_empty
     return ui.Row height=0 children=[]
+
+  if st.dl_strip_hidden
+    return ui.Popup x=(st.win_w - 84) y=(st.win_h - 52) width=68 dismiss_action="" children=[
+      ui.Card pad=8 spacing=0 width=68 radius=16 bg=th.glass border=th.glass_rim action="dlstrip:show" children=[
+        ui.Label text="↓ ${active.length}" size=12 bold=true fg=th.fg align=1 height=18
+      ]
+    ]
 
   first = active[0]
   summary = "↓  ${active.length} downloading   ·   ${first.title} ${first.what}  ${first.progress_pct}%"
@@ -744,18 +959,23 @@ def _build_downloads_strip st:AppState th:MatineeTheme -> El
   if st.dl_strip_open
     chev = "▾"
   mut kids: Array[El] = [
-    ui.Row spacing=8 pad=0 height=23 action="dlstrip:toggle" children=[
-      ui.Label text=summary size=12 bold=true fg=th.fg flex=1,
-      ui.Label text=chev size=12 fg=th.fg_secondary width=18 align=2,
-      ui.Label text="×" size=14 fg=th.fg_secondary width=18 align=1
+    ui.Row spacing=8 pad=0 height=24 children=[
+      ui.Row spacing=6 pad=0 height=24 flex=1 action="dlstrip:toggle" children=[
+        ui.Label text=summary size=12 bold=true fg=th.fg flex=1,
+        ui.Label text=chev size=12 fg=th.fg_secondary width=18 align=2
+      ],
+      ui.Button text="×" width=24 height=24 pad=0 radius=12 size=14 has_bg=true bg=th.transparent has_fg=true fg=th.fg_secondary action="dlstrip:hide"
     ]
   ]
   mut y_pos = st.win_h - 60
   if st.dl_strip_open
-    y_pos = st.win_h - 170
+    y_pos = st.win_h - (100 + active.length * 36)
     for d in active
-      kids.push (ui.Row spacing=8 pad=0 height=20 children=[
-        ui.Label text="${d.title} ${d.what}" size=11 fg=th.fg_secondary flex=1,
+      mut row_act = ""
+      if d.title_id > 0
+        row_act = "open:title:${d.title_id}"
+      kids.push (ui.Row spacing=8 pad=0 height=20 action=row_act children=[
+        ui.Label text="${d.title} ${d.what} ›" size=11 fg=th.fg flex=1,
         ui.Label text="${d.progress_pct}%" size=11 mono=true fg=th.blue width=40 align=2
       ])
       kids.push (ui.Progress value=d.progress_pct height=4)
@@ -785,7 +1005,7 @@ def _build_server_settings_view st:AppState th:MatineeTheme -> El
   ]
 
   mut nav_items: Array[El] = [
-    ui.TextField text=st.srv_query placeholder="Find a setting" focused=false width=210 action="srv:search",
+    ui.TextField text=st.srv_query placeholder="Find a setting" focused=st.srv_search_focused width=210 action="srv:search",
     ui.Row height=6 children=[]
   ]
   for g in groups
@@ -840,12 +1060,17 @@ def _build_server_settings_view st:AppState th:MatineeTheme -> El
       if not match_g
         continue
 
-    mut ctrl = ui.Label text=s.value size=12 mono=true fg=th.fg width=220 align=2
+    mut ctrl = ui.Button text=s.value height=26 pad=10 radius=8 size=12 has_bg=true bg=th.field has_fg=true fg=th.fg action="srv:edit:${s.key}"
     if s.kind == "bool"
       is_chk = s.value == "true"
       ctrl = ui.Switch label="" checked=is_chk width=44 action="srv:toggle:${s.key}"
+    elif st.srv_edit_key == s.key
+      ctrl = ui.Row spacing=6 height=30 children=[
+        ui.TextField text=st.srv_edit_val placeholder=s.default_val focused=true width=200 action="srv:edit:${s.key}",
+        _pill_btn "Save" "srv:save:${s.key}" true th
+      ]
     setting_cards.push (ui.Card pad=14 spacing=4 radius=12 bg=th.card border=th.separator children=[
-      ui.Row spacing=12 height=26 children=[
+      ui.Row spacing=12 height=30 children=[
         ui.Label text=s.label size=14 bold=true fg=th.fg flex=1,
         ctrl
       ],
@@ -882,14 +1107,18 @@ def _centered_sheet st:AppState card_w:i64 card_h:i64 card_el:El -> El
   ]
 
 def _build_overlay st:AppState th:MatineeTheme -> El
-  glass_bg = ui.rgba 24 26 32 232
-  glass_rim = ui.rgba 255 255 255 46
+  glass_bg = th.glass_menu
+  glass_rim = th.glass_rim
 
   if st.active_menu == "app"
     return ui.Popup x=(st.win_w - 250) y=54 width=230 dismiss_action="menu:close" children=[
       ui.Card pad=6 spacing=2 width=230 radius=12 bg=glass_bg border=glass_rim children=[
         _glass_menu_item "Home" "nav:home" (st.page == "home") th,
         _glass_menu_item "Discover" "nav:discover" (st.page == "discover") th,
+        _glass_menu_item "Movies" "nav:movies" (st.page == "movies") th,
+        _glass_menu_item "Shows" "nav:shows" (st.page == "shows") th,
+        _glass_menu_item "Sports" "nav:sports" (st.page == "sports") th,
+        ui.Divider,
         _glass_menu_item "Calendar" "nav:calendar" (st.page == "calendar") th,
         _glass_menu_item "History" "nav:history" (st.page == "history") th,
         _glass_menu_item "Requests" "nav:requests" (st.page == "requests") th,
@@ -906,16 +1135,18 @@ def _build_overlay st:AppState th:MatineeTheme -> El
     ]
 
   if st.active_menu == "account"
+    mut acct_items: Array[El] = []
+    if st.me.role == "owner" or st.me.role == "adult"
+      acct_items.push (_glass_menu_item "Incognito" "account:incognito" st.me.private_mode th)
+      acct_items.push ui.Divider
+    if st.me.role == "owner"
+      acct_items.push (_glass_menu_item "Server Settings…" "nav:server" false th)
+    acct_items.push (_glass_menu_item "App Settings…" "sheet:settings" false th)
+    acct_items.push ui.Divider
+    acct_items.push (_glass_menu_item "Switch Server or Account…" "sheet:signin" false th)
+    acct_items.push (_glass_menu_item "Sign Out" "account:signout" false th)
     return ui.Popup x=12 y=(st.win_h - 245) width=230 dismiss_action="menu:close" children=[
-      ui.Card pad=6 spacing=2 width=230 radius=12 bg=glass_bg border=glass_rim children=[
-        _glass_menu_item "Incognito" "account:incognito" st.me.private_mode th,
-        ui.Divider,
-        _glass_menu_item "Server Settings…" "nav:server" false th,
-        _glass_menu_item "App Settings…" "sheet:settings" false th,
-        ui.Divider,
-        _glass_menu_item "Switch Server or Account…" "sheet:signin" false th,
-        _glass_menu_item "Sign Out" "account:signout" false th
-      ]
+      ui.Card pad=6 spacing=2 width=230 radius=12 bg=glass_bg border=glass_rim children=acct_items
     ]
 
   if st.active_sheet == "signin"
@@ -946,7 +1177,9 @@ def _build_overlay st:AppState th:MatineeTheme -> El
     mut mot_idx: i64 = 0
     if st.motion_mode == "smooth"
       mot_idx = 1
-    c = ui.Card pad=24 spacing=14 width=520 height=290 radius=14 bg=glass_bg border=glass_rim children=[
+    elif st.motion_mode == "framegen"
+      mot_idx = 2
+    c = ui.Card pad=24 spacing=14 width=560 height=300 radius=14 bg=glass_bg border=glass_rim children=[
       ui.Label text="Settings" size=18 bold=true fg=th.fg height=26,
       ui.Row spacing=12 height=40 children=[
         ui.Column spacing=2 flex=1 children=[
@@ -959,9 +1192,9 @@ def _build_overlay st:AppState th:MatineeTheme -> El
       ui.Row spacing=12 height=40 children=[
         ui.Column spacing=2 flex=1 children=[
           ui.Label text="Motion" size=14 bold=true fg=th.fg height=20,
-          ui.Label text="Smooth removes 24 fps judder on GPU." size=12 fg=th.fg_secondary height=16
+          ui.Label text="Smooth blends frames; Frame gen uses RIFE GPU." size=12 fg=th.fg_secondary height=16
         ],
-        _segmented ["Off", "Smooth"] ["motion:off", "motion:smooth"] mot_idx th
+        _segmented ["Off", "Smooth", "Frame gen"] ["motion:off", "motion:smooth", "motion:framegen"] mot_idx th
       ],
       ui.Divider,
       ui.Row spacing=12 height=36 children=[
@@ -977,11 +1210,11 @@ def _build_overlay st:AppState th:MatineeTheme -> El
         _pill_btn "Done" "sheet:close" true th
       ]
     ]
-    return _centered_sheet st 520 290 c
+    return _centered_sheet st 560 300 c
 
   if st.active_sheet == "sources"
     mut src_rows: Array[El] = [
-      ui.Label text="SourcesSheet — Select a release" size=17 bold=true fg=th.fg height=24
+      ui.Label text="Select a Release" size=17 bold=true fg=th.fg height=24
     ]
     for s in st.sources_list
       res_s = if s.resolution >= 2160 then "4K" else "${s.resolution}p"
@@ -999,15 +1232,32 @@ def _build_overlay st:AppState th:MatineeTheme -> El
     return _centered_sheet st 540 340 c
 
   if st.active_sheet == "help"
-    c = ui.Card pad=24 spacing=12 width=520 height=230 radius=14 bg=glass_bg border=glass_rim children=[
-      ui.Label text="Matinee Help & Keyboard Shortcuts" size=18 bold=true fg=th.fg height=26,
-      ui.Label text="Space / K: Play or Pause   ·   ← / →: Seek ±10s" size=13 fg=th.fg_secondary height=20,
-      ui.Label text="C: Auto Crop (cropdetect)   ·   S: SubtitlePanel   ·   A: Audio Track" size=13 fg=th.fg_secondary height=20,
-      ui.Label text="Esc / Backspace: Back   ·   F1: Help   ·   Ctrl+F: Search" size=13 fg=th.fg_secondary height=20,
-      ui.Spacer flex=1,
-      ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Close" "sheet:close" true th]
+    mut help_body: Array[El] = []
+    if st.help_tab == 0
+      help_body.push (ui.Label text="Finding something to watch" size=13 bold=true fg=th.fg height=18)
+      help_body.push (ui.WrapLabel text="Home shows what you are watching and recently added titles. Movies, Shows and Sports can be sorted by A-Z, Added, Year, or Rating, or filtered to On the drive only." size=12 fg=th.fg_secondary)
+      help_body.push (ui.Label text="Playing & Subtitles" size=13 bold=true fg=th.fg height=18)
+      help_body.push (ui.WrapLabel text="Click Play or Resume to watch via direct play / libmpv. Open Subtitles (S) to pick tracks, adjust size/height/timing, or run Whisper Sync." size=12 fg=th.fg_secondary)
+      help_body.push (ui.Label text="Auto Crop & Motion" size=13 bold=true fg=th.fg height=18)
+      help_body.push (ui.WrapLabel text="Press C in the player to trim black bars (cropdetect). Choose Off, Smooth, or Frame gen (RIFE) in Settings or the player bar." size=12 fg=th.fg_secondary)
+    else
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Play / Pause" size=12 fg=th.fg flex=1, ui.Label text="Space / K" size=12 mono=true fg=th.fg_secondary width=140 align=2])
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Seek ±10 seconds" size=12 fg=th.fg flex=1, ui.Label text="← / → / J / L" size=12 mono=true fg=th.fg_secondary width=140 align=2])
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Volume / Mute" size=12 fg=th.fg flex=1, ui.Label text="↑ / ↓ / M" size=12 mono=true fg=th.fg_secondary width=140 align=2])
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Auto Crop / Subtitles / Audio" size=12 fg=th.fg flex=1, ui.Label text="C / S / A" size=12 mono=true fg=th.fg_secondary width=140 align=2])
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Subtitle Size / Next Episode" size=12 fg=th.fg flex=1, ui.Label text="[ / ] / N" size=12 mono=true fg=th.fg_secondary width=140 align=2])
+      help_body.push (ui.Row spacing=8 height=20 children=[ui.Label text="Back / Close / Refresh / Help" size=12 fg=th.fg flex=1, ui.Label text="Esc / Backspace / F5 / F1" size=12 mono=true fg=th.fg_secondary width=170 align=2])
+    mut h_kids: Array[El] = [
+      ui.Label text="Matinee Help" size=18 bold=true fg=th.fg height=26,
+      _segmented ["Help", "Keyboard Shortcuts"] ["help:tab:0", "help:tab:1"] st.help_tab th,
+      ui.Divider
     ]
-    return _centered_sheet st 520 230 c
+    for hb in help_body
+      h_kids.push hb
+    h_kids.push (ui.Spacer flex=1)
+    h_kids.push (ui.Row spacing=10 height=36 children=[ui.Spacer flex=1, _pill_btn "Done" "sheet:close" true th])
+    c = ui.Card pad=24 spacing=10 width=560 height=360 radius=14 bg=glass_bg border=glass_rim children=h_kids
+    return _centered_sheet st 560 360 c
 
   if st.active_sheet == "welcome"
     c = ui.Card pad=24 spacing=12 width=460 height=210 radius=14 bg=glass_bg border=glass_rim children=[
@@ -1077,7 +1327,7 @@ def build_matinee_tree store:MatineeStore st:AppState -> UiTree
 
   if not st.toast_msg.is_empty
     root_kids.push (ui.Popup x=(st.win_w / 2 - 180) y=(st.win_h - 62) width=360 dismiss_action="" children=[
-      ui.Card pad=10 spacing=0 width=360 radius=18 bg=th.glass border=th.glass_rim children=[
+      ui.Card pad=10 spacing=0 width=360 radius=18 bg=th.glass border=th.glass_rim action="toast:dismiss" children=[
         ui.Label text=st.toast_msg size=12 bold=true fg=th.fg align=1 height=18
       ]
     ])
@@ -1307,10 +1557,6 @@ def render_custom_visuals c:i64 tree:UiTree st:AppState -> ()
       ot = _find_title st.titles tid
       if ot.is_some
         _draw_poster_art c ot.unwrap r.x r.y r.w r.h th
-    elif n.action.starts_with "rowarrow:"
-      ui.ui_fill_rect c (st.win_w - 50) (r.y + 123) 36 36 18 28 28 34 235
-      ui.ui_stroke_rect c (st.win_w - 50) (r.y + 123) 36 36 18 255 255 255 36
-      ui.ui_draw_text c (st.win_w - 36) (r.y + 131) "›" 18 true 243 243 246 255
 
   if has_scroll
     ui.ui_clip_clear c

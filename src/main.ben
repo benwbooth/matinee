@@ -13,6 +13,7 @@ import cli
 import player
 import ui_views
 from ui_views import AppState
+import parity_test
 
 def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> AppState
   titles = core.list_titles store "" "" false "id"
@@ -53,6 +54,8 @@ def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> 
     disc_genre: ""
     cal_mode: "month"
     cal_month_offset: 0
+    cal_day_offset: 0
+    home_row_offset: 0
     req_scope: "all"
     dl_filter: "all"
     dl_mine_only: true
@@ -61,6 +64,9 @@ def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> 
     dl_strip_hidden: false
     srv_group: "general"
     srv_query: ""
+    srv_search_focused: false
+    srv_edit_key: ""
+    srv_edit_val: ""
     srv_advanced: false
     active_menu: ""
     active_sheet: ""
@@ -90,6 +96,8 @@ def _open_title inout st:AppState store:MatineeStore tid:i64 -> ()
     st.open_title_card = ot.unwrap
     st.title_stack.push tid
     st.open_episodes = core.list_episodes store tid
+    if not st.open_episodes.is_empty
+      st.selected_season = st.open_episodes[st.open_episodes.length - 1].season
     st.sources_list = core.default_sources_for_title st.open_title_card.title
     st.scroll_y = 0
 
@@ -148,10 +156,25 @@ def _start_playback inout st:AppState store:MatineeStore tid:i64 ep_id:i64 -> ()
   st.active_menu = ""
   st.active_sheet = ""
 
-def _handle_action inout st:AppState store:MatineeStore act:String -> ()
+def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
+  mut act = raw_act
+  ## Unwrap sidebar icon actions: ico:<name>:s:<underlying_action>
+  if act.starts_with "ico:" and (act.contains ":s:")
+    parts = act.split ":s:"
+    if parts.length >= 2
+      act = parts[1]
+  elif act.starts_with "avatar:"
+    act = "menu:account"
+
+  if act == "toast:dismiss"
+    st.toast_msg = ""
+    return ()
+  st.toast_msg = ""
+
   if act.is_empty
     st.active_menu = ""
     st.search_focused = false
+    st.srv_search_focused = false
     return ()
 
   if act == "window:close"
@@ -190,7 +213,18 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
 
   if act == "focus:search"
     st.search_focused = true
+    st.srv_search_focused = false
+    st.srv_edit_key = ""
     st.sheet_focused_field = ""
+    return ()
+
+  if act == "home:row:prev"
+    if st.home_row_offset > 0
+      st.home_row_offset = st.home_row_offset - 1
+    return ()
+  if act == "home:row:next"
+    if st.home_row_offset < 5
+      st.home_row_offset = st.home_row_offset + 1
     return ()
 
   if act == "nav:back"
@@ -232,6 +266,15 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
     return ()
 
   if act == "player:close"
+    if st.player_st.title_id > 0
+      core.save_playback_position store st.player_st.title_id st.player_st.episode_id st.player_st.position (not st.me.private_mode)
+      st.titles = core.list_titles store "" "" false "id"
+      st.history_entries = core.list_history store
+      if st.open_title_card.id == st.player_st.title_id
+        st.open_episodes = core.list_episodes store st.open_title_card.id
+        ot = core.get_title_by_id store st.open_title_card.id
+        if ot.is_some
+          st.open_title_card = ot.unwrap
     st.player_st.active = false
     return ()
   if act == "player:toggle_pause"
@@ -247,6 +290,48 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
     if st.player_st.position > st.player_st.duration
       st.player_st.position = st.player_st.duration
     return ()
+  if act == "player:vol:-10"
+    st.player_st.volume = st.player_st.volume - 10
+    if st.player_st.volume < 0
+      st.player_st.volume = 0
+    st.player_st.status_note = "Volume ${st.player_st.volume}%"
+    return ()
+  if act == "player:vol:10"
+    st.player_st.muted = false
+    st.player_st.volume = st.player_st.volume + 10
+    if st.player_st.volume > 100
+      st.player_st.volume = 100
+    st.player_st.status_note = "Volume ${st.player_st.volume}%"
+    return ()
+  if act == "player:mute"
+    st.player_st.muted = not st.player_st.muted
+    if st.player_st.muted
+      st.player_st.status_note = "Muted"
+    else
+      st.player_st.status_note = "Volume ${st.player_st.volume}%"
+    return ()
+  if act == "player:motion:cycle"
+    if st.player_st.motion_mode == "off"
+      st.player_st.motion_mode = "smooth"
+      st.player_st.status_note = "Motion: Smooth"
+    elif st.player_st.motion_mode == "smooth"
+      st.player_st.motion_mode = "framegen"
+      st.player_st.status_note = "Motion: Frame generation (RIFE)"
+    else
+      st.player_st.motion_mode = "off"
+      st.player_st.status_note = "Motion: Off"
+    st.motion_mode = st.player_st.motion_mode
+    return ()
+  if act == "player:next_ep"
+    if st.player_st.title_id > 0 and st.player_st.episode_id > 0
+      core.save_playback_position store st.player_st.title_id st.player_st.episode_id st.player_st.position (not st.me.private_mode)
+      nx = core.next_episode_after store st.player_st.title_id st.player_st.episode_id
+      if nx.is_some
+        ep = nx.unwrap
+        _start_playback st store st.player_st.title_id ep.id
+      else
+        st.player_st.status_note = "No next episode"
+    return ()
   if act == "player:skip_intro"
     st.player_st.position = 84
     st.player_st.status_note = "Skipped intro"
@@ -260,9 +345,13 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
     return ()
   if act == "player:subpanel:toggle"
     st.player_st.sub_panel_open = not st.player_st.sub_panel_open
+    if st.player_st.sub_panel_open
+      st.player_st.key_guide_open = false
     return ()
   if act == "player:keyguide"
     st.player_st.key_guide_open = not st.player_st.key_guide_open
+    if st.player_st.key_guide_open
+      st.player_st.sub_panel_open = false
     return ()
   if act.starts_with "player:subtrack:"
     st.player_st.sub_track_idx = act[16:].to_i64 ?? 0
@@ -284,6 +373,14 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
       st.player_st.sub_scale_pct = 50
     if st.player_st.sub_scale_pct > 200
       st.player_st.sub_scale_pct = 200
+    return ()
+  if act.starts_with "player:subpos:"
+    delta = act[14:].to_i64 ?? 0
+    st.player_st.sub_pos = st.player_st.sub_pos + delta
+    if st.player_st.sub_pos < 10
+      st.player_st.sub_pos = 10
+    if st.player_st.sub_pos > 100
+      st.player_st.sub_pos = 100
     return ()
   if act == "player:subsync"
     off = core.whisper_sync_offset st.player_st.file_path ""
@@ -314,9 +411,20 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
 
   if act.starts_with "cal:mode:"
     st.cal_mode = act[9:]
+    st.scroll_y = 0
     return ()
   if act == "cal:today"
     st.cal_month_offset = 0
+    st.cal_day_offset = 0
+    return ()
+  if act.starts_with "cal:step:"
+    dir = act[9:].to_i64 ?? 0
+    if st.cal_mode == "day"
+      st.cal_day_offset = st.cal_day_offset + dir
+    elif st.cal_mode == "week"
+      st.cal_day_offset = st.cal_day_offset + (dir * 7)
+    else
+      st.cal_month_offset = st.cal_month_offset + dir
     return ()
 
   if act == "history:clear"
@@ -370,10 +478,26 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
   if act == "dlstrip:toggle"
     st.dl_strip_open = not st.dl_strip_open
     return ()
+  if act == "dlstrip:hide"
+    st.dl_strip_open = false
+    st.dl_strip_hidden = true
+    return ()
+  if act == "dlstrip:show"
+    st.dl_strip_hidden = false
+    return ()
 
   if act.starts_with "srv:group:"
     st.srv_group = act[10:]
+    st.srv_query = ""
+    st.srv_search_focused = false
+    st.srv_edit_key = ""
     st.scroll_y = 0
+    return ()
+  if act == "srv:search"
+    st.srv_search_focused = true
+    st.search_focused = false
+    st.srv_edit_key = ""
+    st.sheet_focused_field = ""
     return ()
   if act == "srv:toggle_advanced"
     st.srv_advanced = not st.srv_advanced
@@ -388,14 +512,62 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
     st.settings_list = core.list_settings store
     st.toast_msg = "Saved."
     return ()
+  if act.starts_with "srv:edit:"
+    key = act[9:]
+    st.srv_edit_key = key
+    st.srv_edit_val = core.get_setting store key ""
+    st.srv_search_focused = false
+    st.search_focused = false
+    return ()
+  if act.starts_with "srv:save:"
+    key = act[9:]
+    if st.srv_edit_key == key
+      core.update_setting store key st.srv_edit_val
+      st.settings_list = core.list_settings store
+      st.srv_edit_key = ""
+      st.srv_edit_val = ""
+      st.toast_msg = "Saved."
+    return ()
 
+  if act.starts_with "title:season:"
+    st.selected_season = act[13:].to_i64 ?? 1
+    return ()
+  if act.starts_with "title:season_watched:"
+    sn = act[21:].to_i64 ?? 1
+    if st.open_title_card.id > 0
+      core.mark_season_watched store st.open_title_card.id sn true
+      st.open_episodes = core.list_episodes store st.open_title_card.id
+      st.toast_msg = "Season $sn marked watched."
+    return ()
+  if act.starts_with "ep:toggle_watched:"
+    eid = act[18:].to_i64 ?? 0
+    core.toggle_episode_watched store eid
+    if st.open_title_card.id > 0
+      st.open_episodes = core.list_episodes store st.open_title_card.id
+    return ()
+  if act.starts_with "title:request:"
+    tid = act[14:].to_i64 ?? 0
+    ot = core.get_title_by_id store tid
+    if ot.is_some
+      t = ot.unwrap
+      core.create_request store tid st.me.display_name (st.me.role == "kid") t.kind t.title t.year "Requested from Matinee Desktop"
+      st.requests_list = core.list_requests store st.req_scope
+      if st.me.role == "owner"
+        st.toast_msg = "Added: Matinee is looking for ${t.title}."
+      else
+        st.toast_msg = "Requested ${t.title}."
+    return ()
   if act.starts_with "title:toggle_watched:"
     tid = act[21:].to_i64 ?? 0
     core.toggle_title_watched store tid
-    st.titles = core.list_titles store "" "" false "title"
+    st.titles = core.list_titles store "" "" false "id"
     ot = core.get_title_by_id store tid
     if ot.is_some
       st.open_title_card = ot.unwrap
+    return ()
+
+  if act.starts_with "help:tab:"
+    st.help_tab = act[9:].to_i64 ?? 0
     return ()
 
   if act == "account:incognito"
@@ -432,9 +604,18 @@ def _handle_action inout st:AppState store:MatineeStore act:String -> ()
     st.search_focused = false
     return ()
   if act == "signin:submit"
-    st.signed_in = true
-    st.active_sheet = ""
-    st.toast_msg = "Signed in as ${st.me.display_name}."
+    uname = st.sheet_username.trim
+    ou = core.get_user_by_username store uname
+    if ou.is_some
+      st.me = ou.unwrap
+      st.signed_in = true
+      st.active_sheet = ""
+      st.sheet_focused_field = ""
+      if st.me.role != "owner" and (st.page == "downloads" or st.page == "server")
+        st.page = "home"
+      st.toast_msg = "Signed in as ${st.me.display_name}."
+    else
+      st.toast_msg = "Unknown account '$uname' (try demo, alex, or sam)."
     return ()
 
   if act.starts_with "theme:"
@@ -487,6 +668,8 @@ def run_matinee -> i64
   mut args: Array[String] = []
   mut ai: i64 = 1
   while ai < raw_args.length
+    if raw_args[ai] == "--self-test"
+      return parity_test.run_parity
     args.push raw_args[ai]
     ai += 1
   dec = cli.dispatch_cli args
@@ -516,25 +699,50 @@ def run_matinee -> i64
       st.win_w = init_w
       st.win_h = init_h
     canvas = ui.canvas_new st.win_w st.win_h
+    ## Apply initial Wayland HiDPI scale (e.g. 130%) before first present
+    ui.canvas_resize canvas st.win_w st.win_h
     mut hovered_act = ""
+    mut sb_dragging = false
+    mut sb_grab_off: i64 = 0
 
     while not st.should_quit
       tree = ui_views.build_matinee_tree store st
+      mut scroll_nid: i64 = -1
       for n in tree.nodes
         if n.kind == "scroll"
           st.scroll_y = n.value
+          scroll_nid = n.id
           break
       ui.render_tree_hovered canvas tree hovered_act
       if not st.player_st.active
         ui_views.render_custom_visuals canvas tree st
       _ = ui.window_present canvas
 
-      ev = ui.window_wait_event
+      mut ev: i64 = 0
+      if st.player_st.active and (not st.player_st.paused)
+        ev = ui.window_wait_event_timeout 1000
+      else
+        ev = ui.window_wait_event
       if ev < 0
         st.should_quit = true
+      elif ev == 0
+        ## Live playback tick (1s)
+        if st.player_st.active and (not st.player_st.paused)
+          if st.player_st.position < st.player_st.duration
+            st.player_st.position = st.player_st.position + 1
       elif ev == 1
-        act = ui.hit_test tree ui.mouse_x ui.mouse_y
-        _handle_action st store act
+        mx = ui.mouse_x
+        my = ui.mouse_y
+        if scroll_nid >= 0 and (ui.scrollbar_hit tree scroll_nid mx my)
+          sb_dragging = true
+          sb_grab_off = ui.scrollbar_thumb_offset tree scroll_nid my
+          ui.set_scrollbar_dragging true
+          st.scroll_y = ui.scrollbar_y_for_mouse tree scroll_nid my sb_grab_off
+        else
+          act = ui.hit_test tree mx my
+          if not act.is_empty
+            ui.notify_click act
+          _handle_action st store act
       elif ev == 2
         nw = ui.window_width
         nh = ui.window_height
@@ -547,42 +755,131 @@ def run_matinee -> i64
         if st.scroll_y < 0
           st.scroll_y = 0
       elif ev == 4
-        hovered_act = ui.hit_test tree ui.mouse_x ui.mouse_y
+        mx = ui.mouse_x
+        my = ui.mouse_y
+        if sb_dragging
+          if ui.mouse_down and scroll_nid >= 0
+            st.scroll_y = ui.scrollbar_y_for_mouse tree scroll_nid my sb_grab_off
+          else
+            sb_dragging = false
+            ui.set_scrollbar_dragging false
+        else
+          hovered_act = ui.hit_test tree mx my
       elif ev == 5
         kc = ui.key_code
         ch = ui.key_char
         if st.search_focused
           if kc == 1
             st.search_focused = false
+            st.search_query = ""
+            if st.page == "search"
+              st.page = "home"
+          elif kc == 28
+            st.search_focused = false
           else
             st.search_query = ui.key_edit st.search_query kc ch
             if not st.search_query.is_empty and st.page != "discover"
               st.page = "search"
               st.title_stack = []
+        elif st.srv_search_focused
+          if kc == 1
+            st.srv_search_focused = false
+            st.srv_query = ""
+          elif kc == 28
+            st.srv_search_focused = false
+          else
+            st.srv_query = ui.key_edit st.srv_query kc ch
+        elif not st.srv_edit_key.is_empty
+          if kc == 1
+            st.srv_edit_key = ""
+            st.srv_edit_val = ""
+          elif kc == 28
+            _handle_action st store "srv:save:${st.srv_edit_key}"
+          else
+            st.srv_edit_val = ui.key_edit st.srv_edit_val kc ch
         elif st.sheet_focused_field == "server"
-          st.sheet_server_url = ui.key_edit st.sheet_server_url kc ch
+          if kc == 1
+            st.active_sheet = ""
+            st.sheet_focused_field = ""
+          elif kc == 15
+            st.sheet_focused_field = "user"
+          elif kc == 28
+            _handle_action st store "signin:submit"
+          else
+            st.sheet_server_url = ui.key_edit st.sheet_server_url kc ch
         elif st.sheet_focused_field == "user"
-          st.sheet_username = ui.key_edit st.sheet_username kc ch
+          if kc == 1
+            st.active_sheet = ""
+            st.sheet_focused_field = ""
+          elif kc == 15
+            st.sheet_focused_field = "pass"
+          elif kc == 28
+            _handle_action st store "signin:submit"
+          else
+            st.sheet_username = ui.key_edit st.sheet_username kc ch
         elif st.sheet_focused_field == "pass"
-          st.sheet_password = ui.key_edit st.sheet_password kc ch
+          if kc == 1
+            st.active_sheet = ""
+            st.sheet_focused_field = ""
+          elif kc == 15
+            st.sheet_focused_field = "server"
+          elif kc == 28
+            _handle_action st store "signin:submit"
+          else
+            st.sheet_password = ui.key_edit st.sheet_password kc ch
         elif kc == 1
           if not st.active_sheet.is_empty
             st.active_sheet = ""
           elif not st.active_menu.is_empty
             st.active_menu = ""
           elif st.player_st.active
-            st.player_st.active = false
+            _handle_action st store "player:close"
           elif not st.title_stack.is_empty
             _pop_title st store
         elif kc == 59
           st.active_sheet = "help"
+        elif kc == 63
+          st.titles = core.list_titles store "" "" false "id"
+          st.calendar_events = core.list_calendar store
+          st.history_entries = core.list_history store
+          st.requests_list = core.list_requests store st.req_scope
+          st.downloads_list = core.list_downloads store
+          st.settings_list = core.list_settings store
+          st.toast_msg = "Reloaded."
         elif st.player_st.active
           if kc == 57 or ch == "k"
             st.player_st.paused = not st.player_st.paused
+          elif kc == 105 or ch == "j"
+            _handle_action st store "player:seek:-10"
+          elif kc == 106 or ch == "l"
+            _handle_action st store "player:seek:10"
+          elif kc == 103
+            _handle_action st store "player:vol:10"
+          elif kc == 108
+            _handle_action st store "player:vol:-10"
+          elif ch == "m"
+            _handle_action st store "player:mute"
+          elif ch == "f"
+            ui.window_toggle_maximize
           elif ch == "c"
             _handle_action st store "player:autocrop"
           elif ch == "s"
             _handle_action st store "player:subpanel:toggle"
+          elif ch == "a"
+            _handle_action st store "player:audiotrack:next"
+          elif ch == "["
+            _handle_action st store "player:subscale:-10"
+          elif ch == "]"
+            _handle_action st store "player:subscale:10"
+          elif ch == "n"
+            _handle_action st store "player:next_ep"
+          elif ch == "?"
+            _handle_action st store "player:keyguide"
+        elif kc == 14
+          if not st.title_stack.is_empty
+            _pop_title st store
+        elif ch == "/"
+          st.search_focused = true
   else
     print "matinee-ben: ready (${st.titles.length} titles, db=${store.db_path})"
 

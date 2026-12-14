@@ -112,7 +112,11 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
 
   if p == "/api/login"
-    u = core.get_active_user store "demo"
+    uname = (json.get req.body "username" ?? "demo").trim
+    ou = core.get_user_by_username store uname
+    if ou.is_none
+      return _resp_with_headers 401 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" false, json.kv "error" "Unknown user"])
+    u = ou.unwrap
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true, json.kv "token" "matinee-local-session", json.kv "username" u.username, json.kv "role" u.role])
 
   if p == "/api/me"
@@ -184,9 +188,46 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
 
   if p == "/api/requests"
+    if m == "POST"
+      tid = (json.get req.body "title_id" ?? "0").to_i64 ?? 0
+      ot = core.get_title_by_id store tid
+      if ot.is_some
+        t = ot.unwrap
+        core.create_request store tid "Demo" false t.kind t.title t.year ""
+        return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
     mut arr: Array[String] = []
     for r in core.list_requests store "all"
       arr.push (json.obj [json.kv_int "id" r.id, json.kv "user_name" r.user_name, json.kv "kind" r.kind, json.kv "name" r.name, json.kv_int "year" r.year, json.kv "status" r.status])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p == "/api/history"
+    if m == "DELETE"
+      core.clear_history store
+      return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+    mut arr: Array[String] = []
+    for h in core.list_history store
+      arr.push (json.obj [json.kv_int "id" h.id, json.kv_int "title_id" h.title_id, json.kv "title" h.title, json.kv "episode" h.episode, json.kv "device" h.device, json.kv_int "position" h.position])
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
+
+  if p == "/api/watched" and m == "POST"
+    eid = (json.get req.body "episode_id" ?? "0").to_i64 ?? 0
+    tid = (json.get req.body "title_id" ?? "0").to_i64 ?? 0
+    if eid > 0
+      core.toggle_episode_watched store eid
+    elif tid > 0
+      core.toggle_title_watched store tid
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
+
+  if p == "/api/play" and m == "POST"
+    tid = (json.get req.body "title_id" ?? "1").to_i64 ?? 1
+    eid = (json.get req.body "episode_id" ?? "0").to_i64 ?? 0
+    plan = core.build_playback_plan tid eid "" 3120 0 false
+    return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv "method" plan.method, json.kv "hwdec" plan.hwdec, json.kv "url" plan.url, json.kv_int "duration" plan.duration])
+
+  if p == "/api/acquire/queue"
+    mut arr: Array[String] = []
+    for d in core.list_downloads store
+      arr.push (json.obj [json.kv "id" d.id, json.kv_int "title_id" d.title_id, json.kv "title" d.title, json.kv "what" d.what, json.kv "state" d.state, json.kv_int "progress" d.progress_pct])
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.arr arr)
 
   if p == "/api/downloads"
@@ -232,6 +273,12 @@ def handle_http_request store:MatineeStore req:HttpRequest -> String
     return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv "level" vh.level, json.kv "headline" vh.headline, json.kv_bool "vpn_up" vh.vpn_up, json.kv_bool "kill_switch" vh.kill_switch, json.kv_int "forwarded_port" vh.forwarded_port])
 
   if p == "/api/settings"
+    if m == "POST" or m == "PUT"
+      k = json.get req.body "key" ?? ""
+      v = json.get req.body "value" ?? ""
+      if not k.is_empty
+        core.update_setting store k v
+        return _resp_with_headers 200 "application/json; charset=utf-8" (json.obj [json.kv_bool "ok" true])
     mut arr: Array[String] = []
     for s in core.list_settings store
       arr.push (json.obj [json.kv "key" s.key, json.kv "section" s.section, json.kv "label" s.label, json.kv "value" s.value])

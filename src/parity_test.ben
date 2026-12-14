@@ -1,0 +1,255 @@
+## Matinee Wave 2 Interactive Parity Test Suite (100% pure BenLang)
+## Tests real UI tree layout, hit-testing, interactive clicks, state transitions,
+## SQLite persistence, player controls, calendar stepping, and HTTP API routes.
+import env
+import fs
+import http
+import string
+import ui
+import theme
+import core
+import player
+import server
+import ui_views
+from ui_views import AppState
+
+struct TestCtr
+  passed: i64
+  failed: i64
+
+def check_case inout ctr:TestCtr cond:bool name:String detail:String -> ()
+  if cond
+    ctr.passed = ctr.passed + 1
+    print "[PASS] $name: $detail"
+  else
+    ctr.failed = ctr.failed + 1
+    print "[FAIL] $name: $detail"
+
+def find_node_center tree:UiTree target_action:String -> Array[i64]
+  for n in tree.nodes
+    if n.action == target_action and n.rect.w > 0 and n.rect.h > 0
+      return [n.rect.x + n.rect.w / 2, n.rect.y + n.rect.h / 2]
+  [-1, -1]
+
+def tree_has_text tree:UiTree needle:String -> bool
+  for n in tree.nodes
+    if n.text.contains needle
+      return true
+  false
+
+def tree_has_action tree:UiTree target_action:String -> bool
+  for n in tree.nodes
+    if n.action == target_action and n.rect.w > 0 and n.rect.h > 0
+      return true
+  false
+
+def run_parity -> i64
+  tmp_db = "/tmp/matinee_parity_test.db"
+  _ = fs.remove_file tmp_db
+  _ = fs.remove_file "$tmp_db-wal"
+  _ = fs.remove_file "$tmp_db-shm"
+  env.set_env "MATINEE_DB" tmp_db
+
+  store = core.open_store
+  mut ctr = TestCtr { passed: 0, failed: 0 }
+
+  ## Build initial state
+  titles = core.list_titles store "" "" false "id"
+  mut st = AppState
+    page: "home"
+    title_stack: []
+    win_w: 1280
+    win_h: 820
+    scroll_y: 0
+    sidebar_shown: true
+    signed_in: true
+    theme_mode: "dark"
+    motion_mode: "off"
+    search_query: ""
+    search_focused: false
+    lib_sort: "title"
+    lib_on_disk: false
+    selected_season: 2
+    disc_released_only: true
+    disc_video_only: false
+    disc_genre: ""
+    cal_mode: "month"
+    cal_month_offset: 0
+    cal_day_offset: 0
+    home_row_offset: 0
+    req_scope: "all"
+    dl_filter: "all"
+    dl_mine_only: true
+    dl_speed_mode: "auto"
+    dl_strip_open: false
+    dl_strip_hidden: false
+    srv_group: "general"
+    srv_query: ""
+    srv_search_focused: false
+    srv_edit_key: ""
+    srv_edit_val: ""
+    srv_advanced: false
+    active_menu: ""
+    active_sheet: ""
+    help_tab: 0
+    sheet_server_url: "http://localhost:8797"
+    sheet_username: "demo"
+    sheet_password: ""
+    sheet_focused_field: ""
+    sources_title_id: 0
+    toast_msg: ""
+    me: core.get_active_user store "demo"
+    titles: titles
+    open_title_card: titles[0]
+    open_episodes: []
+    calendar_events: core.list_calendar store
+    history_entries: core.list_history store
+    requests_list: core.list_requests store "all"
+    downloads_list: core.list_downloads store
+    sources_list: []
+    settings_list: core.list_settings store
+    player_st: player.player_state_new
+    should_quit: false
+
+  ## 1. HomeView layout & hit-testing (sidebar icon + row arrow + downloads strip dismiss)
+  t_home = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_home "The Institute") "home_featured" "featured title rendered"
+  check_case ctr (tree_has_action t_home "home:row:next") "home_row_arrow" "clickable row arrow present"
+  check_case ctr (tree_has_action t_home "dlstrip:hide") "dlstrip_dismiss_btn" "downloads strip dismiss button present"
+  pt_cal_ico = find_node_center t_home "ico:calendar:s:nav:calendar"
+  check_case ctr (pt_cal_ico[0] > 0) "sidebar_icon_rect" "sidebar calendar icon has valid layout rect"
+  hit_cal = ui.hit_test t_home pt_cal_ico[0] pt_cal_ico[1]
+  check_case ctr (hit_cal == "ico:calendar:s:nav:calendar") "sidebar_icon_hit" "hit_test returns '$hit_cal'"
+
+  ## 2. Downloads strip minimized pill
+  st.dl_strip_hidden = true
+  t_strip_min = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_action t_strip_min "dlstrip:show") "dlstrip_minimized_pill" "minimized badge restores strip"
+  st.dl_strip_hidden = false
+
+  ## 3. CalendarView month stepping, week view, day view, agenda view
+  st.page = "calendar"
+  t_cal_dec = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_dec "December 2026") "cal_month_dec" "December 2026 heading rendered"
+  st.cal_month_offset = 1
+  t_cal_jan = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_jan "January 2027") "cal_month_step_next" "stepped forward to January 2027"
+  st.cal_month_offset = 0
+  st.cal_mode = "week"
+  t_cal_wk = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_wk "7 Dec – 13 Dec 2026") "cal_week_heading" "week range heading rendered"
+  st.cal_mode = "day"
+  t_cal_day = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_cal_day "Saturday 12 December 2026") "cal_day_heading" "day heading rendered"
+  check_case ctr (tree_has_text t_cal_day "UFC 324") "cal_day_events" "events on 2026-12-12 filtered into day view"
+
+  ## 4. TitleView season switching, episode watched toggle, and request creation
+  st.page = "home"
+  st.title_stack = [1]
+  st.open_title_card = (core.get_title_by_id store 1).unwrap
+  st.open_episodes = core.list_episodes store 1
+  st.sources_list = core.default_sources_for_title st.open_title_card.title
+  st.selected_season = 2
+  t_s2 = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_action t_s2 "title:season:1") "title_season_1_tab" "Season 1 tab present"
+  check_case ctr (tree_has_action t_s2 "title:season:2") "title_season_2_tab" "Season 2 tab present"
+  check_case ctr (tree_has_text t_s2 "The Scraper") "title_s2_ep" "Season 2 episode rendered"
+  st.selected_season = 1
+  t_s1 = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_s1 "The Boy") "title_s1_ep" "Season 1 episode rendered after switching season"
+  core.toggle_episode_watched store 105
+  eps_after = core.list_episodes store 1
+  mut ep105_played = false
+  for e in eps_after
+    if e.id == 105
+      ep105_played = e.played
+  check_case ctr ep105_played "episode_toggle_watched" "episode 105 persisted as watched in SQLite"
+
+  ## 5. DiscoverView filtering (search + genre + on-video-only)
+  st.title_stack = []
+  st.page = "discover"
+  st.disc_genre = "Sci-Fi"
+  st.disc_video_only = true
+  t_disc = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_disc "The Institute") "discover_filter_match" "Sci-Fi playable title shown"
+  check_case ctr (not (tree_has_text t_disc "Resident Evil")) "discover_video_only_excludes" "unplayable Resident Evil excluded when On video only"
+  st.disc_genre = ""
+  st.disc_video_only = false
+
+  ## 6. DownloadsView Matinee's only filter
+  st.page = "downloads"
+  st.dl_mine_only = true
+  t_dl_mine = ui_views.build_matinee_tree store st
+  check_case ctr (not (tree_has_text t_dl_mine "NixOS")) "downloads_mine_only_on" "non-matinee torrent hidden when Matinee's only is ON"
+  st.dl_mine_only = false
+  t_dl_all = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_dl_all "NixOS") "downloads_mine_only_off" "non-matinee torrent visible when Matinee's only is OFF"
+
+  ## 7. ServerSettingsView live search & text editing
+  st.page = "server"
+  st.srv_query = "whisper"
+  st.srv_advanced = true
+  t_srv_q = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_srv_q "Whisper sync model") "server_settings_search" "live search finds Whisper sync model"
+  core.update_setting store "general.server_name" "Ben Cinema"
+  check_case ctr ((core.get_setting store "general.server_name" "") == "Ben Cinema") "server_setting_save" "updated setting persisted to SQLite"
+  st.srv_query = ""
+
+  ## 8. HelpSheet tabs & Light mode rendering
+  st.page = "home"
+  st.theme_mode = "light"
+  st.active_sheet = "help"
+  st.help_tab = 0
+  t_help0 = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_help0 "Finding something to watch") "help_tab_0" "Help topics tab rendered"
+  st.help_tab = 1
+  t_help1 = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_help1 "Space / K") "help_tab_1" "Keyboard shortcuts tab rendered"
+  st.active_sheet = ""
+
+  ## 9. PlayerView + KeyGuide + SubtitlePanel + Resume persistence
+  st.player_st.active = true
+  st.player_st.title_id = 1
+  st.player_st.episode_id = 105
+  st.player_st.title_name = "The Institute"
+  st.player_st.subtitle_line = "S02E05 · The Scraper"
+  st.player_st.position = 1520
+  st.player_st.key_guide_open = true
+  t_pl = ui_views.build_matinee_tree store st
+  check_case ctr (tree_has_text t_pl "Player Shortcuts") "player_keyguide" "KeyGuide overlay rendered in PlayerView"
+  check_case ctr (tree_has_action t_pl "player:mute") "player_mute_btn" "Volume/Mute button present"
+  check_case ctr (tree_has_action t_pl "player:motion:cycle") "player_motion_btn" "Motion cycle button present"
+  check_case ctr (tree_has_action t_pl "player:next_ep") "player_next_ep_btn" "Next Episode button present"
+  core.save_playback_position store 1 105 1520 true
+  ot1 = core.get_title_by_id store 1
+  check_case ctr (ot1.is_some and ot1.unwrap.position == 1520) "player_resume_persist" "resume position saved to SQLite"
+
+  ## 10. Role-based UI (Kid account hides Downloads & Server Settings & Incognito)
+  st.player_st.active = false
+  sam = (core.get_user_by_username store "sam").unwrap
+  st.me = sam
+  st.active_menu = "account"
+  t_kid = ui_views.build_matinee_tree store st
+  check_case ctr (not (tree_has_text t_kid "Downloads")) "kid_hides_downloads" "Downloads hidden for Kid role"
+  check_case ctr (not (tree_has_text t_kid "Incognito")) "kid_hides_incognito" "Incognito hidden for Kid role"
+
+  ## 11. HTTP Server API routes
+  r_health = server.handle_http_request store (http.http_parse_request "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+  check_case ctr (r_health.contains "200 OK" and r_health.contains "ok") "http_healthz" "/healthz returns 200 ok"
+  r_login_ok = server.handle_http_request store (http.http_parse_request "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"alex\"}")
+  check_case ctr (r_login_ok.contains "\"username\":\"alex\"") "http_login_alex" "/api/login switches to alex"
+  r_login_bad = server.handle_http_request store (http.http_parse_request "POST /api/login HTTP/1.1\r\nHost: localhost\r\n\r\n{\"username\":\"nobody\"}")
+  check_case ctr (r_login_bad.contains "401") "http_login_401" "/api/login rejects unknown user with 401"
+  r_play = server.handle_http_request store (http.http_parse_request "POST /api/play HTTP/1.1\r\nHost: localhost\r\n\r\n{\"title_id\":1}")
+  check_case ctr (r_play.contains "direct_play") "http_play" "POST /api/play returns playback plan"
+  r_queue = server.handle_http_request store (http.http_parse_request "GET /api/acquire/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
+  check_case ctr (r_queue.contains "The Institute") "http_acquire_queue" "GET /api/acquire/queue returns active downloads"
+
+  _ = fs.remove_file tmp_db
+  _ = fs.remove_file "$tmp_db-wal"
+  _ = fs.remove_file "$tmp_db-shm"
+
+  print "=== Parity Interactive Summary: passed=${ctr.passed} failed=${ctr.failed} ==="
+  if ctr.failed > 0
+    return 1
+  0
