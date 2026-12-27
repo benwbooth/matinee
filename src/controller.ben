@@ -1,0 +1,2049 @@
+## Native BenLang controller for Matinee desktop (1:1 port of MatineeRust + Main.qml orchestration).
+import crypto
+import datetime
+import env
+import fs
+import http_client
+import json
+import libc
+import path
+import process
+import string
+import url
+import sync
+import ui
+import api
+import Theme
+import mpv
+import session
+import App
+import Help
+import Main
+
+pub struct MatineeRust
+  server: String
+  signed_in: bool
+  starting: bool
+  me_json: String
+  settings_json: String
+
+impl MatineeRust
+  pub def default -> MatineeRust
+    s = session.load_settings
+    srv = api.normalize_server ((env.get "MATINEE_SERVER") ?? ((s.get "server").to_str))
+    MatineeRust
+      server: srv
+      signed_in: false
+      starting: false
+      me_json: "{}"
+      settings_json: json.stringify s
+
+  pub def default_val -> MatineeRust = MatineeRust.default
+
+pub struct MatineeController
+  rust: MatineeRust
+  token: String
+  props: Main.MainProps
+  async_tx: Channel[String]
+  async_rx: Channel[String]
+  img_q_tx: Channel[String]
+  player: mpv.MpvPlayer
+  seen_imgs: Dict[String, bool]
+  cache_dir: String
+  pending_workers: i64
+  should_quit: bool
+  testing: bool
+  play_asking: i64
+  play_info: json.Json
+  play_request: json.Json
+  play_offset: f64
+  play_last_report: f64
+  play_ending: bool
+  play_sub_added: bool
+  selected_episode: i64
+  play_tracks_raw: String
+  play_mpv_info_raw: String
+  discover_search_due_ms: i64
+  auto_play_ask: i64
+  auto_stage: String
+  auto_skip_remembered: bool
+  seek_preview: f64
+  seek_hold_until: i64
+  sign_in_edit: ui.TextEditState
+  sign_in_edit_field: String
+
+def _cache_root -> String
+  xdg = (env.get "XDG_CACHE_HOME") ?? ""
+  base = if not xdg.is_empty then Path xdg else ((Path ((env.get "HOME") ?? "/tmp")).join ".cache")
+  dir = (base.join "matinee-desktop").join "img"
+  _ = fs.mkdir_p dir.str
+  dir.str
+
+def _sync_props_m inout ctl:MatineeController -> ()
+  ctl.props.m = json.from_entries [
+    ("server", json.from_str ctl.rust.server),
+    ("signedIn", json.from_bool ctl.rust.signed_in),
+    ("starting", json.from_bool ctl.rust.starting),
+    ("meJson", json.from_str ctl.rust.me_json),
+    ("settingsJson", json.from_str ctl.rust.settings_json)
+  ]
+  ctl.props.serverUrl = ctl.rust.server
+  ctl.props.signedIn = ctl.rust.signed_in
+  ctl.props.starting = ctl.rust.starting
+  ctl.props.me = (json.try_parse ctl.rust.me_json) ?? json.empty_obj
+  ctl.props.settings = (json.try_parse ctl.rust.settings_json) ?? json.empty_obj
+  App.set_m ctl.props.m
+  r = (ctl.props.me.get "role").to_str
+  if not r.is_empty
+    App.set_role r
+
+def _show_toast inout ctl:MatineeController msg:String is_err:bool -> ()
+  if msg.is_empty
+    return ()
+  ctl.props.toastMessage = msg
+  ctl.props.toastError = is_err
+  ctl.props.toastVisible = true
+
+def _img_pool_worker q_rx:Channel[String] tx:Channel[String] -> ()
+  while true
+    match q_rx.recv
+      Some(job_raw) ->
+        if let Ok(job) = json.try_parse job_raw
+          url_s = (job.get "url").to_str
+          fpath = (job.get "path").to_str
+          tok = (job.get "tok").to_str
+          mut hdrs: Array[String] = []
+          if not tok.is_empty
+            hdrs.push "Cookie: ${api.COOKIE}=$tok"
+          part_p = "${fpath}.part"
+          st = http_client.http_download url_s part_p hdrs 15000
+          mut ok = st >= 200 and st < 300 and (fs.file_size part_p) > 0
+          if ok
+            _ = fs.rename part_p fpath
+          else
+            _ = fs.remove_file part_p
+          msg = json.stringify (json.from_entries [
+            ("kind", json.from_str "img"),
+            ("url", json.from_str url_s),
+            ("path", json.from_str fpath),
+            ("status", json.from_i64 st),
+            ("ok", json.from_bool ok)
+          ])
+          tx.send msg
+      None ->
+        break
+
+def _collect_and_queue_img inout ctl:MatineeController src:String w:i64 fast:bool=false -> ()
+  if src.is_empty or ctl.rust.server.is_empty
+    return ()
+  url_s = App.img src w
+  if url_s.is_empty
+    return ()
+  if (ctl.seen_imgs.get url_s) ?? false
+    return ()
+  ctl.seen_imgs[url_s] = true
+  hash_s = crypto.sha256 url_s
+  fpath = "${ctl.cache_dir}/$hash_s.img"
+  if (Path fpath).exists and (fs.file_size fpath) > 0
+    ui.register_image_alias url_s fpath
+    return ()
+  if (Path fpath).exists
+    _ = fs.remove_file fpath
+  ctl.pending_workers += 1
+  if fast
+    _u = url_s
+    _p = fpath
+    _t = ctl.token
+    _tx = ctl.async_tx
+    _ = spawn fn () -> ()
+      mut hdrs: Array[String] = []
+      if not _t.is_empty
+        hdrs.push "Cookie: ${api.COOKIE}=$_t"
+      part_p = "${_p}.part"
+      st = http_client.http_download _u part_p hdrs 15000
+      ok = st >= 200 and st < 300 and (fs.file_size part_p) > 0
+      if ok
+        _ = fs.rename part_p _p
+      else
+        _ = fs.remove_file part_p
+      _tx.send (json.stringify (json.from_entries [
+        ("kind", json.from_str "img"),
+        ("url", json.from_str _u),
+        ("path", json.from_str _p),
+        ("status", json.from_i64 st),
+        ("ok", json.from_bool ok)
+      ]))
+    return ()
+  job = json.stringify (json.from_entries [
+    ("url", json.from_str url_s),
+    ("path", json.from_str fpath),
+    ("tok", json.from_str ctl.token)
+  ])
+  ctl.img_q_tx.send job
+
+def _queue_card_images inout ctl:MatineeController card:json.Json with_fanart:bool=false -> ()
+  if not card.is_object
+    return ()
+  _collect_and_queue_img ctl ((card.get "poster").to_str) 300
+  if with_fanart
+    _collect_and_queue_img ctl ((card.get "fanart").to_str) 1280
+
+def _queue_rows_images inout ctl:MatineeController rows:json.Json with_hero_fanart:bool=false -> ()
+  mut hero_queued = not with_hero_fanart
+  for row in rows.items
+    for it in (row.get "items").items
+      mut want_fa = false
+      if (not hero_queued) and (not ((it.get "fanart").to_str).is_empty)
+        want_fa = true
+        hero_queued = true
+      _queue_card_images ctl it want_fa
+
+def _api_worker key:String method:String p:String body:String srv:String tok:String tx:Channel[String] -> ()
+  b_opt = if body.trim.is_empty then None else (json.try_parse body).ok
+  r = api.call_as method p b_opt srv tok
+  msg = json.stringify (json.from_entries [
+    ("kind", json.from_str "api"),
+    ("key", json.from_str key),
+    ("ok", json.from_bool r.ok),
+    ("status", json.from_i64 r.status),
+    ("data", r.data),
+    ("error", json.from_str r.error)
+  ])
+  tx.send msg
+
+def _spawn_api inout ctl:MatineeController key:String method:String p:String body:String="" -> ()
+  srv = ctl.rust.server
+  tok = ctl.token
+  tx = ctl.async_tx
+  ctl.pending_workers += 1
+  _ = spawn fn () -> ()
+    _api_worker key method p body srv tok tx
+
+pub def load_home inout ctl:MatineeController -> ()
+  if not ctl.rust.signed_in
+    return ()
+  ctl.props.homeLoading = true
+  ctl.props.homeError = ""
+  _spawn_api ctl "home" "GET" "/api/library/home"
+
+pub def load_library inout ctl:MatineeController -> ()
+  if not ctl.rust.signed_in
+    return ()
+  ctl.props.libraryLoading = true
+  mut qs: Array[String] = ["limit=120", "sort=${ctl.props.libSort}"]
+  p = ctl.props.page
+  if p == "movies"
+    qs.push "kind=movie"
+  elif p == "shows"
+    qs.push "kind=series"
+  elif p == "sports"
+    qs.push "kind=sports"
+  if not ctl.props.searchText.is_empty
+    qs.push "q=${ctl.props.searchText}"
+  if ctl.props.libOnDisk
+    qs.push "on_disk=1"
+  _spawn_api ctl "library" "GET" "/api/library?${qs.string.join "&"}"
+
+def _request_discover_search inout ctl:MatineeController -> ()
+  q = ctl.props.searchText.trim
+  if q.length < 2
+    ctl.props.discoverResults = json.null_val
+    return ()
+  enc = url.percent_encode_component q
+  _spawn_api ctl "discover_search:$q" "GET" "/api/discover/search?q=$enc"
+
+pub def load_page_data inout ctl:MatineeController p:String -> ()
+  if not ctl.rust.signed_in
+    return ()
+  if p == "home"
+    load_home ctl
+  elif p == "movies" or p == "shows" or p == "sports" or p == "search"
+    load_library ctl
+  elif p == "discover"
+    ctl.props.discoverLoading = true
+    ctl.props.discoverResults = json.null_val
+    _spawn_api ctl "discover" "GET" "/api/discover"
+    _spawn_api ctl "discover_genres" "GET" "/api/discover/genres"
+    if ctl.props.searchText.trim.length >= 2
+      _request_discover_search ctl
+  elif p == "calendar"
+    now_l = datetime.now_local
+    mut a_off = ctl.props.calendarAnchor.parse[i64] ?? 0
+    if a_off > 36500 or a_off < -36500
+      a_off = 0
+    from_dt = datetime.DateTime { unix_secs: (now_l.unix_secs + (a_off - 35) * 86400), nanos: 0, offset_secs: now_l.offset_secs }
+    to_dt = datetime.DateTime { unix_secs: (now_l.unix_secs + (a_off + 45) * 86400), nanos: 0, offset_secs: now_l.offset_secs }
+    _spawn_api ctl "calendar" "GET" "/api/calendar?start=${from_dt.format "%Y-%m-%d"}&end=${to_dt.format "%Y-%m-%d"}"
+  elif p == "history"
+    _spawn_api ctl "history" "GET" "/api/me/history"
+  elif p == "requests"
+    sc = if App.role == "owner" or App.role == "adult" then "all" else "mine"
+    _spawn_api ctl "requests" "GET" "/api/requests?scope=$sc"
+  elif p == "downloads"
+    _spawn_api ctl "downloads" "GET" "/api/downloads"
+  elif p == "server"
+    _spawn_api ctl "server" "GET" "/api/settings"
+
+def _start_worker srv:String tx:Channel[String] -> ()
+  env_tok = (env.get "MATINEE_TOKEN") ?? ""
+  mut tok = env_tok
+  if tok.is_empty
+    match session.load_token srv
+      Ok(t) -> tok = t
+      Err(_) -> ()
+  if tok.is_empty
+    tx.send (json.stringify (json.from_entries [("kind", json.from_str "start"), ("server", json.from_str srv), ("token", json.from_str ""), ("ok", json.from_bool false), ("status", json.from_i64 401), ("error", json.from_str "")]))
+    return ()
+  api.set_auth srv tok
+  r = api.call_as "GET" "/api/me" None srv tok
+  err_s = if r.ok or r.status == 401 then "" else r.error
+  tx.send (json.stringify (json.from_entries [
+    ("kind", json.from_str "start"),
+    ("server", json.from_str srv),
+    ("token", json.from_str tok),
+    ("ok", json.from_bool r.ok),
+    ("status", json.from_i64 r.status),
+    ("me", r.data),
+    ("error", json.from_str err_s)
+  ]))
+
+pub def start_session inout ctl:MatineeController -> ()
+  s = session.load_settings
+  ctl.rust.settings_json = json.stringify s
+  raw_srv = (env.get "MATINEE_SERVER") ?? ((s.get "server").to_str)
+  srv = api.normalize_server raw_srv
+  ctl.rust.server = srv
+  def_srv = (env.get "MATINEE_DEFAULT_SERVER") ?? ""
+  ctl.props.signInServer = if not srv.is_empty then srv else def_srv
+  ctl.props.signInUser = (env.get "MATINEE_DEFAULT_USER") ?? ""
+  _sync_props_m ctl
+  if srv.is_empty
+    ctl.props.signInOpen = not ctl.testing
+    return ()
+  ctl.rust.starting = true
+  _sync_props_m ctl
+  tx = ctl.async_tx
+  ctl.pending_workers += 1
+  _ = spawn fn () -> ()
+    _start_worker srv tx
+
+pub def new_controller testing:bool start_up:bool=true -> MatineeController
+  pair = channel
+  img_pair = channel
+  mut wi: i64 = 0
+  while wi < 6
+    _qrx = img_pair.1
+    _atx = pair.0
+    _ = spawn fn () -> ()
+      _img_pool_worker _qrx _atx
+    wi += 1
+  mut props = Main.default_Main_props
+  props.testing = testing
+  mut ctl = MatineeController
+    rust: MatineeRust.default
+    token: ""
+    props
+    async_tx: pair.0
+    async_rx: pair.1
+    img_q_tx: img_pair.0
+    player: mpv.new_player
+    seen_imgs: Dict {}
+    cache_dir: _cache_root
+    pending_workers: 0
+    should_quit: false
+    testing
+    play_asking: 0
+    play_info: json.null_val
+    play_request: json.null_val
+    play_offset: 0.0
+    play_last_report: -1.0
+    play_ending: false
+    play_sub_added: false
+    selected_episode: 0
+    play_tracks_raw: ""
+    play_mpv_info_raw: ""
+    discover_search_due_ms: 0
+    auto_play_ask: 0
+    auto_stage: ""
+    auto_skip_remembered: false
+    seek_preview: 0.0
+    seek_hold_until: 0
+    sign_in_edit: ui.text_edit_new
+    sign_in_edit_field: ""
+  _sync_props_m ctl
+  if start_up
+    start_session ctl
+  ctl
+
+def _handle_api_reply inout ctl:MatineeController msg:json.Json -> ()
+  key = (msg.get "key").to_str
+  ok = (msg.get "ok").is_truthy
+  status = (msg.get "status").to_i64
+  data = msg.get "data"
+  err = (msg.get "error").to_str
+  if status == 401 and ctl.rust.signed_in
+    ctl.rust.signed_in = false
+    ctl.token = ""
+    api.set_auth ctl.rust.server ""
+    ctl.rust.me_json = "{}"
+    _sync_props_m ctl
+    _show_toast ctl "You were signed out. Sign in again to carry on." true
+    ctl.props.signInOpen = true
+    return ()
+  if key == "home"
+    ctl.props.homeLoading = false
+    if ok
+      rows = if (data.get "rows").is_array then (data.get "rows") else data
+      ctl.props.homeRows = rows
+      _queue_rows_images ctl rows true
+    else
+      ctl.props.homeError = err
+  elif key == "library"
+    ctl.props.libraryLoading = false
+    if ok
+      items = if (data.get "items").is_array then (data.get "items") else data
+      tot = (data.get "total").to_i64
+      ctl.props.libraryItems = items
+      ctl.props.libraryTotal = if tot > 0 then tot else items.items.length
+      for it in items.items
+        _queue_card_images ctl it false
+    else
+      _show_toast ctl err true
+  elif key == "discover"
+    ctl.props.discoverLoading = false
+    if ok
+      rows = if (data.get "rows").is_array then (data.get "rows") else data
+      ctl.props.discoverRows = rows
+      _queue_rows_images ctl rows false
+  elif key == "discover_genres"
+    if ok
+      ctl.props.discoverGenres = data
+  elif key == "discover_search" or key.starts_with "discover_search:"
+    q = if key == "discover_search" then "" else key[16:]
+    if ctl.props.page == "discover" and ctl.props.searchText.trim == q
+      if ok
+        items = if data.is_array then data else json.empty_arr
+        ctl.props.discoverResults = items
+        for it in items.items
+          _queue_card_images ctl it false
+      else
+        ctl.props.discoverResults = json.empty_arr
+        _show_toast ctl err true
+  elif key == "discover_open"
+    if ok
+      tid = data.to_i64
+      if tid > 0
+        open_title_id ctl tid false
+    else
+      _show_toast ctl err true
+  elif key == "calendar"
+    if ok
+      evs = if (data.get "events").is_array then (data.get "events") else data
+      ctl.props.calendarEvents = evs
+      for ev in evs.items
+        _collect_and_queue_img ctl ((ev.get "poster").to_str) 185
+        _collect_and_queue_img ctl ((ev.get "poster").to_str) 90
+  elif key == "history"
+    if ok
+      ctl.props.historyList = data
+      for it in data.items
+        _collect_and_queue_img ctl ((it.get "poster").to_str) 185
+  elif key == "requests"
+    if ok
+      ctl.props.requestsList = data
+      for it in data.items
+        _collect_and_queue_img ctl ((it.get "poster").to_str) 185
+  elif key == "downloads"
+    if ok
+      ctl.props.downloadsData = data
+  elif key == "server"
+    if ok
+      ctl.props.serverSettings = data
+  elif key == "title_detail"
+    if ok
+      ctl.props.openCard = if (data.get "card").is_object then (data.get "card") else data
+      ctl.props.openDetail = data
+      eps = data.get "episodes"
+      if eps.is_array and (not eps.items.is_empty)
+        mut low_s: i64 = -1
+        mut inprog_s: i64 = -1
+        mut unwatched_s: i64 = -1
+        mut present_last_s: i64 = -1
+        for ep in eps.items
+          sn = (ep.get "season").to_i64
+          if sn <= 0
+            continue
+          if low_s < 0 or sn < low_s
+            low_s = sn
+          f = ep.get "file"
+          present = f.is_object and ((f.get "present").is_null or (f.get "present").is_truthy)
+          if present
+            present_last_s = sn
+            if not ((ep.get "played").is_truthy)
+              if inprog_s < 0 and ((ep.get "position").to_f64) > 0.0
+                inprog_s = sn
+              if unwatched_s < 0
+                unwatched_s = sn
+        if ctl.props.selectedSeason < 0
+          if inprog_s >= 0
+            ctl.props.selectedSeason = inprog_s
+          elif unwatched_s >= 0
+            ctl.props.selectedSeason = unwatched_s
+          elif present_last_s >= 0
+            ctl.props.selectedSeason = present_last_s
+          elif low_s >= 0
+            ctl.props.selectedSeason = low_s
+          else
+            ctl.props.selectedSeason = 1
+        mut first_ep_id: i64 = 0
+        for ep in eps.items
+          sn = (ep.get "season").to_i64
+          if sn == ctl.props.selectedSeason and (not ((ep.get "played").is_truthy))
+            first_ep_id = (ep.get "id").to_i64
+            break
+        if first_ep_id == 0
+          for ep in eps.items
+            if (ep.get "season").to_i64 == ctl.props.selectedSeason
+              first_ep_id = (ep.get "id").to_i64
+              break
+        if first_ep_id > 0 and ctl.props.openTitle > 0
+          _spawn_api ctl "title_sources" "GET" "/api/sources?episode_id=$first_ep_id&device=computer"
+        elif ctl.props.openTitle > 0
+          _spawn_api ctl "title_sources" "GET" "/api/sources?title_id=${ctl.props.openTitle}&device=computer"
+      elif ctl.props.openTitle > 0
+        _spawn_api ctl "title_sources" "GET" "/api/sources?title_id=${ctl.props.openTitle}&device=computer"
+      _queue_card_images ctl ctl.props.openCard true
+      _collect_and_queue_img ctl ((ctl.props.openCard.get "poster").to_str) 400 true
+      _collect_and_queue_img ctl ((ctl.props.openCard.get "fanart").to_str) 1280 true
+  elif key == "title_about"
+    if ok
+      ctl.props.openAbout = data
+      for p in (data.get "cast").items
+        _collect_and_queue_img ctl ((p.get "image").to_str) 185 true
+      for pr in (data.get "providers").items
+        _collect_and_queue_img ctl ((pr.get "logo").to_str) 92 true
+  elif key == "auto_sources"
+    if ctl.props.playerActive and ctl.props.playerStarting and ctl.auto_play_ask == ctl.play_asking and ctl.auto_stage == "search"
+      if ok
+        srcs = if (data.get "sources").is_array then (data.get "sources").items else []
+        done_s = (data.get "done").is_truthy
+        remembered = _saved_stream_source ctl.play_request
+        mut pick = json.null_val
+        mut wait_more = false
+        if remembered.is_object and (not ctl.auto_skip_remembered)
+          for s in srcs
+            if _same_source s remembered
+              pick = s
+              break
+          if pick.is_null and (not done_s)
+            path_a = _auto_sources_path ctl.play_request
+            if path_a.is_empty
+              ctl.auto_play_ask = 0
+              ctl.auto_stage = ""
+              ctl.props.playerStarting = false
+              ctl.props.playerFailure = "No streams found for this title."
+              wait_more = true
+            else
+              _request_auto_sources ctl path_a 600
+              wait_more = true
+        if not wait_more
+          if pick.is_null
+            for s in srcs
+              if ctl.auto_skip_remembered and _same_source s remembered
+                continue
+              if (s.get "cached").is_truthy
+                pick = s
+                break
+            if pick.is_null
+              for s in srcs
+                if ctl.auto_skip_remembered and _same_source s remembered
+                  continue
+                pick = s
+                break
+            if pick.is_null and ctl.auto_skip_remembered and (not srcs.is_empty)
+              pick = srcs[0]
+          if not pick.is_null
+            ctl.auto_play_ask = 0
+            ctl.auto_skip_remembered = false
+            _start_play_request ctl (_auto_play_request ctl.play_request pick)
+            ctl.auto_stage = "other"
+          elif done_s
+            ctl.auto_play_ask = 0
+            ctl.auto_stage = ""
+            ctl.auto_skip_remembered = false
+            ctl.props.playerStarting = false
+            ctl.props.playerFailure = "No streams found for this title."
+          else
+            path_a = _auto_sources_path ctl.play_request
+            if path_a.is_empty
+              ctl.auto_play_ask = 0
+              ctl.auto_stage = ""
+              ctl.auto_skip_remembered = false
+              ctl.props.playerStarting = false
+              ctl.props.playerFailure = "No streams found for this title."
+            else
+              _request_auto_sources ctl path_a 600
+      else
+        ctl.auto_play_ask = 0
+        ctl.auto_stage = ""
+        ctl.auto_skip_remembered = false
+        ctl.props.playerStarting = false
+        ctl.props.playerFailure = if not err.is_empty then err else "Couldn't look for streams."
+  elif key == "title_sources"
+    if ok
+      ctl.props.openStreams = data
+      if not ((data.get "done").is_truthy) and ctl.props.openTitle > 0
+        ## Poll again after 600ms while indexers are still streaming results
+        mut poll_path = "/api/sources?title_id=${ctl.props.openTitle}&device=computer"
+        eps = (ctl.props.openDetail.get "episodes")
+        if eps.is_array and eps.items.length > 0
+          mut peid: i64 = 0
+          for ep in eps.items
+            if (ep.get "season").to_i64 == ctl.props.selectedSeason and (not ((ep.get "played").is_truthy))
+              peid = (ep.get "id").to_i64
+              break
+          if peid == 0
+            for ep in eps.items
+              if (ep.get "season").to_i64 == ctl.props.selectedSeason
+                peid = (ep.get "id").to_i64
+                break
+          if peid > 0
+            poll_path = "/api/sources?episode_id=$peid&device=computer"
+        srv_p = ctl.rust.server
+        tok_p = ctl.token
+        tx_p = ctl.async_tx
+        pp = poll_path
+        _ = spawn fn () -> ()
+          process.sleep_ms 600
+          _api_worker "title_sources" "GET" pp "" srv_p tok_p tx_p
+  elif key == "grab"
+    if ok
+      m = (data.get "message").to_str
+      _show_toast ctl (if not m.is_empty then m else "Added to downloads.") false
+    else
+      _show_toast ctl err true
+  elif key == "watched"
+    if ok and ctl.props.openTitle > 0
+      _spawn_api ctl "title_detail" "GET" "/api/titles/${ctl.props.openTitle}"
+  elif key == "incognito"
+    if ok
+      ctl.rust.me_json = json.stringify data
+      _sync_props_m ctl
+      is_priv = (data.get "private").is_truthy
+      _show_toast ctl (if is_priv then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") false
+    else
+      _show_toast ctl err true
+
+def _play_body inout ctl:MatineeController req:json.Json -> String
+  caps = json.from_entries [
+    ("h264", json.from_bool true),
+    ("hevc", json.from_bool true),
+    ("av1", json.from_bool true),
+    ("vp9", json.from_bool true),
+    ("aac", json.from_bool true),
+    ("ac3", json.from_bool true),
+    ("eac3", json.from_bool true),
+    ("opus", json.from_bool true),
+    ("flac", json.from_bool true),
+    ("hdr", json.from_bool true),
+    ("mkv", json.from_bool true),
+    ("max_height", json.from_i64 0),
+    ("max_bitrate", json.from_i64 0)
+  ]
+  mut entries: Array[(String, json.Json)] = [("caps", caps)]
+  if req.is_object
+    for k in req.keys
+      if k != "caps" and k != "private"
+        entries.push (k, req.get k)
+  if (ctl.props.me.get "private").is_truthy
+    entries.push ("private", json.from_bool true)
+  json.stringify (json.from_entries entries)
+
+def _spawn_play_call inout ctl:MatineeController asking:i64 body:String delay_ms:i64 -> ()
+  srv = ctl.rust.server
+  tok = ctl.token
+  tx = ctl.async_tx
+  ctl.pending_workers += 1
+  _ = spawn fn () -> ()
+    if delay_ms > 0
+      process.sleep_ms delay_ms
+    r = api.call_as "POST" "/api/play" (Some (json.parse body)) srv tok
+    msg = json.stringify (json.from_entries [
+      ("kind", json.from_str "play"),
+      ("asking", json.from_i64 asking),
+      ("ok", json.from_bool r.ok),
+      ("status", json.from_i64 r.status),
+      ("data", r.data),
+      ("error", json.from_str r.error)
+    ])
+    tx.send msg
+
+def _embedded_sid data:json.Json -> String
+  if not ((data.get "subtitle_pick").is_number) or (data.get "method").to_str != "direct"
+    return "no"
+  pick = (data.get "subtitle_pick").to_i64
+  subs = data.get "subtitles"
+  if not subs.is_array
+    return "no"
+  mut n: i64 = 0
+  for s in subs.items
+    codec = (s.get "codec").to_str
+    idx = (s.get "index").to_i64
+    if codec != "saved" and idx < 1000
+      if idx == pick
+        return "${(n + 1)}"
+      n += 1
+  "no"
+
+def _add_subtitles inout ctl:MatineeController -> ()
+  if ctl.play_sub_added or (not ctl.play_info.is_object)
+    return ()
+  ctl.play_sub_added = true
+  if not ctl.player.ready
+    return ()
+  info = ctl.play_info
+  method = (info.get "method").to_str
+  pick_j = info.get "subtitle_pick"
+  has_pick = pick_j.is_number
+  pick = pick_j.to_i64
+  subs = info.get "subtitles"
+  if not subs.is_array
+    return ()
+  for s in subs.items
+    url_s = (s.get "url").to_str
+    codec = (s.get "codec").to_str
+    if url_s.is_empty or (s.get "image").is_truthy
+      continue
+    if method == "direct" and codec != "saved"
+      continue
+    mine = has_pick and ((s.get "index").to_i64 == pick)
+    full = if url_s.contains "://" then url_s else "${ctl.rust.server}$url_s"
+    mut title_s = (s.get "title").to_str
+    if title_s.is_empty
+      title_s = (s.get "language").to_str
+    if title_s.is_empty
+      title_s = "Subtitles"
+    lang_s = (s.get "language").to_str
+    mpv.command_args ctl.player ["sub-add", full, (if mine then "select" else "auto"), title_s, lang_s]
+
+def _start_play_info inout ctl:MatineeController data:json.Json -> ()
+  if not data.is_object or ((data.get "url").to_str).is_empty
+    ctl.props.playerStarting = false
+    ctl.props.playerFetching = json.null_val
+    ctl.props.playerFailure = "The server's answer had nothing to play."
+    return ()
+  if ctl.player.ready
+    mpv.command_args ctl.player ["stop"]
+  ctl.player.eof = false
+  ctl.player.paused = false
+  ctl.player.position = 0.0
+  ctl.player.duration = 0.0
+  ctl.player.pending_events = []
+  ctl.play_info = data
+  hls = (data.get "hls").is_truthy
+  ctl.play_offset = if hls then (data.get "start").to_f64 else 0.0
+  ctl.play_last_report = -1.0
+  ctl.play_ending = false
+  ctl.play_sub_added = false
+  ctl.props.playerStarting = false
+  ctl.props.playerFailure = ""
+  ctl.props.playerFetching = json.null_val
+  ctl.props.playerPaused = false
+  ctl.seek_preview = 0.0
+  ctl.seek_hold_until = 0
+  ctl.props.playerInfo = data
+  ctl.props.playerMpvInfo = json.empty_obj
+  ctl.props.playerGlMode = ctl.player.gl_mode
+  ctl.play_mpv_info_raw = ""
+  ctl.props.playerInfoOpen = false
+  ctl.props.playerSubOpen = false
+  ctl.props.playerAutoCrop = false
+  ctl.props.playerFullscreen = false
+  ctl.props.playerTracks = json.empty_arr
+  ctl.props.playerSid = 0
+  ctl.props.playerAid = 0
+  ctl.props.playerMuted = false
+  ne = data.get "next_episode"
+  ctl.props.playerHasNext = ne.is_number and (ne.to_i64 > 0)
+  tt = (data.get "title").to_str
+  if not tt.is_empty
+    ctl.props.playerTitle = tt
+  st = (data.get "subtitle").to_str
+  ctl.props.playerSubtitle = st
+  dur_f = (data.get "duration").to_f64
+  ctl.props.playerDur = dur_f
+  mut resume = (data.get "resume").to_f64
+  req = ctl.play_request
+  if req.is_object
+    sj = req.get "start"
+    if sj.is_number
+      resume = sj.to_f64
+  ctl.props.playerPos = if ctl.play_offset > 0.0 then ctl.play_offset else resume
+  if not ctl.player.ready
+    if not (mpv.initialize ctl.player)
+      ctl.props.playerFailure = "Couldn't start mpv playback."
+      return ()
+  hdr = if not ctl.token.is_empty then "Cookie: ${api.COOKIE}=${ctl.token}" else ""
+  if not hdr.is_empty
+    mpv.set_prop ctl.player "http-header-fields" hdr
+  sm = (ctl.props.settings.get "motion").to_str
+  eff_m = if sm == "smooth" or sm == "framegen" then "smooth" else "off"
+  ctl.props.playerMotion = eff_m
+  if eff_m == "smooth"
+    mpv.set_prop ctl.player "vf" ""
+    mpv.set_prop ctl.player "interpolation" "yes"
+    mpv.set_prop ctl.player "video-sync" "display-resample"
+    mpv.set_prop ctl.player "tscale" "oversample"
+  else
+    mpv.set_prop ctl.player "vf" ""
+    mpv.set_prop ctl.player "interpolation" "no"
+    mpv.set_prop ctl.player "video-sync" "audio"
+  mpv.set_prop ctl.player "sid" (_embedded_sid data)
+  ss_j = ctl.props.settings.get "sub_scale"
+  mut sub_scale = if ss_j.is_number then ss_j.to_f64 else 1.0
+  if sub_scale < 0.1
+    sub_scale = 0.1
+  if sub_scale > 3.0
+    sub_scale = 3.0
+  sp_j = ctl.props.settings.get "sub_pos"
+  mut sub_pos = if sp_j.is_number then sp_j.to_i64 else 100
+  if sub_pos < 0
+    sub_pos = 0
+  if sub_pos > 100
+    sub_pos = 100
+  mpv.set_prop ctl.player "sub-scale" (json.stringify (json.from_f64 sub_scale))
+  mpv.set_prop ctl.player "sub-pos" "$sub_pos"
+  win_h = if ctl.props.height > 0 then ctl.props.height else 820
+  bottom_h = (trunc_i32 ((126.0 * Theme.pt) + 0.5)) as i64
+  mut sub_margin = (trunc_i32 (((((bottom_h + 8) as f64) / (win_h as f64)) * 720.0 / sub_scale) + 0.5)) as i64
+  if sub_margin < 22
+    sub_margin = 22
+  if sub_margin > 600
+    sub_margin = 600
+  mpv.set_prop ctl.player "sub-margin-y" "$sub_margin"
+  mpv.set_prop ctl.player "pause" "no"
+  mut start_num = if hls then 0.0 else resume
+  if start_num < 0.0
+    start_num = 0.0
+  mpv.set_prop ctl.player "start" (json.stringify (json.from_f64 start_num))
+  url_s = (data.get "url").to_str
+  full = if url_s.contains "://" then url_s else "${ctl.rust.server}$url_s"
+  mpv.command_args ctl.player ["loadfile", full, "replace"]
+
+def _source_ref_json s:json.Json -> json.Json
+  json.from_entries [
+    ("title", s.get "title"),
+    ("magnet", s.get "magnet"),
+    ("download", s.get "download"),
+    ("infohash", s.get "infohash"),
+    ("indexer_id", s.get "indexer_id")
+  ]
+
+def _stream_source_key req:json.Json -> String
+  if req.is_object
+    eid = (req.get "episode_id").to_i64
+    if eid > 0
+      return "ep:$eid"
+    tid = (req.get "title_id").to_i64
+    if tid > 0
+      return "title:$tid"
+  ""
+
+def _saved_stream_source req:json.Json -> json.Json
+  key = _stream_source_key req
+  if key.is_empty
+    return json.null_val
+  m = session.load_stream_sources
+  if m.is_object
+    v = m.get key
+    if v.is_object
+      mag = (v.get "magnet").to_str
+      dl = (v.get "download").to_str
+      if not mag.is_empty or not dl.is_empty
+        return v
+  json.null_val
+
+def _same_source a:json.Json b:json.Json -> bool
+  if (not a.is_object) or (not b.is_object)
+    return false
+  ha = (a.get "infohash").to_str.to_lower
+  hb = (b.get "infohash").to_str.to_lower
+  if not ha.is_empty and not hb.is_empty and ha == hb
+    return true
+  ma = (a.get "magnet").to_str
+  mb = (b.get "magnet").to_str
+  if not ma.is_empty and not mb.is_empty and ma == mb
+    return true
+  da = (a.get "download").to_str
+  db = (b.get "download").to_str
+  if not da.is_empty and not db.is_empty and da == db
+    return true
+  ta = (a.get "title").to_str
+  tb = (b.get "title").to_str
+  ia = (a.get "indexer_id").to_i64
+  ib = (b.get "indexer_id").to_i64
+  if not ta.is_empty and ta == tb and ia == ib
+    return true
+  false
+
+def _remember_play_source req:json.Json -> ()
+  if not req.is_object
+    return ()
+  src = req.get "source"
+  if not src.is_object
+    return ()
+  key = _stream_source_key req
+  if key.is_empty
+    return ()
+  _ = session.save_stream_source key (_source_ref_json src)
+
+def _auto_play_request req_orig:json.Json src:json.Json -> json.Json
+  mut entries: Array[(String, json.Json)] = [("source", _source_ref_json src)]
+  if req_orig.is_object
+    if (req_orig.get "title_id").is_number
+      entries.push ("title_id", json.from_i64 ((req_orig.get "title_id").to_i64))
+    if (req_orig.get "episode_id").is_number
+      entries.push ("episode_id", json.from_i64 ((req_orig.get "episode_id").to_i64))
+    if (req_orig.get "start").is_number
+      entries.push ("start", req_orig.get "start")
+  json.from_entries entries
+
+def _auto_sources_path req:json.Json -> String
+  if req.is_object
+    eid = (req.get "episode_id").to_i64
+    if eid > 0
+      return "/api/sources?episode_id=$eid&device=computer"
+    tid = (req.get "title_id").to_i64
+    if tid > 0
+      return "/api/sources?title_id=$tid&device=computer"
+  ""
+
+def _request_auto_sources inout ctl:MatineeController path:String delay_ms:i64 -> ()
+  if path.is_empty
+    return ()
+  srv_a = ctl.rust.server
+  tok_a = ctl.token
+  tx_a = ctl.async_tx
+  pa = path
+  ctl.pending_workers += 1
+  _ = spawn fn () -> ()
+    if delay_ms > 0
+      process.sleep_ms delay_ms
+    _api_worker "auto_sources" "GET" pa "" srv_a tok_a tx_a
+
+def _start_play_request inout ctl:MatineeController req:json.Json -> ()
+  if ctl.props.playerActive or ctl.play_info.is_object
+    stop_playback ctl false
+  ctl.auto_play_ask = 0
+  ctl.auto_stage = ""
+  ctl.auto_skip_remembered = false
+  ctl.seek_preview = 0.0
+  ctl.seek_hold_until = 0
+  ctl.play_asking += 1
+  ask = ctl.play_asking
+  ctl.play_request = req
+  ctl.play_info = json.null_val
+  ctl.play_offset = 0.0
+  ctl.play_last_report = -1.0
+  ctl.play_ending = false
+  ctl.play_sub_added = false
+  ctl.play_tracks_raw = ""
+  ctl.props.playerActive = true
+  ctl.props.playerStarting = true
+  ctl.props.playerFailure = ""
+  ctl.props.playerFetching = json.null_val
+  ctl.props.playerPaused = false
+  ctl.props.playerTitle = ""
+  ctl.props.playerSubtitle = ""
+  ctl.props.playerPos = 0.0
+  ctl.props.playerDur = 0.0
+  ctl.props.playerInfo = json.null_val
+  ctl.props.playerMpvInfo = json.empty_obj
+  ctl.props.playerTracks = json.empty_arr
+  ctl.props.playerMuted = false
+  ctl.props.playerVolume = 80.0
+  ctl.props.playerSid = 0
+  ctl.props.playerAid = 0
+  ctl.props.playerInfoOpen = false
+  ctl.props.playerSubOpen = false
+  ctl.props.playerAutoCrop = false
+  ctl.props.playerFullscreen = false
+  ctl.props.playerHasNext = false
+  ctl.props.playerControlsVisible = true
+  ctl.props.hoveredAction = ""
+  ctl.props.tooltipText = ""
+  body = _play_body ctl req
+  _spawn_play_call ctl ask body 0
+
+def _post_progress inout ctl:MatineeController ended:bool -> ()
+  if not ctl.play_info.is_object
+    return ()
+  info = ctl.play_info
+  total = ctl.props.playerDur
+  pos = ctl.props.playerPos
+  if total <= 0.0 or (pos <= 0.0 and (not ended))
+    return ()
+  ctl.play_last_report = pos
+  body = json.stringify (json.from_entries [
+    ("file_id", json.from_i64 ((info.get "file_id").to_i64)),
+    ("position", json.from_f64 pos),
+    ("duration", json.from_f64 total),
+    ("ended", json.from_bool ended),
+    ("session", info.get "session")
+  ])
+  _spawn_api ctl "progress" "POST" "/api/progress" body
+
+def stop_playback inout ctl:MatineeController refresh:bool -> ()
+  info = ctl.play_info
+  if info.is_object
+    sess = (info.get "session").to_str
+    if not sess.is_empty
+      srv = ctl.rust.server
+      tok = ctl.token
+      total = ctl.props.playerDur
+      pos = ctl.props.playerPos
+      ending = ctl.play_ending
+      fid = (info.get "file_id").to_i64
+      last_r = ctl.play_last_report
+      mut diff = pos - last_r
+      if diff < 0.0
+        diff = -diff
+      mut at = ""
+      if (not ending) and total > 0.0 and pos > 0.0 and diff >= 1.0
+        at = "?file_id=$fid&position=$pos&duration=$total"
+      path_s = "/api/play/$sess$at"
+      if not tok.is_empty
+        ctl.pending_workers += 1
+        tx = ctl.async_tx
+        _ = spawn fn () -> ()
+          r = api.call_as "DELETE" path_s None srv tok
+          tx.send (json.stringify (json.from_entries [
+            ("kind", json.from_str "api"),
+            ("key", json.from_str "playstop"),
+            ("ok", json.from_bool r.ok),
+            ("status", json.from_i64 r.status),
+            ("data", r.data),
+            ("error", json.from_str r.error)
+          ]))
+  ctl.play_asking += 1
+  ctl.auto_play_ask = 0
+  ctl.auto_stage = ""
+  ctl.auto_skip_remembered = false
+  ctl.seek_preview = 0.0
+  ctl.seek_hold_until = 0
+  if ctl.player.ready
+    mpv.command_args ctl.player ["stop"]
+  ctl.play_info = json.null_val
+  ctl.play_offset = 0.0
+  ctl.play_ending = false
+  ctl.play_sub_added = false
+  ctl.play_tracks_raw = ""
+  ctl.play_mpv_info_raw = ""
+  ctl.props.playerActive = false
+  ctl.props.playerStarting = false
+  ctl.props.playerFailure = ""
+  ctl.props.playerFetching = json.null_val
+  ctl.props.playerPaused = false
+  ctl.props.playerPos = 0.0
+  ctl.props.playerDur = 0.0
+  ctl.props.playerInfo = json.null_val
+  ctl.props.playerMpvInfo = json.empty_obj
+  ctl.props.playerTracks = json.empty_arr
+  ctl.props.playerSid = 0
+  ctl.props.playerAid = 0
+  ctl.props.playerInfoOpen = false
+  ctl.props.playerSubOpen = false
+  ctl.props.playerAutoCrop = false
+  ctl.props.playerFullscreen = false
+  ctl.props.playerHasNext = false
+  ctl.props.playerSurfacePtr = 0
+  ctl.props.hoveredAction = ""
+  ctl.props.tooltipText = ""
+  if refresh
+    if ctl.props.page == "home"
+      load_home ctl
+    if ctl.props.openTitle > 0
+      _spawn_api ctl "title_detail" "GET" "/api/titles/${ctl.props.openTitle}"
+
+def _play_next inout ctl:MatineeController -> ()
+  info = ctl.play_info
+  if not info.is_object
+    return ()
+  ne = info.get "next_episode"
+  if (not ne.is_number) or ne.to_i64 <= 0
+    return ()
+  _post_progress ctl true
+  ctl.play_ending = true
+  mut entries: Array[(String, json.Json)] = [("episode_id", json.from_i64 ne.to_i64)]
+  tid = info.get "title_id"
+  if tid.is_number
+    entries.push ("title_id", tid)
+  ns = info.get "next_source"
+  if ns.is_object
+    entries.push ("source", ns)
+  _start_play_request ctl (json.from_entries entries)
+
+def _cycle_player_track inout ctl:MatineeController kind:String -> ()
+  tracks = ctl.props.playerTracks
+  if not tracks.is_array
+    return ()
+  mut list: Array[json.Json] = []
+  for t in tracks.items
+    if (t.get "type").to_str == kind
+      list.push t
+  if list.is_empty
+    return ()
+  cur = if kind == "sub" then ctl.props.playerSid else ctl.props.playerAid
+  mut idx: i64 = -1
+  mut i: i64 = 0
+  for t in list
+    if (t.get "id").to_i64 == cur
+      idx = i
+    i += 1
+  prop = if kind == "sub" then "sid" else "aid"
+  if kind == "sub" and idx == list.length - 1
+    if ctl.player.ready
+      mpv.set_prop ctl.player prop "no"
+    ctl.props.playerSid = 0
+    _show_toast ctl "Subtitles off" false
+    return ()
+  nxt = list[(idx + 1) % list.length]
+  nid = (nxt.get "id").to_i64
+  if ctl.player.ready
+    mpv.set_prop ctl.player prop "$nid"
+  if kind == "sub"
+    ctl.props.playerSid = nid
+  else
+    ctl.props.playerAid = nid
+  label = _player_track_text nxt
+  _show_toast ctl (if kind == "sub" then "Subtitles: $label" else "Audio: $label") false
+
+def _player_track_text t:json.Json -> String
+  parts: Array[String] = []
+  tt = (t.get "title").to_str
+  if not tt.is_empty
+    parts.push tt
+  lg = (t.get "lang").to_str
+  if not lg.is_empty
+    parts.push lg.to_upper
+  if parts.is_empty
+    "Track ${(t.get "id").to_i64}"
+  else
+    parts.string.join " · "
+
+def _episode_for_title ctl:MatineeController tid:i64 -> i64
+  if ctl.props.openTitle != tid
+    return 0
+  if ctl.selected_episode > 0
+    if ctl.props.openDetail.is_object
+      eps = ctl.props.openDetail.get "episodes"
+      if eps.is_array
+        for ep in eps.items
+          if (ep.get "id").to_i64 == ctl.selected_episode
+            f = ep.get "file"
+            if f.is_object and ((f.get "present").is_truthy or f.get "present".is_null)
+              return ctl.selected_episode
+  if ctl.props.openDetail.is_object
+    eps = ctl.props.openDetail.get "episodes"
+    if eps.is_array and (not eps.items.is_empty)
+      mut first_unplayed: i64 = 0
+      mut first_present: i64 = 0
+      for ep in eps.items
+        if (ep.get "season").to_i64 <= 0
+          continue
+        f = ep.get "file"
+        present = f.is_object and ((f.get "present").is_truthy or f.get "present".is_null)
+        if present
+          if first_present == 0
+            first_present = (ep.get "id").to_i64
+          if first_unplayed == 0 and (not ((ep.get "played").is_truthy))
+            first_unplayed = (ep.get "id").to_i64
+      if first_unplayed > 0
+        return first_unplayed
+      if first_present > 0
+        return first_present
+  0
+
+def _lang_is_english s:String -> bool
+  l = s.trim.to_lower
+  l == "en" or l == "eng" or l.starts_with "en-" or l.starts_with "en_"
+
+def _ensure_english_audio inout ctl:MatineeController -> ()
+  if not ctl.player.ready
+    return ()
+  if let Ok(tj) = json.try_parse ctl.player.tracks
+    if not tj.is_array
+      return ()
+    mut cur_id = ctl.player.aid
+    if cur_id <= 0
+      cur_id = ctl.props.playerAid
+    mut cur_en = false
+    mut best_id: i64 = 0
+    for t in tj.items
+      if (t.get "type").to_str == "audio"
+        tid = (t.get "id").to_i64
+        lang = (t.get "lang").to_str
+        title = (t.get "title").to_str.to_lower
+        is_en = (_lang_is_english lang) or title.contains "english"
+        if tid == cur_id and is_en
+          cur_en = true
+        if best_id == 0 and is_en
+          best_id = tid
+    if best_id > 0 and (not cur_en)
+      mpv.set_prop ctl.player "aid" "$best_id"
+      ctl.props.playerAid = best_id
+
+pub def poll_events inout ctl:MatineeController -> bool
+  mut changed = false
+  if ctl.props.playerActive
+    if mpv.drain ctl.player
+      old_paused = ctl.props.playerPaused
+      old_muted = ctl.props.playerMuted
+      old_vol = ctl.props.playerVolume
+      old_sid = ctl.props.playerSid
+      old_aid = ctl.props.playerAid
+      old_sec = (trunc_i32 ctl.props.playerPos) as i64
+      old_dur = ctl.props.playerDur
+      ctl.props.playerPaused = ctl.player.paused
+      ctl.props.playerMuted = ctl.player.muted
+      ctl.props.playerVolume = ctl.player.volume
+      ctl.props.playerSid = ctl.player.sid
+      ctl.props.playerAid = ctl.player.aid
+      if ctl.props.playerStarting == false and ctl.props.playerFailure.is_empty
+        raw_pos = ctl.play_offset + ctl.player.position
+        if ctl.seek_hold_until > 0
+          now_seek = os_monotonic_ms ()
+          mut diff_seek = raw_pos - ctl.seek_preview
+          if diff_seek < 0.0
+            diff_seek = -diff_seek
+          if now_seek >= ctl.seek_hold_until or ((ctl.player.position > 0.0 or ctl.player.duration > 0.0) and diff_seek <= 1.5)
+            ctl.seek_hold_until = 0
+            if ctl.player.position > 0.0 or ctl.player.duration > 0.0
+              ctl.props.playerPos = raw_pos
+          elif ctl.player.position > 0.0 or ctl.player.duration > 0.0
+            ctl.props.playerPos = ctl.seek_preview
+        elif ctl.player.position > 0.0 or ctl.player.duration > 0.0
+          ctl.props.playerPos = raw_pos
+      if ctl.play_info.is_object
+        idur = (ctl.play_info.get "duration").to_f64
+        ctl.props.playerDur = if idur > 0.0 then idur else ctl.player.duration
+      elif ctl.player.duration > 0.0
+        ctl.props.playerDur = ctl.player.duration
+      ctl.props.playerGlMode = ctl.player.gl_mode
+      if ctl.player.info != ctl.play_mpv_info_raw
+        ctl.play_mpv_info_raw = ctl.player.info
+        if let Ok(ij) = json.try_parse ctl.player.info
+          if ij.is_object
+            ctl.props.playerMpvInfo = ij
+            if ctl.props.playerInfoOpen
+              changed = true
+      if ctl.player.tracks != ctl.play_tracks_raw
+        ctl.play_tracks_raw = ctl.player.tracks
+        if let Ok(tj) = json.try_parse ctl.player.tracks
+          if tj.is_array
+            ctl.props.playerTracks = tj
+            changed = true
+      new_sec = (trunc_i32 ctl.props.playerPos) as i64
+      if old_paused != ctl.props.playerPaused or old_muted != ctl.props.playerMuted or old_vol != ctl.props.playerVolume or old_sid != ctl.props.playerSid or old_aid != ctl.props.playerAid or old_sec != new_sec or old_dur != ctl.props.playerDur
+        changed = true
+    if not ctl.player.pending_events.is_empty
+      evs = ctl.player.pending_events
+      ctl.player.pending_events = []
+      for ev in evs
+        if ev.kind == "mpv_event" and ev.key == "file-loaded"
+          _add_subtitles ctl
+          _ensure_english_audio ctl
+          changed = true
+        elif ev.kind == "mpv_event" and ev.key == "end-file"
+          if let Ok(ed) = json.try_parse ev.data
+            if (ed.get "reason").to_str == "error"
+              em = (ed.get "error").to_str
+              ctl.props.playerFailure = if not em.is_empty then "Playback stopped: $em" else "Playback stopped: the file couldn't be read."
+              ctl.props.playerStarting = false
+              changed = true
+    if ctl.play_info.is_object and (not ctl.play_ending)
+      pos = ctl.props.playerPos
+      if pos >= 10.0 and (ctl.play_last_report < 0.0 or (pos - ctl.play_last_report) >= 10.0)
+        _post_progress ctl false
+      if ctl.player.eof
+        ctl.play_ending = true
+        _post_progress ctl true
+        if ctl.props.playerHasNext
+          _play_next ctl
+        else
+          stop_playback ctl true
+        changed = true
+  while true
+    match ctl.async_rx.try_recv
+      Some(raw) ->
+        if ctl.pending_workers > 0
+          ctl.pending_workers -= 1
+        if let Ok(msg) = json.try_parse raw
+          kind = (msg.get "kind").to_str
+          if kind == "img"
+            if (msg.get "ok").is_truthy
+              ui.register_image_alias ((msg.get "url").to_str) ((msg.get "path").to_str)
+              changed = true
+          elif kind == "start"
+            ctl.rust.starting = false
+            srv = (msg.get "server").to_str
+            tok = (msg.get "token").to_str
+            ok = (msg.get "ok").is_truthy
+            err = (msg.get "error").to_str
+            if ok
+              ctl.token = tok
+              api.set_auth srv tok
+              ctl.rust.signed_in = true
+              ctl.rust.me_json = json.stringify (msg.get "me")
+              _sync_props_m ctl
+              _s_srv = srv
+              _s_role = (ctl.props.me.get "role").to_str
+              _ = spawn fn () -> ()
+                session.hand_calendar_to_hearth _s_srv _s_role
+              load_home ctl
+              if ctl.props.pendingTitle > 0
+                open_title_id ctl ctl.props.pendingTitle false
+                ctl.props.pendingTitle = 0
+            else
+              keep = not err.is_empty
+              ctl.token = if keep then tok else ""
+              api.set_auth srv ctl.token
+              ctl.rust.signed_in = false
+              ctl.rust.me_json = "{}"
+              _sync_props_m ctl
+              if not err.is_empty
+                _show_toast ctl err true
+              elif not ctl.testing
+                ctl.props.signInOpen = true
+            changed = true
+          elif kind == "signin"
+            ctl.props.signInBusy = false
+            if (msg.get "ok").is_truthy
+              srv = (msg.get "server").to_str
+              tok = (msg.get "token").to_str
+              ctl.rust.server = srv
+              ctl.token = tok
+              api.set_auth srv tok
+              ctl.rust.signed_in = true
+              ctl.rust.me_json = json.stringify (msg.get "me")
+              mut s = ctl.props.settings
+              if s.is_object
+                _ = json.stringify s
+              ctl.props.signInOpen = false
+              ctl.props.signInError = ""
+              _sync_props_m ctl
+              load_home ctl
+            else
+              ctl.props.signInError = (msg.get "error").to_str
+            changed = true
+          elif kind == "play"
+            ask_i = (msg.get "asking").to_i64
+            if ask_i == ctl.play_asking
+              ok_p = (msg.get "ok").is_truthy
+              status_p = (msg.get "status").to_i64
+              data_p = msg.get "data"
+              err_p = (msg.get "error").to_str
+              is_fetch = (status_p == 202) or (data_p.is_object and (data_p.get "fetching").is_truthy)
+              if is_fetch
+                _remember_play_source ctl.play_request
+                ctl.auto_play_ask = 0
+                ctl.auto_stage = ""
+                ctl.auto_skip_remembered = false
+                ctl.props.playerStarting = false
+                ctl.props.playerFetching = data_p
+                ctl.props.playerFailure = ""
+                body_r = _play_body ctl ctl.play_request
+                _spawn_play_call ctl ctl.play_asking body_r 4000
+              elif ok_p and data_p.is_object and (not ((data_p.get "url").to_str).is_empty)
+                _remember_play_source ctl.play_request
+                ctl.auto_play_ask = 0
+                ctl.auto_stage = ""
+                ctl.auto_skip_remembered = false
+                ctl.props.playerFetching = json.null_val
+                ctl.props.playerStarting = false
+                ctl.props.playerFailure = ""
+                _start_play_info ctl data_p
+              else
+                auto_path = _auto_sources_path ctl.play_request
+                req_no_src = ctl.play_request.is_object and (ctl.play_request.get "source").is_null
+                no_local = status_p == 400 and (err_p.to_lower.contains "nothing on the drive") and req_no_src and (not auto_path.is_empty)
+                if no_local
+                  saved_src = _saved_stream_source ctl.play_request
+                  if saved_src.is_object
+                    saved_req = _auto_play_request ctl.play_request saved_src
+                    _start_play_request ctl saved_req
+                    ctl.auto_stage = "saved"
+                  else
+                    ctl.auto_play_ask = ctl.play_asking
+                    ctl.auto_stage = "search"
+                    ctl.auto_skip_remembered = false
+                    ctl.props.playerFetching = json.null_val
+                    ctl.props.playerStarting = true
+                    ctl.props.playerFailure = ""
+                    _request_auto_sources ctl auto_path 0
+                elif ctl.auto_stage == "saved" and status_p != 401 and (not auto_path.is_empty)
+                  ctl.auto_play_ask = ctl.play_asking
+                  ctl.auto_stage = "search"
+                  ctl.auto_skip_remembered = true
+                  ctl.props.playerFetching = json.null_val
+                  ctl.props.playerStarting = true
+                  ctl.props.playerFailure = ""
+                  _request_auto_sources ctl auto_path 0
+                else
+                  ctl.auto_play_ask = 0
+                  ctl.auto_stage = ""
+                  ctl.auto_skip_remembered = false
+                  ctl.props.playerStarting = false
+                  ctl.props.playerFetching = json.null_val
+                  ctl.props.playerFailure = if not err_p.is_empty then err_p else "Something went wrong."
+                  if status_p == 401 and ctl.rust.signed_in
+                    ctl.rust.signed_in = false
+                    ctl.token = ""
+                    api.set_auth ctl.rust.server ""
+                    ctl.rust.me_json = "{}"
+                    _sync_props_m ctl
+                    ctl.props.signInOpen = true
+            changed = true
+          elif kind == "api"
+            _handle_api_reply ctl msg
+            changed = true
+      None ->
+        break
+  changed
+
+pub def wait_until_idle inout ctl:MatineeController max_polls:i64=400 -> ()
+  mut polls: i64 = 0
+  while polls < max_polls
+    _ = poll_events ctl
+    if ctl.pending_workers == 0 and (not ctl.rust.starting)
+      break
+    sync.sleep_ms 20
+    polls += 1
+
+pub def open_title_id inout ctl:MatineeController tid:i64 stream:bool=false -> ()
+  if tid <= 0
+    return ()
+  ctl.props.openTitle = tid
+  ctl.props.openCard = json.null_val
+  ctl.props.openDetail = json.null_val
+  ctl.props.openAbout = json.null_val
+  ctl.props.openStreams = json.null_val
+  ctl.props.selectedSeason = -1
+  ctl.selected_episode = 0
+  ctl.props.contentY = 0.0
+  _spawn_api ctl "title_detail" "GET" "/api/titles/$tid"
+  _spawn_api ctl "title_about" "GET" "/api/titles/$tid/about"
+
+pub def close_top_sheet inout ctl:MatineeController -> bool
+  if ctl.props.appMenuOpen
+    ctl.props.appMenuOpen = false
+    return true
+  if ctl.props.accountMenuOpen
+    ctl.props.accountMenuOpen = false
+    return true
+  if ctl.props.settingsOpen
+    ctl.props.settingsOpen = false
+    return true
+  if ctl.props.sourcesOpen
+    ctl.props.sourcesOpen = false
+    return true
+  if ctl.props.helpOpen
+    ctl.props.helpOpen = false
+    return true
+  if ctl.props.welcomeOpen
+    ctl.props.welcomeOpen = false
+    return true
+  if ctl.props.aboutOpen
+    ctl.props.aboutOpen = false
+    return true
+  if ctl.props.signInOpen and ctl.rust.signed_in
+    ctl.props.signInOpen = false
+    return true
+  false
+
+pub def submit_sign_in inout ctl:MatineeController -> ()
+  srv = api.normalize_server (if not ctl.props.signInServer.is_empty then ctl.props.signInServer else ctl.rust.server)
+  if srv.is_empty
+    ctl.props.signInError = "Enter a server address."
+    return ()
+  if ctl.props.signInUser.trim.is_empty
+    ctl.props.signInError = "Enter your username."
+    return ()
+  ctl.props.signInBusy = true
+  ctl.props.signInError = ""
+  usr = ctl.props.signInUser
+  pw = ctl.props.signInPassword
+  disp = ctl.props.signInDisplay
+  tx = ctl.async_tx
+  ctl.pending_workers += 1
+  _ = spawn fn () -> ()
+    body = if disp.trim.is_empty
+      json.from_entries [("username", json.from_str usr), ("password", json.from_str pw), ("device", json.from_str "Matinee for Linux")]
+    else
+      json.from_entries [("username", json.from_str usr), ("display_name", json.from_str disp.trim), ("password", json.from_str pw)]
+    ep = if disp.trim.is_empty then "/api/login" else "/api/setup"
+    r = api.call_as "POST" ep (Some body) srv ""
+    tok = r.cookie ?? ""
+    ok = r.ok and (not tok.is_empty)
+    if ok
+      _ = session.store_token srv usr tok
+      mut s = session.load_settings
+      mut pairs: Array[(String, json.Json)] = [("server", json.from_str srv)]
+      for k in s.keys
+        if k != "server"
+          pairs.push (k, s.get k)
+      _ = session.save_settings (json.from_entries pairs)
+    err_s = if ok then "" else (if not r.error.is_empty then r.error else "The server didn't start a session.")
+    tx.send (json.stringify (json.from_entries [
+      ("kind", json.from_str "signin"),
+      ("ok", json.from_bool ok),
+      ("server", json.from_str srv),
+      ("token", json.from_str tok),
+      ("me", r.data),
+      ("error", json.from_str err_s)
+    ]))
+
+def _act_head act:String -> String
+  p = str_index_of act "|"
+  if p >= 0
+    return act[0:p]
+  act
+
+pub def dispatch inout ctl:MatineeController act:String -> ()
+  if act.is_empty
+    return ()
+  if act == "toast:dismiss"
+    ctl.props.toastVisible = false
+    return ()
+  if act == "window:close" or act == "act:quit" or act == "act:close"
+    ctl.should_quit = true
+    return ()
+  if act == "menu:toggle"
+    ctl.props.accountMenuOpen = false
+    if not ctl.props.appMenuOpen
+      ctl.props.appMenuSection = -1
+    ctl.props.appMenuOpen = not ctl.props.appMenuOpen
+    return ()
+  if act == "menu:close"
+    ctl.props.appMenuOpen = false
+    ctl.props.accountMenuOpen = false
+    return ()
+  if act.starts_with "menu:sec:"
+    sec_i = act[9:].parse[i64] ?? 0
+    ctl.props.appMenuSection = sec_i
+    return ()
+  if act.starts_with "menu:hover:"
+    sec_i = act[11:].parse[i64] ?? -1
+    if sec_i != ctl.props.appMenuSection
+      ctl.props.appMenuSection = sec_i
+    return ()
+  if act == "accountmenu:toggle"
+    ctl.props.appMenuOpen = false
+    ctl.props.accountMenuOpen = not ctl.props.accountMenuOpen
+    return ()
+  if act == "sheet:close"
+    _ = close_top_sheet ctl
+    return ()
+  if act == "signin:submit"
+    submit_sign_in ctl
+    return ()
+  if act.starts_with "signin:focus:"
+    ctl.props.signInFocusedField = act[13:]
+    return ()
+  if act == "search:focus"
+    ctl.props.searchFocused = true
+    return ()
+  if act == "player:close"
+    stop_playback ctl true
+    return ()
+  if act == "player:retry"
+    if ctl.play_request.is_object
+      _start_play_request ctl ctl.play_request
+    elif ctl.play_info.is_object
+      _start_play_request ctl (json.from_entries [])
+    return ()
+  if act == "player:toggle" or act == "player:surface_toggle"
+    if ctl.player.ready and ctl.play_info.is_object
+      mpv.command_args ctl.player ["cycle", "pause"]
+      ctl.props.playerPaused = not ctl.props.playerPaused
+    return ()
+  if act == "player:poke"
+    ctl.props.playerControlsVisible = true
+    return ()
+  if act.starts_with "player:seek:"
+    delta = act[12:].parse[i64] ?? 0
+    if ctl.player.ready and ctl.play_info.is_object
+      mpv.command_args ctl.player ["seek", "$delta", "relative"]
+    return ()
+  if act.starts_with "player:seekto:"
+    secs = act[14:].parse[f64] ?? 0.0
+    if ctl.player.ready and ctl.play_info.is_object
+      mut rel = secs - ctl.play_offset
+      if rel < 0.0
+        rel = 0.0
+      mpv.command_args ctl.player ["seek", (json.stringify (json.from_f64 rel)), "absolute"]
+      mut shown = secs
+      if shown < 0.0
+        shown = 0.0
+      if ctl.props.playerDur > 0.0 and shown > ctl.props.playerDur
+        shown = ctl.props.playerDur
+      ctl.props.playerPos = shown
+      ctl.seek_preview = shown
+      ctl.seek_hold_until = os_monotonic_ms () + 3000
+    return ()
+  if act.starts_with "player:volume:"
+    mut v = act[14:].parse[i64] ?? 80
+    if v < 0
+      v = 0
+    if v > 100
+      v = 100
+    ctl.props.playerVolume = (v as f64)
+    if ctl.player.ready
+      mpv.set_prop ctl.player "volume" "$v"
+    return ()
+  if act.starts_with "player:volumedelta:"
+    delta = act[19:].parse[i64] ?? 0
+    mut cur = ((trunc_i32 ctl.props.playerVolume) as i64) + delta
+    if cur < 0
+      cur = 0
+    if cur > 130
+      cur = 130
+    ctl.props.playerVolume = (cur as f64)
+    if ctl.player.ready
+      mpv.set_prop ctl.player "volume" "$cur"
+    _show_toast ctl "Volume $cur%" false
+    return ()
+  if act == "player:mute"
+    nxt = not ctl.props.playerMuted
+    ctl.props.playerMuted = nxt
+    if ctl.player.ready
+      mpv.set_prop ctl.player "mute" (if nxt then "yes" else "no")
+    return ()
+  if act == "player:next"
+    _play_next ctl
+    return ()
+  if act == "player:subs" or act == "player:audio"
+    ctl.props.playerSubOpen = not ctl.props.playerSubOpen
+    ctl.props.playerInfoOpen = false
+    return ()
+  if act == "player:info"
+    ctl.props.playerInfoOpen = not ctl.props.playerInfoOpen
+    ctl.props.playerSubOpen = false
+    return ()
+  if act == "player:crop"
+    ctl.props.playerAutoCrop = not ctl.props.playerAutoCrop
+    _show_toast ctl (if ctl.props.playerAutoCrop then "Auto Crop: on." else "Auto Crop: off.") false
+    return ()
+  if act == "player:motion"
+    nxt = if ctl.props.playerMotion == "smooth" then "off" else "smooth"
+    ctl.props.playerMotion = nxt
+    if ctl.player.ready
+      if nxt == "smooth"
+        mpv.set_prop ctl.player "vf" ""
+        mpv.set_prop ctl.player "interpolation" "yes"
+        mpv.set_prop ctl.player "video-sync" "display-resample"
+        mpv.set_prop ctl.player "tscale" "oversample"
+      else
+        mpv.set_prop ctl.player "vf" ""
+        mpv.set_prop ctl.player "interpolation" "no"
+        mpv.set_prop ctl.player "video-sync" "audio"
+    _show_toast ctl (if nxt == "smooth" then "Motion: Smooth motion" else "Motion: Off") false
+    return ()
+  if act == "player:fullscreen"
+    ui.window_toggle_fullscreen
+    ctl.props.playerFullscreen = not ctl.props.playerFullscreen
+    return ()
+  if act.starts_with "player:setsid:"
+    val = act[14:]
+    if ctl.player.ready
+      mpv.set_prop ctl.player "sid" val
+    ctl.props.playerSid = if val == "no" or val == "0" then 0 else (val.parse[i64] ?? 0)
+    ctl.props.playerSubOpen = false
+    return ()
+  if act.starts_with "player:setaid:"
+    val = act[14:]
+    if ctl.player.ready
+      mpv.set_prop ctl.player "aid" val
+    ctl.props.playerAid = val.parse[i64] ?? 0
+    ctl.props.playerSubOpen = false
+    return ()
+  if act == "player:cycle:sub"
+    _cycle_player_track ctl "sub"
+    return ()
+  if act == "player:cycle:audio"
+    _cycle_player_track ctl "audio"
+    return ()
+  if act.starts_with "nav:"
+    p = act[4:]
+    ctl.props.appMenuOpen = false
+    ctl.props.accountMenuOpen = false
+    ctl.props.page = p
+    ctl.props.openTitle = 0
+    ctl.props.contentY = 0.0
+    load_page_data ctl p
+    return ()
+  if act.starts_with "title:open:"
+    core_a = _act_head act
+    tid = core_a[11:].parse[i64] ?? 0
+    open_title_id ctl tid false
+    return ()
+  if act.starts_with "play:title:"
+    core_a = _act_head act
+    tid = core_a[11:].parse[i64] ?? 0
+    if tid > 0
+      mut entries: Array[(String, json.Json)] = [("title_id", json.from_i64 tid)]
+      eid = _episode_for_title ctl tid
+      if eid > 0
+        entries.push ("episode_id", json.from_i64 eid)
+      _start_play_request ctl (json.from_entries entries)
+    return ()
+  if act.starts_with "play:ep:"
+    core_a = _act_head act
+    rest = core_a[8:]
+    parts = rest.split ":"
+    if not parts.is_empty
+      ep = parts[0].parse[i64] ?? 0
+      if ep > 0
+        mut entries: Array[(String, json.Json)] = [("episode_id", json.from_i64 ep)]
+        if parts.length > 1
+          tidp = parts[1].parse[i64] ?? 0
+          if tidp > 0
+            entries.push ("title_id", json.from_i64 tidp)
+        _start_play_request ctl (json.from_entries entries)
+    return ()
+  if act.starts_with "lib:sort:"
+    ctl.props.libSort = act[9:]
+    load_library ctl
+    return ()
+  if act == "lib:ondisk"
+    ctl.props.libOnDisk = not ctl.props.libOnDisk
+    load_library ctl
+    return ()
+  if act.starts_with "cal:mode:"
+    ctl.props.calendarMode = act[9:]
+    ctl.props.contentY = 0.0
+    load_page_data ctl "calendar"
+    return ()
+  if act == "cal:today"
+    ctl.props.calendarAnchor = "0"
+    load_page_data ctl "calendar"
+    return ()
+  if act == "cal:prev" or act == "cal:next"
+    mut cur_off = ctl.props.calendarAnchor.parse[i64] ?? 0
+    if cur_off > 36500 or cur_off < -36500
+      cur_off = 0
+    step = if ctl.props.calendarMode == "day" then 1 else (if ctl.props.calendarMode == "month" then 30 else 7)
+    nxt_off = if act == "cal:prev" then (cur_off - step) else (cur_off + step)
+    ctl.props.calendarAnchor = "$nxt_off"
+    load_page_data ctl "calendar"
+    return ()
+  if act.starts_with "season:sel:"
+    ctl.props.selectedSeason = act[11:].parse[i64] ?? 1
+    return ()
+  if act.starts_with "ep:sources:"
+    eid = act[11:].parse[i64] ?? 0
+    if eid > 0 and ctl.props.openTitle > 0
+      ctl.selected_episode = eid
+      ctl.props.openStreams = json.null_val
+      _spawn_api ctl "title_sources" "GET" "/api/sources?episode_id=$eid&device=computer"
+    return ()
+  if act.starts_with "stream:grab:"
+    idx = act[12:].parse[i64] ?? -1
+    srcs = (ctl.props.openStreams.get "sources").items
+    if idx >= 0 and idx < srcs.length
+      s = srcs[idx]
+      sref = json.from_entries [
+        ("title", s.get "title"),
+        ("magnet", s.get "magnet"),
+        ("download", s.get "download"),
+        ("infohash", s.get "infohash"),
+        ("indexer_id", s.get "indexer_id")
+      ]
+      body = json.stringify (json.from_entries [
+        ("title_id", json.from_i64 ctl.props.openTitle),
+        ("episode_ids", json.empty_arr),
+        ("source", sref),
+        ("size", s.get "size"),
+        ("cached", s.get "cached")
+      ])
+      _spawn_api ctl "grab" "POST" "/api/acquire/grab" body
+    return ()
+  if act.starts_with "stream:play:"
+    idx = act[12:].parse[i64] ?? -1
+    srcs = (ctl.props.openStreams.get "sources").items
+    if idx >= 0 and idx < srcs.length
+      s = srcs[idx]
+      sref = _source_ref_json s
+      mut entries: Array[(String, json.Json)] = [("source", sref)]
+      if ctl.props.openTitle > 0
+        entries.push ("title_id", json.from_i64 ctl.props.openTitle)
+      if ctl.selected_episode > 0
+        entries.push ("episode_id", json.from_i64 ctl.selected_episode)
+      _show_toast ctl "Starting stream…" false
+      _start_play_request ctl (json.from_entries entries)
+    return ()
+  if act == "title:toggle_watched"
+    if ctl.props.openTitle > 0
+      was_pl = (ctl.props.openDetail.get "played").is_truthy
+      body = json.stringify (json.from_entries [("title_id", json.from_i64 ctl.props.openTitle), ("played", json.from_bool (not was_pl))])
+      _spawn_api ctl "watched" "POST" "/api/watched" body
+    return ()
+  if act == "history:clear"
+    _spawn_api ctl "history" "DELETE" "/api/me/history"
+    ctl.props.historyList = json.empty_arr
+    _show_toast ctl "History cleared." false
+    return ()
+  if act.starts_with "history:del:"
+    hid = act[12:]
+    _spawn_api ctl "history_del" "DELETE" "/api/me/history/$hid"
+    load_page_data ctl "history"
+    return ()
+  if act.starts_with "req:approve:"
+    rid = act[12:]
+    _spawn_api ctl "req_act" "POST" "/api/requests/$rid/approve" "{\"follow\":true,\"reason\":\"\"}"
+    load_page_data ctl "requests"
+    return ()
+  if act.starts_with "req:deny:"
+    rid = act[9:]
+    _spawn_api ctl "req_act" "POST" "/api/requests/$rid/deny" "{\"follow\":false,\"reason\":\"\"}"
+    load_page_data ctl "requests"
+    return ()
+  if act.starts_with "row:set:"
+    rest = act[8:]
+    parts = rest.split "|"
+    if parts.length >= 2
+      rkey = parts[0]
+      mut tgt = parts[1].parse[i64] ?? 0
+      if tgt < 0
+        tgt = 0
+      ctl.props.rowOffsets[rkey] = tgt
+    return ()
+  if act.starts_with "row:add:"
+    rest = act[8:]
+    parts = rest.split "|"
+    if parts.length >= 3
+      rkey = parts[0]
+      delta = parts[1].parse[i64] ?? 0
+      max_x = parts[2].parse[i64] ?? 0
+      cur = (ctl.props.rowOffsets.get rkey) ?? 0
+      mut nxt = cur + delta
+      if nxt < 0
+        nxt = 0
+      if nxt > max_x
+        nxt = max_x
+      ctl.props.rowOffsets[rkey] = nxt
+    return ()
+  if act.starts_with "row:view:"
+    return ()
+  if act == "discover:search"
+    _request_discover_search ctl
+    return ()
+  if act.starts_with "discover:open:"
+    rest = act[14:]
+    parts = rest.split "|"
+    if parts.length >= 4
+      kind_s = parts[0].trim
+      tmdb_s = parts[1].trim
+      tvdb_s = parts[2].trim
+      imdb_s = parts[3].trim
+      mut entries: Array[(String, json.Json)] = [("kind", json.from_str kind_s)]
+      tmdb_n = if tmdb_s == "-" then 0 else (tmdb_s.parse[i64] ?? 0)
+      if tmdb_n > 0
+        entries.push ("tmdb_id", json.from_i64 tmdb_n)
+      tvdb_n = if tvdb_s == "-" then 0 else (tvdb_s.parse[i64] ?? 0)
+      if tvdb_n > 0
+        entries.push ("tvdb_id", json.from_i64 tvdb_n)
+      if not imdb_s.is_empty and imdb_s != "-" and imdb_s != "null"
+        entries.push ("imdb_id", json.from_str imdb_s)
+      _spawn_api ctl "discover_open" "POST" "/api/discover/open" (json.stringify (json.from_entries entries))
+    return ()
+  if act.starts_with "discover:genre:"
+    g = act[15:]
+    ctl.props.discoverLoading = true
+    if g.is_empty or g == "All"
+      _spawn_api ctl "discover" "GET" "/api/discover"
+    else
+      _spawn_api ctl "discover" "GET" "/api/discover?genre=$g"
+    return ()
+  if act == "act:sidebar"
+    ctl.props.sidebarShown = not ctl.props.sidebarShown
+    ctl.props.appMenuOpen = false
+    return ()
+  if act == "act:back"
+    ctl.props.openTitle = 0
+    ctl.props.openCard = json.null_val
+    ctl.props.openDetail = json.null_val
+    ctl.props.appMenuOpen = false
+    return ()
+  if act == "act:refresh"
+    load_page_data ctl ctl.props.page
+    ctl.props.appMenuOpen = false
+    return ()
+  if act == "act:about"
+    ctl.props.appMenuOpen = false
+    ctl.props.aboutOpen = true
+    return ()
+  if act == "act:settings"
+    ctl.props.appMenuOpen = false
+    ctl.props.accountMenuOpen = false
+    ctl.props.settingsOpen = true
+    return ()
+  if act == "act:fullscreenwin" or act == "fullscreenwin"
+    ui.window_toggle_fullscreen
+    ctl.props.playerFullscreen = not ctl.props.playerFullscreen
+    ctl.props.appMenuOpen = false
+    return ()
+  if act == "act:help" or act == "act:shortcutlist"
+    ctl.props.appMenuOpen = false
+    ctl.props.helpPage = if act == "act:shortcutlist" then 1 else 0
+    ctl.props.helpOpen = true
+    return ()
+  if act == "act:welcome"
+    ctl.props.appMenuOpen = false
+    ctl.props.welcomeOpen = true
+    ctl.props.welcomeStep = 0
+    return ()
+  if act == "act:signin" or act == "sheet:signin"
+    ctl.props.accountMenuOpen = false
+    ctl.props.signInOpen = true
+    return ()
+  if act == "act:signout"
+    ctl.props.appMenuOpen = false
+    ctl.props.accountMenuOpen = false
+    srv = ctl.rust.server
+    tok = ctl.token
+    ctl.rust.signed_in = false
+    ctl.token = ""
+    api.set_auth srv ""
+    ctl.rust.me_json = "{}"
+    _sync_props_m ctl
+    ctl.props.homeRows = json.empty_arr
+    ctl.props.signInOpen = true
+    _ = spawn fn () -> ()
+      if not tok.is_empty
+        if session.calendar_feed_file.exists
+          _ = api.call_as "DELETE" "/api/calendar/feed" None srv tok
+        _ = api.call_as "POST" "/api/logout" None srv tok
+      session.forget_token srv
+      session.forget_calendar_feed
+    return ()
+  if act == "act:incognito" or act == "act:incognito:off"
+    ctl.props.accountMenuOpen = false
+    cur_priv = (ctl.props.me.get "private").is_truthy
+    next_priv = if act == "act:incognito:off" then false else (not cur_priv)
+    body = json.stringify (json.from_entries [("on", json.from_bool next_priv)])
+    _spawn_api ctl "incognito" "POST" "/api/me/private" body
+    return ()
+  if act.starts_with "act:"
+    p = act[4:]
+    ctl.props.appMenuOpen = false
+    if p == "home" or p == "discover" or p == "movies" or p == "shows" or p == "sports" or p == "calendar" or p == "history" or p == "requests" or p == "downloads" or p == "server" or p == "search"
+      ctl.props.page = p
+      ctl.props.openTitle = 0
+      load_page_data ctl p
+    return ()
+
+pub def run_test_steps inout ctl:MatineeController spec:String default_shot:String save_cb:fn(Main.MainProps, String) -> () -> ()
+  steps = spec.split ";"
+  for raw in steps
+    s = raw.trim
+    if s.is_empty
+      continue
+    eq = str_index_of s "="
+    cmd = if eq >= 0 then s[0:eq] else s
+    arg = if eq >= 0 then s[(eq + 1):] else ""
+    if cmd == "page"
+      dispatch ctl "nav:$arg"
+      wait_until_idle ctl 300
+    elif cmd == "title"
+      tid = arg.parse[i64] ?? 0
+      open_title_id ctl tid false
+      wait_until_idle ctl 300
+    elif cmd == "size"
+      parts = arg.split "x"
+      if parts.length == 2
+        w = parts[0].trim.parse[i64] ?? ctl.props.width
+        h = parts[1].trim.parse[i64] ?? ctl.props.height
+        ctl.props.width = w
+        ctl.props.height = h
+    elif cmd == "wait"
+      wait_until_idle ctl 300
+    elif cmd == "act"
+      dispatch ctl arg
+      wait_until_idle ctl 120
+    elif cmd == "sleep"
+      ms = arg.parse[i64] ?? 1000
+      mut waited: i64 = 0
+      while waited < ms
+        _ = poll_events ctl
+        if ctl.props.playerActive and ctl.player.ready
+          _ = mpv.render_frame ctl.player ctl.props.width ctl.props.height
+          ctl.props.playerSurfacePtr = ctl.player.frame_buf
+          ctl.props.playerSurfaceW = ctl.player.frame_w
+          ctl.props.playerSurfaceH = ctl.player.frame_h
+        sync.sleep_ms 50
+        waited += 50
+    elif cmd == "shot"
+      out_p = if not arg.is_empty then arg else default_shot
+      if not out_p.is_empty
+        save_cb ctl.props out_p
+    elif cmd == "sheet"
+      if arg == "settings"
+        ctl.props.settingsOpen = true
+      elif arg == "help"
+        ctl.props.helpOpen = true
+      elif arg == "welcome"
+        ctl.props.welcomeOpen = true
+      elif arg == "signin"
+        ctl.props.signInOpen = true
+      elif arg == "about"
+        ctl.props.aboutOpen = true
+
+def _gm_b v:bool -> String
+  if v then "1" else "0"
+
+def _gm_item action:String label:String enabled:bool checkable:bool checked:bool icon:String -> String
+  "I\t$action\t$label\t${_gm_b enabled}\t${_gm_b checkable}\t${_gm_b checked}\t$icon"
+
+pub def global_menu_spec ctl:MatineeController -> String
+  can_back = ctl.props.openTitle != 0
+  can_out = ctl.rust.signed_in
+  is_owner = App.role == "owner"
+  is_sb = ctl.props.sidebarShown
+  mut lines: Array[String] = [
+    "M\tMatinee",
+    _gm_item "act:about" "About Matinee" true false false "help-about",
+    "S",
+    _gm_item "act:settings" "Settings…" true false false "preferences-system",
+    _gm_item "act:signout" "Sign Out" can_out false false "system-log-out",
+    "S",
+    _gm_item "act:quit" "Quit Matinee" true false false "application-exit",
+    "M\tGo",
+    _gm_item "act:home" "Home" true false false "go-home",
+    _gm_item "act:discover" "Discover" true false false "compass",
+    _gm_item "act:movies" "Movies" true false false "video-x-generic",
+    _gm_item "act:shows" "Shows" true false false "video-television",
+    _gm_item "act:sports" "Sports" true false false "applications-games",
+    "S",
+    _gm_item "act:calendar" "Calendar" true false false "view-calendar",
+    _gm_item "act:history" "History" true false false "document-open-recent",
+    _gm_item "act:requests" "Requests" true false false "mail-message",
+    _gm_item "act:downloads" "Downloads" is_owner false false "folder-download",
+    _gm_item "act:server" "Server Settings" is_owner false false "preferences-system",
+    "S",
+    _gm_item "act:search" "Search" true false false "edit-find",
+    _gm_item "act:back" "Back" can_back false false "go-previous",
+    _gm_item "act:refresh" "Load Again" true false false "view-refresh",
+    "M\tView",
+    _gm_item "act:sidebar" "Sidebar" true true is_sb "sidebar-show",
+    _gm_item "act:fullscreenwin" "Full Screen" true false false "view-fullscreen",
+    "M\tHelp",
+    _gm_item "act:help" "Matinee Help" true false false "help-contents",
+    _gm_item "act:shortcutlist" "Keyboard Shortcuts" true false false "input-keyboard",
+    _gm_item "act:welcome" "Welcome Tour" true false false "help-hint"
+  ]
+  lines.string.join "\n"
+
+pub def cleanup inout ctl:MatineeController -> ()
+  if ctl.player.ready
+    mpv.shutdown ctl.player

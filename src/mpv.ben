@@ -1,0 +1,1349 @@
+## Auto-ported from mpv.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+## Direct in-process libmpv.so.2 FFI (`dlopen` + `mpv_render_context_create("sw")`) + Auto Crop `find_bars`.
+import env
+import ffi
+import fs
+import json
+import libc
+import string
+
+## ── libmpv Constants ──────────────────────────────────────────────────────────
+
+const FORMAT_NONE: i64 = 0
+const FORMAT_STRING: i64 = 1
+const FORMAT_OSD_STRING: i64 = 2
+const FORMAT_FLAG: i64 = 3
+const FORMAT_INT64: i64 = 4
+const FORMAT_DOUBLE: i64 = 5
+const FORMAT_NODE: i64 = 6
+const FORMAT_NODE_ARRAY: i64 = 7
+const FORMAT_NODE_MAP: i64 = 8
+const FORMAT_BYTE_ARRAY: i64 = 9
+
+const EVENT_NONE: i64 = 0
+const EVENT_SHUTDOWN: i64 = 1
+const EVENT_LOG_MESSAGE: i64 = 2
+const EVENT_GET_PROPERTY_REPLY: i64 = 3
+const EVENT_SET_PROPERTY_REPLY: i64 = 4
+const EVENT_COMMAND_REPLY: i64 = 5
+const EVENT_START_FILE: i64 = 6
+const EVENT_END_FILE: i64 = 7
+const EVENT_FILE_LOADED: i64 = 8
+const EVENT_IDLE: i64 = 11
+const EVENT_TICK: i64 = 14
+const EVENT_VIDEO_RECONFIG: i64 = 17
+const EVENT_SEEK: i64 = 20
+const EVENT_PLAYBACK_RESTART: i64 = 21
+const EVENT_PROPERTY_CHANGE: i64 = 22
+
+const BARS_ID: i64 = 1125899906842624  ## 1 << 50
+
+const MPV_RENDER_PARAM_INVALID: i64 = 0
+const MPV_RENDER_PARAM_API_TYPE: i64 = 1
+const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: i64 = 2
+const MPV_RENDER_PARAM_OPENGL_FBO: i64 = 3
+const MPV_RENDER_PARAM_FLIP_Y: i64 = 4
+const MPV_RENDER_PARAM_SW_SIZE: i64 = 17
+const MPV_RENDER_PARAM_SW_FORMAT: i64 = 18
+const MPV_RENDER_PARAM_SW_STRIDE: i64 = 19
+const MPV_RENDER_PARAM_SW_POINTER: i64 = 20
+
+const WATCHED: Array[String] = [
+  "pause", "time-pos", "duration", "volume", "mute", "speed",
+  "eof-reached", "idle-active", "seekable", "paused-for-cache",
+  "media-title", "path", "dwidth", "dheight", "track-list",
+  "current-tracks/audio", "current-tracks/sub", "current-tracks/video",
+  "video-rotate", "chapter-list", "audio-device-list", "audio-device",
+  "video-codec", "video-format", "audio-codec-name", "audio-codec",
+  "video-params", "video-out-params", "audio-params", "container-fps",
+  "estimated-vf-fps", "video-bitrate", "audio-bitrate", "file-format",
+  "file-size", "metadata", "hwdec-current", "current-vo", "current-ao",
+  "chapter", "demuxer-cache-duration", "frame-drop-count",
+  "decoder-frame-drop-count", "sub-visibility", "panscan", "video-zoom"
+]
+
+## ── Cached `libmpv.so.2` Symbol Table (`ffi.global_get 42`, 24 slots) ─────────
+## 0:lib_h 1:mpv_create 2:mpv_initialize 3:mpv_destroy 4:mpv_set_option_string
+## 5:mpv_command_async 6:mpv_set_property_async 7:mpv_get_property_async
+## 8:mpv_observe_property 9:mpv_request_log_messages 10:mpv_wait_event
+## 11:mpv_error_string 12:mpv_event_name 13:mpv_free_node_contents
+## 14:mpv_render_context_create 15:mpv_render_context_free
+## 16:mpv_render_context_update 17:mpv_render_context_render
+## 18:wait_event_zero_thunk
+## 24..31 EGL entry points, 32..45 GL entry points, 50..53 EGL context/thunk state
+
+def _mget p:i64 idx:i64 -> i64
+  unsafe
+    ffi.read_i64 p (idx * 8)
+
+def _mset p:i64 idx:i64 v:i64 -> ()
+  unsafe
+    ffi.write_i64 p (idx * 8) v
+
+def _egl_proc fn_egp:i64 name:String -> i64
+  if fn_egp == 0
+    return 0
+  mut p: i64 = 0
+  unsafe
+    cs = ffi.cstr name
+    p = ffi.call1 fn_egp cs
+    ffi.free cs
+  p
+
+def _load_egl_syms tbl:i64 -> bool
+  if (_mget tbl 24) != 0
+    return true
+  unsafe
+    mut elib: i64 = 0
+    elib = ffi.dlopen "libEGL.so.1"
+    if elib == 0
+      elib = ffi.dlopen "/run/current-system/sw/lib/libEGL.so.1"
+    if elib == 0
+      elib = ffi.dlopen "libEGL.so"
+    if elib == 0
+      return false
+    fn_egp = ffi.dlsym elib "eglGetProcAddress"
+    if fn_egp == 0
+      return false
+    _mset tbl 24 fn_egp
+    _mset tbl 26 (ffi.dlsym elib "eglInitialize")
+    _mset tbl 27 (ffi.dlsym elib "eglBindAPI")
+    _mset tbl 28 (ffi.dlsym elib "eglChooseConfig")
+    _mset tbl 29 (ffi.dlsym elib "eglCreatePbufferSurface")
+    _mset tbl 30 (ffi.dlsym elib "eglCreateContext")
+    _mset tbl 31 (ffi.dlsym elib "eglMakeCurrent")
+    _mset tbl 25 (_egl_proc fn_egp "eglGetPlatformDisplayEXT")
+    _mset tbl 32 (_egl_proc fn_egp "glGenTextures")
+    _mset tbl 33 (_egl_proc fn_egp "glBindTexture")
+    _mset tbl 34 (_egl_proc fn_egp "glTexImage2D")
+    _mset tbl 35 (_egl_proc fn_egp "glTexParameteri")
+    _mset tbl 36 (_egl_proc fn_egp "glGenFramebuffers")
+    _mset tbl 37 (_egl_proc fn_egp "glBindFramebuffer")
+    _mset tbl 38 (_egl_proc fn_egp "glFramebufferTexture2D")
+    _mset tbl 39 (_egl_proc fn_egp "glCheckFramebufferStatus")
+    _mset tbl 40 (_egl_proc fn_egp "glReadPixels")
+    _mset tbl 41 (_egl_proc fn_egp "glPixelStorei")
+    _mset tbl 42 (_egl_proc fn_egp "glReadBuffer")
+    _mset tbl 43 (_egl_proc fn_egp "glFinish")
+    _mset tbl 44 (_egl_proc fn_egp "glDeleteTextures")
+    _mset tbl 45 (_egl_proc fn_egp "glDeleteFramebuffers")
+    _mset tbl 54 (_egl_proc fn_egp "glGenBuffers")
+    _mset tbl 55 (_egl_proc fn_egp "glBindBuffer")
+    _mset tbl 56 (_egl_proc fn_egp "glBufferData")
+    _mset tbl 57 (_egl_proc fn_egp "glMapBufferRange")
+    _mset tbl 58 (_egl_proc fn_egp "glUnmapBuffer")
+    _mset tbl 59 (_egl_proc fn_egp "glFenceSync")
+    _mset tbl 60 (_egl_proc fn_egp "glClientWaitSync")
+    _mset tbl 61 (_egl_proc fn_egp "glDeleteSync")
+    _mset tbl 62 (_egl_proc fn_egp "glDeleteBuffers")
+  (_mget tbl 25) != 0 and (_mget tbl 26) != 0 and (_mget tbl 27) != 0 and (_mget tbl 28) != 0 and (_mget tbl 29) != 0 and (_mget tbl 30) != 0 and (_mget tbl 31) != 0 and (_mget tbl 32) != 0 and (_mget tbl 33) != 0 and (_mget tbl 34) != 0 and (_mget tbl 35) != 0 and (_mget tbl 36) != 0 and (_mget tbl 37) != 0 and (_mget tbl 38) != 0 and (_mget tbl 39) != 0 and (_mget tbl 40) != 0 and (_mget tbl 41) != 0 and (_mget tbl 54) != 0 and (_mget tbl 55) != 0 and (_mget tbl 56) != 0 and (_mget tbl 57) != 0 and (_mget tbl 58) != 0 and (_mget tbl 59) != 0 and (_mget tbl 60) != 0 and (_mget tbl 61) != 0
+
+def _ensure_wl_display tbl:i64 -> i64
+  cur = _mget tbl 48
+  if cur != 0
+    return cur
+  mut d = 0
+  unsafe
+    mut h = ffi.dlopen "libwayland-client.so.0"
+    if h == 0
+      h = ffi.dlopen "libwayland-client.so"
+    if h != 0
+      fn_c = ffi.dlsym h "wl_display_connect"
+      if fn_c != 0
+        d = ffi.call1 fn_c 0
+  if d != 0
+    _mset tbl 48 d
+  d
+
+def _ensure_proc_thunk tbl:i64 -> bool
+  if (_mget tbl 53) != 0
+    return true
+  fn_egp = _mget tbl 24
+  if fn_egp == 0
+    return false
+  page = libc.mmap 0 4096 (libc.PROT_READ | libc.PROT_WRITE) (libc.MAP_PRIVATE | libc.MAP_ANONYMOUS) -1 0
+  if page <= 0 or page == -1
+    return false
+  ## ctx points at code page [0]=eglGetProcAddress; callback=page+16:
+  ## mov rax, [rdi]; mov rdi, rsi; jmp rax
+  code = [72, 139, 7, 72, 137, 247, 255, 224]
+  unsafe
+    ffi.write_i64 page 0 fn_egp
+    mut i: i64 = 0
+    while i < code.length
+      ffi.write_u8 (page + 16) i code[i]
+      i += 1
+  if (libc.mprotect page 4096 (libc.PROT_READ | libc.PROT_EXEC)) == 0
+    _mset tbl 53 page
+    return true
+  _ = libc.munmap page 4096
+  false
+
+def _init_egl_context tbl:i64 -> bool
+  if (_mget tbl 50) != 0 and (_mget tbl 51) != 0
+    return _ensure_proc_thunk tbl
+  if not (_load_egl_syms tbl)
+    return false
+  mut ok = false
+  unsafe
+    fn_gpd = _mget tbl 25
+    fn_init = _mget tbl 26
+    fn_bind = _mget tbl 27
+    fn_choose = _mget tbl 28
+    fn_pb = _mget tbl 29
+    fn_ctx = _mget tbl 30
+    fn_make = _mget tbl 31
+    dpy = ffi.call3 fn_gpd 12765 0 0
+    if dpy != 0
+      maj = ffi.alloc 8
+      min = ffi.alloc 8
+      ffi.memset maj 0 8
+      ffi.memset min 0 8
+      init_ok = ffi.sext_i32 (ffi.call3 fn_init dpy maj min) != 0
+      ffi.free maj
+      ffi.free min
+      if init_ok
+        bind_ok = ffi.sext_i32 (ffi.call1 fn_bind 12450) != 0
+        attrs = ffi.alloc 64
+        ffi.memset attrs 0 64
+        vals = [12339, 1, 12352, 8, 12324, 8, 12323, 8, 12322, 8, 12321, 8, 12344]
+        mut ai: i64 = 0
+        while ai < vals.length
+          ffi.write_i32 attrs (ai * 4) vals[ai]
+          ai += 1
+        cfg_box = ffi.alloc 8
+        ffi.memset cfg_box 0 8
+        ncfg = ffi.alloc 8
+        ffi.memset ncfg 0 8
+        _ = ffi.call5 fn_choose dpy attrs cfg_box 1 ncfg
+        cfg = ffi.read_i64 cfg_box 0
+        nc = ffi.read_i32 ncfg 0
+        ffi.free ncfg
+        ffi.free attrs
+        if cfg != 0 and nc > 0
+          pb_attrs = ffi.alloc 32
+          ffi.memset pb_attrs 0 32
+          ffi.write_i32 pb_attrs 0 12375
+          ffi.write_i32 pb_attrs 4 1
+          ffi.write_i32 pb_attrs 8 12374
+          ffi.write_i32 pb_attrs 12 1
+          ffi.write_i32 pb_attrs 16 12344
+          surf = ffi.call3 fn_pb dpy cfg pb_attrs
+          ffi.free pb_attrs
+          if surf != 0
+            ctx_attrs = ffi.alloc 32
+            ffi.memset ctx_attrs 0 32
+            ffi.write_i32 ctx_attrs 0 12440
+            ffi.write_i32 ctx_attrs 4 2
+            ffi.write_i32 ctx_attrs 8 12344
+            ctx = ffi.call4 fn_ctx dpy cfg 0 ctx_attrs
+            ffi.free ctx_attrs
+            if ctx != 0
+              if ffi.sext_i32 (ffi.call4 fn_make dpy surf surf ctx) != 0
+                _mset tbl 50 dpy
+                _mset tbl 51 ctx
+                _mset tbl 52 surf
+                ok = true
+        ffi.free cfg_box
+  if ok
+    return _ensure_proc_thunk tbl
+  false
+
+def _init_wait0_thunk p:i64 -> ()
+  page = libc.mmap 0 4096 (libc.PROT_READ | libc.PROT_WRITE) (libc.MAP_PRIVATE | libc.MAP_ANONYMOUS) -1 0
+  if page <= 0 or page == -1
+    return ()
+  ## `mpv_event *wait0(fn_wait, ctx)`: xorps %xmm0, %xmm0; mov %rdi, %rax; mov %rsi, %rdi; jmp *%rax
+  code = [15, 87, 192, 72, 137, 248, 72, 137, 247, 255, 224]
+  unsafe
+    mut i: i64 = 0
+    while i < code.length
+      ffi.write_u8 page i code[i]
+      i += 1
+  if (libc.mprotect page 4096 (libc.PROT_READ | libc.PROT_EXEC)) == 0
+    _mset p 18 page
+  else
+    _ = libc.munmap page 4096
+
+def _mpv_table -> i64
+  mut p: i64 = 0
+  unsafe
+    p = ffi.global_get 42
+    if p == 0
+      p = ffi.alloc (64 * 8)
+      ffi.memset p 0 (64 * 8)
+      mut h = ffi.dlopen "libmpv.so.2"
+      if h == 0
+        h = ffi.dlopen "libmpv.so.1"
+      if h == 0
+        h = ffi.dlopen "libmpv.so"
+      _mset p 0 h
+      if h != 0
+        _mset p 1 (ffi.dlsym h "mpv_create")
+        _mset p 2 (ffi.dlsym h "mpv_initialize")
+        _mset p 3 (ffi.dlsym h "mpv_destroy")
+        _mset p 4 (ffi.dlsym h "mpv_set_option_string")
+        _mset p 5 (ffi.dlsym h "mpv_command_async")
+        _mset p 6 (ffi.dlsym h "mpv_set_property_async")
+        _mset p 7 (ffi.dlsym h "mpv_get_property_async")
+        _mset p 8 (ffi.dlsym h "mpv_observe_property")
+        _mset p 9 (ffi.dlsym h "mpv_request_log_messages")
+        _mset p 10 (ffi.dlsym h "mpv_wait_event")
+        _mset p 11 (ffi.dlsym h "mpv_error_string")
+        _mset p 12 (ffi.dlsym h "mpv_event_name")
+        _mset p 13 (ffi.dlsym h "mpv_free_node_contents")
+        _mset p 14 (ffi.dlsym h "mpv_render_context_create")
+        _mset p 15 (ffi.dlsym h "mpv_render_context_free")
+        _mset p 16 (ffi.dlsym h "mpv_render_context_update")
+        _mset p 17 (ffi.dlsym h "mpv_render_context_render")
+        _mset p 19 (ffi.dlsym h "mpv_render_context_report_swap")
+      _init_wait0_thunk p
+      ffi.global_set 42 p
+  p
+
+def _r32 ptr:i64 off:i64 -> i64
+  mut v: i64 = 0
+  unsafe
+    v = ffi.sext_i32 (ffi.read_i32 ptr off)
+  v
+
+def _r64 ptr:i64 off:i64 -> i64
+  mut v: i64 = 0
+  unsafe
+    v = ffi.read_i64 ptr off
+  v
+
+def _cstr p:i64 -> String
+  if p == 0
+    return ""
+  mut s = ""
+  unsafe
+    s = ffi.read_cstr p
+  s
+
+def _mpv_err code:i64 -> String
+  tbl = _mpv_table
+  fn_err = _mget tbl 11
+  if fn_err == 0
+    return "mpv error $code"
+  mut sp: i64 = 0
+  unsafe
+    sp = ffi.call1 fn_err code
+  _cstr sp
+
+def _read_f64 ptr:i64 off:i64 -> f64
+  bits = _r64 ptr off
+  mut v: f64 = 0.0
+  unsafe
+    buf = ffi.alloc 8
+    ffi.write_i64 buf 0 bits
+    v = ffi.read_f64 buf 0
+    ffi.free buf
+  v
+
+def _node_to_json node_ptr:i64 depth:i64 = 0 -> json.Json
+  if node_ptr == 0 or depth > 8
+    return json.null_val
+  fmt = _r32 node_ptr 8
+  if fmt == FORMAT_STRING or fmt == FORMAT_OSD_STRING
+    sp = _r64 node_ptr 0
+    return json.from_str (_cstr sp)
+  if fmt == FORMAT_FLAG
+    fl = _r32 node_ptr 0
+    return json.from_bool (fl != 0)
+  if fmt == FORMAT_INT64
+    iv = _r64 node_ptr 0
+    return json.from_i64 iv
+  if fmt == FORMAT_DOUBLE
+    dv = _read_f64 node_ptr 0
+    return json.from_f64 dv
+  if fmt == FORMAT_NODE_ARRAY or fmt == FORMAT_NODE_MAP
+    list_ptr = _r64 node_ptr 0
+    if list_ptr == 0
+      return if fmt == FORMAT_NODE_ARRAY then json.empty_arr else json.empty_obj
+    num = _r32 list_ptr 0
+    vals_ptr = _r64 list_ptr 8
+    keys_ptr = _r64 list_ptr 16
+    if num <= 0 or vals_ptr == 0
+      return if fmt == FORMAT_NODE_ARRAY then json.empty_arr else json.empty_obj
+    if fmt == FORMAT_NODE_ARRAY
+      mut arr: Array[json.Json] = []
+      mut i: i64 = 0
+      while i < num
+        arr.push (_node_to_json (vals_ptr + (i * 16)) (depth + 1))
+        i += 1
+      return json.from_array arr
+    if keys_ptr != 0
+      mut pairs: Array[(String, json.Json)] = []
+      mut i: i64 = 0
+      while i < num
+        kp = _r64 keys_ptr (i * 8)
+        k = _cstr kp
+        v = _node_to_json (vals_ptr + (i * 16)) (depth + 1)
+        pairs.push (k, v)
+        i += 1
+      return json.from_entries pairs
+  json.null_val
+
+## ── Auto Crop `find_bars` (Pure BenLang, Exact Port of mpv.rs) ───────────────
+
+pub struct BarRect
+  x: i64
+  y: i64
+  w: i64
+  h: i64
+
+## (x, y, w, h) of the picture inside black bars, from bgr0 pixels.
+pub def find_bars px:Array[u8] w:i64 h:i64 stride:i64 -> Option[BarRect]
+  if w < 16 or h < 16 or stride < w * 4 or px.length < stride * h
+    return None
+  limit: i64 = 16
+  mut sx = w / 480
+  if sx < 1
+    sx = 1
+  mut sy = h / 270
+  if sy < 1
+    sy = 1
+
+  mut top: i64 = -1
+  mut y: i64 = 0
+  while y < h
+    mut sum: i64 = 0
+    mut n: i64 = 0
+    mut x: i64 = 0
+    while x < w
+      off = y * stride + x * 4
+      luma = ((px[off] as i64) * 29 + (px[off + 1] as i64) * 150 + (px[off + 2] as i64) * 77) >> 8
+      sum += luma
+      n += 1
+      x += sx
+    if sum > limit * n
+      top = y
+      break
+    y += 1
+  if top < 0
+    return None
+
+  mut bottom: i64 = -1
+  y = h - 1
+  while y >= top
+    mut sum: i64 = 0
+    mut n: i64 = 0
+    mut x: i64 = 0
+    while x < w
+      off = y * stride + x * 4
+      luma = ((px[off] as i64) * 29 + (px[off + 1] as i64) * 150 + (px[off + 2] as i64) * 77) >> 8
+      sum += luma
+      n += 1
+      x += sx
+    if sum > limit * n
+      bottom = y
+      break
+    y -= 1
+  if bottom < top
+    return None
+
+  mut left: i64 = -1
+  mut x: i64 = 0
+  while x < w
+    mut sum: i64 = 0
+    mut n: i64 = 0
+    mut yy = top
+    while yy <= bottom
+      off = yy * stride + x * 4
+      luma = ((px[off] as i64) * 29 + (px[off + 1] as i64) * 150 + (px[off + 2] as i64) * 77) >> 8
+      sum += luma
+      n += 1
+      yy += sy
+    if sum > limit * n
+      left = x
+      break
+    x += 1
+  if left < 0
+    return None
+
+  mut right: i64 = -1
+  x = w - 1
+  while x >= left
+    mut sum: i64 = 0
+    mut n: i64 = 0
+    mut yy = top
+    while yy <= bottom
+      off = yy * stride + x * 4
+      luma = ((px[off] as i64) * 29 + (px[off + 1] as i64) * 150 + (px[off + 2] as i64) * 77) >> 8
+      sum += luma
+      n += 1
+      yy += sy
+    if sum > limit * n
+      right = x
+      break
+    x -= 1
+  if right < left
+    return None
+
+  cw = (right + 1 - left) & (-2)
+  ch = (bottom + 1 - top) & (-2)
+  if cw > 0 and ch > 0
+    return Some BarRect { x: left, y: top, w: cw, h: ch }
+  None
+
+def _bars_from_screenshot node_ptr:i64 -> json.Json
+  if node_ptr == 0
+    return json.null_val
+  fmt = _r32 node_ptr 8
+  if fmt != FORMAT_NODE_MAP
+    return json.null_val
+  list_ptr = _r64 node_ptr 0
+  if list_ptr == 0
+    return json.null_val
+  num = _r32 list_ptr 0
+  vals_ptr = _r64 list_ptr 8
+  keys_ptr = _r64 list_ptr 16
+  if num <= 0 or vals_ptr == 0 or keys_ptr == 0
+    return json.null_val
+  mut w: i64 = 0
+  mut h: i64 = 0
+  mut stride: i64 = 0
+  mut pfmt = ""
+  mut ba_ptr: i64 = 0
+  mut ba_size: i64 = 0
+  mut i: i64 = 0
+  while i < num
+    kp = _r64 keys_ptr (i * 8)
+    k = _cstr kp
+    vp = vals_ptr + (i * 16)
+    vfmt = _r32 vp 8
+    if k == "w" and vfmt == FORMAT_INT64
+      w = _r64 vp 0
+    elif k == "h" and vfmt == FORMAT_INT64
+      h = _r64 vp 0
+    elif k == "stride" and vfmt == FORMAT_INT64
+      stride = _r64 vp 0
+    elif k == "format" and vfmt == FORMAT_STRING
+      sp = _r64 vp 0
+      pfmt = _cstr sp
+    elif k == "data" and vfmt == FORMAT_BYTE_ARRAY
+      ba = _r64 vp 0
+      if ba != 0
+        ba_ptr = _r64 ba 0
+        ba_size = _r64 ba 8
+    i += 1
+  if pfmt != "bgr0" or ba_ptr == 0 or w < 16 or h < 16 or stride < w * 4 or ba_size < stride * h
+    return json.null_val
+  mut px: Array[u8] = []
+  unsafe
+    px = libc.ptr_to_bytes ba_ptr ba_size
+  match find_bars px w h stride
+    Some(br) ->
+      json.from_entries [
+        ("lavfi.cropdetect.x", json.from_i64 br.x),
+        ("lavfi.cropdetect.y", json.from_i64 br.y),
+        ("lavfi.cropdetect.w", json.from_i64 br.w),
+        ("lavfi.cropdetect.h", json.from_i64 br.h),
+        ("frame_w", json.from_i64 w),
+        ("frame_h", json.from_i64 h)
+      ]
+    None -> json.null_val
+
+## ── MpvPlayer State & FFI Lifecycle ───────────────────────────────────────────
+
+pub struct MpvEventMsg
+  kind: String
+  key: String
+  data: String
+
+pub struct MpvPlayer
+  handle: i64
+  render_ctx: i64
+  frame_buf: i64
+  frame_w: i64
+  frame_h: i64
+  gl_mode: bool
+  gl_tex: i64
+  gl_fbo: i64
+  gl_w: i64
+  gl_h: i64
+  gl_pbo: i64
+  gl_pbo_size: i64
+  gl_sync: i64
+  ready: bool
+  paused: bool
+  position: f64
+  duration: f64
+  volume: f64
+  muted: bool
+  speed: f64
+  eof: bool
+  idle: bool
+  seekable: bool
+  buffering: bool
+  title: String
+  path: String
+  video_width: i64
+  video_height: i64
+  has_video: bool
+  album_art: bool
+  tracks: String
+  aid: i64
+  sid: i64
+  rotate: i64
+  chapters: String
+  audio_devices: String
+  audio_device: String
+  info: String
+  info_map: Dict[String, json.Json]
+  track_list: Array[json.Json]
+  vid: i64
+  fetches: Dict[String, String]
+  next_fetch: i64
+  pending_events: Array[MpvEventMsg]
+
+pub def new_player -> MpvPlayer
+  MpvPlayer
+    handle: 0
+    render_ctx: 0
+    frame_buf: 0
+    frame_w: 0
+    frame_h: 0
+    gl_mode: false
+    gl_tex: 0
+    gl_fbo: 0
+    gl_w: 0
+    gl_h: 0
+    gl_pbo: 0
+    gl_pbo_size: 0
+    gl_sync: 0
+    ready: false
+    paused: false
+    position: 0.0
+    duration: 0.0
+    volume: 80.0
+    muted: false
+    speed: 1.0
+    eof: false
+    idle: true
+    seekable: false
+    buffering: false
+    title: ""
+    path: ""
+    video_width: 0
+    video_height: 0
+    has_video: false
+    album_art: false
+    tracks: "[]"
+    aid: 0
+    sid: 0
+    rotate: 0
+    chapters: "[]"
+    audio_devices: "[]"
+    audio_device: ""
+    info: "{}"
+    info_map: Dict {}
+    track_list: []
+    vid: 0
+    fetches: Dict {}
+    next_fetch: 0
+    pending_events: []
+
+def _set_option h:i64 k:String v:String -> bool
+  tbl = _mpv_table
+  fn_opt = _mget tbl 4
+  if fn_opt == 0 or h == 0
+    return false
+  unsafe
+    ks = ffi.cstr k
+    vs = ffi.cstr v
+    rc = ffi.sext_i32 (ffi.call3 fn_opt h ks vs)
+    ffi.free ks
+    ffi.free vs
+    rc >= 0
+
+pub def initialize inout p:MpvPlayer -> bool
+  if p.handle != 0
+    return true
+  vendor_json = "/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json"
+  if (env.get "__EGL_VENDOR_LIBRARY_FILENAMES").is_none and fs.path_exists vendor_json
+    env.set_var "__EGL_VENDOR_LIBRARY_FILENAMES" vendor_json
+  if (env.get "LIBGL_DRIVERS_PATH").is_none and fs.path_exists "/run/opengl-driver/lib/dri"
+    env.set_var "LIBGL_DRIVERS_PATH" "/run/opengl-driver/lib/dri"
+  tbl = _mpv_table
+  if (_mget tbl 0) == 0
+    return false
+  fn_create = _mget tbl 1
+  fn_init = _mget tbl 2
+  fn_obs = _mget tbl 8
+  fn_log = _mget tbl 9
+  if fn_create == 0 or fn_init == 0
+    return false
+  unsafe
+    ## mpv requires LC_NUMERIC="C"
+    self_h = ffi.dlopen ""
+    fn_loc = ffi.dlsym self_h "setlocale"
+    if fn_loc != 0
+      c_cs = ffi.cstr "C"
+      _ = ffi.call2 fn_loc 1 c_cs
+      ffi.free c_cs
+    h = ffi.call0 fn_create
+    if h == 0
+      return false
+    p.handle = h
+    hwdec = (env.get "MATINEE_PLAYER_HWDEC") ?? "auto-safe"
+    cache_opt = (env.get "MATINEE_PLAYER_CACHE") ?? "yes"
+    demux_max = (env.get "MATINEE_PLAYER_DEMUXER_MAX") ?? "64MiB"
+    demux_back = (env.get "MATINEE_PLAYER_DEMUXER_BACK") ?? "8MiB"
+    opts: Array[(String, String)] = [
+      ("vo", "libmpv"), ("hwdec", hwdec), ("keep-open", "yes"), ("idle", "yes"),
+      ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("osc", "no"),
+      ("osd-level", "0"), ("terminal", "no"), ("config", "no"),
+      ("alang", "eng,en,English"),
+      ("sub-font", "Inter"), ("sub-font-size", "46"), ("sub-border-size", "2.5"),
+      ("sub-shadow-offset", "1"), ("video-timing-offset", "0"),
+      ("deband", "yes"), ("deband-iterations", "2"),
+      ("deband-threshold", "48"), ("deband-range", "16"), ("deband-grain", "24"),
+      ("dither-depth", "8"), ("dither", "fruit"), ("temporal-dither", "yes"),
+      ("scale", "spline36"), ("cscale", "spline36"), ("dscale", "mitchell"),
+      ("correct-downscaling", "yes"), ("linear-downscaling", "yes"),
+      ("tone-mapping", "bt.2390"), ("hdr-compute-peak", "yes"),
+      ("cache", cache_opt), ("demuxer-max-bytes", demux_max),
+      ("demuxer-max-back-bytes", demux_back), ("ytdl", "no"), ("volume", "80")
+    ]
+    for opt in opts
+      _ = _set_option h opt.0 opt.1
+    ao = (env.get "MATINEE_PLAYER_AO") ?? ""
+    if not ao.is_empty
+      _ = _set_option h "ao" ao
+    if (env.get "MATINEE_PLAYER_DEBUG").is_some
+      _ = _set_option h "terminal" "yes"
+      _ = _set_option h "msg-level" "all=v"
+    rc = ffi.sext_i32 (ffi.call1 fn_init h)
+    if rc < 0
+      p.pending_events.push MpvEventMsg { kind: "log", key: "error", data: _mpv_err rc }
+      return false
+    if fn_log != 0
+      w_cs = ffi.cstr "warn"
+      _ = ffi.call2 fn_log h w_cs
+      ffi.free w_cs
+    if fn_obs != 0
+      mut i: i64 = 0
+      while i < WATCHED.length
+        n_cs = ffi.cstr WATCHED[i]
+        _ = ffi.call4 fn_obs h (i + 1) n_cs FORMAT_NODE
+        ffi.free n_cs
+        i += 1
+    ## GPU OpenGL render context via EGL surfaceless (falls back to software if unavailable)
+    fn_rcreate = _mget tbl 14
+    if fn_rcreate != 0
+      mut rctx_ok = false
+      if _init_egl_context tbl
+        page = _mget tbl 53
+        gl_params = ffi.alloc 16
+        ffi.memset gl_params 0 16
+        ffi.write_i64 gl_params 0 (page + 16)
+        ffi.write_i64 gl_params 8 page
+        api_cs = ffi.cstr "opengl"
+        wl_dpy = _ensure_wl_display tbl
+        params = ffi.alloc 64
+        ffi.memset params 0 64
+        ffi.write_i32 params 0 MPV_RENDER_PARAM_API_TYPE
+        ffi.write_i64 params 8 api_cs
+        ffi.write_i32 params 16 MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
+        ffi.write_i64 params 24 gl_params
+        if wl_dpy != 0
+          ffi.write_i32 params 32 9
+          ffi.write_i64 params 40 wl_dpy
+          ffi.write_i32 params 48 MPV_RENDER_PARAM_INVALID
+        else
+          ffi.write_i32 params 32 MPV_RENDER_PARAM_INVALID
+        out_ctx = ffi.alloc 8
+        ffi.write_i64 out_ctx 0 0
+        rrc = ffi.sext_i32 (ffi.call3 fn_rcreate out_ctx h params)
+        if rrc >= 0
+          p.render_ctx = ffi.read_i64 out_ctx 0
+          p.gl_mode = true
+          rctx_ok = true
+        ffi.free out_ctx
+        ffi.free params
+        ffi.free api_cs
+        ffi.free gl_params
+      if not rctx_ok
+        api_cs = ffi.cstr "sw"
+        params = ffi.alloc 32
+        ffi.memset params 0 32
+        ffi.write_i32 params 0 MPV_RENDER_PARAM_API_TYPE
+        ffi.write_i64 params 8 api_cs
+        ffi.write_i32 params 16 MPV_RENDER_PARAM_INVALID
+        out_ctx = ffi.alloc 8
+        ffi.write_i64 out_ctx 0 0
+        rrc = ffi.sext_i32 (ffi.call3 fn_rcreate out_ctx h params)
+        if rrc >= 0
+          p.render_ctx = ffi.read_i64 out_ctx 0
+        ffi.free out_ctx
+        ffi.free params
+        ffi.free api_cs
+  p.ready = true
+  true
+
+pub def shutdown inout p:MpvPlayer -> ()
+  tbl = _mpv_table
+  if p.gl_mode
+    _gl_reset_async p tbl
+  unsafe
+    if p.render_ctx != 0
+      fn_rfree = _mget tbl 15
+      if fn_rfree != 0
+        _ = ffi.call1 fn_rfree p.render_ctx
+      p.render_ctx = 0
+    if p.frame_buf != 0
+      ffi.free p.frame_buf
+      p.frame_buf = 0
+    if p.handle != 0
+      fn_dest = _mget tbl 3
+      if fn_dest != 0
+        _ = ffi.call1 fn_dest p.handle
+      p.handle = 0
+  p.ready = false
+
+pub def command_args p:MpvPlayer args:Array[String] reply_id:i64 = 0 -> ()
+  if p.handle == 0 or args.is_empty
+    return ()
+  tbl = _mpv_table
+  fn_cmd = _mget tbl 5
+  if fn_cmd == 0
+    return ()
+  unsafe
+    n = args.length
+    ptrs = ffi.alloc ((n + 1) * 8)
+    mut cstrs: Array[i64] = []
+    mut i: i64 = 0
+    while i < n
+      cs = ffi.cstr args[i]
+      cstrs.push cs
+      ffi.write_i64 ptrs (i * 8) cs
+      i += 1
+    ffi.write_i64 ptrs (n * 8) 0
+    _ = ffi.call3 fn_cmd p.handle reply_id ptrs
+    ffi.free ptrs
+    for cs in cstrs
+      ffi.free cs
+
+pub def command p:MpvPlayer args_json:String -> ()
+  v = (json.try_parse args_json) ?? json.null_val
+  if not v.is_array
+    return ()
+  mut out: Array[String] = []
+  for item in v.items
+    if item.is_string
+      out.push item.to_str
+    elif item.is_bool
+      out.push (if item.is_truthy then "yes" else "no")
+    else
+      out.push item.to_str
+  command_args p out 0
+
+pub def set_prop p:MpvPlayer name:String value:String -> ()
+  if p.handle == 0
+    return ()
+  tbl = _mpv_table
+  fn_set = _mget tbl 6
+  if fn_set == 0
+    return ()
+  unsafe
+    ns = ffi.cstr name
+    vs = ffi.cstr value
+    slot = ffi.alloc 8
+    ffi.write_i64 slot 0 vs
+    _ = ffi.call5 fn_set p.handle 0 ns FORMAT_STRING slot
+    ffi.free slot
+    ffi.free vs
+    ffi.free ns
+
+pub def fetch inout p:MpvPlayer key:String name:String -> ()
+  if p.handle == 0
+    return ()
+  p.next_fetch += 1
+  id = 1099511627776 + p.next_fetch  ## (1 << 40) + next_fetch
+  p.fetches["$id"] = key
+  tbl = _mpv_table
+  fn_get = _mget tbl 7
+  if fn_get == 0
+    return ()
+  unsafe
+    ns = ffi.cstr name
+    _ = ffi.call4 fn_get p.handle id ns FORMAT_NODE
+    ffi.free ns
+
+pub def detect_bars inout p:MpvPlayer key:String -> ()
+  if p.handle == 0
+    return ()
+  p.next_fetch += 1
+  id = BARS_ID + p.next_fetch
+  p.fetches["$id"] = key
+  command_args p ["screenshot-raw", "video", "bgr0"] id
+
+def _track_id v:json.Json -> i64
+  if v.is_number
+    return v.to_i64
+  if v.is_string
+    return v.to_str.parse[i64] ?? 0
+  0
+
+def _update_video inout p:MpvPlayer -> ()
+  mut found = false
+  mut art = false
+  for t in p.track_list
+    if (t.get "type").to_str == "video" and (t.get "id").to_i64 == p.vid
+      found = true
+      art = (t.get "albumart").is_truthy or (t.get "image").is_truthy
+      break
+  p.has_video = found and (not art)
+  p.album_art = art
+
+def _apply_prop inout p:MpvPlayer name:String v:json.Json -> bool
+  f = v.to_f64
+  b = v.is_truthy
+  if name == "pause"
+    p.paused = b
+    return false
+  if name == "time-pos"
+    p.position = f
+    return false
+  if name == "duration"
+    p.duration = f
+    return false
+  if name == "volume"
+    p.volume = f
+    return false
+  if name == "mute"
+    p.muted = b
+    return false
+  if name == "speed"
+    p.speed = if f > 0.0 then f else 1.0
+    return false
+  if name == "eof-reached"
+    p.eof = b
+    return false
+  if name == "idle-active"
+    p.idle = b
+    return false
+  if name == "seekable"
+    p.seekable = b
+    return false
+  if name == "paused-for-cache"
+    p.buffering = b
+    return false
+  if name == "media-title"
+    p.title = v.to_str
+    return false
+  if name == "path"
+    p.path = v.to_str
+    return false
+  if name == "dwidth"
+    p.video_width = (trunc_i32 f) as i64
+    return false
+  if name == "dheight"
+    p.video_height = (trunc_i32 f) as i64
+    return false
+  if name == "current-tracks/audio"
+    p.aid = _track_id (v.get "id")
+    return false
+  if name == "current-tracks/sub"
+    p.sid = _track_id (v.get "id")
+    return false
+  if name == "video-rotate"
+    p.rotate = (trunc_i32 f) as i64
+    return false
+  if name == "chapter-list"
+    p.chapters = json.stringify v
+    return false
+  if name == "audio-device-list"
+    p.audio_devices = json.stringify v
+    return false
+  if name == "audio-device"
+    p.audio_device = v.to_str
+    return false
+  if name == "track-list"
+    p.track_list = v.items
+    p.tracks = json.stringify v
+    _update_video p
+    return false
+  if name == "current-tracks/video"
+    p.vid = _track_id (v.get "id")
+    _update_video p
+    return false
+  p.info_map[name.string.replace "-" "_"] = v
+  true
+
+pub def drain inout p:MpvPlayer -> bool
+  if p.handle == 0
+    return false
+  tbl = _mpv_table
+  fn_wait = _mget tbl 10
+  fn_thunk = _mget tbl 18
+  fn_evname = _mget tbl 12
+  if fn_wait == 0 or fn_thunk == 0
+    return false
+  mut any = false
+  mut info_changed = false
+  mut steps: i64 = 0
+  while steps < 256
+    mut ev_ptr: i64 = 0
+    unsafe
+      ev_ptr = ffi.call2 fn_thunk fn_wait p.handle
+    if ev_ptr == 0
+      break
+    eid = _r32 ev_ptr 0
+    if eid == EVENT_NONE
+      break
+    any = true
+    err_code = _r32 ev_ptr 4
+    udata = _r64 ev_ptr 8
+    dptr = _r64 ev_ptr 16
+    if eid == EVENT_PROPERTY_CHANGE
+      idx = udata - 1
+      if idx >= 0 and idx < WATCHED.length and dptr != 0
+        pfmt = _r32 dptr 8
+        pdata = _r64 dptr 16
+        val = if pfmt == FORMAT_NODE and pdata != 0 then (_node_to_json pdata 0) else json.null_val
+        if _apply_prop p WATCHED[idx] val
+          info_changed = true
+    elif eid == EVENT_GET_PROPERTY_REPLY
+      k_opt = p.fetches.get "$udata"
+      if let Some(key) = k_opt
+        _ = p.fetches.remove "$udata"
+        mut val = json.null_val
+        if err_code >= 0 and dptr != 0
+          pfmt = _r32 dptr 8
+          pdata = _r64 dptr 16
+          if pfmt == FORMAT_NODE and pdata != 0
+            val = _node_to_json pdata 0
+        p.pending_events.push MpvEventMsg { kind: "property_reply", key, data: json.stringify val }
+    elif eid == EVENT_LOG_MESSAGE
+      if dptr != 0
+        pref = _cstr (_r64 dptr 0)
+        lvl = _cstr (_r64 dptr 8)
+        txt = _cstr (_r64 dptr 16)
+        p.pending_events.push MpvEventMsg { kind: "log", key: lvl, data: "$pref: ${txt.trim}" }
+    elif eid == EVENT_END_FILE
+      reason_id = if dptr != 0 then (_r32 dptr 0) else 0
+      ef_err = if dptr != 0 then (_r32 dptr 4) else 0
+      reason = match reason_id
+        0 -> "eof"
+        2 -> "stop"
+        3 -> "quit"
+        4 -> "error"
+        5 -> "redirect"
+        _ -> "unknown"
+      err_j = if reason_id == 4 then json.from_str (_mpv_err ef_err) else json.null_val
+      d_j = json.from_entries [("reason", json.from_str reason), ("error", err_j)]
+      p.pending_events.push MpvEventMsg { kind: "mpv_event", key: "end-file", data: json.stringify d_j }
+    elif eid == EVENT_COMMAND_REPLY
+      if udata >= BARS_ID
+        k_opt = p.fetches.get "$udata"
+        if let Some(key) = k_opt
+          _ = p.fetches.remove "$udata"
+          val = if err_code >= 0 and dptr != 0 then (_bars_from_screenshot dptr) else json.empty_obj
+          p.pending_events.push MpvEventMsg { kind: "property_reply", key, data: json.stringify val }
+      elif err_code < 0
+        d_j = json.from_entries [("error", json.from_str (_mpv_err err_code))]
+        p.pending_events.push MpvEventMsg { kind: "mpv_event", key: "command-error", data: json.stringify d_j }
+    elif eid == EVENT_SHUTDOWN
+      p.pending_events.push MpvEventMsg { kind: "mpv_event", key: "shutdown", data: "{}" }
+    else
+      mut ep: i64 = 0
+      if fn_evname != 0
+        unsafe
+          ep = ffi.call1 fn_evname eid
+      ename = if ep != 0 then _cstr ep else "event"
+      p.pending_events.push MpvEventMsg { kind: "mpv_event", key: ename, data: "{}" }
+    steps += 1
+
+  if info_changed
+    mut pairs: Array[(String, json.Json)] = []
+    for k in p.info_map.keys
+      if let Some(v) = p.info_map.get k
+        pairs.push (k, v)
+    p.info = json.stringify (json.from_entries pairs)
+  any
+
+def _gl_reset_async inout p:MpvPlayer tbl:i64 -> ()
+  fn_delsync = _mget tbl 61
+  fn_delbuf = _mget tbl 62
+  if p.gl_sync != 0 and fn_delsync != 0
+    unsafe
+      _ = ffi.call1 fn_delsync p.gl_sync
+  p.gl_sync = 0
+  if p.gl_pbo != 0 and fn_delbuf != 0
+    unsafe
+      box = ffi.alloc 8
+      ffi.write_i32 box 0 p.gl_pbo
+      _ = ffi.call2 fn_delbuf 1 box
+      ffi.free box
+  p.gl_pbo = 0
+  p.gl_pbo_size = 0
+
+def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i64 -> bool
+  fn_gentex = _mget tbl 32
+  fn_bindtex = _mget tbl 33
+  fn_teximg = _mget tbl 34
+  fn_texparam = _mget tbl 35
+  fn_genfb = _mget tbl 36
+  fn_bindfb = _mget tbl 37
+  fn_fbtex = _mget tbl 38
+  fn_checkfb = _mget tbl 39
+  fn_readpx = _mget tbl 40
+  fn_pixelstore = _mget tbl 41
+  fn_readbuf = _mget tbl 42
+  fn_finish = _mget tbl 43
+  fn_deltex = _mget tbl 44
+  fn_delfb = _mget tbl 45
+  fn_genbuf = _mget tbl 54
+  fn_bindbuf = _mget tbl 55
+  fn_bufdata = _mget tbl 56
+  fn_mapbuf = _mget tbl 57
+  fn_unmapbuf = _mget tbl 58
+  fn_fencesync = _mget tbl 59
+  fn_waitsync = _mget tbl 60
+  fn_delsync = _mget tbl 61
+  fn_delbuf = _mget tbl 62
+  fn_report = _mget tbl 19
+  need_bytes = w * h * 4
+  mut resized = false
+  if p.gl_fbo == 0 or p.gl_w != w or p.gl_h != h
+    _gl_reset_async p tbl
+    if p.frame_buf == 0 or p.frame_w != w or p.frame_h != h
+      unsafe
+        if p.frame_buf != 0
+          ffi.free p.frame_buf
+        p.frame_buf = ffi.alloc need_bytes
+        if p.frame_buf != 0
+          ffi.memset p.frame_buf 0 need_bytes
+      p.frame_w = w
+      p.frame_h = h
+    unsafe
+      _ = ffi.call2 fn_bindfb 36160 0
+      if p.gl_fbo != 0 and fn_delfb != 0
+        box = ffi.alloc 8
+        ffi.write_i32 box 0 p.gl_fbo
+        _ = ffi.call2 fn_delfb 1 box
+        ffi.free box
+      if p.gl_tex != 0 and fn_deltex != 0
+        box = ffi.alloc 8
+        ffi.write_i32 box 0 p.gl_tex
+        _ = ffi.call2 fn_deltex 1 box
+        ffi.free box
+      tex_box = ffi.alloc 8
+      ffi.memset tex_box 0 8
+      _ = ffi.call2 fn_gentex 1 tex_box
+      tex = ffi.read_i32 tex_box 0
+      ffi.free tex_box
+      _ = ffi.call2 fn_bindtex 3553 tex
+      _ = ffi.call9 fn_teximg 3553 0 32856 w h 0 6408 5121 0
+      _ = ffi.call3 fn_texparam 3553 10241 9728
+      _ = ffi.call3 fn_texparam 3553 10240 9728
+      fbo_box = ffi.alloc 8
+      ffi.memset fbo_box 0 8
+      _ = ffi.call2 fn_genfb 1 fbo_box
+      fbo = ffi.read_i32 fbo_box 0
+      ffi.free fbo_box
+      _ = ffi.call2 fn_bindfb 36160 fbo
+      _ = ffi.call5 fn_fbtex 36160 36064 3553 tex 0
+      fst = _s32_gl (ffi.call1 fn_checkfb 36160)
+      p.gl_tex = tex
+      p.gl_fbo = fbo
+      p.gl_w = w
+      p.gl_h = h
+      if fst != 36053
+        return false
+    resized = true
+  # Collect a completed async readback into frame_buf.
+  mut ready = false
+  if p.gl_sync != 0
+    mut st: i64 = 0
+    unsafe
+      st = _s32_gl (ffi.call3 fn_waitsync p.gl_sync 0 0)
+    if st == 37146 or st == 37148
+      unsafe
+        _ = ffi.call2 fn_bindbuf 35051 p.gl_pbo
+        ptr = ffi.call4 fn_mapbuf 35051 0 p.gl_pbo_size 1
+        if ptr != 0
+          ffi.memcpy p.frame_buf ptr need_bytes
+          _ = ffi.call1 fn_unmapbuf 35051
+          ready = true
+        _ = ffi.call2 fn_bindbuf 35051 0
+        _ = ffi.call1 fn_delsync p.gl_sync
+      p.gl_sync = 0
+    else
+      return ready
+  mut need_draw = false
+  if fn_rup != 0
+    flags = unsafe
+      ffi.call1 fn_rup p.render_ctx
+    need_draw = (flags & 1) != 0
+  if resized
+    need_draw = true
+  if not need_draw
+    if ready and fn_report != 0
+      unsafe
+        _ = ffi.call1 fn_report p.render_ctx
+    return ready
+  # Ensure a pixel-pack buffer exists for async readback.
+  if p.gl_pbo == 0 or p.gl_pbo_size != need_bytes
+    _gl_reset_async p tbl
+    unsafe
+      buf_box = ffi.alloc 8
+      ffi.memset buf_box 0 8
+      _ = ffi.call2 fn_genbuf 1 buf_box
+      pbo = ffi.read_i32 buf_box 0
+      ffi.free buf_box
+      _ = ffi.call2 fn_bindbuf 35051 pbo
+      _ = ffi.call4 fn_bufdata 35051 need_bytes 0 35041
+      _ = ffi.call2 fn_bindbuf 35051 0
+      p.gl_pbo = pbo
+      p.gl_pbo_size = need_bytes
+  unsafe
+    fbo_struct = ffi.alloc 16
+    ffi.memset fbo_struct 0 16
+    ffi.write_i32 fbo_struct 0 p.gl_fbo
+    ffi.write_i32 fbo_struct 4 w
+    ffi.write_i32 fbo_struct 8 h
+    ffi.write_i32 fbo_struct 12 32856
+    flip = ffi.alloc 8
+    ffi.write_i32 flip 0 0
+    params = ffi.alloc 48
+    ffi.memset params 0 48
+    ffi.write_i32 params 0 MPV_RENDER_PARAM_OPENGL_FBO
+    ffi.write_i64 params 8 fbo_struct
+    ffi.write_i32 params 16 MPV_RENDER_PARAM_FLIP_Y
+    ffi.write_i64 params 24 flip
+    ffi.write_i32 params 32 MPV_RENDER_PARAM_INVALID
+    rc = ffi.sext_i32 (ffi.call2 fn_rren p.render_ctx params)
+    ffi.free params
+    ffi.free flip
+    ffi.free fbo_struct
+    if rc < 0
+      return ready
+    _ = ffi.call2 fn_bindfb 36160 p.gl_fbo
+    if fn_readbuf != 0
+      _ = ffi.call1 fn_readbuf 36064
+    _ = ffi.call2 fn_pixelstore 3333 1
+    _ = ffi.call2 fn_bindbuf 35051 p.gl_pbo
+    _ = ffi.call7 fn_readpx 0 0 w h 6408 5121 0
+    _ = ffi.call2 fn_bindbuf 35051 0
+    p.gl_sync = ffi.call2 fn_fencesync 37143 0
+  if ready and fn_report != 0
+    unsafe
+      _ = ffi.call1 fn_report p.render_ctx
+  ready
+
+def _s32_gl v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+## Render current video frame into RGBA buffer (for BenUI `CustomSurface`) if mpv has a new frame.
+pub def render_frame inout p:MpvPlayer w:i64 h:i64 -> bool
+  if p.render_ctx == 0 or w <= 0 or h <= 0
+    return false
+  tbl = _mpv_table
+  fn_rup = _mget tbl 16
+  fn_rren = _mget tbl 17
+  if fn_rren == 0
+    return false
+  if p.gl_mode
+    if _render_frame_gl p tbl fn_rup fn_rren w h
+      return true
+    return false
+  mut need_draw = true
+  if fn_rup != 0
+    flags = unsafe
+      ffi.call1 fn_rup p.render_ctx
+    need_draw = (flags & 1) != 0
+  if not need_draw and p.frame_w == w and p.frame_h == h and p.frame_buf != 0
+    return false
+  stride = w * 4
+  need_bytes = stride * h
+  if p.frame_buf == 0 or p.frame_w != w or p.frame_h != h
+    unsafe
+      if p.frame_buf != 0
+        ffi.free p.frame_buf
+      p.frame_buf = ffi.alloc need_bytes
+      ffi.memset p.frame_buf 0 need_bytes
+    p.frame_w = w
+    p.frame_h = h
+  unsafe
+    sz_buf = ffi.alloc 8
+    ffi.write_i32 sz_buf 0 w
+    ffi.write_i32 sz_buf 4 h
+    stride_buf = ffi.alloc 8
+    ffi.write_i64 stride_buf 0 stride
+    fmt_cs = ffi.cstr "rgba"
+    params = ffi.alloc (5 * 16)
+    ffi.memset params 0 (5 * 16)
+    ffi.write_i32 params 0 MPV_RENDER_PARAM_SW_SIZE
+    ffi.write_i64 params 8 sz_buf
+    ffi.write_i32 params 16 MPV_RENDER_PARAM_SW_FORMAT
+    ffi.write_i64 params 24 fmt_cs
+    ffi.write_i32 params 32 MPV_RENDER_PARAM_SW_STRIDE
+    ffi.write_i64 params 40 stride_buf
+    ffi.write_i32 params 48 MPV_RENDER_PARAM_SW_POINTER
+    ffi.write_i64 params 56 p.frame_buf
+    ffi.write_i32 params 64 MPV_RENDER_PARAM_INVALID
+    _ = ffi.call2 fn_rren p.render_ctx params
+    ffi.free params
+    ffi.free fmt_cs
+    ffi.free stride_buf
+    ffi.free sz_buf
+  true
+
+## ── Unit Tests (from mpv.rs #[cfg(test)]) ─────────────────────────────────────
+
+def _test_frame fw:i64 fh:i64 px0:i64 py0:i64 pw:i64 ph:i64 -> Array[u8]
+  mut px: Array[u8] = []
+  total = fw * fh * 4
+  mut k: i64 = 0
+  while k < total
+    px.push 0
+    k += 1
+  mut y = py0
+  while y < py0 + ph
+    mut x = px0
+    while x < px0 + pw
+      off = (y * fw + x) * 4
+      px[off] = 90
+      px[off + 1] = 120
+      px[off + 2] = 140
+      x += 1
+    y += 1
+  px
+
+@test
+def test_letterbox_and_pillarbox -> ()
+  px1 = _test_frame 1920 1080 0 140 1920 800
+  r1 = find_bars px1 1920 1080 (1920 * 4)
+  assert (r1.is_some)
+  if let Some(b1) = r1
+    assert_eq b1.x 0
+    assert_eq b1.y 140
+    assert_eq b1.w 1920
+    assert_eq b1.h 800
+
+  px2 = _test_frame 1920 1080 240 0 1440 1080
+  r2 = find_bars px2 1920 1080 (1920 * 4)
+  assert (r2.is_some)
+  if let Some(b2) = r2
+    assert_eq b2.x 240
+    assert_eq b2.y 0
+    assert_eq b2.w 1440
+    assert_eq b2.h 1080
+
+test "letterbox_and_pillarbox"
+  test_letterbox_and_pillarbox
+
+@test
+def test_all_black_is_unknown -> ()
+  px = _test_frame 640 360 0 0 0 0
+  assert ((find_bars px 640 360 (640 * 4)).is_none)
+
+test "all_black_is_unknown"
+  test_all_black_is_unknown
