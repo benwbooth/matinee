@@ -1230,13 +1230,14 @@ pub def poll_events inout ctl:MatineeController -> bool
       elif ctl.player.duration > 0.0
         ctl.props.playerDur = ctl.player.duration
       ctl.props.playerGlMode = ctl.player.gl_mode
-      if ctl.player.info != ctl.play_mpv_info_raw
-        ctl.play_mpv_info_raw = ctl.player.info
-        if let Ok(ij) = json.try_parse ctl.player.info
-          if ij.is_object
-            ctl.props.playerMpvInfo = ij
-            if ctl.props.playerInfoOpen
-              changed = true
+      if ctl.props.playerInfoOpen
+        if mpv.flush_info ctl.player
+          if ctl.player.info != ctl.play_mpv_info_raw
+            ctl.play_mpv_info_raw = ctl.player.info
+            if let Ok(ij) = json.try_parse ctl.player.info
+              if ij.is_object
+                ctl.props.playerMpvInfo = ij
+                changed = true
       if ctl.player.tracks != ctl.play_tracks_raw
         ctl.play_tracks_raw = ctl.player.tracks
         if let Ok(tj) = json.try_parse ctl.player.tracks
@@ -1244,7 +1245,8 @@ pub def poll_events inout ctl:MatineeController -> bool
             ctl.props.playerTracks = tj
             changed = true
       new_sec = (trunc_i32 ctl.props.playerPos) as i64
-      if old_paused != ctl.props.playerPaused or old_muted != ctl.props.playerMuted or old_vol != ctl.props.playerVolume or old_sid != ctl.props.playerSid or old_aid != ctl.props.playerAid or old_sec != new_sec or old_dur != ctl.props.playerDur
+      sec_vis = (old_sec != new_sec) and (ctl.props.playerControlsVisible or ctl.props.playerInfoOpen)
+      if old_paused != ctl.props.playerPaused or old_muted != ctl.props.playerMuted or old_vol != ctl.props.playerVolume or old_sid != ctl.props.playerSid or old_aid != ctl.props.playerAid or sec_vis or old_dur != ctl.props.playerDur
         changed = true
     if not ctl.player.pending_events.is_empty
       evs = ctl.player.pending_events
@@ -1629,6 +1631,13 @@ pub def dispatch inout ctl:MatineeController act:String -> ()
   if act == "player:info"
     ctl.props.playerInfoOpen = not ctl.props.playerInfoOpen
     ctl.props.playerSubOpen = false
+    if ctl.props.playerInfoOpen and ctl.player.ready
+      ctl.player.info_dirty = true
+      if mpv.flush_info ctl.player
+        ctl.play_mpv_info_raw = ctl.player.info
+        if let Ok(ij) = json.try_parse ctl.player.info
+          if ij.is_object
+            ctl.props.playerMpvInfo = ij
     return ()
   if act == "player:crop"
     ctl.props.playerAutoCrop = not ctl.props.playerAutoCrop

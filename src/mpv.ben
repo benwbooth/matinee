@@ -591,6 +591,7 @@ pub struct MpvPlayer
   audio_devices: String
   audio_device: String
   info: String
+  info_dirty: bool
   info_map: Dict[String, json.Json]
   track_list: Array[json.Json]
   vid: i64
@@ -638,6 +639,7 @@ pub def new_player -> MpvPlayer
     audio_devices: "[]"
     audio_device: ""
     info: "{}"
+    info_dirty: false
     info_map: Dict {}
     track_list: []
     vid: 0
@@ -973,6 +975,77 @@ def _apply_prop inout p:MpvPlayer name:String v:json.Json -> bool
   p.info_map[name.string.replace "-" "_"] = v
   true
 
+def _node_f64 node_ptr:i64 -> f64
+  if node_ptr == 0
+    return 0.0
+  fmt = _r32 node_ptr 8
+  if fmt == FORMAT_DOUBLE
+    return _read_f64 node_ptr 0
+  if fmt == FORMAT_INT64
+    return (_r64 node_ptr 0) as f64
+  0.0
+
+def _node_bool node_ptr:i64 -> bool
+  if node_ptr == 0
+    return false
+  fmt = _r32 node_ptr 8
+  if fmt == FORMAT_FLAG
+    return (_r32 node_ptr 0) != 0
+  if fmt == FORMAT_INT64
+    return (_r64 node_ptr 0) != 0
+  false
+
+def _apply_scalar_fast inout p:MpvPlayer idx:i64 pdata:i64 -> bool
+  if idx == 0
+    p.paused = _node_bool pdata
+    return true
+  if idx == 1
+    p.position = _node_f64 pdata
+    return true
+  if idx == 2
+    p.duration = _node_f64 pdata
+    return true
+  if idx == 3
+    p.volume = _node_f64 pdata
+    return true
+  if idx == 4
+    p.muted = _node_bool pdata
+    return true
+  if idx == 5
+    f = _node_f64 pdata
+    p.speed = if f > 0.0 then f else 1.0
+    return true
+  if idx == 6
+    p.eof = _node_bool pdata
+    return true
+  if idx == 7
+    p.idle = _node_bool pdata
+    return true
+  if idx == 8
+    p.seekable = _node_bool pdata
+    return true
+  if idx == 9
+    p.buffering = _node_bool pdata
+    return true
+  if idx == 12
+    p.video_width = (trunc_i32 (_node_f64 pdata)) as i64
+    return true
+  if idx == 13
+    p.video_height = (trunc_i32 (_node_f64 pdata)) as i64
+    return true
+  false
+
+pub def flush_info inout p:MpvPlayer -> bool
+  if not p.info_dirty
+    return false
+  p.info_dirty = false
+  mut pairs: Array[(String, json.Json)] = []
+  for k in p.info_map.keys
+    if let Some(v) = p.info_map.get k
+      pairs.push (k, v)
+  p.info = json.stringify (json.from_entries pairs)
+  true
+
 pub def drain inout p:MpvPlayer -> bool
   if p.handle == 0
     return false
@@ -1003,9 +1076,12 @@ pub def drain inout p:MpvPlayer -> bool
       if idx >= 0 and idx < WATCHED.length and dptr != 0
         pfmt = _r32 dptr 8
         pdata = _r64 dptr 16
-        val = if pfmt == FORMAT_NODE and pdata != 0 then (_node_to_json pdata 0) else json.null_val
-        if _apply_prop p WATCHED[idx] val
-          info_changed = true
+        if pfmt == FORMAT_NODE and pdata != 0 and (_apply_scalar_fast p idx pdata)
+          ()
+        else
+          val = if pfmt == FORMAT_NODE and pdata != 0 then (_node_to_json pdata 0) else json.null_val
+          if _apply_prop p WATCHED[idx] val
+            info_changed = true
     elif eid == EVENT_GET_PROPERTY_REPLY
       k_opt = p.fetches.get "$udata"
       if let Some(key) = k_opt
@@ -1058,11 +1134,7 @@ pub def drain inout p:MpvPlayer -> bool
     steps += 1
 
   if info_changed
-    mut pairs: Array[(String, json.Json)] = []
-    for k in p.info_map.keys
-      if let Some(v) = p.info_map.get k
-        pairs.push (k, v)
-    p.info = json.stringify (json.from_entries pairs)
+    p.info_dirty = true
   any
 
 def _gl_reset_async inout p:MpvPlayer tbl:i64 -> ()
