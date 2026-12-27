@@ -71,6 +71,10 @@ pub struct MatineeController
   seek_hold_until: i64
   sign_in_edit: ui.TextEditState
   sign_in_edit_field: String
+  session_restored: bool
+  last_session_save_ms: i64
+  play_start_paused: bool
+  play_restore_fullscreen: bool
 
 def _cache_root -> String
   xdg = (env.get "XDG_CACHE_HOME") ?? ""
@@ -370,6 +374,10 @@ pub def new_controller testing:bool start_up:bool=true -> MatineeController
     seek_hold_until: 0
     sign_in_edit: ui.text_edit_new
     sign_in_edit_field: ""
+    session_restored: false
+    last_session_save_ms: 0
+    play_start_paused: false
+    play_restore_fullscreen: false
   _sync_props_m ctl
   if start_up
     start_session ctl
@@ -748,7 +756,7 @@ def _start_play_info inout ctl:MatineeController data:json.Json -> ()
   ctl.props.playerStarting = false
   ctl.props.playerFailure = ""
   ctl.props.playerFetching = json.null_val
-  ctl.props.playerPaused = false
+  ctl.props.playerPaused = ctl.play_start_paused
   ctl.seek_preview = 0.0
   ctl.seek_hold_until = 0
   ctl.props.playerInfo = data
@@ -821,7 +829,13 @@ def _start_play_info inout ctl:MatineeController data:json.Json -> ()
   if sub_margin > 600
     sub_margin = 600
   mpv.set_prop ctl.player "sub-margin-y" "$sub_margin"
-  mpv.set_prop ctl.player "pause" "no"
+  mpv.set_prop ctl.player "pause" (if ctl.play_start_paused then "yes" else "no")
+  ctl.play_start_paused = false
+  if ctl.play_restore_fullscreen
+    ctl.play_restore_fullscreen = false
+    if not ctl.props.playerFullscreen
+      ctl.props.playerFullscreen = true
+      ui.window_toggle_fullscreen
   mut start_num = if hls then 0.0 else resume
   if start_num < 0.0
     start_num = 0.0
@@ -829,6 +843,7 @@ def _start_play_info inout ctl:MatineeController data:json.Json -> ()
   url_s = (data.get "url").to_str
   full = if url_s.contains "://" then url_s else "${ctl.rust.server}$url_s"
   mpv.command_args ctl.player ["loadfile", full, "replace"]
+  save_session_state ctl
 
 def _source_ref_json s:json.Json -> json.Json
   json.from_entries [
@@ -1064,6 +1079,7 @@ def stop_playback inout ctl:MatineeController refresh:bool -> ()
       load_home ctl
     if ctl.props.openTitle > 0
       _spawn_api ctl "title_detail" "GET" "/api/titles/${ctl.props.openTitle}"
+  save_session_state ctl
 
 def _play_next inout ctl:MatineeController -> ()
   info = ctl.play_info
@@ -1265,6 +1281,10 @@ pub def poll_events inout ctl:MatineeController -> bool
               changed = true
     if ctl.play_info.is_object and (not ctl.play_ending)
       pos = ctl.props.playerPos
+      now_sv = os_monotonic_ms ()
+      if pos > 0.0 and (ctl.last_session_save_ms == 0 or (now_sv - ctl.last_session_save_ms) >= 5000)
+        ctl.last_session_save_ms = now_sv
+        save_session_state ctl
       if pos >= 10.0 and (ctl.play_last_report < 0.0 or (pos - ctl.play_last_report) >= 10.0)
         _post_progress ctl false
       if ctl.player.eof
@@ -1306,6 +1326,8 @@ pub def poll_events inout ctl:MatineeController -> bool
               if ctl.props.pendingTitle > 0
                 open_title_id ctl ctl.props.pendingTitle false
                 ctl.props.pendingTitle = 0
+              else
+                restore_session_state ctl
             else
               keep = not err.is_empty
               ctl.token = if keep then tok else ""
@@ -2053,6 +2075,70 @@ pub def global_menu_spec ctl:MatineeController -> String
   ]
   lines.string.join "\n"
 
+pub def save_session_state inout ctl:MatineeController -> ()
+  in_tests = ((env.get "MATINEE_TEST_RESTORE") ?? "") == "1"
+  if (ctl.testing and (not in_tests)) or (not ctl.session_restored) or (not ctl.rust.signed_in)
+    return ()
+  mut playing_j = json.null_val
+  if ctl.props.playerActive and ctl.play_request.is_object
+    playing_j = json.from_entries [
+      ("request", ctl.play_request),
+      ("position", json.from_f64 ctl.props.playerPos),
+      ("paused", json.from_bool ctl.props.playerPaused),
+      ("fullscreen", json.from_bool ctl.props.playerFullscreen)
+    ]
+  state = json.from_entries [
+    ("page", json.from_str ctl.props.page),
+    ("open_title", json.from_i64 ctl.props.openTitle),
+    ("sidebar", json.from_bool ctl.props.sidebarShown),
+    ("calendar", json.from_str ctl.props.calendarMode),
+    ("search", json.from_str ctl.props.searchText),
+    ("playing", playing_j)
+  ]
+  _ = session.save_session_state state
+
+pub def restore_session_state inout ctl:MatineeController -> ()
+  if ctl.session_restored
+    return ()
+  ctl.session_restored = true
+  in_tests = ((env.get "MATINEE_TEST_RESTORE") ?? "") == "1"
+  if ctl.testing and (not in_tests)
+    return ()
+  s = session.load_session_state
+  if not s.is_object
+    return ()
+  sb = s.get "sidebar"
+  if sb.is_bool
+    ctl.props.sidebarShown = sb.is_truthy
+  cal = (s.get "calendar").to_str
+  if not cal.is_empty and cal != "null"
+    ctl.props.calendarMode = cal
+  srch = (s.get "search").to_str
+  if not srch.is_empty and srch != "null"
+    ctl.props.searchText = srch
+  pg = (s.get "page").to_str
+  if not pg.is_empty and pg != "null" and pg != "home"
+    ctl.props.page = pg
+    load_page_data ctl pg
+  ot = (s.get "open_title").to_i64
+  if ot > 0
+    open_title_id ctl ot false
+  pl = s.get "playing"
+  if pl.is_object
+    req = pl.get "request"
+    if req.is_object
+      pos = (pl.get "position").to_f64
+      mut entries: Array[(String, json.Json)] = []
+      for k in req.keys
+        if k != "start"
+          entries.push (k, req.get k)
+      if pos > 0.0
+        entries.push ("start", json.from_f64 pos)
+      ctl.play_start_paused = (pl.get "paused").is_truthy
+      ctl.play_restore_fullscreen = (pl.get "fullscreen").is_truthy
+      _start_play_request ctl (json.from_entries entries)
+
 pub def cleanup inout ctl:MatineeController -> ()
+  save_session_state ctl
   if ctl.player.ready
     mpv.shutdown ctl.player

@@ -1,7 +1,9 @@
 ## Auto-ported from bridge.rs via ben-port v3, wired cleanly to BenUI + libmpv + controller.
 import dbusmenu
 import env
+import ffi
 import json
+import libc
 import math
 import string
 import ui
@@ -285,6 +287,33 @@ def _hover_hitbox_rect tree:ui.UiTree tip_key:String mx:i64 my:i64 -> ui.Rect
           best_z = hb.z_index
   best
 
+def _install_term_handler -> i64
+  page = libc.mmap 0 4096 (libc.PROT_READ | libc.PROT_WRITE) (libc.MAP_PRIVATE | libc.MAP_ANONYMOUS) -1 0
+  if page <= 0 or page == -1
+    return 0
+  ## [page+0]=flag; handler at page+16: mov qword ptr [rip - 27], 1; ret
+  code = [72, 199, 5, 229, 255, 255, 255, 1, 0, 0, 0, 195]
+  unsafe
+    ffi.write_i64 page 0 0
+    mut i: i64 = 0
+    while i < code.length
+      ffi.write_u8 (page + 16) i code[i]
+      i += 1
+  if (libc.mprotect page 4096 (libc.PROT_READ | libc.PROT_WRITE | libc.PROT_EXEC)) == 0
+    _ = libc.signal libc.SIGTERM (page + 16)
+    _ = libc.signal 2 (page + 16)
+    return page
+  _ = libc.munmap page 4096
+  0
+
+def _term_requested page:i64 -> bool
+  if page == 0
+    return false
+  mut v: i64 = 0
+  unsafe
+    v = ffi.read_i64 page 0
+  v != 0
+
 pub def matinee_run _url:String _import_path:String -> i32
   benui_shot = (env.get "BENUI_SCREENSHOT") ?? ""
   mat_shot = (env.get "MATINEE_SCREENSHOT") ?? ""
@@ -354,7 +383,8 @@ pub def matinee_run _url:String _import_path:String -> i32
   mut drag_last_ms: i64 = 0
   mut drag_last_val: i64 = -1
 
-  while not ctl.should_quit
+  term_page = _install_term_handler
+  while (not ctl.should_quit) and (not (_term_requested term_page))
     if ctl.discover_search_due_ms > 0 and os_monotonic_ms () >= ctl.discover_search_due_ms
       ctl.discover_search_due_ms = 0
       if ctl.props.page == "discover"

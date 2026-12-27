@@ -1,0 +1,182 @@
+## Auto-ported from session.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import path
+import dbus
+import api
+
+pub def config_dir -> Path
+  base = match env.get "XDG_CONFIG_HOME"
+    Some(p) -> Path p
+    None ->
+      home = (env.get "HOME") ?? ((env.get "USERPROFILE") ?? "")
+      (Path home).join ".config"
+  base.join "matinee-desktop"
+
+## The app's own settings (server address, appearance, player choices).
+pub def load_settings -> json.Json
+  p = config_dir.join "settings.json"
+  if let Ok(t) = fs.read_text p
+    if let Ok(v) = json.try_parse t
+      if v.is_object
+        return v
+  json.empty_obj
+
+pub def save_settings v:json.Json -> Result[(), String]
+  dir = config_dir
+  (fs.mkdir_p dir)?
+  tmp = dir.join "settings.json.new"
+  (fs.write_text tmp (json.stringify v))?
+  (fs.rename tmp (dir.join "settings.json"))?
+  Ok ()
+
+pub def session_state_file -> Path
+  config_dir.join "session-state.json"
+
+pub def load_session_state -> json.Json
+  p = session_state_file
+  if let Ok(t) = fs.read_text p
+    if let Ok(v) = json.try_parse t
+      if v.is_object
+        return v
+  json.null_val
+
+pub def save_session_state v:json.Json -> Result[(), String]
+  dir = config_dir
+  (fs.mkdir_p dir)?
+  tmp = dir.join "session-state.json.new"
+  (fs.write_text tmp (json.stringify v))?
+  (fs.rename tmp (dir.join "session-state.json"))?
+  Ok ()
+
+pub def stream_sources_file -> Path
+  config_dir.join "stream-sources.json"
+
+## The last stream release used for each title or episode, so Resume can pick it again.
+pub def load_stream_sources -> json.Json
+  p = stream_sources_file
+  if let Ok(t) = fs.read_text p
+    if let Ok(v) = json.try_parse t
+      if v.is_object
+        return v
+  json.empty_obj
+
+pub def save_stream_source key:String src:json.Json -> Result[(), String]
+  dir = config_dir
+  (fs.mkdir_p dir)?
+  old = load_stream_sources
+  mut entries: Array[(String, json.Json)] = []
+  mut replaced = false
+  for k in old.keys
+    if k == key
+      entries.push (k, src)
+      replaced = true
+    else
+      entries.push (k, old.get k)
+  if not replaced
+    entries.push (key, src)
+  tmp = dir.join "stream-sources.json.new"
+  (fs.write_text tmp (json.stringify (json.from_entries entries)))?
+  (fs.rename tmp (dir.join "stream-sources.json"))?
+  Ok ()
+
+def attrs server:String -> Dict[String, String]
+  Dict { "application": "matinee-desktop", "server": server }
+
+def token_file -> Path
+  config_dir.join "session"
+
+def keyring_disabled -> bool
+  (env.get "MATINEE_NO_KEYRING").is_some
+
+## Open the keyring. `oo7::Keyring::new()` takes the portal's file keyring
+## whenever GTK_USE_PORTAL=1 is set (Hearth sets it session-wide) and then
+## fails with "Incorrect secret": only a real Flatpak or Snap goes there,
+## everything else talks to the Secret Service directly (as canopy).
+def open_keyring -> Result[dbus.Oo7Keyring, String]
+  sandboxed = (Path "/.flatpak-info").exists or (env.get "SNAP").is_some
+  if sandboxed
+    return dbus.Oo7Keyring.new
+  service = dbus.Oo7Service.new?
+  Ok (dbus.Oo7Keyring.from_dbus (service.default_collection?))
+
+pub def store_token server:String user:String token:String -> Result[(), String]
+  if not keyring_disabled
+    res = do
+      k = open_keyring?
+      (k.create_item "Matinee ($user on $server)" (attrs server) token.bytes true)?
+      Ok ()
+    match res
+      Ok(_) ->
+        _ = fs.remove_file token_file
+        return Ok ()
+      Err(e) ->
+        eprint "matinee: no keyring ($e); keeping the sign-in in a private file"
+  p = token_file
+  (fs.mkdir_p p.parent)?
+  (fs.write_file p.str token 0o600)?
+  Ok ()
+
+pub def load_token server:String -> Result[String, String]
+  if let Ok(t) = fs.read_text token_file
+    return Ok t.trim
+  if keyring_disabled
+    return Err "not signed in"
+  k = open_keyring?
+  items = (k.search_items (attrs server))?
+  if items.is_empty
+    return Err "not signed in"
+  s = items[0].secret?
+  Ok s.bytes
+
+pub def forget_token server:String -> ()
+  _ = fs.remove_file token_file
+  if not keyring_disabled
+    if let Ok(k) = open_keyring
+      _ = k.delete (attrs server)
+
+## Where Hearth's menu bar finds this person's calendar: the private JSON
+## feed address (`{"server", "json"}`, 0600). The feed token is the key, so
+## Hearth needs no sign-in of its own.
+pub def calendar_feed_file -> Path
+  config_dir.join "calendar-feed.json"
+
+## Signed in: make sure Hearth has a calendar feed address. Makes one only
+## when this person has none yet (a new one would stop an existing one that
+## a phone or calendar app may use). Runs on a worker thread.
+pub def hand_calendar_to_hearth server:String role:String -> ()
+  if role == "guest"
+    return ()
+  path = calendar_feed_file
+  mut saved: Option[json.Json] = None
+  if let Ok(t) = fs.read_text path
+    if let Ok(v) = json.try_parse t
+      saved = Some v
+  info = api.call "GET" "/api/calendar/feed" None None
+  if not info.ok
+    return ()
+  exists = (info.data.get "exists").is_truthy
+  if exists
+    if let Some(sv) = saved
+      if ((sv.get "server").to_str) == server
+        return ()
+    return ()
+  made = api.call "POST" "/api/calendar/feed" None None
+  if not made.ok
+    return ()
+  u = (made.data.get "json").to_str
+  if u.is_empty
+    return ()
+  payload = json.stringify (json.from_entries [("server", json.from_str server), ("json", json.from_str u)])
+  _ = write_private path payload
+
+pub def forget_calendar_feed -> ()
+  _ = fs.remove_file calendar_feed_file
+
+def write_private path:Path text:String -> Result[(), String]
+  (fs.mkdir_p path.parent)?
+  tmp = path.with_extension "json.new"
+  (fs.write_file tmp.str text 0o600)?
+  (fs.rename tmp path)?
+  Ok ()
