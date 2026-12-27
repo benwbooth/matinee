@@ -1,794 +1,706 @@
-## Auto-ported from bridge.rs via ben-port v3, wired cleanly to BenUI + libmpv + controller.
-import dbusmenu
-import env
-import ffi
-import json
-import libc
-import math
-import string
-import ui
-import wayland
+## Retained BenUI QObject bridge for `Matinee`, `MpvPlayer`, and `MpvGlView`
+## (replaces cxx-qt `crates/desktop/src/bridge.rs` + `mpv.rs` + `cpp/mpv_gl.cpp`).
 import api
-import controller
+import env
+import fs
+import http_client
+import json
+import math
 import mpv
-import Main
-import Theme
-from controller import MatineeController
-from controller import MatineeRust
+import path
+import session
+import string
+import sync
+import ui_canvas
+import ui_core
+import ui_items
+import ui_js
+import ui_scene
+import url
 
-pub def matinee_create_app -> ()
-  ()
+struct MatineeState
+  tx: Channel[String]
+  rx: Channel[String]
 
-pub def matinee_set_icon_theme _dark:bool -> ()
-  ()
+static mut M_OBJS: Array[i64] = []
+static mut M_STATES: Array[MatineeState] = []
+static mut M_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
+static mut M_IMG_IN_FLIGHT: Dict[String, bool] = Dict.new ()
+static mut M_IMG_REGISTERED: Dict[String, bool] = Dict.new ()
 
-pub def save_canvas_image canvas:i64 out_path:String -> bool
-  if out_path.ends_with ".ppm"
-    return ui.save_ppm canvas out_path
-  ui.canvas_save_png canvas out_path
+static mut P_OBJS: Array[i64] = []
+static mut P_PLAYERS: Array[mpv.MpvPlayer] = []
+static mut P_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
 
-pub def save_screenshot props:Main.MainProps out_path:String -> ()
+static mut G_REGISTERED: bool = false
+
+def _cache_img_dir -> Path
+  base = match env.get "XDG_CACHE_HOME"
+    Some(p) -> Path p
+    None ->
+      home = (env.get "HOME") ?? ((env.get "USERPROFILE") ?? "/tmp")
+      (Path home).join ".cache"
+  (base.join "matinee-desktop").join "img"
+
+def _hash64 s:String -> i64
+  mut h: i64 = 1469598103934665603
+  mut i: i64 = 0
+  while i < s.length
+    b = str_byte_at s i
+    h = (h ^ b) * 1099511628211
+    i += 1
+  if h < 0
+    h = 0 - h
+  h
+
+def _host_name -> String
+  if let Ok(t) = fs.read_text "/etc/hostname"
+    n = t.trim
+    if not n.is_empty
+      return n
+  if let Some(h) = env.get "HOSTNAME"
+    n = h.trim
+    if not n.is_empty
+      return n
+  "Linux"
+
+def _ensure_matinee obj:i64 -> i64
+  if M_OBJ_TO_IDX.contains obj
+    return M_OBJ_TO_IDX[obj]
+  idx = M_OBJS.length
+  ch = channel
+  M_OBJS.push obj
+  M_STATES.push (MatineeState { tx: ch.0, rx: ch.1 })
+  M_OBJ_TO_IDX[obj] = idx
+  idx
+
+def _set_session obj:i64 server:String token:String me_json:String -> ()
+  api.set_auth server token
+  ui_core.write_raw obj "server" (ui_js.str server)
+  if not me_json.is_empty
+    ui_core.write_raw obj "meJson" (ui_js.str me_json)
+    ui_core.write_raw obj "signedIn" (ui_js.bool true)
+    mut role = ""
+    if let Ok(mv) = json.try_parse me_json
+      role = (mv.get "role").to_str
+    srv_copy = server
+    role_copy = role
+    _ = spawn fn () -> ()
+      session.hand_calendar_to_hearth srv_copy role_copy
+  else
+    ui_core.write_raw obj "signedIn" (ui_js.bool false)
+    ui_core.write_raw obj "meJson" (ui_js.str "{}")
+
+def _send_msg tx:Channel[String] entries:Array[(String, json.Json)] -> ()
+  _ = tx.send (json.stringify (json.from_entries entries))
+
+def _init_matinee obj:i64 -> ()
+  _ = _ensure_matinee obj
+  ui_core.write_raw obj "server" (ui_js.str "")
+  ui_core.write_raw obj "signedIn" (ui_js.bool false)
+  ui_core.write_raw obj "starting" (ui_js.bool false)
+  ui_core.write_raw obj "meJson" (ui_js.str "{}")
+  ui_core.write_raw obj "settingsJson" (ui_js.str "{}")
+
+def m_start r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  settings = session.load_settings
+  ui_core.write_raw r.h "settingsJson" (ui_js.str (json.stringify settings))
+  env_srv = (env.get "MATINEE_SERVER") ?? ""
+  saved_srv = (settings.get "server").to_str
+  raw_srv = if not env_srv.is_empty then env_srv else saved_srv
+  srv = api.normalize_server raw_srv
+  ui_core.write_raw r.h "server" (ui_js.str srv)
+  if srv.is_empty
+    return ui_js.Val.Undef
+  ui_core.write_raw r.h "starting" (ui_js.bool true)
+  tx = M_STATES[idx].tx
+  srv_copy = srv
+  _ = spawn fn () -> ()
+    env_tok = (env.get "MATINEE_TOKEN") ?? ""
+    tok = if not env_tok.is_empty
+      env_tok
+    else
+      match session.load_token srv_copy
+        Ok(t) -> t
+        Err(_) -> ""
+    if tok.is_empty
+      _send_msg tx [
+        ("kind", json.from_str "start_done"),
+        ("server", json.from_str srv_copy),
+        ("token", json.from_str ""),
+        ("me", json.from_str ""),
+        ("error", json.from_str "")
+      ]
+      return ()
+    api.set_auth srv_copy tok
+    rep = api.call_as "GET" "/api/me" None srv_copy tok
+    err_str = if rep.ok or rep.status == 401 then "" else rep.error
+    me_str = if rep.ok then (json.stringify rep.data) else ""
+    _send_msg tx [
+      ("kind", json.from_str "start_done"),
+      ("server", json.from_str srv_copy),
+      ("token", json.from_str tok),
+      ("me", json.from_str me_str),
+      ("error", json.from_str err_str)
+    ]
+  ui_js.Val.Undef
+
+def m_probe r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  srv = api.normalize_server (ui_js.to_str (ui_js.arg r.args 1))
+  tx = M_STATES[idx].tx
+  _ = spawn fn () -> ()
+    rep = api.call_as "GET" "/api/setup" None srv ""
+    _send_msg tx [
+      ("kind", json.from_str "async_reply"),
+      ("key", json.from_str key),
+      ("json", json.from_str rep.to_json)
+    ]
+  ui_js.Val.Undef
+
+def m_sign_in r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  srv = api.normalize_server (ui_js.to_str (ui_js.arg r.args 1))
+  user = ui_js.to_str (ui_js.arg r.args 2)
+  password = ui_js.to_str (ui_js.arg r.args 3)
+  display_name = ui_js.to_str (ui_js.arg r.args 4)
+  tx = M_STATES[idx].tx
+  _ = spawn fn () -> ()
+    api.set_auth_token ""
+    rep = if display_name.trim.is_empty
+      dev = "Matinee for Linux on ${_host_name}"
+      body = json.from_entries [
+        ("username", json.from_str user),
+        ("password", json.from_str password),
+        ("device", json.from_str dev)
+      ]
+      api.call "POST" "/api/login" (Some body) (Some srv)
+    else
+      body = json.from_entries [
+        ("username", json.from_str user),
+        ("display_name", json.from_str display_name.trim),
+        ("password", json.from_str password)
+      ]
+      api.call "POST" "/api/setup" (Some body) (Some srv)
+    tok = rep.cookie ?? ""
+    if rep.ok and (not tok.is_empty)
+      _ = session.store_token srv user tok
+      old_s = session.load_settings
+      mut entries: Array[(String, json.Json)] = []
+      mut had_srv = false
+      for k in old_s.keys
+        if k == "server"
+          entries.push (k, json.from_str srv)
+          had_srv = true
+        else
+          entries.push (k, old_s.get k)
+      if not had_srv
+        entries.push ("server", json.from_str srv)
+      _ = session.save_settings (json.from_entries entries)
+    mut final_rep = rep
+    if final_rep.ok and tok.is_empty
+      final_rep = api.Reply { status: 500, data: json.null_val, error: "The server didn't start a session.", cookie: None }
+    me_str = if final_rep.ok and (not tok.is_empty) then (json.stringify final_rep.data) else ""
+    _send_msg tx [
+      ("kind", json.from_str "signin_done"),
+      ("key", json.from_str key),
+      ("server", json.from_str srv),
+      ("token", json.from_str tok),
+      ("me", json.from_str me_str),
+      ("json", json.from_str final_rep.to_json)
+    ]
+  ui_js.Val.Undef
+
+def m_sign_out r:ui_js.HostReq -> ui_js.Val
+  _ = _ensure_matinee r.h
+  srv = ui_core.peek_str r.h "server"
+  tok = api.get_auth.token
+  _set_session r.h srv "" ""
+  _ = spawn fn () -> ()
+    if not tok.is_empty
+      if session.calendar_feed_file.exists
+        _ = api.call_as "DELETE" "/api/calendar/feed" None srv tok
+      _ = api.call_as "POST" "/api/logout" None srv tok
+    session.forget_token srv
+    session.forget_calendar_feed
+  ui_js.Val.Undef
+
+def m_request r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  method = (ui_js.to_str (ui_js.arg r.args 1)).to_upper
+  req_path = ui_js.to_str (ui_js.arg r.args 2)
+  body_raw = ui_js.to_str (ui_js.arg r.args 3)
+  tx = M_STATES[idx].tx
+  is_long_poll = req_path.starts_with "/api/watch/changes"
+  if not is_long_poll
+    api.inc_in_flight
+  _ = spawn fn () -> ()
+    mut body_opt: Option[json.Json] = None
+    if not body_raw.trim.is_empty
+      if let Ok(bv) = json.try_parse body_raw
+        body_opt = Some bv
+    rep = api.call method req_path body_opt None
+    if not is_long_poll
+      api.dec_in_flight
+    _send_msg tx [
+      ("kind", json.from_str "request_done"),
+      ("key", json.from_str key),
+      ("status", json.from_i64 rep.status),
+      ("json", json.from_str rep.to_json)
+    ]
+  ui_js.Val.Undef
+
+def m_post_form r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  req_path = ui_js.to_str (ui_js.arg r.args 1)
+  fields_raw = ui_js.to_str (ui_js.arg r.args 2)
+  tx = M_STATES[idx].tx
+  api.inc_in_flight
+  _ = spawn fn () -> ()
+    fields = (json.try_parse fields_raw) ?? json.empty_obj
+    rep = api.call_form req_path fields
+    api.dec_in_flight
+    _send_msg tx [
+      ("kind", json.from_str "async_reply"),
+      ("key", json.from_str key),
+      ("json", json.from_str rep.to_json)
+    ]
+  ui_js.Val.Undef
+
+def m_set_me r:ui_js.HostReq -> ui_js.Val
+  j = ui_js.to_str (ui_js.arg r.args 0)
+  ui_core.write_raw r.h "meJson" (ui_js.str j)
+  ui_js.Val.Undef
+
+def m_url r:ui_js.HostReq -> ui_js.Val
+  p = ui_js.to_str (ui_js.arg r.args 0)
+  if p.contains "://"
+    return ui_js.str p
+  srv = ui_core.peek_str r.h "server"
+  ui_js.str "$srv$p"
+
+def m_img r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  src = ui_js.to_str (ui_js.arg r.args 0)
+  if src.is_empty
+    return ui_js.str ""
+  if ((env.get "MATINEE_HEADLESS") ?? "") == "1"
+    return ui_js.str ""
+  w_raw = (ui_js.to_num (ui_js.arg r.args 1)) as i64
+  w = if w_raw > 0 then w_raw else 1
+  srv = ui_core.peek_str r.h "server"
+  if srv.is_empty
+    return ui_js.str ""
+  enc = url.percent_encode_component src
+  remote_url = "$srv/api/img?src=$enc&w=$w"
+  h = _hash64 remote_url
+  uri = "image://matinee/$h"
+  cache_dir = _cache_img_dir
+  cache_file = (cache_dir.join "$h.img").str
+  if (Path cache_file).exists
+    if not (M_IMG_REGISTERED.contains uri)
+      M_IMG_REGISTERED[uri] = true
+      ui_canvas.register_image_alias uri cache_file
+    return ui_js.str uri
+  if not (M_IMG_IN_FLIGHT.contains uri)
+    M_IMG_IN_FLIGHT[uri] = true
+    tok = api.get_auth.token
+    tx = M_STATES[idx].tx
+    _ = spawn fn () -> ()
+      _ = fs.mkdir_p cache_dir
+      mut hdrs: Array[String] = []
+      if not tok.is_empty
+        hdrs.push "Cookie: ${api.COOKIE}=$tok"
+      mut opts = http_client.default_options 30000
+      opts.connect_timeout_ms = 8000
+      resp = http_client.request_with_options "GET" remote_url "" hdrs opts
+      if resp.status >= 200 and resp.status < 300 and (not resp.body.is_empty)
+        tmp = "$cache_file.new"
+        if let Ok(_) = fs.write_text tmp resp.body
+          _ = fs.rename (Path tmp) (Path cache_file)
+          _send_msg tx [
+            ("kind", json.from_str "img_ready"),
+            ("uri", json.from_str uri),
+            ("path", json.from_str cache_file)
+          ]
+  ui_js.str uri
+
+def m_auth_header _r:ui_js.HostReq -> ui_js.Val
+  tok = api.get_auth.token
+  ui_js.str "Cookie: ${api.COOKIE}=$tok"
+
+def m_save_settings r:ui_js.HostReq -> ui_js.Val
+  raw = ui_js.to_str (ui_js.arg r.args 0)
+  v = (json.try_parse raw) ?? json.empty_obj
+  ui_core.write_raw r.h "settingsJson" (ui_js.str (json.stringify v))
+  _ = spawn fn () -> ()
+    _ = session.save_settings v
+  ui_js.Val.Undef
+
+def m_env r:ui_js.HostReq -> ui_js.Val
+  name = ui_js.to_str (ui_js.arg r.args 0)
+  ui_js.str (env.get_env_or name "")
+
+def m_set_icon_theme _r:ui_js.HostReq -> ui_js.Val
+  ui_js.Val.Undef
+
+def m_grab_windows r:ui_js.HostReq -> ui_js.Val
+  out_path = ui_js.to_str (ui_js.arg r.args 0)
   if out_path.is_empty
+    return ui_js.Val.Undef
+  wins = ui_scene.visible_windows ()
+  mut w: i64 = -1
+  if wins.length > 0
+    w = wins[0]
+  elif ui_items.windows.length > 0
+    w = ui_items.windows[0]
+  if w < 0 or not (ui_core.alive w)
+    return ui_js.Val.Undef
+  ui_items.polish_all
+  sw = math.max_i64 1 ((ui_core.peek_num w "width" + 0.5) as i64)
+  sh = math.max_i64 1 ((ui_core.peek_num w "height" + 0.5) as i64)
+  cid = ui_canvas.canvas_new sw sh
+  ui_canvas.canvas_resize cid sw sh 1
+  ui_scene.paint_window w cid
+  _ = ui_canvas.canvas_save_png cid out_path
+  ui_canvas.canvas_free cid
+  ui_js.Val.Undef
+
+def m_inhibit_idle _r:ui_js.HostReq -> ui_js.Val
+  ui_js.Val.Undef
+
+def m_host_name _r:ui_js.HostReq -> ui_js.Val
+  ui_js.str _host_name
+
+## ── MpvPlayer & MpvGlView ────────────────────────────────────────────────────
+
+def _ensure_mpv_player obj:i64 -> i64
+  if P_OBJ_TO_IDX.contains obj
+    return P_OBJ_TO_IDX[obj]
+  idx = P_OBJS.length
+  P_OBJS.push obj
+  P_PLAYERS.push mpv.new_player
+  P_OBJ_TO_IDX[obj] = idx
+  idx
+
+def _ensure_mpv_initialized idx:i64 -> ()
+  if P_PLAYERS[idx].ready
     return ()
-  mut p = props
-  w = if p.width > 0 then p.width else 1280
-  h = if p.height > 0 then p.height else 820
-  p.width = w
-  p.height = h
-  root_el = Main.render_Main p
-  tree = ui.build root_el w h
-  cid = ui.canvas_new w h
-  ui.render_tree_hovered cid tree ""
-  _ = save_canvas_image cid out_path
-  ui.canvas_free cid
+  mut p = P_PLAYERS[idx]
+  ok = mpv.initialize p
+  P_PLAYERS[idx] = p
+  if ok
+    ui_core.write_raw P_OBJS[idx] "handle" (ui_js.num (p.handle as f64))
 
-pub def matinee_grab_windows out_path:String -> ()
-  save_screenshot Main.default_Main_props out_path
+def _init_mpv_player obj:i64 -> ()
+  _ = _ensure_mpv_player obj
+  ui_core.write_raw obj "handle" (ui_js.num 0.0)
+  ui_core.write_raw obj "paused" (ui_js.bool false)
+  ui_core.write_raw obj "position" (ui_js.num 0.0)
+  ui_core.write_raw obj "duration" (ui_js.num 0.0)
+  ui_core.write_raw obj "volume" (ui_js.num 100.0)
+  ui_core.write_raw obj "muted" (ui_js.bool false)
+  ui_core.write_raw obj "speed" (ui_js.num 1.0)
+  ui_core.write_raw obj "eof" (ui_js.bool false)
+  ui_core.write_raw obj "idle" (ui_js.bool true)
+  ui_core.write_raw obj "seekable" (ui_js.bool false)
+  ui_core.write_raw obj "buffering" (ui_js.bool false)
+  ui_core.write_raw obj "title" (ui_js.str "")
+  ui_core.write_raw obj "path" (ui_js.str "")
+  ui_core.write_raw obj "videoWidth" (ui_js.num 0.0)
+  ui_core.write_raw obj "videoHeight" (ui_js.num 0.0)
+  ui_core.write_raw obj "hasVideo" (ui_js.bool false)
+  ui_core.write_raw obj "albumArt" (ui_js.bool false)
+  ui_core.write_raw obj "tracks" (ui_js.str "[]")
+  ui_core.write_raw obj "aid" (ui_js.num 0.0)
+  ui_core.write_raw obj "sid" (ui_js.num 0.0)
+  ui_core.write_raw obj "rotate" (ui_js.num 0.0)
+  ui_core.write_raw obj "chapters" (ui_js.str "[]")
+  ui_core.write_raw obj "audioDevices" (ui_js.str "[]")
+  ui_core.write_raw obj "audioDevice" (ui_js.str "auto")
+  ui_core.write_raw obj "info" (ui_js.str "{}")
 
-def _shift_row_nodes inout tree:ui.UiTree nid:i64 dx:i64 -> i64
-  mut n = tree.nodes[nid]
-  n.rect = ui.Rect { x: n.rect.x + dx, y: n.rect.y, w: n.rect.w, h: n.rect.h }
-  tree.nodes[nid] = n
-  mut last_id = nid
-  for cid in n.children
-    c_last = _shift_row_nodes tree cid dx
-    if c_last > last_id
-      last_id = c_last
-  last_id
+def mp_command r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_mpv_player r.h
+  _ensure_mpv_initialized idx
+  args_json = ui_js.to_str (ui_js.arg r.args 0)
+  mpv.command P_PLAYERS[idx] args_json
+  ui_js.Val.Undef
 
-def _shift_row_x inout tree:ui.UiTree nid:i64 dx:i64 -> ()
-  ## Subtree node ids are allocated contiguously in pre-order by ui_mount: shift hitboxes by id range.
-  end_id = _shift_row_nodes tree nid dx
-  mut hi: i64 = 0
-  while hi < tree.hitboxes.length
-    mut hb = tree.hitboxes[hi]
-    if hb.node_id >= nid and hb.node_id <= end_id
-      hb.rect = ui.Rect { x: hb.rect.x + dx, y: hb.rect.y, w: hb.rect.w, h: hb.rect.h }
-      tree.hitboxes[hi] = hb
-    hi += 1
+def mp_set_prop r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_mpv_player r.h
+  _ensure_mpv_initialized idx
+  name = ui_js.to_str (ui_js.arg r.args 0)
+  val = ui_js.to_str (ui_js.arg r.args 1)
+  mpv.set_prop P_PLAYERS[idx] name val
+  ui_js.Val.Undef
 
-def parse_pair raw:String sep:String def_a:i64 def_b:i64 -> (i64, i64)
-  parts = raw.split sep
-  if parts.length != 2
-    return (def_a, def_b)
-  a = parts[0].trim.parse[i64] ?? def_a
-  b = parts[1].trim.parse[i64] ?? def_b
-  (a, b)
+def mp_fetch r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_mpv_player r.h
+  _ensure_mpv_initialized idx
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  name = ui_js.to_str (ui_js.arg r.args 1)
+  mut p = P_PLAYERS[idx]
+  mpv.fetch p key name
+  P_PLAYERS[idx] = p
+  ui_js.Val.Undef
 
-pub def handle_key inout ctl:MatineeController kc:i64 ch:String -> bool
-  if ctl.props.signInOpen
-    if ctl.props.signInBusy
-      return true
-    if kc == 1
-      return controller.close_top_sheet ctl
-    if kc == 15
-      cur = ctl.props.signInFocusedField
-      if ui.mod_shift
-        ctl.props.signInFocusedField = if cur == "server" then "password" else (if cur == "password" then "user" else "server")
-      else
-        ctl.props.signInFocusedField = if cur == "server" then "user" else (if cur == "user" then "password" else "server")
-      return true
-    if kc == 28
-      controller.dispatch ctl "signin:submit"
-      return true
-    fld = ctl.props.signInFocusedField
-    current = if fld == "server" then ctl.props.signInServer else (if fld == "user" then ctl.props.signInUser else ctl.props.signInPassword)
-    if ctl.sign_in_edit_field != fld or ctl.sign_in_edit.text != current
-      ctl.sign_in_edit = current.ui.text_edit_new
-      ctl.sign_in_edit_field = fld
-    mods = (if ui.mod_shift then 1 else 0) + (if ui.mod_ctrl then 4 else 0)
-    ## Passwords can be pasted and selected, but never copied to the clipboard.
-    if fld == "password" and ui.mod_ctrl and (kc == 46 or kc == 45)
-      return true
-    ctl.sign_in_edit = ctl.sign_in_edit.ui.text_edit_handle_key kc ch mods false
-    if fld == "server"
-      ctl.props.signInServer = ctl.sign_in_edit.text
-    elif fld == "user"
-      ctl.props.signInUser = ctl.sign_in_edit.text
-    elif fld == "password"
-      ctl.props.signInPassword = ctl.sign_in_edit.text
-    return true
+def mp_detect_bars r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_mpv_player r.h
+  _ensure_mpv_initialized idx
+  key = ui_js.to_str (ui_js.arg r.args 0)
+  mut p = P_PLAYERS[idx]
+  mpv.detect_bars p key
+  P_PLAYERS[idx] = p
+  ui_js.Val.Undef
 
-  if ctl.props.searchFocused and (not ui.mod_ctrl) and kc != 1 and kc != 59 and kc != 63
-    nxt = ui.key_edit ctl.props.searchText kc ch
-    if nxt != ctl.props.searchText
-      ctl.props.searchText = nxt
-      if ctl.props.page == "discover"
-        ctl.discover_search_due_ms = os_monotonic_ms () + 350
-      elif not nxt.is_empty and ctl.props.page != "search"
-        controller.dispatch ctl "nav:search"
-      elif ctl.props.page == "search"
-        controller.load_library ctl
-      return true
+def _init_mpv_gl_view obj:i64 -> ()
+  ui_core.write_raw obj "handle" (ui_js.num 0.0)
+  ui_core.write_raw obj "ready" (ui_js.bool true)
 
-  if kc == 1
-    if ctl.props.playerActive
-      controller.dispatch ctl "player:close"
-      return true
-    if controller.close_top_sheet ctl
-      return true
-    if ctl.props.searchFocused
-      ctl.props.searchFocused = false
-      return true
-    if ctl.props.openTitle != 0
-      controller.dispatch ctl "act:back"
-      return true
-    if ctl.props.toastVisible
-      ctl.props.toastVisible = false
-      return true
-    return false
+def _paint_mpv_gl_view item:i64 cid:i64 x:f64 y:f64 w:f64 h:f64 -> ()
+  iw = (w + 0.5) as i64
+  ih = (h + 0.5) as i64
+  if iw <= 0 or ih <= 0
+    return ()
+  handle = (ui_core.peek_num item "handle") as i64
+  mut found: i64 = -1
+  mut i: i64 = 0
+  while i < P_PLAYERS.length
+    if P_PLAYERS[i].ready and (handle == 0 or P_PLAYERS[i].handle == handle)
+      found = i
+      break
+    i += 1
+  if found < 0
+    return ()
+  mut p = P_PLAYERS[found]
+  _ = mpv.render_frame p iw ih
+  P_PLAYERS[found] = p
+  if p.frame_buf != 0 and p.frame_w > 0 and p.frame_h > 0
+    ui_canvas.blit_custom_surface cid p.frame_buf p.frame_w p.frame_h (x as i64) (y as i64) iw ih true 0 255
 
-  if ctl.props.playerActive and (not ui.mod_ctrl)
-    if kc == 1
-      if ctl.props.playerFullscreen
-        controller.dispatch ctl "player:fullscreen"
-      else
-        controller.dispatch ctl "player:close"
-      return true
-    if kc == 57 or kc == 37
-      controller.dispatch ctl "player:toggle"
-      return true
-    if kc == 105 or kc == 36
-      controller.dispatch ctl "player:seek:-10"
-      return true
-    if kc == 106 or kc == 38
-      controller.dispatch ctl "player:seek:10"
-      return true
-    if kc == 103
-      controller.dispatch ctl "player:volumedelta:5"
-      return true
-    if kc == 108
-      controller.dispatch ctl "player:volumedelta:-5"
-      return true
-    if kc == 50
-      controller.dispatch ctl "player:mute"
-      return true
-    if kc == 33
-      controller.dispatch ctl "player:fullscreen"
-      return true
-    if kc == 46
-      controller.dispatch ctl "player:crop"
-      return true
-    if kc == 23
-      controller.dispatch ctl "player:info"
-      return true
-    if kc == 31
-      controller.dispatch ctl "player:cycle:sub"
-      return true
-    if kc == 30
-      controller.dispatch ctl "player:cycle:audio"
-      return true
-    if kc == 49
-      controller.dispatch ctl "player:next"
-      return true
-    return true
+def _sync_mpv_props obj:i64 p:mpv.MpvPlayer -> ()
+  if (ui_core.peek_bool obj "paused") != p.paused
+    ui_core.write_raw obj "paused" (ui_js.bool p.paused)
+  if (ui_core.peek_num obj "position") != p.position
+    ui_core.write_raw obj "position" (ui_js.num p.position)
+  if (ui_core.peek_num obj "duration") != p.duration
+    ui_core.write_raw obj "duration" (ui_js.num p.duration)
+  if (ui_core.peek_num obj "volume") != p.volume
+    ui_core.write_raw obj "volume" (ui_js.num p.volume)
+  if (ui_core.peek_bool obj "muted") != p.muted
+    ui_core.write_raw obj "muted" (ui_js.bool p.muted)
+  if (ui_core.peek_num obj "speed") != p.speed
+    ui_core.write_raw obj "speed" (ui_js.num p.speed)
+  if (ui_core.peek_bool obj "eof") != p.eof
+    ui_core.write_raw obj "eof" (ui_js.bool p.eof)
+  if (ui_core.peek_bool obj "idle") != p.idle
+    ui_core.write_raw obj "idle" (ui_js.bool p.idle)
+  if (ui_core.peek_bool obj "seekable") != p.seekable
+    ui_core.write_raw obj "seekable" (ui_js.bool p.seekable)
+  if (ui_core.peek_bool obj "buffering") != p.buffering
+    ui_core.write_raw obj "buffering" (ui_js.bool p.buffering)
+  if (ui_core.peek_str obj "title") != p.title
+    ui_core.write_raw obj "title" (ui_js.str p.title)
+  if (ui_core.peek_str obj "path") != p.path
+    ui_core.write_raw obj "path" (ui_js.str p.path)
+  if ((ui_core.peek_num obj "videoWidth") as i64) != p.video_width
+    ui_core.write_raw obj "videoWidth" (ui_js.num (p.video_width as f64))
+  if ((ui_core.peek_num obj "videoHeight") as i64) != p.video_height
+    ui_core.write_raw obj "videoHeight" (ui_js.num (p.video_height as f64))
+  if (ui_core.peek_bool obj "hasVideo") != p.has_video
+    ui_core.write_raw obj "hasVideo" (ui_js.bool p.has_video)
+  if (ui_core.peek_bool obj "albumArt") != p.album_art
+    ui_core.write_raw obj "albumArt" (ui_js.bool p.album_art)
+  if (ui_core.peek_str obj "tracks") != p.tracks
+    ui_core.write_raw obj "tracks" (ui_js.str p.tracks)
+  if ((ui_core.peek_num obj "aid") as i64) != p.aid
+    ui_core.write_raw obj "aid" (ui_js.num (p.aid as f64))
+  if ((ui_core.peek_num obj "sid") as i64) != p.sid
+    ui_core.write_raw obj "sid" (ui_js.num (p.sid as f64))
+  if ((ui_core.peek_num obj "rotate") as i64) != p.rotate
+    ui_core.write_raw obj "rotate" (ui_js.num (p.rotate as f64))
+  if (ui_core.peek_str obj "chapters") != p.chapters
+    ui_core.write_raw obj "chapters" (ui_js.str p.chapters)
+  if (ui_core.peek_str obj "audioDevices") != p.audio_devices
+    ui_core.write_raw obj "audioDevices" (ui_js.str p.audio_devices)
+  if (ui_core.peek_str obj "audioDevice") != p.audio_device
+    ui_core.write_raw obj "audioDevice" (ui_js.str p.audio_device)
+  if (ui_core.peek_str obj "info") != p.info
+    ui_core.write_raw obj "info" (ui_js.str p.info)
 
-  if kc == 59
-    controller.dispatch ctl "act:help"
-    return true
-  if kc == 63
-    controller.dispatch ctl "act:refresh"
-    return true
+pub def pump -> ()
+  mut idx: i64 = 0
+  while idx < M_OBJS.length
+    obj = M_OBJS[idx]
+    if ui_core.alive obj
+      rx = M_STATES[idx].rx
+      mut guard: i64 = 0
+      while guard < 64
+        guard += 1
+        match rx.try_recv
+          Some(raw) ->
+            if let Ok(v) = json.try_parse raw
+              kind = (v.get "kind").to_str
+              if kind == "start_done"
+                srv = (v.get "server").to_str
+                tok = (v.get "token").to_str
+                me_str = (v.get "me").to_str
+                err_str = (v.get "error").to_str
+                keep = (not me_str.is_empty) or (not err_str.is_empty)
+                _set_session obj srv (if keep then tok else "") me_str
+                ui_core.write_raw obj "starting" (ui_js.bool false)
+                if not err_str.is_empty
+                  ui_core.emit obj "notify" [(ui_js.str "error"), (ui_js.str err_str)]
+              elif kind == "signin_done"
+                key = (v.get "key").to_str
+                srv = (v.get "server").to_str
+                tok = (v.get "token").to_str
+                me_str = (v.get "me").to_str
+                rep_json = (v.get "json").to_str
+                if (not tok.is_empty) and (not me_str.is_empty)
+                  _set_session obj srv tok me_str
+                  cur_s = (json.try_parse (ui_core.peek_str obj "settingsJson")) ?? json.empty_obj
+                  mut entries: Array[(String, json.Json)] = []
+                  mut had_srv = false
+                  for k in cur_s.keys
+                    if k == "server"
+                      entries.push (k, json.from_str srv)
+                      had_srv = true
+                    else
+                      entries.push (k, cur_s.get k)
+                  if not had_srv
+                    entries.push ("server", json.from_str srv)
+                  ui_core.write_raw obj "settingsJson" (ui_js.str (json.stringify (json.from_entries entries)))
+                ui_core.emit obj "asyncReply" [(ui_js.str key), (ui_js.str rep_json)]
+              elif kind == "request_done"
+                key = (v.get "key").to_str
+                status = (v.get "status").as_i64 ?? 0
+                rep_json = (v.get "json").to_str
+                if status == 401 and (ui_core.peek_bool obj "signedIn")
+                  srv = ui_core.peek_str obj "server"
+                  _set_session obj srv "" ""
+                  ui_core.emit obj "notify" [(ui_js.str "error"), (ui_js.str "You were signed out. Sign in again to carry on.")]
+                ui_core.emit obj "asyncReply" [(ui_js.str key), (ui_js.str rep_json)]
+              elif kind == "async_reply"
+                key = (v.get "key").to_str
+                rep_json = (v.get "json").to_str
+                ui_core.emit obj "asyncReply" [(ui_js.str key), (ui_js.str rep_json)]
+              elif kind == "img_ready"
+                uri = (v.get "uri").to_str
+                fpath = (v.get "path").to_str
+                M_IMG_REGISTERED[uri] = true
+                ui_canvas.register_image_alias uri fpath
+          None ->
+            break
+    idx += 1
 
-  if ui.mod_ctrl
-    if ui.mod_alt and (ch == "s" or ch == "S" or kc == 31)
-      controller.dispatch ctl "act:sidebar"
-      return true
-    if ch == "q" or ch == "Q" or kc == 16
-      controller.dispatch ctl "act:quit"
-      return true
-    if ch == "f" or ch == "F" or kc == 33 or ch == "l" or ch == "L" or kc == 38
-      ctl.props.searchFocused = true
-      return true
-    if ch == "," or kc == 51
-      controller.dispatch ctl "act:settings"
-      return true
-    if ch == "?" or ch == "/" or kc == 53
-      controller.dispatch ctl "act:shortcutlist"
-      return true
-    if ch == "r" or ch == "R" or kc == 19
-      controller.dispatch ctl "act:refresh"
-      return true
-    if ch == "[" or kc == 26
-      controller.dispatch ctl "act:back"
-      return true
-    if ch == "1" or kc == 2
-      controller.dispatch ctl "nav:home"
-      return true
-    if ch == "2" or kc == 3
-      controller.dispatch ctl "nav:discover"
-      return true
-    if ch == "3" or kc == 4
-      controller.dispatch ctl "nav:movies"
-      return true
-    if ch == "4" or kc == 5
-      controller.dispatch ctl "nav:shows"
-      return true
-    if ch == "5" or kc == 6
-      controller.dispatch ctl "nav:sports"
-      return true
-  false
+  mut pi: i64 = 0
+  while pi < P_OBJS.length
+    obj = P_OBJS[pi]
+    if ui_core.alive obj and P_PLAYERS[pi].ready
+      mut p = P_PLAYERS[pi]
+      changed = mpv.drain p
+      evts = p.pending_events
+      p.pending_events = []
+      P_PLAYERS[pi] = p
+      if changed
+        _sync_mpv_props obj p
+      for ev in evts
+        if ev.kind == "event"
+          ui_core.emit obj "mpvEvent" [(ui_js.str ev.key), (ui_js.str ev.data)]
+        elif ev.kind == "prop"
+          ui_core.emit obj "propertyReply" [(ui_js.str ev.key), (ui_js.str ev.data)]
+        elif ev.kind == "log"
+          ui_core.emit obj "logMessage" [(ui_js.str ev.key), (ui_js.str ev.data)]
+    pi += 1
 
-pub def run_headless size_spec:String clicks:Array[String] -> i32
-  wh = parse_pair size_spec "x" 120 40
-  cols = if wh.0 > 20 then wh.0 else 120
-  rows = if wh.1 > 10 then wh.1 else 40
-  win_w: i64 = 1280
-  win_h: i64 = 820
-  test_spec = (env.get "MATINEE_TEST") ?? ""
-  mut ctl = controller.new_controller true (not test_spec.is_empty)
-  ctl.props.width = win_w
-  ctl.props.height = win_h
-  controller.wait_until_idle ctl 300
-  if not test_spec.is_empty
-    controller.run_test_steps ctl test_spec "" save_screenshot
-  mut tree = ui.build (Main.render_Main ctl.props) win_w win_h
-  for clk in clicks
-    xy = parse_pair clk "," (-1) (-1)
-    if xy.0 >= 0 and xy.1 >= 0
-      px = if xy.0 < cols then (((xy.0 * win_w) + (win_w / 2)) / cols) else xy.0
-      py = if xy.1 < rows then (((xy.1 * win_h) + (win_h / 2)) / rows) else xy.1
-      act = ui.hit_test tree px py
-      if not act.is_empty
-        controller.dispatch ctl act
-        controller.wait_until_idle ctl 120
-        tree = ui.build (Main.render_Main ctl.props) win_w win_h
-  print (ui.render_tui tree cols rows)
-  controller.cleanup ctl
-  0
+pub def shutdown -> ()
+  mut pi: i64 = 0
+  while pi < P_PLAYERS.length
+    if P_PLAYERS[pi].ready
+      mut p = P_PLAYERS[pi]
+      mpv.shutdown p
+      P_PLAYERS[pi] = p
+    pi += 1
+  api.settle 3000
 
-def _hit_node_id_by_action tree:ui.UiTree act:String mx:i64 my:i64 -> i64
-  mut best_id: i64 = -1
-  mut best_z: i64 = -999999999
-  for hb in tree.hitboxes
-    if hb.enabled and hb.action == act
-      r = hb.rect
-      c = hb.clip
-      if mx >= r.x and mx <= (r.x + r.w) and my >= r.y and my <= (r.y + r.h) and mx >= c.x and mx <= (c.x + c.w) and my >= c.y and my <= (c.y + c.h)
-        if hb.z_index >= best_z
-          best_z = hb.z_index
-          best_id = hb.node_id
-  best_id
+pub def register_matinee -> ()
+  if G_REGISTERED
+    return ()
+  G_REGISTERED = true
 
-def _hover_hitbox_rect tree:ui.UiTree tip_key:String mx:i64 my:i64 -> ui.Rect
-  mut best = ui.Rect { x: 0, y: 0, w: 0, h: 0 }
-  mut best_z: i64 = -999999999
-  for hb in tree.hitboxes
-    if hb.hover_action == tip_key and hb.enabled and hb.rect.w > 0 and hb.rect.h > 0
-      if mx >= hb.rect.x and mx <= (hb.rect.x + hb.rect.w) and my >= hb.rect.y and my <= (hb.rect.y + hb.rect.h)
-        if best.w == 0 or hb.z_index >= best_z
-          best = hb.rect
-          best_z = hb.z_index
-  if best.w == 0
-    for hb in tree.hitboxes
-      if hb.hover_action == tip_key and hb.enabled and hb.rect.w > 0 and hb.rect.h > 0
-        if hb.z_index >= best_z
-          best = hb.rect
-          best_z = hb.z_index
-  best
+  ui_core.register_type "Matinee" "QtObject" false [
+    ui_core.prop "server" "string" (ui_js.str ""),
+    ui_core.prop "signedIn" "bool" (ui_js.bool false),
+    ui_core.prop "starting" "bool" (ui_js.bool false),
+    ui_core.prop "meJson" "string" (ui_js.str "{}"),
+    ui_core.prop "settingsJson" "string" (ui_js.str "{}")
+  ]
+  ui_core.type_init "Matinee" _init_matinee
+  ui_core.type_signal "Matinee" "asyncReply" ["key", "json"]
+  ui_core.type_signal "Matinee" "notify" ["level", "message"]
+  ui_core.native_method "Matinee" "start" m_start
+  ui_core.native_method "Matinee" "signIn" m_sign_in
+  ui_core.native_method "Matinee" "probe" m_probe
+  ui_core.native_method "Matinee" "signOut" m_sign_out
+  ui_core.native_method "Matinee" "request" m_request
+  ui_core.native_method "Matinee" "postForm" m_post_form
+  ui_core.native_method "Matinee" "setMe" m_set_me
+  ui_core.native_method "Matinee" "url" m_url
+  ui_core.native_method "Matinee" "img" m_img
+  ui_core.native_method "Matinee" "authHeader" m_auth_header
+  ui_core.native_method "Matinee" "saveSettings" m_save_settings
+  ui_core.native_method "Matinee" "env" m_env
+  ui_core.native_method "Matinee" "setIconTheme" m_set_icon_theme
+  ui_core.native_method "Matinee" "grabWindows" m_grab_windows
+  ui_core.native_method "Matinee" "inhibitIdle" m_inhibit_idle
+  ui_core.native_method "Matinee" "hostName" m_host_name
 
-def _install_term_handler -> i64
-  page = libc.mmap 0 4096 (libc.PROT_READ | libc.PROT_WRITE) (libc.MAP_PRIVATE | libc.MAP_ANONYMOUS) -1 0
-  if page <= 0 or page == -1
-    return 0
-  ## [page+0]=flag; handler at page+16: mov qword ptr [rip - 27], 1; ret
-  code = [72, 199, 5, 229, 255, 255, 255, 1, 0, 0, 0, 195]
-  unsafe
-    ffi.write_i64 page 0 0
-    mut i: i64 = 0
-    while i < code.length
-      ffi.write_u8 (page + 16) i code[i]
-      i += 1
-  if (libc.mprotect page 4096 (libc.PROT_READ | libc.PROT_WRITE | libc.PROT_EXEC)) == 0
-    _ = libc.signal libc.SIGTERM (page + 16)
-    _ = libc.signal 2 (page + 16)
-    return page
-  _ = libc.munmap page 4096
-  0
+  ui_core.register_type "MpvPlayer" "QtObject" false [
+    ui_core.prop "handle" "real" (ui_js.num 0.0),
+    ui_core.prop "paused" "bool" (ui_js.bool false),
+    ui_core.prop "position" "real" (ui_js.num 0.0),
+    ui_core.prop "duration" "real" (ui_js.num 0.0),
+    ui_core.prop "volume" "real" (ui_js.num 100.0),
+    ui_core.prop "muted" "bool" (ui_js.bool false),
+    ui_core.prop "speed" "real" (ui_js.num 1.0),
+    ui_core.prop "eof" "bool" (ui_js.bool false),
+    ui_core.prop "idle" "bool" (ui_js.bool true),
+    ui_core.prop "seekable" "bool" (ui_js.bool false),
+    ui_core.prop "buffering" "bool" (ui_js.bool false),
+    ui_core.prop "title" "string" (ui_js.str ""),
+    ui_core.prop "path" "string" (ui_js.str ""),
+    ui_core.prop "videoWidth" "int" (ui_js.num 0.0),
+    ui_core.prop "videoHeight" "int" (ui_js.num 0.0),
+    ui_core.prop "hasVideo" "bool" (ui_js.bool false),
+    ui_core.prop "albumArt" "bool" (ui_js.bool false),
+    ui_core.prop "tracks" "string" (ui_js.str "[]"),
+    ui_core.prop "aid" "int" (ui_js.num 0.0),
+    ui_core.prop "sid" "int" (ui_js.num 0.0),
+    ui_core.prop "rotate" "int" (ui_js.num 0.0),
+    ui_core.prop "chapters" "string" (ui_js.str "[]"),
+    ui_core.prop "audioDevices" "string" (ui_js.str "[]"),
+    ui_core.prop "audioDevice" "string" (ui_js.str "auto"),
+    ui_core.prop "info" "string" (ui_js.str "{}")
+  ]
+  ui_core.type_init "MpvPlayer" _init_mpv_player
+  ui_core.type_signal "MpvPlayer" "mpvEvent" ["name", "data"]
+  ui_core.type_signal "MpvPlayer" "propertyReply" ["key", "json"]
+  ui_core.type_signal "MpvPlayer" "logMessage" ["level", "text"]
+  ui_core.native_method "MpvPlayer" "command" mp_command
+  ui_core.native_method "MpvPlayer" "setProp" mp_set_prop
+  ui_core.native_method "MpvPlayer" "fetch" mp_fetch
+  ui_core.native_method "MpvPlayer" "detectBars" mp_detect_bars
 
-def _term_requested page:i64 -> bool
-  if page == 0
-    return false
-  mut v: i64 = 0
-  unsafe
-    v = ffi.read_i64 page 0
-  v != 0
-
-pub def matinee_run _url:String _import_path:String -> i32
-  benui_shot = (env.get "BENUI_SCREENSHOT") ?? ""
-  mat_shot = (env.get "MATINEE_SCREENSHOT") ?? ""
-  test_spec = (env.get "MATINEE_TEST") ?? ""
-  shot_target = if not benui_shot.is_empty then benui_shot else mat_shot
-  testing = (not shot_target.is_empty) or (not test_spec.is_empty)
-
-  if testing
-    mut ctl = controller.new_controller true true
-    ctl.props.width = 1280
-    ctl.props.height = 820
-    controller.wait_until_idle ctl 400
-    if not test_spec.is_empty
-      controller.run_test_steps ctl test_spec shot_target save_screenshot
-    mut ok = true
-    if not shot_target.is_empty
-      tree = ui.build (Main.render_Main ctl.props) ctl.props.width ctl.props.height
-      cid = ui.canvas_new ctl.props.width ctl.props.height
-      ui.render_tree_hovered cid tree ""
-      if not benui_shot.is_empty
-        if not (save_canvas_image cid benui_shot)
-          ok = false
-      if (not mat_shot.is_empty) and (mat_shot != benui_shot)
-        if not (save_canvas_image cid mat_shot)
-          ok = false
-      ui.canvas_free cid
-    controller.cleanup ctl
-    return (if ok then 0 else 1)
-
-  mut ctl = controller.new_controller false true
-  _ = mpv.initialize ctl.player
-  mut win_w: i64 = 1280
-  mut win_h: i64 = 820
-  if not (ui.window_open_app "Matinee" "matinee" true)
-    controller.cleanup ctl
-    return 1
-  iw = ui.window_width
-  ih = ui.window_height
-  if iw >= 760 and ih >= 520
-    win_w = iw
-    win_h = ih
-  ctl.props.width = win_w
-  ctl.props.height = win_h
-  canvas = ui.canvas_new win_w win_h
-  mut last_menu_spec = controller.global_menu_spec ctl
-  gmenu = dbusmenu.start last_menu_spec
-  mut dirty = true
-  mut tree_dirty = true
-  mut hovered = ""
-  mut tree = ui.build (Main.render_Main ctl.props) win_w win_h
-  mut row_s_key = ""
-  mut row_s_act = ""
-  mut row_s_max: i64 = 0
-  mut row_s_vel: f64 = 0.0
-  mut row_s_rem: f64 = 0.0
-  mut row_s_last_ms: i64 = 0
-  mut last_title_click_ms: i64 = -10000
-  mut last_title_click_x: i64 = -9999
-  mut last_title_click_y: i64 = -9999
-  mut tip_key = ""
-  mut tip_since: i64 = 0
-  mut tip_shown = false
-  mut was_player = false
-  mut was_starting_player = false
-  mut last_ctrl_input_ms: i64 = 0
-  mut drag_slider = ""
-  mut drag_last_ms: i64 = 0
-  mut drag_last_val: i64 = -1
-
-  term_page = _install_term_handler
-  while (not ctl.should_quit) and (not (_term_requested term_page))
-    if ctl.discover_search_due_ms > 0 and os_monotonic_ms () >= ctl.discover_search_due_ms
-      ctl.discover_search_due_ms = 0
-      if ctl.props.page == "discover"
-        controller.dispatch ctl "discover:search"
-        tree_dirty = true
-        dirty = true
-    if ctl.props.playerActive
-      now_ctrl = os_monotonic_ms ()
-      if not was_player
-        was_player = true
-        was_starting_player = false
-        last_ctrl_input_ms = now_ctrl
-        ctl.props.playerControlsVisible = true
-        ui.window_set_cursor_visible true
-        tree_dirty = true
-        dirty = true
-      starting_now = ctl.props.playerStarting or ctl.props.playerFetching.is_truthy
-      if starting_now
-        was_starting_player = true
-      elif was_starting_player
-        was_starting_player = false
-        last_ctrl_input_ms = now_ctrl
-        if not ctl.props.playerControlsVisible
-          ctl.props.playerControlsVisible = true
-          ui.window_set_cursor_visible true
-          tree_dirty = true
-          dirty = true
-      panel_open = ctl.props.playerInfoOpen or ctl.props.playerSubOpen
-      if ctl.props.playerControlsVisible and (not ctl.props.playerPaused) and (not panel_open) and (not starting_now) and ctl.props.playerFailure.is_empty and (now_ctrl - last_ctrl_input_ms >= 3000)
-        ctl.props.playerControlsVisible = false
-        ctl.props.tooltipText = ""
-        ctl.props.hoveredAction = ""
-        tip_key = ""
-        tip_shown = false
-        ui.window_set_cursor_visible false
-        tree_dirty = true
-        dirty = true
-      elif (not ctl.props.playerControlsVisible) and (ctl.props.playerPaused or panel_open)
-        ctl.props.playerControlsVisible = true
-        last_ctrl_input_ms = now_ctrl
-        ui.window_set_cursor_visible true
-        tree_dirty = true
-        dirty = true
-    elif was_player
-      was_player = false
-      was_starting_player = false
-      ui.window_set_cursor_visible true
-      tree_dirty = true
-      dirty = true
-    if (not tip_key.is_empty) and (not tip_shown)
-      now_tip = os_monotonic_ms ()
-      if now_tip - tip_since >= Theme.tooltipDelay
-        tip_shown = true
-        tip_text = tip_key[4:]
-        hr = _hover_hitbox_rect tree tip_key ui.mouse_x ui.mouse_y
-        if hr.w > 0
-          tw_tip = (ui.ui_measure_text tip_text 12) + 18
-          mut tx_tip = hr.x + ((hr.w - tw_tip) / 2)
-          if tx_tip < 4
-            tx_tip = 4
-          max_tx = win_w - tw_tip - 4
-          if max_tx > 4 and tx_tip > max_tx
-            tx_tip = max_tx
-          mut ty_tip = hr.y - 24 - 8
-          if ty_tip < 4
-            ty_tip = hr.y + hr.h + 6
-          ctl.props.tooltipText = tip_text
-          ctl.props.tooltipX = tx_tip
-          ctl.props.tooltipY = ty_tip
-          tree_dirty = true
-          dirty = true
-    ## Inertial glide for horizontal poster rows.
-    if row_s_vel != 0.0 and (not row_s_key.is_empty)
-      now_ms = os_monotonic_ms ()
-      mut dt_ms = now_ms - row_s_last_ms
-      if dt_ms < 1
-        dt_ms = 1
-      if dt_ms > 40
-        dt_ms = 40
-      row_s_last_ms = now_ms
-      old_off = (ctl.props.rowOffsets.get row_s_key) ?? 0
-      step_f = (row_s_vel * (dt_ms as f64) / 1000.0) + row_s_rem
-      step_i = (trunc_i32 step_f) as i64
-      row_s_rem = step_f - (step_i as f64)
-      mut new_off = old_off + step_i
-      if new_off < 0
-        new_off = 0
-        row_s_vel = 0.0
-        row_s_rem = 0.0
-      if new_off > row_s_max
-        new_off = row_s_max
-        row_s_vel = 0.0
-        row_s_rem = 0.0
-      if new_off != old_off
-        ctl.props.rowOffsets[row_s_key] = new_off
-        if ((old_off == 0) != (new_off == 0)) or ((old_off == row_s_max) != (new_off == row_s_max))
-          tree_dirty = true
-        else
-          mut vp_id: i64 = -1
-          for nd in tree.nodes
-            if nd.node_key == row_s_act
-              vp_id = nd.id
-              break
-          if vp_id >= 0 and tree.nodes[vp_id].children.length > 0
-            content_id = tree.nodes[vp_id].children[0]
-            _shift_row_x tree content_id (old_off - new_off)
-        dirty = true
-      row_s_vel = row_s_vel * (math.exp (-0.005 * (dt_ms as f64)))
-      mut av = row_s_vel
-      if av < 0.0
-        av = -av
-      if av < 10.0
-        row_s_vel = 0.0
-        row_s_rem = 0.0
-    if gmenu.active
-      gm_act = gmenu.poll_action
-      if not gm_act.is_empty
-        controller.dispatch ctl gm_act
-        tree_dirty = true
-        dirty = true
-    if controller.poll_events ctl
-      tree_dirty = true
-      dirty = true
-
-    if dirty and (not wayland.frame_pending)
-      ui.repaint_begin_frame
-      mut did_rebuild = false
-      if tree_dirty
-        ctl.props.width = win_w
-        ctl.props.height = win_h
-        root_el = Main.render_Main ctl.props
-        tree = ui.build root_el win_w win_h
-        tree_dirty = false
-        did_rebuild = true
-      mut vis_hover = hovered
-      if vis_hover.starts_with "ChromeTitleArea:" or vis_hover.starts_with "player:"
-        vis_hover = ""
-      ui.render_tree_hovered canvas tree vis_hover
-      if not (ui.window_present canvas)
-        break
-      if did_rebuild and gmenu.active
-        new_spec = controller.global_menu_spec ctl
-        if new_spec != last_menu_spec
-          gmenu.update new_spec
-          last_menu_spec = new_spec
-      if ui.press_active
-        tree_dirty = true
-        dirty = true
-      else
-        dirty = false
-
-    if ctl.props.playerActive and ctl.player.ready
-      got_frame = mpv.render_frame ctl.player win_w win_h
-      old_sp = ctl.props.playerSurfacePtr
-      old_sw = ctl.props.playerSurfaceW
-      old_sh = ctl.props.playerSurfaceH
-      ctl.props.playerSurfacePtr = ctl.player.frame_buf
-      ctl.props.playerSurfaceW = ctl.player.frame_w
-      ctl.props.playerSurfaceH = ctl.player.frame_h
-      if old_sp != ctl.player.frame_buf or old_sw != ctl.player.frame_w or old_sh != ctl.player.frame_h
-        tree_dirty = true
-        dirty = true
-      if got_frame
-        dirty = true
-
-    animating = dirty or (row_s_vel != 0.0)
-    wait_ms = if animating then (if wayland.frame_pending then 8 else 4) else (if ctl.props.playerActive and (not ctl.player.paused) then 4 else (if ctl.pending_workers > 0 or ctl.rust.starting then 25 else 50))
-    ev = ui.window_wait_event_timeout wait_ms
-    if ev == -1
-      controller.dispatch ctl "window:close"
-      tree_dirty = true
-      dirty = true
-    elif ev == 8
-      ## VSync frame callback arrived
-      ()
-    elif ev == 1
-      row_s_vel = 0.0
-      if ctl.props.playerActive
-        last_ctrl_input_ms = os_monotonic_ms ()
-        if not ctl.props.playerControlsVisible
-          ctl.props.playerControlsVisible = true
-          ui.window_set_cursor_visible true
-          tree_dirty = true
-          dirty = true
-      if (not tip_key.is_empty) or (not ctl.props.tooltipText.is_empty)
-        tip_key = ""
-        tip_shown = false
-        ctl.props.tooltipText = ""
-        tree_dirty = true
-        dirty = true
-      hit = ui.hit_test tree ui.mouse_x ui.mouse_y
-      is_title_hit = hit == "ChromeTitleArea:drag" or hit == "ChromeTitleArea:ontapped" or hit == "ChromeTitleArea:onactivechanged" or hit == "ChromeTitleArea:ondoubletapped"
-      if not is_title_hit
-        last_title_click_ms = -10000
-      drag_slider = ""
-      if hit == "player:seek" or hit == "player:volume"
-        drag_slider = hit
-        drag_last_ms = 0
-        drag_last_val = -1
-        sid = _hit_node_id_by_action tree hit ui.mouse_x ui.mouse_y
-        if sid >= 0
-          sval = ui.slider_value_at tree sid ui.mouse_x
-          drag_last_val = sval
-          drag_last_ms = os_monotonic_ms ()
-          if hit == "player:seek"
-            controller.dispatch ctl "player:seekto:$sval"
-          else
-            controller.dispatch ctl "player:volume:$sval"
-          tree_dirty = true
-          dirty = true
-      elif is_title_hit
-        now_t = os_monotonic_ms ()
-        tdx = ui.mouse_x - last_title_click_x
-        tdy = ui.mouse_y - last_title_click_y
-        near_t = tdx >= -10 and tdx <= 10 and tdy >= -10 and tdy <= 10
-        if (hit == "ChromeTitleArea:ondoubletapped") or ((now_t - last_title_click_ms) <= 420 and near_t)
-          last_title_click_ms = -10000
-          ui.window_toggle_maximize
-          tree_dirty = true
-          dirty = true
-        else
-          last_title_click_ms = now_t
-          last_title_click_x = ui.mouse_x
-          last_title_click_y = ui.mouse_y
-          if hit != "ChromeTitleArea:ondoubletapped"
-            ui.window_start_move
-      elif hit == "window:minimize"
-        ui.window_minimize
-      elif hit == "window:maximize"
-        ui.window_toggle_maximize
-        tree_dirty = true
-        dirty = true
-      elif not hit.is_empty
-        if not (hit == "search:focus")
-          ctl.props.searchFocused = false
-        controller.dispatch ctl hit
-        tree_dirty = true
-        dirty = true
-      else
-        ctl.props.searchFocused = false
-        if ctl.props.appMenuOpen or ctl.props.accountMenuOpen
-          ctl.props.appMenuOpen = false
-          ctl.props.accountMenuOpen = false
-          tree_dirty = true
-          dirty = true
-    elif ev == 2
-      nw = ui.window_width
-      nh = ui.window_height
-      if nw >= 640 and nh >= 440 and (nw != win_w or nh != win_h)
-        win_w = nw
-        win_h = nh
-        ui.canvas_resize canvas win_w win_h
-        tree_dirty = true
-        dirty = true
-    elif ev == 4
-      row_s_vel = 0.0
-      if ctl.props.playerActive
-        last_ctrl_input_ms = os_monotonic_ms ()
-        if not ctl.props.playerControlsVisible
-          ctl.props.playerControlsVisible = true
-          ui.window_set_cursor_visible true
-          tree_dirty = true
-          dirty = true
-      if handle_key ctl ui.key_code ui.key_char
-        tree_dirty = true
-        dirty = true
-    elif ev == 5
-      if ctl.props.playerActive
-        last_ctrl_input_ms = os_monotonic_ms ()
-        if not ctl.props.playerControlsVisible
-          ctl.props.playerControlsVisible = true
-          ui.window_set_cursor_visible true
-          tree_dirty = true
-          dirty = true
-      if not ui.mouse_down
-        drag_slider = ""
-      elif (not drag_slider.is_empty) and ctl.props.playerActive
-        now_d = os_monotonic_ms ()
-        if drag_last_ms == 0 or now_d - drag_last_ms >= 40
-          sid = _hit_node_id_by_action tree drag_slider ui.mouse_x ui.mouse_y
-          if sid >= 0
-            sval = ui.slider_value_at tree sid ui.mouse_x
-            if sval != drag_last_val or drag_last_ms == 0
-              drag_last_val = sval
-              drag_last_ms = now_d
-              if drag_slider == "player:seek"
-                controller.dispatch ctl "player:seekto:$sval"
-              else
-                controller.dispatch ctl "player:volume:$sval"
-              tree_dirty = true
-              dirty = true
-      nhov = ui.hit_test tree ui.mouse_x ui.mouse_y
-      hov_act = ui.hit_test_hover tree ui.mouse_x ui.mouse_y
-      if hov_act.starts_with "menu:hover:"
-        controller.dispatch ctl hov_act
-        tree_dirty = true
-        dirty = true
-      new_tip_key = if hov_act.starts_with "tip:" then hov_act else ""
-      if new_tip_key != tip_key
-        tip_key = new_tip_key
-        tip_shown = false
-        tip_since = os_monotonic_ms ()
-        if not ctl.props.tooltipText.is_empty
-          ctl.props.tooltipText = ""
-          tree_dirty = true
-          dirty = true
-      if nhov != hovered
-        hovered = nhov
-        dirty = true
-      if ctl.props.playerActive and nhov != ctl.props.hoveredAction
-        ctl.props.hoveredAction = nhov
-        tree_dirty = true
-        dirty = true
-    elif ev == 3 or ev == 6
-      if ctl.props.playerActive
-        last_ctrl_input_ms = os_monotonic_ms ()
-        if not ctl.props.playerControlsVisible
-          ctl.props.playerControlsVisible = true
-          ui.window_set_cursor_visible true
-          tree_dirty = true
-          dirty = true
-      dx_w = ui.ui_scroll_dx
-      dy_w = ui.ui_scroll_dy
-      mut adx = dx_w
-      if adx < 0
-        adx = -adx
-      mut ady = dy_w
-      if ady < 0
-        ady = -ady
-      mut row_view_key = ""
-      if (dx_w != 0 or (ui.mod_shift and dy_w != 0))
-        for nd in tree.nodes
-          if nd.node_key.starts_with "rowview:"
-            rr = nd.rect
-            if ui.mouse_x >= rr.x and ui.mouse_x <= (rr.x + rr.w) and ui.mouse_y >= rr.y and ui.mouse_y <= (rr.y + rr.h)
-              row_view_key = nd.node_key
-              break
-      mut did_row = false
-      if (not row_view_key.is_empty) and ((dx_w != 0 and adx > ady) or (dx_w == 0 and ui.mod_shift and dy_w != 0))
-        row_dx = if dx_w != 0 then dx_w else dy_w
-        rest = row_view_key[8:]
-        parts = rest.split "|"
-        if parts.length >= 2
-          rkey = parts[0]
-          max_sx = parts[1].parse[i64] ?? 0
-          old_sx = (ctl.props.rowOffsets.get rkey) ?? 0
-          controller.dispatch ctl "row:add:$rkey|$row_dx|$max_sx"
-          new_sx = (ctl.props.rowOffsets.get rkey) ?? 0
-          if new_sx != old_sx
-            mut vp_id: i64 = -1
-            for nd in tree.nodes
-              if nd.node_key == row_view_key
-                vp_id = nd.id
-                break
-            if vp_id >= 0 and tree.nodes[vp_id].children.length > 0
-              content_id = tree.nodes[vp_id].children[0]
-              _shift_row_x tree content_id (old_sx - new_sx)
-            if ((old_sx == 0) != (new_sx == 0)) or ((old_sx == max_sx) != (new_sx == max_sx))
-              tree_dirty = true
-            dirty = true
-          if row_s_key != rkey
-            row_s_vel = 0.0
-            row_s_rem = 0.0
-          row_s_key = rkey
-          row_s_act = row_view_key
-          row_s_max = max_sx
-          row_s_last_ms = os_monotonic_ms ()
-          impulse = (row_dx as f64) * 45.0
-          if (row_s_vel > 0.0 and impulse < 0.0) or (row_s_vel < 0.0 and impulse > 0.0)
-            row_s_vel = 0.0
-          row_s_vel = (row_s_vel * 0.35) + impulse
-          if row_s_vel > 4500.0
-            row_s_vel = 4500.0
-          if row_s_vel < -4500.0
-            row_s_vel = -4500.0
-          row_s_rem = 0.0
-          did_row = true
-      if not did_row
-        row_s_vel = 0.0
-        row_s_rem = 0.0
-        mut target_sid: i64 = -1
-        for nd in tree.nodes
-          if nd.kind == "scroll" or nd.kind == "listview"
-            r = nd.rect
-            if ui.mouse_x >= r.x and ui.mouse_x <= (r.x + r.w) and ui.mouse_y >= r.y and ui.mouse_y <= (r.y + r.h)
-              target_sid = nd.id
-        if target_sid < 0
-          for nd in tree.nodes
-            if nd.kind == "scroll" or nd.kind == "listview"
-              target_sid = nd.id
-              break
-        if target_sid >= 0
-          cur_sy = tree.nodes[target_sid].value
-          nsy = ui.ui_scroll_shift_tree tree target_sid (cur_sy + dy_w)
-          ctl.props.contentY = nsy as f64
-        else
-          ctl.props.contentY = ctl.props.contentY + (dy_w as f64)
-          if ctl.props.contentY < 0.0
-            ctl.props.contentY = 0.0
-          tree_dirty = true
-        dirty = true
-
-  if was_player
-    ui.window_set_cursor_visible true
-  ui.canvas_free canvas
-  controller.cleanup ctl
-  0
+  ui_core.register_type "MpvGlView" "Item" false [
+    ui_core.prop "handle" "real" (ui_js.num 0.0),
+    ui_core.prop "ready" "bool" (ui_js.bool true)
+  ]
+  ui_core.type_init "MpvGlView" _init_mpv_gl_view
+  ui_scene.register_painter "MpvGlView" _paint_mpv_gl_view

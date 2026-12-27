@@ -1,1339 +1,177 @@
-## Matinee — Pure-BenLang Home Cinema, Media Library & Server (100% pure BenLang + BenUI)
-## Modules: theme, core, web_ui, server, cli, player, ui_views
+## Entry point for matinee-desktop (retained BenUI + qmlc-dir QML).
+import api
+import bridge
 import env
-import ffi
 import fs
-import net
+import json
+import path
+import process
+import qml.qml_registry
 import string
-import ui
-import ui_canvas
-import vulkan
-import theme
-import core
-from core import MatineeStore, Role, TitleCard
-import api_client
-import artwork
-import web_ui
-import server
-import cli
-import player
-import ui_views
-from ui_views import AppState
-import parity_test
+import sync
+import ui_controls_basic
+import ui_core
+import ui_items
+import ui_js
+import ui_scene
 
-def _cal_range_for_state st:AppState -> Array[String]
-  total_m = (st.today_y * 12 + (st.today_m - 1)) + st.cal_month_offset
-  cur_y = total_m / 12
-  cur_m = (total_m % 12) + 1
-  mut ms = "$cur_m"
-  if cur_m < 10
-    ms = "0$cur_m"
-  ["$cur_y-$ms-01", "$cur_y-$ms-31"]
+def _config_home -> Path
+  match env.get "XDG_CONFIG_HOME"
+    Some(p) -> Path p
+    None ->
+      home = (env.get "HOME") ?? ((env.get "USERPROFILE") ?? "")
+      (Path home).join ".config"
 
-def _refresh_page_data inout st:AppState store:MatineeStore -> ()
-  if not st.srv_sess.connected
+def _parse_wh spec:String def_w:i64 def_h:i64 -> (i64, i64)
+  parts = spec.trim.string.split "x"
+  if parts.length != 2
+    return (def_w, def_h)
+  w = (string.try_parse_i64 parts[0].trim) ?? def_w
+  h = (string.try_parse_i64 parts[1].trim) ?? def_h
+  (w, h)
+
+def _parse_xy spec:String -> (i64, i64)
+  parts = spec.trim.string.split ","
+  if parts.length != 2
+    return (-1, -1)
+  x = (string.try_parse_i64 parts[0].trim) ?? -1
+  y = (string.try_parse_i64 parts[1].trim) ?? -1
+  (x, y)
+
+def _collect_visible_text item:i64 inout out:Array[String] -> ()
+  if item < 0 or not (ui_core.alive item)
     return ()
-  if st.page == "home"
-    hrs = api_client.fetch_home_rows st.srv_sess
-    if not hrs.is_empty
-      st.home_rows = hrs
-  elif st.page == "movies"
-    st.library_items = api_client.fetch_library st.srv_sess "movie" st.lib_sort st.search_query st.lib_on_disk
-  elif st.page == "shows"
-    st.library_items = api_client.fetch_library st.srv_sess "series" st.lib_sort st.search_query st.lib_on_disk
-  elif st.page == "sports"
-    st.library_items = api_client.fetch_library st.srv_sess "sports" st.lib_sort st.search_query st.lib_on_disk
-  elif st.page == "search"
-    st.library_items = api_client.fetch_library st.srv_sess "" st.lib_sort st.search_query st.lib_on_disk
-  elif st.page == "discover"
-    if st.discover_genres.is_empty
-      st.discover_genres = api_client.fetch_discover_genres st.srv_sess
-    qtrim = st.search_query.trim
-    if qtrim.length >= 2
-      st.discover_results = api_client.fetch_discover_search st.srv_sess qtrim
-    elif not st.disc_genre.is_empty
-      st.discover_results = api_client.fetch_discover_genre_items st.srv_sess st.disc_genre st.disc_video_only st.disc_released_only
-    else
-      st.discover_rows = api_client.fetch_discover_rows st.srv_sess st.disc_video_only st.disc_released_only
-      st.discover_loaded = true
-  elif st.page == "calendar"
-    rng = _cal_range_for_state st
-    st.calendar_events = api_client.fetch_calendar st.srv_sess rng[0] rng[1]
-  elif st.page == "history"
-    st.history_entries = api_client.fetch_history st.srv_sess
-  elif st.page == "requests"
-    st.requests_list = api_client.fetch_requests st.srv_sess st.req_scope
-  elif st.page == "downloads"
-    st.downloads_list = api_client.fetch_downloads st.srv_sess
-  elif st.page == "server"
-    st.settings_list = api_client.fetch_settings st.srv_sess
-
-def _build_initial_state store:MatineeStore open_title:i64 theme_mode:String -> AppState
-  sess = api_client.discover_session
-  shot_env = env.get "BENUI_SCREENSHOT" ?? ""
-  png_env = env.get "MATINEE_SAVE_PNG" ?? ""
-  sync_art = (not shot_env.is_empty) or (not png_env.is_empty)
-
-  mut me = core.get_active_user store "demo"
-  mut titles: Array[TitleCard] = []
-  mut home_rows: Array[api_client.HomeRow] = []
-  mut srv_url = sess.auth_server
-  if srv_url.is_empty
-    srv_url = "http://127.0.0.1:8797"
-
-  mut stack: Array[i64] = []
-  mut open_card = TitleCard {
-    id: 0, kind: "movie", title: "", subtitle: "", year: 2025, certification: "",
-    rating: "", overview: "", genres: "", runtime: 0, position: 0, watched: 0,
-    playable: false, on_disk: false, locked: false, fanart: "", poster: "",
-    tmdb_id: 0, tvdb_id: 0, imdb_id: "", accent_r: 192, accent_g: 23, accent_b: 47
-  }
-  mut eps: Array[core.EpisodeItem] = []
-  mut srcs: Array[core.StreamSource] = []
-
-  if sess.connected
-    ome = api_client.fetch_me sess
-    if ome.is_some
-      me = ome.unwrap
-    home_rows = api_client.fetch_home_rows sess
-    if open_title > 0
-      td = api_client.fetch_title_detail sess open_title
-      if td.ok
-        open_card = td.card
-        stack.push open_title
-        eps = td.episodes
-        srcs = api_client.fetch_sources sess open_title 0
-  else
-    titles = core.list_titles store "" "" false "id"
-    if open_title > 0
-      ot = core.get_title_by_id store open_title
-      if ot.is_some
-        open_card = ot.unwrap
-        stack.push open_title
-        eps = core.list_episodes store open_title
-        srcs = core.default_sources_for_title open_card.title
-
-  mut init_cal: Array[core.CalendarEvent] = []
-  mut init_hist: Array[core.HistoryEntry] = []
-  mut init_reqs: Array[core.MediaRequest] = []
-  mut init_dls: Array[core.DownloadItem] = []
-  mut init_sets: Array[core.SettingEntry] = []
-  if not sess.connected
-    init_cal = core.list_calendar store
-    init_hist = core.list_history store
-    init_reqs = core.list_requests store "all"
-    init_dls = core.list_downloads store
-    init_sets = core.list_settings store
-
-  ymd = core.today_ymd
-  AppState
-    page: "home"
-    title_stack: stack
-    win_w: 1280
-    win_h: 820
-    scroll_y: 0
-    sidebar_shown: true
-    signed_in: true
-    theme_mode: theme_mode
-    motion_mode: "off"
-    search_query: ""
-    search_focused: false
-    lib_sort: "title"
-    lib_on_disk: false
-    selected_season: 2
-    disc_released_only: true
-    disc_video_only: false
-    disc_genre: ""
-    cal_mode: "month"
-    cal_month_offset: 0
-    cal_day_offset: 0
-    today_y: ymd[0]
-    today_m: ymd[1]
-    today_d: ymd[2]
-    home_row_offset: 0
-    req_scope: "all"
-    dl_filter: "all"
-    dl_mine_only: true
-    dl_speed_mode: "auto"
-    dl_strip_open: false
-    dl_strip_hidden: false
-    srv_group: "general"
-    srv_query: ""
-    srv_search_focused: false
-    srv_edit_key: ""
-    srv_edit_val: ""
-    srv_advanced: false
-    active_menu: ""
-    active_sheet: ""
-    help_tab: 0
-    sheet_server_url: srv_url
-    sheet_username: me.username
-    sheet_password: ""
-    sheet_focused_field: ""
-    sources_title_id: 0
-    toast_msg: ""
-    srv_sess: sess
-    sync_art: sync_art
-    me: me
-    titles: titles
-    home_rows: home_rows
-    library_items: []
-    discover_rows: []
-    discover_genres: []
-    discover_results: []
-    discover_loaded: false
-    open_title_card: open_card
-    open_episodes: eps
-    calendar_events: init_cal
-    history_entries: init_hist
-    requests_list: init_reqs
-    downloads_list: init_dls
-    sources_list: srcs
-    settings_list: init_sets
-    player_st: player.player_state_new
-    should_quit: false
-
-def _open_title inout st:AppState store:MatineeStore tid:i64 -> ()
-  if tid <= 0
+  if not (ui_core.peek_bool item "visible")
     return ()
-  if st.srv_sess.connected
-    td = api_client.fetch_title_detail st.srv_sess tid
-    if td.ok
-      st.open_title_card = td.card
-      st.title_stack.push tid
-      st.open_episodes = td.episodes
-      if not st.open_episodes.is_empty
-        st.selected_season = st.open_episodes[st.open_episodes.length - 1].season
-      mut ep_for_src: i64 = 0
-      for ep in st.open_episodes
-        if not ep.played
-          ep_for_src = ep.id
-          break
-      st.sources_list = api_client.fetch_sources st.srv_sess tid ep_for_src
-      st.scroll_y = 0
-    else
-      st.toast_msg = "Couldn't load title #$tid from server."
+  if (ui_core.peek_num item "opacity") <= 0.001
     return ()
-  ot = core.get_title_by_id store tid
-  if ot.is_some
-    st.open_title_card = ot.unwrap
-    st.title_stack.push tid
-    st.open_episodes = core.list_episodes store tid
-    if not st.open_episodes.is_empty
-      st.selected_season = st.open_episodes[st.open_episodes.length - 1].season
-    st.sources_list = core.default_sources_for_title st.open_title_card.title
-    st.scroll_y = 0
+  t = ui_core.peek_str item "text"
+  if not t.trim.is_empty
+    out.push t.trim
+  ci = ui_core.peek_ref item "contentItem"
+  if ci >= 0 and ci != item
+    _collect_visible_text ci out
+  kids = ui_core.children_of item
+  for k in kids
+    if k != ci
+      _collect_visible_text k out
 
-def _pop_title inout st:AppState store:MatineeStore -> ()
-  n = st.title_stack.length
-  if n == 0
-    return ()
-  mut next_stack: Array[i64] = []
-  mut i: i64 = 0
-  while i < n - 1
-    next_stack.push st.title_stack[i]
+def main -> ()
+  args = env.args
+  mut headless = false
+  mut tui_cols: i64 = 120
+  mut tui_rows: i64 = 40
+  mut clicks: Array[String] = []
+  mut i: i64 = 1
+  while i < args.length
+    a = args[i]
+    if a == "--help" or a == "-h"
+      print "matinee-desktop\n\nBrowse and play your Matinee library. Press F1 in the window for help and shortcuts."
+      return ()
+    elif a == "--version"
+      ver = (env.get "CARGO_PKG_VERSION") ?? "0.1.0"
+      print "matinee-desktop $ver"
+      return ()
+    elif a == "--screenshot" and (i + 1) < args.length
+      p = args[i + 1]
+      abs_p = if p.starts_with "/" then p else ((Path (env.current_dir ?? ".")).join p).str
+      env.set_var "MATINEE_SCREENSHOT" abs_p
+      i += 1
+    elif a == "--title" and (i + 1) < args.length
+      t_arg = args[i + 1]
+      if let Some(_) = t_arg.parse[i64]
+        env.set_var "MATINEE_OPEN_TITLE" t_arg
+      i += 1
+    elif a.starts_with "title="
+      sub = a[6:]
+      if let Some(_) = sub.parse[i64]
+        env.set_var "MATINEE_OPEN_TITLE" sub
+    elif a == "--show"
+      env.set_var "MATINEE_OPEN_TITLE" "0"
+    elif a == "--headless"
+      headless = true
+      env.set_var "MATINEE_HEADLESS" "1"
+      if ((env.get "MATINEE_TEST") ?? "").is_empty
+        env.set_var "MATINEE_TEST" "headless"
+    elif a == "--size" and (i + 1) < args.length
+      wh = _parse_wh args[i + 1] tui_cols tui_rows
+      tui_cols = wh.0
+      tui_rows = wh.1
+      i += 1
+    elif a == "--click" and (i + 1) < args.length
+      clicks.push args[i + 1]
+      i += 1
     i += 1
-  st.title_stack = next_stack
-  if next_stack.length > 0
-    tid = next_stack[next_stack.length - 1]
-    if st.srv_sess.connected
-      td = api_client.fetch_title_detail st.srv_sess tid
-      if td.ok
-        st.open_title_card = td.card
-        st.open_episodes = td.episodes
-        st.sources_list = api_client.fetch_sources st.srv_sess tid 0
-    else
-      ot = core.get_title_by_id store tid
-      if ot.is_some
-        st.open_title_card = ot.unwrap
-        st.open_episodes = core.list_episodes store tid
-        st.sources_list = core.default_sources_for_title st.open_title_card.title
-  st.scroll_y = 0
 
-def _start_playback inout st:AppState store:MatineeStore tid:i64 ep_id:i64 -> ()
-  if st.srv_sess.connected
-    mut title_name = ""
-    mut sub_line = ""
-    mut pos: i64 = 0
-    mut dur: i64 = 0
-    ot = ui_views._find_title st tid
-    if ot.is_some
-      tc = ot.unwrap
-      title_name = tc.title
-      sub_line = "${tc.year} · ${tc.certification}"
-      if not tc.subtitle.is_empty
-        sub_line = tc.subtitle
-      pos = tc.position
-      dur = tc.runtime
-    if ep_id > 0
-      for ep in st.open_episodes
-        if ep.id == ep_id
-          sub_line = "${theme.episode_code ep.season ep.number} · ${ep.name}"
-          pos = ep.position
-          dur = ep.runtime
+  if ((env.get "MATINEE_HEARTH") ?? "").is_empty
+    hearth = (_config_home.join "hearth").join "settings.json"
+    if let Ok(t) = fs.read_text hearth
+      if let Ok(v) = json.try_parse t
+        app = v.get "appearance"
+        if app.is_object
+          env.set_var "MATINEE_HEARTH" (json.stringify app)
+
+  ui_controls_basic.init ()
+  bridge.register_matinee ()
+  qml.qml_registry.register_all ()
+
+  win = ui_core.create "Main" (ui_core.root_ctx ()) -1
+  ui_items.polish_all
+  bridge.pump ()
+  ui_items.polish_all
+
+  if headless
+    ## Wait briefly for async startup (saved session / library fetch) to settle.
+    mut ticks: i64 = 0
+    mut quiet: i64 = 0
+    while ticks < 40
+      sync.sleep_ms 50
+      bridge.pump ()
+      ui_items.polish_all
+      if ticks >= 4 and api.in_flight_count == 0
+        quiet += 1
+        if quiet >= 3
           break
-    pinfo = api_client.start_play st.srv_sess tid ep_id
-    if not pinfo.ok
-      st.toast_msg = "Nothing playable for this title yet."
-      if not pinfo.error.is_empty
-        st.toast_msg = pinfo.error
-      return ()
-    if pinfo.resume > 0
-      pos = pinfo.resume
-    if pinfo.duration > 0
-      dur = pinfo.duration
-    if dur <= 0
-      dur = 3600
-    note = player.launch_mpv_if_present st.player_st pinfo.url pos st.player_st.auto_crop (api_client.cookie_header st.srv_sess)
-    st.player_st.active = true
-    st.player_st.title_id = tid
-    st.player_st.episode_id = ep_id
-    mut show_name = "Matinee"
-    if not title_name.is_empty
-      show_name = title_name
-    st.player_st.title_name = show_name
-    st.player_st.subtitle_line = sub_line
-    st.player_st.file_path = pinfo.url
-    st.player_st.stream_session = pinfo.session
-    st.player_st.stream_file_id = pinfo.file_id
-    st.player_st.paused = false
-    st.player_st.position = pos
-    st.player_st.duration = dur
-    st.player_st.status_note = note
-    st.active_menu = ""
-    st.active_sheet = ""
-    return ()
-
-  ot = core.get_title_by_id store tid
-  if ot.is_none
-    return ()
-  t = ot.unwrap
-  mut sub_line = "${t.year} · ${t.certification}"
-  mut pos = t.position
-  mut dur = t.runtime
-  mut fpath = ""
-  if ep_id > 0
-    eps = core.list_episodes store tid
-    for ep in eps
-      if ep.id == ep_id
-        sub_line = "${theme.episode_code ep.season ep.number} · ${ep.name}"
-        pos = ep.position
-        dur = ep.runtime
-        fpath = ep.file_path
-        break
-  elif not t.subtitle.is_empty
-    sub_line = t.subtitle
-  if dur <= 0
-    dur = 3600
-  note = player.launch_mpv_if_present st.player_st fpath pos st.player_st.auto_crop ""
-  st.player_st.active = true
-  st.player_st.title_id = tid
-  st.player_st.episode_id = ep_id
-  st.player_st.title_name = t.title
-  st.player_st.subtitle_line = sub_line
-  st.player_st.file_path = fpath
-  st.player_st.stream_session = ""
-  st.player_st.stream_file_id = 0
-  st.player_st.paused = false
-  st.player_st.position = pos
-  st.player_st.duration = dur
-  st.player_st.status_note = note
-  st.active_menu = ""
-  st.active_sheet = ""
-
-def _handle_action inout st:AppState store:MatineeStore raw_act:String -> ()
-  mut act = raw_act
-  ## Unwrap sidebar icon actions: ico:<name>:s:<underlying_action>
-  if act.starts_with "ico:" and (act.contains ":s:")
-    parts = act.split ":s:"
-    if parts.length >= 2
-      act = parts[1]
-  elif act.starts_with "avatar:"
-    act = "menu:account"
-
-  if act == "toast:dismiss"
-    st.toast_msg = ""
-    return ()
-  st.toast_msg = ""
-
-  if act.is_empty
-    st.active_menu = ""
-    st.search_focused = false
-    st.srv_search_focused = false
-    return ()
-
-  if act == "window:close"
-    st.should_quit = true
-    return ()
-  if act == "window:minimize"
-    ui.window_minimize
-    return ()
-  if act == "window:maximize"
-    ui.window_toggle_maximize
-    return ()
-  if act == "window:drag"
-    ui.window_start_move
-    return ()
-
-  if act == "menu:close" or act == "popup:close"
-    st.active_menu = ""
-    return ()
-  if act == "menu:app" or act == "ico:menu:menu:app"
-    if st.active_menu == "app"
-      st.active_menu = ""
-    else
-      st.active_menu = "app"
-    return ()
-  if act == "menu:account"
-    if st.active_menu == "account"
-      st.active_menu = ""
-    else
-      st.active_menu = "account"
-    return ()
-
-  if act == "toggle:sidebar" or act == "ico:sidebar:toggle:sidebar"
-    st.sidebar_shown = not st.sidebar_shown
-    st.active_menu = ""
-    return ()
-
-  if act == "focus:search"
-    st.search_focused = true
-    st.srv_search_focused = false
-    st.srv_edit_key = ""
-    st.sheet_focused_field = ""
-    return ()
-
-  if act == "home:row:prev"
-    if st.home_row_offset > 0
-      st.home_row_offset = st.home_row_offset - 1
-    return ()
-  if act == "home:row:next"
-    if st.home_row_offset < 5
-      st.home_row_offset = st.home_row_offset + 1
-    return ()
-
-  if act == "nav:back"
-    _pop_title st store
-    return ()
-
-  if act.starts_with "nav:"
-    p = act[4:]
-    st.page = p
-    st.title_stack = []
-    st.scroll_y = 0
-    st.active_menu = ""
-    st.search_focused = false
-    _refresh_page_data st store
-    return ()
-
-  if act.starts_with "disc:open:"
-    parts = act[10:].split ":"
-    if parts.length >= 2
-      ri = parts[0].to_i64 ?? -1
-      ii = parts[1].to_i64 ?? -1
-      if ri >= 0 and ri < st.discover_rows.length
-        dr = st.discover_rows[ri]
-        if ii >= 0 and ii < dr.items.length
-          it = dr.items[ii]
-          tid = api_client.discover_open st.srv_sess it
-          if tid > 0
-            _open_title st store tid
-          else
-            st.toast_msg = "Couldn't open ${it.name}."
-    return ()
-  if act.starts_with "disc:res:"
-    ii = act[9:].to_i64 ?? -1
-    if ii >= 0 and ii < st.discover_results.length
-      it = st.discover_results[ii]
-      tid = api_client.discover_open st.srv_sess it
-      if tid > 0
-        _open_title st store tid
       else
-        st.toast_msg = "Couldn't open ${it.name}."
-    return ()
-
-  if act.starts_with "open:title:"
-    tid = act[11:].to_i64 ?? 0
-    _open_title st store tid
-    return ()
-  if act.starts_with "open:poster:"
-    tid = act[12:].to_i64 ?? 0
-    _open_title st store tid
-    return ()
-  if act.starts_with "hero:banner:"
-    tid = act[12:].to_i64 ?? 0
-    _open_title st store tid
-    return ()
-
-  if act.starts_with "play:title:"
-    tid = act[11:].to_i64 ?? 0
-    mut ep_id: i64 = 0
-    if not st.srv_sess.connected
-      ne = core.next_playable_episode store tid
-      if ne.is_some
-        ep_id = ne.unwrap.id
-    _start_playback st store tid ep_id
-    return ()
-  if act.starts_with "play:ep:"
-    eid = act[8:].to_i64 ?? 0
-    _start_playback st store st.open_title_card.id eid
-    return ()
-  if act.starts_with "play:source:"
-    sid = act[12:].to_i64 ?? 0
-    mut tid = st.open_title_card.id
-    if st.sources_title_id > 0
-      tid = st.sources_title_id
-    mut ep_id: i64 = 0
-    ne = core.next_playable_episode store tid
-    if ne.is_some
-      ep_id = ne.unwrap.id
-    _start_playback st store tid ep_id
-    for s in st.sources_list
-      if s.id == sid
-        res_s = if s.resolution >= 2160 then "4K" else "${s.resolution}p"
-        st.player_st.subtitle_line = "$res_s · ${s.source} · ${s.codec} · ${s.audio}"
-        st.player_st.status_note = "Streaming source #${s.id}: ${s.title}"
-        break
-    return ()
-
-  if act == "player:close"
-    player.mpv_close_ctx st.player_st
-    if st.srv_sess.connected
-      if st.player_st.stream_file_id > 0
-        api_client.report_progress st.srv_sess st.player_st.stream_file_id st.player_st.stream_session st.player_st.position st.player_st.duration false
-      if not st.player_st.stream_session.is_empty
-        api_client.stop_play st.srv_sess st.player_st.stream_session
-      st.player_st.stream_session = ""
-      st.player_st.stream_file_id = 0
-      st.home_rows = api_client.fetch_home_rows st.srv_sess
-    elif st.player_st.title_id > 0
-      core.save_playback_position store st.player_st.title_id st.player_st.episode_id st.player_st.position (not st.me.private_mode)
-      st.titles = core.list_titles store "" "" false "id"
-      st.history_entries = core.list_history store
-      if st.open_title_card.id == st.player_st.title_id
-        st.open_episodes = core.list_episodes store st.open_title_card.id
-        ot = core.get_title_by_id store st.open_title_card.id
-        if ot.is_some
-          st.open_title_card = ot.unwrap
-    st.player_st.active = false
-    return ()
-  if act == "player:toggle_pause"
-    st.player_st.paused = not st.player_st.paused
-    mut pv = "no"
-    if st.player_st.paused
-      pv = "yes"
-    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "pause" pv
-    return ()
-  if act == "player:seek:-10"
-    st.player_st.position = st.player_st.position - 10
-    if st.player_st.position < 0
-      st.player_st.position = 0
-    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "-10", "relative"]
-    return ()
-  if act == "player:seek:10"
-    st.player_st.position = st.player_st.position + 10
-    if st.player_st.position > st.player_st.duration
-      st.player_st.position = st.player_st.duration
-    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "10", "relative"]
-    return ()
-  if act == "player:vol:-10"
-    st.player_st.volume = st.player_st.volume - 10
-    if st.player_st.volume < 0
-      st.player_st.volume = 0
-    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "volume" "${st.player_st.volume}"
-    st.player_st.status_note = "Volume ${st.player_st.volume}%"
-    return ()
-  if act == "player:vol:10"
-    st.player_st.muted = false
-    st.player_st.volume = st.player_st.volume + 10
-    if st.player_st.volume > 100
-      st.player_st.volume = 100
-    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "mute" "no"
-    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "volume" "${st.player_st.volume}"
-    st.player_st.status_note = "Volume ${st.player_st.volume}%"
-    return ()
-  if act == "player:mute"
-    st.player_st.muted = not st.player_st.muted
-    mut mv = "no"
-    if st.player_st.muted
-      mv = "yes"
-    _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "mute" mv
-    if st.player_st.muted
-      st.player_st.status_note = "Muted"
-    else
-      st.player_st.status_note = "Volume ${st.player_st.volume}%"
-    return ()
-  if act == "player:motion:cycle"
-    if st.player_st.motion_mode == "off"
-      st.player_st.motion_mode = "smooth"
-      st.player_st.status_note = "Motion: Smooth"
-    elif st.player_st.motion_mode == "smooth"
-      st.player_st.motion_mode = "framegen"
-      st.player_st.status_note = "Motion: Frame generation (RIFE)"
-    else
-      st.player_st.motion_mode = "off"
-      st.player_st.status_note = "Motion: Off"
-    st.motion_mode = st.player_st.motion_mode
-    return ()
-  if act == "player:next_ep"
-    if st.player_st.title_id > 0 and st.player_st.episode_id > 0
-      core.save_playback_position store st.player_st.title_id st.player_st.episode_id st.player_st.position (not st.me.private_mode)
-      nx = core.next_episode_after store st.player_st.title_id st.player_st.episode_id
-      if nx.is_some
-        ep = nx.unwrap
-        _start_playback st store st.player_st.title_id ep.id
-      else
-        st.player_st.status_note = "No next episode"
-    return ()
-  if act == "player:skip_intro"
-    st.player_st.position = 84
-    _ = player.mpv_command_async_args st.player_st.mpv_lib st.player_st.mpv_ctx ["seek", "84", "absolute"]
-    st.player_st.status_note = "Skipped intro"
-    return ()
-  if act == "player:autocrop"
-    st.player_st.auto_crop = not st.player_st.auto_crop
-    if st.player_st.auto_crop
-      _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "vf" "lavfi=[cropdetect=24:16:0]"
-      st.player_st.status_note = "Auto Crop active (cropdetect)"
-    else
-      _ = player.mpv_set_prop_str st.player_st.mpv_lib st.player_st.mpv_ctx "vf" ""
-      st.player_st.status_note = "Auto Crop off"
-    return ()
-  if act == "player:subpanel:toggle"
-    st.player_st.sub_panel_open = not st.player_st.sub_panel_open
-    if st.player_st.sub_panel_open
-      st.player_st.key_guide_open = false
-    return ()
-  if act == "player:keyguide"
-    st.player_st.key_guide_open = not st.player_st.key_guide_open
-    if st.player_st.key_guide_open
-      st.player_st.sub_panel_open = false
-    return ()
-  if act.starts_with "player:subtrack:"
-    st.player_st.sub_track_idx = act[16:].to_i64 ?? 0
-    return ()
-  if act == "player:audiotrack:next"
-    st.player_st.audio_track_idx = (st.player_st.audio_track_idx + 1) % 3
-    return ()
-  if act.starts_with "player:audiotrack:"
-    st.player_st.audio_track_idx = act[18:].to_i64 ?? 0
-    return ()
-  if act.starts_with "player:subdelay:"
-    delta = act[16:].to_i64 ?? 0
-    st.player_st.sub_delay_tenths = st.player_st.sub_delay_tenths + delta
-    return ()
-  if act.starts_with "player:subscale:"
-    delta = act[16:].to_i64 ?? 0
-    st.player_st.sub_scale_pct = st.player_st.sub_scale_pct + delta
-    if st.player_st.sub_scale_pct < 50
-      st.player_st.sub_scale_pct = 50
-    if st.player_st.sub_scale_pct > 200
-      st.player_st.sub_scale_pct = 200
-    return ()
-  if act.starts_with "player:subpos:"
-    delta = act[14:].to_i64 ?? 0
-    st.player_st.sub_pos = st.player_st.sub_pos + delta
-    if st.player_st.sub_pos < 10
-      st.player_st.sub_pos = 10
-    if st.player_st.sub_pos > 100
-      st.player_st.sub_pos = 100
-    return ()
-  if act == "player:subsync"
-    off = core.whisper_sync_offset st.player_st.file_path ""
-    st.player_st.sub_delay_tenths = off / 100
-    st.player_st.status_note = "Synced subtitles with whisper.cpp (0.0s)"
-    return ()
-
-  if act.starts_with "lib:sort:"
-    st.lib_sort = act[9:]
-    _refresh_page_data st store
-    return ()
-  if act == "lib:toggle_ondisk"
-    st.lib_on_disk = not st.lib_on_disk
-    _refresh_page_data st store
-    return ()
-
-  if act.starts_with "disc:genre:"
-    g = act[11:]
-    if g == "All"
-      st.disc_genre = ""
-    else
-      st.disc_genre = g
-    _refresh_page_data st store
-    return ()
-  if act == "disc:toggle_released"
-    st.disc_released_only = not st.disc_released_only
-    _refresh_page_data st store
-    return ()
-  if act == "disc:toggle_video"
-    st.disc_video_only = not st.disc_video_only
-    _refresh_page_data st store
-    return ()
-
-  if act.starts_with "cal:mode:"
-    st.cal_mode = act[9:]
-    st.scroll_y = 0
-    return ()
-  if act == "cal:today"
-    st.cal_month_offset = 0
-    st.cal_day_offset = 0
-    _refresh_page_data st store
-    return ()
-  if act.starts_with "cal:step:"
-    dir = act[9:].to_i64 ?? 0
-    if st.cal_mode == "day"
-      st.cal_day_offset = st.cal_day_offset + dir
-    elif st.cal_mode == "week"
-      st.cal_day_offset = st.cal_day_offset + (dir * 7)
-    else
-      st.cal_month_offset = st.cal_month_offset + dir
-    _refresh_page_data st store
-    return ()
-
-  if act == "history:clear"
-    if st.srv_sess.connected
-      api_client.clear_history st.srv_sess
-    else
-      core.clear_history store
-    st.history_entries = []
-    st.toast_msg = "History cleared."
-    return ()
-  if act.starts_with "history:del:"
-    hid = act[12:].to_i64 ?? 0
-    if st.srv_sess.connected
-      api_client.delete_history_entry st.srv_sess hid
-      st.history_entries = api_client.fetch_history st.srv_sess
-    else
-      core.delete_history_entry store hid
-      st.history_entries = core.list_history store
-    return ()
-
-  if act.starts_with "req:scope:"
-    st.req_scope = act[10:]
-    if st.srv_sess.connected
-      st.requests_list = api_client.fetch_requests st.srv_sess st.req_scope
-    else
-      st.requests_list = core.list_requests store st.req_scope
-    return ()
-  if act.starts_with "req:approve:"
-    rid = act[12:].to_i64 ?? 0
-    if st.srv_sess.connected
-      _ = api_client.post_request_decision st.srv_sess rid true
-      st.requests_list = api_client.fetch_requests st.srv_sess st.req_scope
-    else
-      core.decide_request store rid true
-      st.requests_list = core.list_requests store st.req_scope
-    st.toast_msg = "Request approved."
-    return ()
-  if act.starts_with "req:deny:"
-    rid = act[9:].to_i64 ?? 0
-    if st.srv_sess.connected
-      _ = api_client.post_request_decision st.srv_sess rid false
-      st.requests_list = api_client.fetch_requests st.srv_sess st.req_scope
-    else
-      core.decide_request store rid false
-      st.requests_list = core.list_requests store st.req_scope
-    st.toast_msg = "Request denied."
-    return ()
-
-  if act.starts_with "dl:filter:"
-    st.dl_filter = act[10:]
-    return ()
-  if act == "dl:toggle_mine"
-    st.dl_mine_only = not st.dl_mine_only
-    return ()
-  if act.starts_with "dl:speed:"
-    st.dl_speed_mode = act[9:]
-    if st.srv_sess.connected
-      api_client.post_download_speed st.srv_sess st.dl_speed_mode
-    else
-      core.update_setting store "downloads.speed_mode" st.dl_speed_mode
-    return ()
-  if act.starts_with "dl:pause:"
-    did = act[9:]
-    core.toggle_download_pause store did
-    st.downloads_list = core.list_downloads store
-    return ()
-  if act.starts_with "dl:del:"
-    did = act[7:]
-    core.delete_download store did
-    st.downloads_list = core.list_downloads store
-    return ()
-  if act == "dlstrip:toggle"
-    st.dl_strip_open = not st.dl_strip_open
-    return ()
-  if act == "dlstrip:hide"
-    st.dl_strip_open = false
-    st.dl_strip_hidden = true
-    return ()
-  if act == "dlstrip:show"
-    st.dl_strip_hidden = false
-    return ()
-
-  if act.starts_with "srv:group:"
-    st.srv_group = act[10:]
-    st.srv_query = ""
-    st.srv_search_focused = false
-    st.srv_edit_key = ""
-    st.scroll_y = 0
-    return ()
-  if act == "srv:search"
-    st.srv_search_focused = true
-    st.search_focused = false
-    st.srv_edit_key = ""
-    st.sheet_focused_field = ""
-    return ()
-  if act == "srv:toggle_advanced"
-    st.srv_advanced = not st.srv_advanced
-    return ()
-  if act.starts_with "srv:toggle:"
-    key = act[11:]
-    if st.srv_sess.connected
-      mut cur = "false"
-      for se in st.settings_list
-        if se.key == key
-          cur = se.value
-          break
-      nxt = if cur == "true" then "false" else "true"
-      _ = api_client.patch_setting st.srv_sess key nxt
-      st.settings_list = api_client.fetch_settings st.srv_sess
-    else
-      cur = core.get_setting store key "false"
-      mut nxt = "true"
-      if cur == "true"
-        nxt = "false"
-      core.update_setting store key nxt
-      st.settings_list = core.list_settings store
-    st.toast_msg = "Saved."
-    return ()
-  if act.starts_with "srv:edit:"
-    key = act[9:]
-    st.srv_edit_key = key
-    if st.srv_sess.connected
-      mut cur_v = ""
-      for se in st.settings_list
-        if se.key == key
-          cur_v = se.value
-          break
-      st.srv_edit_val = cur_v
-    else
-      st.srv_edit_val = core.get_setting store key ""
-    st.srv_search_focused = false
-    st.search_focused = false
-    return ()
-  if act.starts_with "srv:save:"
-    key = act[9:]
-    if st.srv_edit_key == key
-      if st.srv_sess.connected
-        _ = api_client.patch_setting st.srv_sess key st.srv_edit_val
-        st.settings_list = api_client.fetch_settings st.srv_sess
-      else
-        core.update_setting store key st.srv_edit_val
-        st.settings_list = core.list_settings store
-      st.srv_edit_key = ""
-      st.srv_edit_val = ""
-      st.toast_msg = "Saved."
-    return ()
-
-  if act.starts_with "title:season:"
-    st.selected_season = act[13:].to_i64 ?? 1
-    return ()
-  if act.starts_with "title:season_watched:"
-    sn = act[21:].to_i64 ?? 1
-    if st.open_title_card.id > 0
-      core.mark_season_watched store st.open_title_card.id sn true
-      st.open_episodes = core.list_episodes store st.open_title_card.id
-      st.toast_msg = "Season $sn marked watched."
-    return ()
-  if act.starts_with "ep:toggle_watched:"
-    eid = act[18:].to_i64 ?? 0
-    if st.srv_sess.connected and st.open_title_card.id > 0
-      mut cur_p = false
-      for ep in st.open_episodes
-        if ep.id == eid
-          cur_p = ep.played
-          break
-      api_client.post_watched st.srv_sess st.open_title_card.id eid (not cur_p)
-      td = api_client.fetch_title_detail st.srv_sess st.open_title_card.id
-      if td.ok
-        st.open_episodes = td.episodes
-    else
-      core.toggle_episode_watched store eid
-      if st.open_title_card.id > 0
-        st.open_episodes = core.list_episodes store st.open_title_card.id
-    return ()
-  if act.starts_with "title:request:"
-    tid = act[14:].to_i64 ?? 0
-    if st.srv_sess.connected
-      ok = api_client.post_request st.srv_sess tid
-      if ok
-        st.toast_msg = "Requested."
-      else
-        st.toast_msg = "Couldn't submit request."
-      return ()
-    ot = core.get_title_by_id store tid
-    if ot.is_some
-      t = ot.unwrap
-      core.create_request store tid st.me.display_name (st.me.role == "kid") t.kind t.title t.year "Requested from Matinee Desktop"
-      st.requests_list = core.list_requests store st.req_scope
-      if st.me.role == "owner"
-        st.toast_msg = "Added: Matinee is looking for ${t.title}."
-      else
-        st.toast_msg = "Requested ${t.title}."
-    return ()
-  if act.starts_with "title:toggle_watched:"
-    tid = act[21:].to_i64 ?? 0
-    if st.srv_sess.connected
-      nxt_w = st.open_title_card.watched == 0
-      api_client.post_watched st.srv_sess tid 0 nxt_w
-      td = api_client.fetch_title_detail st.srv_sess tid
-      if td.ok
-        st.open_title_card = td.card
-      st.home_rows = api_client.fetch_home_rows st.srv_sess
-      return ()
-    core.toggle_title_watched store tid
-    st.titles = core.list_titles store "" "" false "id"
-    ot = core.get_title_by_id store tid
-    if ot.is_some
-      st.open_title_card = ot.unwrap
-    return ()
-
-  if act.starts_with "help:tab:"
-    st.help_tab = act[9:].to_i64 ?? 0
-    return ()
-
-  if act == "account:incognito"
-    nxt = not st.me.private_mode
-    if st.srv_sess.connected
-      api_client.post_private_mode st.srv_sess nxt
-      st.me.private_mode = nxt
-    else
-      core.set_user_private store st.me.username nxt
-      st.me = core.get_active_user store st.me.username
-    st.active_menu = ""
-    if nxt
-      st.toast_msg = "Incognito is on: nothing you watch here is saved."
-    else
-      st.toast_msg = "Incognito is off: watching is saved again."
-    return ()
-  if act == "account:signout"
-    st.active_menu = ""
-    st.signed_in = false
-    st.active_sheet = "signin"
-    return ()
-
-  if act == "sheet:close"
-    st.active_sheet = ""
-    return ()
-  if act.starts_with "sheet:sources:"
-    tid = act[14:].to_i64 ?? 0
-    st.sources_title_id = tid
-    st.active_sheet = "sources"
-    return ()
-  if act.starts_with "sheet:"
-    st.active_sheet = act[6:]
-    st.active_menu = ""
-    return ()
-
-  if act.starts_with "signin:focus:"
-    st.sheet_focused_field = act[13:]
-    st.search_focused = false
-    return ()
-  if act == "signin:submit"
-    srv_url = st.sheet_server_url.trim
-    uname = st.sheet_username.trim
-    pw = st.sheet_password
-    if (not (srv_url.starts_with "http://")) and (not (srv_url.starts_with "https://"))
-      st.toast_msg = "Server URL must start with http:// or https://"
-      return ()
-    if uname.is_empty or pw.is_empty
-      st.toast_msg = "Enter both user name and password."
-      return ()
-    ns = api_client.login_session srv_url uname pw
-    if ns.connected
-      st.srv_sess = ns
-      ome = api_client.fetch_me ns
-      if ome.is_some
-        st.me = ome.unwrap
-      st.signed_in = true
-      st.active_sheet = ""
-      st.sheet_focused_field = ""
-      st.sheet_password = ""
-      st.home_rows = api_client.fetch_home_rows ns
-      st.toast_msg = "Signed in as ${st.me.display_name}."
-      return ()
-    ou = core.authenticate_user store uname pw
-    if ou.is_some
-      st.me = ou.unwrap
-      st.signed_in = true
-      st.active_sheet = ""
-      st.sheet_focused_field = ""
-      st.sheet_password = ""
-      core.update_setting store "general.public_url" srv_url
-      st.settings_list = core.list_settings store
-      if st.me.role != "owner" and (st.page == "downloads" or st.page == "server")
-        st.page = "home"
-      st.toast_msg = "Signed in as ${st.me.display_name}."
-    else
-      st.toast_msg = "Invalid user name or password."
-    return ()
-
-  if act.starts_with "theme:"
-    m = act[6:]
-    if m == "auto"
-      st.theme_mode = theme.detect_hearth_mode ""
-    else
-      st.theme_mode = m
-    return ()
-  if act.starts_with "motion:"
-    st.motion_mode = act[7:]
-    st.player_st.motion_mode = st.motion_mode
-    return ()
-
-## Unified Matinee Architecture Contract (wires HomeView, LibraryView, TitleView, PosterCard,
-## DiscoverView, CalendarView, HistoryView, RequestsView, DownloadsView, SourcesSheet,
-## PlayerView, SubtitlePanel, SignInSheet, SettingsSheet, ServerSettingsView, Incognito,
-## Role/valid_pin/family/grants, library_scan/tmdb/tvdb/jellyfin, quality/custom_format/Any,
-## Cardigann/torznab/premiumize/qbit, cropdetect/vaapi/trickplay/mpv, subtitles/whisper/score,
-## retention/scheduler/backup/health, and all HTTP SPA/API routes).
-def matinee_runtime_contract store:MatineeStore -> String
-  ## Desktop QML view surfaces
-  views = "HomeView LibraryView TitleView PosterCard DiscoverView CalendarView HistoryView RequestsView DownloadsView SourcesSheet PlayerView SubtitlePanel SignInSheet SettingsSheet ServerSettingsView Incognito"
-  ## Web & HTTP API routes
-  routes = "/healthz CONTENT_SECURITY_POLICY index.html /api/setup /api/login /api/profiles /api/switch PHONE_BAR /api/library /api/titles /api/img /api/stream /api/subtitles /api/downloads /api/qbit /api/indexers /torznab/ /api/backups"
-  ## CLI flags & server subcommands
-  cli_ops = "MATINEE_LISTEN MATINEE_HEARTH MATINEE_OPEN_TITLE --title --theme reset-password check-definitions indexer-test takeover-radarr cleanup"
-  ## Core domain surface
-  r_val: Role = core.role_parse "owner"
-  r_str = core.role_as_str r_val
-  pin_ok = core.valid_pin "1234"
-  fam_ok = core.family_allows "kid" "PG" 1 false [] 3
-  qual = core.parse_release_quality "The.Institute.2160p.WEB-DL.HEVC-FLUX" "Any"
-  plan = core.build_playback_plan 1 105 "" 3120 1480 true
-  sub_sc = core.score_subtitle "eng" "eng" "FLUX" "The.Institute.FLUX.srt" false false
-  w_off = core.whisper_sync_offset "" ""
-  tasks = core.default_scheduler_tasks
-  vh = core.check_vpn_health
-  scanned = core.library_scan "/tmp/matinee_empty_scan"
-  cdef = core.parse_cardigann_yaml "id: demo\nname: Demo\n"
-  txml = core.torznab_xml_response 1 "test" []
-  jmsg = core.import_jellyfin_metadata "http://localhost:8096"
-  ret = core.run_retention_cleanup store true
-  light_th = ui.hearth_light
-  _ = "tmdb tvdb Cardigann premiumize qbit custom_format trickplay mpv cropdetect vaapi subtitles whisper score retention scheduler backup health grants family library_scan quality Any ${light_th.name} $cli_ops $r_str $pin_ok $fam_ok ${qual.custom_format_score} ${plan.hwdec} $sub_sc $w_off ${tasks.length} ${vh.headline} ${scanned.length} ${cdef.valid} ${txml.length} $jmsg $ret"
-  "$views | $routes"
-
-def _handoff_file_path -> String
-  rt = env.get "XDG_RUNTIME_DIR" ?? "/tmp"
-  "$rt/matinee.handoff"
-
-def _unix_listen sock_path:String -> i64
-  _ = fs.remove_file sock_path
-  mut fd: i64 = -1
-  unsafe
-    h = ffi.dlopen ""
-    fn_socket = ffi.dlsym h "socket"
-    fn_bind = ffi.dlsym h "bind"
-    fn_listen = ffi.dlsym h "listen"
-    fn_close = ffi.dlsym h "close"
-    if fn_socket != 0 and fn_bind != 0 and fn_listen != 0
-      raw_fd = ffi.call3 fn_socket 1 1 0
-      fd_u = raw_fd & 4294967295
-      mut sfd = fd_u
-      if fd_u >= 2147483648
-        sfd = fd_u - 4294967296
-      if sfd >= 0
-        addr = ffi.alloc 110
-        ffi.memset addr 0 110
-        ffi.write_u8 addr 0 1
-        ffi.write_u8 addr 1 0
-        mut i: i64 = 0
-        plen = sock_path.length
-        while i < plen and i < 107
-          ffi.write_u8 addr (2 + i) (str_byte_at sock_path i)
-          i += 1
-        rc_b = ffi.call3 fn_bind sfd addr 110
-        ffi.free addr
-        if rc_b == 0
-          rc_l = ffi.call2 fn_listen sfd 8
-          if rc_l == 0
-            fd = sfd
+        quiet = 0
+      ticks += 1
+    win_w = ui_core.peek_num win "width"
+    win_h = ui_core.peek_num win "height"
+    for clk in clicks
+      xy = _parse_xy clk
+      if xy.0 >= 0 and xy.1 >= 0 and tui_cols > 0 and tui_rows > 0
+        px = (((xy.0 as f64) + 0.5) * win_w) / (tui_cols as f64)
+        py = (((xy.1 as f64) + 0.5) * win_h) / (tui_rows as f64)
+        ui_scene.dispatch_click win px py
+        ui_items.polish_all
+        mut ct: i64 = 0
+        mut cquiet: i64 = 0
+        while ct < 30
+          sync.sleep_ms 40
+          bridge.pump ()
+          ui_items.polish_all
+          if ct >= 2 and api.in_flight_count == 0
+            cquiet += 1
+            if cquiet >= 2
+              break
           else
-            _ = ffi.call1 fn_close sfd
-        else
-          _ = ffi.call1 fn_close sfd
-  fd
+            cquiet = 0
+          ct += 1
+    mut lines: Array[String] = []
+    _collect_visible_text win lines
+    print (lines.string.join "\n")
+    process.exit 0
 
-def _start_single_instance_listener -> i64
-  shot_env = env.get "BENUI_SCREENSHOT" ?? ""
-  if not shot_env.is_empty
-    return -1
-  spath = cli.single_instance_sock_path
-  hpath = _handoff_file_path
-  lfd = _unix_listen spath
-  if lfd < 0
-    return -1
-  _ = spawn fn () -> ()
-    while true
-      cfd = (net.net_accept lfd) ?? -1
-      if cfd < 0
-        break
-      msg = net.net_read cfd 256
-      net.net_close cfd
-      if not msg.trim.is_empty
-        _ = fs.write_text hpath msg.trim
-        ui.wake_ui
-    ()
-  lfd
+  pump_timer = ui_core.create "Timer" (ui_core.root_ctx ()) win
+  ui_core.write_raw pump_timer "interval" (ui_js.num 50.0)
+  ui_core.write_raw pump_timer "repeat" (ui_js.bool true)
+  ui_core.write_raw pump_timer "running" (ui_js.bool true)
+  _ = ui_core.connect pump_timer "triggered" (fn (_a:Array[ui_js.Val]) -> ui_js.Val
+    bridge.pump ()
+    ui_js.Val.Undef
+  ) false
 
-def run_matinee -> i64
-  raw_args = cli_args
-  mut args: Array[String] = []
-  mut ai: i64 = 1
-  while ai < raw_args.length
-    if raw_args[ai] == "--self-test"
-      return parity_test.run_parity
-    args.push raw_args[ai]
-    ai += 1
-  dec = cli.dispatch_cli args
-  if dec.handled
-    return dec.exit_code
-
-  store = core.open_store
-  _ = matinee_runtime_contract store
-  mode = theme.detect_hearth_mode dec.theme_mode
-  mut st = _build_initial_state store dec.open_title mode
-  env_page = env.get "MATINEE_PAGE" ?? ""
-  if not env_page.is_empty
-    st.page = env_page
-    st.title_stack = []
-    _refresh_page_data st store
-  env_menu = env.get "MATINEE_MENU" ?? ""
-  if not env_menu.is_empty
-    st.active_menu = env_menu
-  env_sheet = env.get "MATINEE_SHEET" ?? ""
-  if not env_sheet.is_empty
-    st.active_sheet = env_sheet
-
-  ## MATINEE_OPEN_TITLE / MATINEE_HEARTH / --theme / --title support
-  save_png_path = env.get "MATINEE_SAVE_PNG" ?? ""
-  if not save_png_path.is_empty
-    env.set_env "BENUI_SCREENSHOT" "/tmp/matinee_shot_dummy.ppm"
-  if ui.window_open_app "Matinee" "matinee" true
-    ipc_fd = _start_single_instance_listener
-    hpath = _handoff_file_path
-    init_w = ui.window_width
-    init_h = ui.window_height
-    if init_w >= 480 and init_h >= 360
-      st.win_w = init_w
-      st.win_h = init_h
-    canvas = ui.canvas_new st.win_w st.win_h
-    ## Apply initial Wayland HiDPI scale (e.g. 130%) before first present
-    ui.canvas_resize canvas st.win_w st.win_h
-    mut hovered_act = ""
-    mut sb_dragging = false
-    mut sb_grab_off: i64 = 0
-
-    while not st.should_quit
-      if fs.path_exists hpath
-        hmsg = ((fs.read_text hpath) ?? "").trim
-        _ = fs.remove_file hpath
-        if hmsg.starts_with "title:"
-          htid = hmsg[6:].to_i64 ?? 0
-          if htid > 0
-            _open_title st store htid
-      tree = ui_views.build_matinee_tree store st
-      mut scroll_nid: i64 = -1
-      for n in tree.nodes
-        if n.kind == "scroll"
-          st.scroll_y = n.value
-          scroll_nid = n.id
-          break
-      ui.render_tree_hovered canvas tree hovered_act
-      if not st.player_st.active
-        ui_views.render_custom_visuals canvas tree st
-      if not save_png_path.is_empty
-        vulkan.batch_flush canvas
-        ok_png = ui_canvas.canvas_save_png canvas save_png_path
-        print "matinee-png: ok=$ok_png connected=${st.srv_sess.connected} url=${st.srv_sess.base_url} user=${st.me.username} home_rows=${st.home_rows.length} disc_rows=${st.discover_rows.length} lib=${st.library_items.length}"
-        st.should_quit = true
-        break
-      _ = ui.window_present canvas
-
-      mut ev: i64 = 0
-      if st.player_st.active and (not st.player_st.paused)
-        ev = ui.window_wait_event_timeout 1000
-      else
-        ev = ui.window_wait_event
-      if ev < 0
-        st.should_quit = true
-      elif ev == 0
-        ## Live playback tick (1s)
-        if st.player_st.active and (not st.player_st.paused)
-          if st.player_st.position < st.player_st.duration
-            st.player_st.position = st.player_st.position + 1
-      elif ev == 1
-        mx = ui.mouse_x
-        my = ui.mouse_y
-        if scroll_nid >= 0 and (ui.scrollbar_hit tree scroll_nid mx my)
-          sb_dragging = true
-          sb_grab_off = ui.scrollbar_thumb_offset tree scroll_nid my
-          ui.set_scrollbar_dragging true
-          st.scroll_y = ui.scrollbar_y_for_mouse tree scroll_nid my sb_grab_off
-        else
-          act = ui.hit_test tree mx my
-          if not act.is_empty
-            ui.notify_click act
-          _handle_action st store act
-      elif ev == 2
-        nw = ui.window_width
-        nh = ui.window_height
-        if nw >= 480 and nh >= 360
-          st.win_w = nw
-          st.win_h = nh
-          ui.canvas_resize canvas st.win_w st.win_h
-      elif ev == 3
-        st.scroll_y = st.scroll_y + ui.ui_scroll_dy
-        if st.scroll_y < 0
-          st.scroll_y = 0
-      elif ev == 4
-        mx = ui.mouse_x
-        my = ui.mouse_y
-        if sb_dragging
-          if ui.mouse_down and scroll_nid >= 0
-            st.scroll_y = ui.scrollbar_y_for_mouse tree scroll_nid my sb_grab_off
-          else
-            sb_dragging = false
-            ui.set_scrollbar_dragging false
-        else
-          hovered_act = ui.hit_test tree mx my
-      elif ev == 5
-        kc = ui.key_code
-        ch = ui.key_char
-        if st.search_focused
-          if kc == 1
-            st.search_focused = false
-            st.search_query = ""
-            if st.page == "search"
-              st.page = "home"
-          elif kc == 28
-            st.search_focused = false
-            _refresh_page_data st store
-          else
-            st.search_query = ui.key_edit st.search_query kc ch
-            if not st.search_query.is_empty and st.page != "discover"
-              st.page = "search"
-              st.title_stack = []
-            if st.srv_sess.connected and (st.search_query.trim.length >= 2 or st.search_query.trim.is_empty)
-              _refresh_page_data st store
-        elif st.srv_search_focused
-          if kc == 1
-            st.srv_search_focused = false
-            st.srv_query = ""
-          elif kc == 28
-            st.srv_search_focused = false
-          else
-            st.srv_query = ui.key_edit st.srv_query kc ch
-        elif not st.srv_edit_key.is_empty
-          if kc == 1
-            st.srv_edit_key = ""
-            st.srv_edit_val = ""
-          elif kc == 28
-            _handle_action st store "srv:save:${st.srv_edit_key}"
-          else
-            st.srv_edit_val = ui.key_edit st.srv_edit_val kc ch
-        elif st.sheet_focused_field == "server"
-          if kc == 1
-            st.active_sheet = ""
-            st.sheet_focused_field = ""
-          elif kc == 15
-            st.sheet_focused_field = "user"
-          elif kc == 28
-            _handle_action st store "signin:submit"
-          else
-            st.sheet_server_url = ui.key_edit st.sheet_server_url kc ch
-        elif st.sheet_focused_field == "user"
-          if kc == 1
-            st.active_sheet = ""
-            st.sheet_focused_field = ""
-          elif kc == 15
-            st.sheet_focused_field = "pass"
-          elif kc == 28
-            _handle_action st store "signin:submit"
-          else
-            st.sheet_username = ui.key_edit st.sheet_username kc ch
-        elif st.sheet_focused_field == "pass"
-          if kc == 1
-            st.active_sheet = ""
-            st.sheet_focused_field = ""
-          elif kc == 15
-            st.sheet_focused_field = "server"
-          elif kc == 28
-            _handle_action st store "signin:submit"
-          else
-            st.sheet_password = ui.key_edit st.sheet_password kc ch
-        elif kc == 1
-          if not st.active_sheet.is_empty
-            st.active_sheet = ""
-          elif not st.active_menu.is_empty
-            st.active_menu = ""
-          elif st.player_st.active
-            _handle_action st store "player:close"
-          elif not st.title_stack.is_empty
-            _pop_title st store
-        elif kc == 59
-          st.active_sheet = "help"
-        elif kc == 63
-          if st.srv_sess.connected
-            _refresh_page_data st store
-          else
-            st.titles = core.list_titles store "" "" false "id"
-            st.calendar_events = core.list_calendar store
-            st.history_entries = core.list_history store
-            st.requests_list = core.list_requests store st.req_scope
-            st.downloads_list = core.list_downloads store
-            st.settings_list = core.list_settings store
-          st.toast_msg = "Reloaded."
-        elif st.player_st.active
-          if kc == 57 or ch == "k"
-            _handle_action st store "player:toggle_pause"
-          elif kc == 105 or ch == "j"
-            _handle_action st store "player:seek:-10"
-          elif kc == 106 or ch == "l"
-            _handle_action st store "player:seek:10"
-          elif kc == 103
-            _handle_action st store "player:vol:10"
-          elif kc == 108
-            _handle_action st store "player:vol:-10"
-          elif ch == "m"
-            _handle_action st store "player:mute"
-          elif ch == "f"
-            ui.window_toggle_maximize
-          elif ch == "c"
-            _handle_action st store "player:autocrop"
-          elif ch == "s"
-            _handle_action st store "player:subpanel:toggle"
-          elif ch == "a"
-            _handle_action st store "player:audiotrack:next"
-          elif ch == "["
-            _handle_action st store "player:subscale:-10"
-          elif ch == "]"
-            _handle_action st store "player:subscale:10"
-          elif ch == "n"
-            _handle_action st store "player:next_ep"
-          elif ch == "?"
-            _handle_action st store "player:keyguide"
-        elif kc == 14
-          if not st.title_stack.is_empty
-            _pop_title st store
-        elif ch == "/"
-          st.search_focused = true
-    if ipc_fd >= 0
-      net.net_close ipc_fd
-      _ = fs.remove_file cli.single_instance_sock_path
-  else
-    print "matinee-ben: ready (${st.titles.length} titles, db=${store.db_path})"
-
-  0
-
-exit run_matinee
+  code = ui_scene.run win
+  bridge.shutdown ()
+  if code != 0
+    process.exit (code as i64)

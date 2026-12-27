@@ -1,0 +1,228 @@
+## Auto-ported from api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+## Wired to native BenLang stdlib (`http_client`, `http`, `json`, `sync`, `url`, `datetime`).
+import datetime
+import env
+import http
+import http_client
+import json
+import libc
+import string
+import sync
+import url
+
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+
+pub const COOKIE: String = "matinee_session"
+
+@derive(Default)
+pub struct Auth
+  server: String
+  token: String
+
+static mut _auth_server: String = ""
+static mut _auth_token: String = ""
+
+pub def get_auth -> Auth
+  Auth
+    server: _auth_server
+    token: _auth_token
+
+pub def set_auth server:String token:String -> ()
+  _auth_server = server
+  _auth_token = token
+
+pub def set_auth_token token:String -> ()
+  _auth_token = token
+
+def _client_opts -> http_client.RequestOptions
+  ver = (env.get "CARGO_PKG_VERSION") ?? "0.1.0"
+  mut opts = http_client.default_options 60000
+  opts.connect_timeout_ms = 8000
+  opts.user_agent = "matinee-desktop/$ver"
+  opts
+
+## "http://host:8797" from whatever was typed ("host", "host:8797/", ...).
+pub def normalize_server s:String -> String
+  cleaned = _ben_trim_end_matches s.trim "/"
+  if cleaned.is_empty
+    return ""
+  if cleaned.contains "://"
+    return cleaned
+  if cleaned.contains ":"
+    return "http://$cleaned"
+  "http://$cleaned:8797"
+
+## The reply QML gets: {ok, status, data, error}. status 401 means the
+## sign-in is gone.
+pub struct Reply
+  status: i64
+  data: json.Json
+  error: String
+  cookie: Option[String]
+
+impl Reply
+  pub def ok self -> bool
+    (self.status >= 200) and (self.status < 300)
+
+  pub def to_json self -> String
+    json.stringify (json.from_entries [
+      ("ok", json.from_bool self.ok),
+      ("status", json.from_i64 self.status),
+      ("data", self.data),
+      ("error", json.from_str self.error)
+    ])
+
+pub def plain_error status:i64 body:String -> String
+  trimmed = body.trim
+  text = if trimmed.is_empty or (trimmed.length > 300) or (trimmed.starts_with "<")
+    match status
+      401 -> "Sign in first."
+      403 -> "This account can't do that."
+      404 -> "Not found."
+      _ -> "The server answered $status."
+  else
+    trimmed
+  chars = _ben_utf8_chars text
+  if chars.is_empty
+    return text
+  first = chars[0].to_upper
+  mut rest = ""
+  mut idx: i64 = 1
+  while idx < chars.length
+    rest += chars[idx]
+    idx += 1
+  "$first$rest"
+
+## One call, signed in as this device (`server` defaults to its own).
+pub def call method:String path:String body:Option[json.Json] server:Option[String] -> Reply
+  a = get_auth
+  srv = server ?? a.server
+  call_as method path body srv a.token
+
+def _extract_cookie headers:Array[http.HttpHeader] -> Option[String]
+  set_cookies = http.header_get_all headers "set-cookie"
+  prefix = "$COOKIE="
+  for c in set_cookies
+    parts = c.split ";"
+    first = if parts.is_empty then "" else parts[0].trim
+    if first.starts_with prefix
+      val = first[prefix.length:].trim
+      if not val.is_empty
+        return Some val
+  None
+
+## A form post (qBittorrent's API, passed through by the server), signed in
+## as this device. `fields` is a JSON object of strings.
+pub def call_form path:String fields:json.Json -> Reply
+  a = get_auth
+  if a.server.is_empty
+    return Reply { status: 0, data: json.null_val, error: "No server set.", cookie: None }
+  full_url = "${a.server}$path"
+  mut hdrs: Array[String] = ["Content-Type: application/x-www-form-urlencoded"]
+  if not a.token.is_empty
+    hdrs.push "Cookie: $COOKIE=${a.token}"
+  mut pairs: Array[String] = []
+  for k in fields.keys
+    v = fields.get k
+    vs = if v.is_string then v.to_str else json.stringify v
+    pairs.push "${url.percent_encode_component k}=${url.percent_encode_component vs}"
+  form_body = pairs.string.join "&"
+  resp = http_client.request_with_options "POST" full_url form_body hdrs _client_opts
+  if not resp.error.is_empty and resp.status == 0
+    return Reply { status: 0, data: json.null_val, error: resp.error, cookie: None }
+  if resp.status < 200 or resp.status >= 300
+    return Reply { status: resp.status, data: json.null_val, error: plain_error resp.status resp.body, cookie: None }
+  parsed = match json.try_parse resp.body
+    Ok(jv) -> jv
+    Err(_) -> json.from_str resp.body
+  Reply { status: resp.status, data: parsed, error: "", cookie: None }
+
+## One call to `server` with this session token ("" none).
+pub def call_as method:String path:String body:Option[json.Json] server:String token:String -> Reply
+  if server.is_empty
+    return Reply { status: 0, data: json.null_val, error: "No server set.", cookie: None }
+  full_url = "$server$path"
+  mut hdrs: Array[String] = []
+  if not token.is_empty
+    hdrs.push "Cookie: $COOKIE=$token"
+  mut body_str = ""
+  if let Some(b) = body
+    hdrs.push "Content-Type: application/json"
+    body_str = json.stringify b
+  resp = http_client.request_with_options method full_url body_str hdrs _client_opts
+  if not resp.error.is_empty and resp.status == 0
+    return Reply { status: 0, data: json.null_val, error: "Can't reach $server: ${resp.error}", cookie: None }
+  if resp.status < 200 or resp.status >= 300
+    return Reply { status: resp.status, data: json.null_val, error: plain_error resp.status resp.body, cookie: None }
+  cookie = _extract_cookie resp.headers
+  data = if resp.body.trim.is_empty
+    json.null_val
+  else
+    match json.try_parse resp.body
+      Ok(jv) -> jv
+      Err(_) -> json.from_str resp.body
+  Reply { status: resp.status, data: data, error: "", cookie: cookie }
+
+static mut _in_flight_cnt: i64 = 0
+
+pub def inc_in_flight -> ()
+  _in_flight_cnt += 1
+
+pub def dec_in_flight -> ()
+  if _in_flight_cnt > 0
+    _in_flight_cnt -= 1
+
+pub def in_flight_count -> i64
+  _in_flight_cnt
+
+## At quit: give calls still on their way (the last resume point) a moment
+## to reach the server.
+pub def settle max_ms:i64 -> ()
+  start_ms = datetime.now_utc.timestamp_millis
+  while _in_flight_cnt > 0 and (datetime.now_utc.timestamp_millis - start_ms) < max_ms
+    sync.sleep_ms 20
+
+@test
+def test_servers -> ()
+  assert_eq (normalize_server "ryzen") "http://ryzen:8797"
+  assert_eq (normalize_server "ryzen:9000/") "http://ryzen:9000"
+  assert_eq (normalize_server "https://m.example.org/") "https://m.example.org"
+  assert_eq (normalize_server "  ") ""
+
+test "servers"
+  test_servers
+
+@test
+def test_errors_read_as_sentences -> ()
+  assert_eq (plain_error 400 "that user name and password don't match.") "That user name and password don't match."
+  assert_eq (plain_error 502 "<html>bad gateway</html>") "The server answered 502."
+  assert_eq (plain_error 401 "") "Sign in first."
+
+test "errors_read_as_sentences"
+  test_errors_read_as_sentences
