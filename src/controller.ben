@@ -1285,7 +1285,10 @@ pub def poll_events inout ctl:MatineeController -> bool
       if pos > 0.0 and (ctl.last_session_save_ms == 0 or (now_sv - ctl.last_session_save_ms) >= 5000)
         ctl.last_session_save_ms = now_sv
         save_session_state ctl
-      if pos >= 10.0 and (ctl.play_last_report < 0.0 or (pos - ctl.play_last_report) >= 10.0)
+      mut diff_r = pos - ctl.play_last_report
+      if diff_r < 0.0
+        diff_r = -diff_r
+      if pos >= 10.0 and (ctl.play_last_report < 0.0 or diff_r >= 10.0)
         _post_progress ctl false
       if ctl.player.eof
         ctl.play_ending = true
@@ -2140,5 +2143,15 @@ pub def restore_session_state inout ctl:MatineeController -> ()
 
 pub def cleanup inout ctl:MatineeController -> ()
   save_session_state ctl
+  if ctl.play_info.is_object and (not ctl.play_ending) and ctl.props.playerPos >= 10.0 and ctl.props.playerDur > 0.0 and (not ctl.token.is_empty)
+    info = ctl.play_info
+    body_j = json.from_entries [
+      ("file_id", json.from_i64 ((info.get "file_id").to_i64)),
+      ("position", json.from_f64 ctl.props.playerPos),
+      ("duration", json.from_f64 ctl.props.playerDur),
+      ("ended", json.from_bool false),
+      ("session", info.get "session")
+    ]
+    _ = api.call_as "POST" "/api/progress" (Some body_j) ctl.rust.server ctl.token
   if ctl.player.ready
     mpv.shutdown ctl.player
