@@ -77,13 +77,13 @@ Item {
             mp.setProp("vf", "vapoursynth=" + App.m.env("MATINEE_FRAMEGEN_SCRIPT") + ":buffered-frames=20:concurrent-frames=16")
         } else if (effectiveMotion === "smooth") {
             mp.setProp("vf", "")
-            mp.setProp("hwdec", envHwdec || "auto-safe")
+            mp.setProp("hwdec", envHwdec || "vulkan-copy,auto-safe")
             mp.setProp("video-sync", "display-resample")
             mp.setProp("interpolation", "yes")
             mp.setProp("tscale", "oversample")
         } else {
             mp.setProp("vf", "")
-            mp.setProp("hwdec", envHwdec || "auto-safe")
+            mp.setProp("hwdec", envHwdec || "vulkan-copy,auto-safe")
             mp.setProp("interpolation", "no")
             mp.setProp("video-sync", "audio")
         }

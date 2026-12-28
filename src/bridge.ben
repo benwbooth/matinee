@@ -35,6 +35,7 @@ static mut P_OBJS: Array[i64] = []
 static mut P_PLAYERS: Array[mpv.MpvPlayer] = []
 static mut P_PENDING_PROPS: Array[Array[(String, String)]] = []
 static mut P_FRAME_GEN: Array[i64] = []
+static mut P_BLITTED_GEN: Array[i64] = []
 static mut P_PHYS_W: Array[i64] = []
 static mut P_PHYS_H: Array[i64] = []
 static mut P_LAST_POS: Array[f64] = []
@@ -471,6 +472,7 @@ def _ensure_mpv_player obj:i64 -> i64
   P_PLAYERS.push mpv.new_player
   P_PENDING_PROPS.push []
   P_FRAME_GEN.push 0
+  P_BLITTED_GEN.push 0
   P_PHYS_W.push 0
   P_PHYS_H.push 0
   P_LAST_POS.push -1.0
@@ -609,6 +611,7 @@ def _paint_mpv_gl_view item:i64 cid:i64 x:f64 y:f64 w:f64 h:f64 -> ()
       P_FRAME_GEN[found] = P_FRAME_GEN[found] + 1
   if p.frame_buf != 0 and p.frame_w > 0 and p.frame_h > 0
     ui.ui_blit_custom_surface_gen cid p.frame_buf p.frame_w p.frame_h (x as i64) (y as i64) iw ih P_FRAME_GEN[found] true 0 255
+    P_BLITTED_GEN[found] = P_FRAME_GEN[found]
 
 def _sync_mpv_props obj:i64 p:mpv.MpvPlayer pi:i64 -> ()
   state_edge = (ui_core.peek_bool obj "paused") != p.paused or (ui_core.peek_bool obj "eof") != p.eof or (ui_core.peek_bool obj "idle") != p.idle
@@ -747,7 +750,8 @@ pub def pump -> ()
             P_LAST_INFO_MS[pi] = now_ms
             info_flushed = true
       mut got_frame = false
-      if p.render_ctx != 0 and P_PHYS_W[pi] > 0 and P_PHYS_H[pi] > 0 and ((not p.paused) or changed or p.gl_sync != 0)
+      can_render = P_FRAME_GEN[pi] == P_BLITTED_GEN[pi] or P_FRAME_GEN[pi] == 0
+      if can_render and p.render_ctx != 0 and P_PHYS_W[pi] > 0 and P_PHYS_H[pi] > 0 and ((not p.paused) or changed or p.gl_sync != 0)
         got_frame = mpv.render_frame p P_PHYS_W[pi] P_PHYS_H[pi]
       evts = p.pending_events
       p.pending_events = []
