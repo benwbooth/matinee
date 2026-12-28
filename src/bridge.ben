@@ -27,9 +27,11 @@ static mut M_STATES: Array[MatineeState] = []
 static mut M_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
 static mut M_IMG_IN_FLIGHT: Dict[String, bool] = Dict.new ()
 static mut M_IMG_REGISTERED: Dict[String, bool] = Dict.new ()
+static mut M_IMG_WORK_TX: Array[Channel[String]] = []
 
 static mut P_OBJS: Array[i64] = []
 static mut P_PLAYERS: Array[mpv.MpvPlayer] = []
+static mut P_PENDING_PROPS: Array[Array[(String, String)]] = []
 static mut P_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
 
 static mut G_REGISTERED: bool = false
@@ -284,6 +286,48 @@ def m_url r:ui_js.HostReq -> ui_js.Val
   srv = ui_core.peek_str r.h "server"
   ui_js.str "$srv$p"
 
+def _ensure_img_workers idx:i64 -> Channel[String]
+  if not M_IMG_WORK_TX.is_empty
+    return M_IMG_WORK_TX[0]
+  ch = channel
+  M_IMG_WORK_TX.push ch.0
+  rx = ch.1
+  tx_ui = M_STATES[idx].tx
+  mut w: i64 = 0
+  while w < 4
+    w_rx = rx
+    w_ui = tx_ui
+    _ = spawn fn () -> ()
+      cache_dir = _cache_img_dir
+      _ = fs.mkdir_p cache_dir
+      while true
+        match w_rx.recv
+          Some(job_raw) ->
+            if let Ok(jv) = json.try_parse job_raw
+              remote_url = (jv.get "url").to_str
+              uri = (jv.get "uri").to_str
+              cache_file = (jv.get "path").to_str
+              tok = api.get_auth.token
+              mut hdrs: Array[String] = []
+              if not tok.is_empty
+                hdrs.push "Cookie: ${api.COOKIE}=$tok"
+              mut opts = http_client.default_options 30000
+              opts.connect_timeout_ms = 8000
+              resp = http_client.request_with_options "GET" remote_url "" hdrs opts
+              if resp.status >= 200 and resp.status < 300 and (not resp.body.is_empty)
+                tmp = "$cache_file.new"
+                if let Ok(_) = fs.write_text tmp resp.body
+                  _ = fs.rename (Path tmp) (Path cache_file)
+                  _send_msg w_ui [
+                    ("kind", json.from_str "img_ready"),
+                    ("uri", json.from_str uri),
+                    ("path", json.from_str cache_file)
+                  ]
+          None ->
+            break
+    w += 1
+  ch.0
+
 def m_img r:ui_js.HostReq -> ui_js.Val
   idx = _ensure_matinee r.h
   src = ui_js.to_str (ui_js.arg r.args 0)
@@ -309,25 +353,12 @@ def m_img r:ui_js.HostReq -> ui_js.Val
     return ui_js.str uri
   if not (M_IMG_IN_FLIGHT.contains uri)
     M_IMG_IN_FLIGHT[uri] = true
-    tok = api.get_auth.token
-    tx = M_STATES[idx].tx
-    _ = spawn fn () -> ()
-      _ = fs.mkdir_p cache_dir
-      mut hdrs: Array[String] = []
-      if not tok.is_empty
-        hdrs.push "Cookie: ${api.COOKIE}=$tok"
-      mut opts = http_client.default_options 30000
-      opts.connect_timeout_ms = 8000
-      resp = http_client.request_with_options "GET" remote_url "" hdrs opts
-      if resp.status >= 200 and resp.status < 300 and (not resp.body.is_empty)
-        tmp = "$cache_file.new"
-        if let Ok(_) = fs.write_text tmp resp.body
-          _ = fs.rename (Path tmp) (Path cache_file)
-          _send_msg tx [
-            ("kind", json.from_str "img_ready"),
-            ("uri", json.from_str uri),
-            ("path", json.from_str cache_file)
-          ]
+    wtx = _ensure_img_workers idx
+    _send_msg wtx [
+      ("url", json.from_str remote_url),
+      ("uri", json.from_str uri),
+      ("path", json.from_str cache_file)
+    ]
   ui_js.str uri
 
 def m_auth_header _r:ui_js.HostReq -> ui_js.Val
@@ -385,6 +416,7 @@ def _ensure_mpv_player obj:i64 -> i64
   idx = P_OBJS.length
   P_OBJS.push obj
   P_PLAYERS.push mpv.new_player
+  P_PENDING_PROPS.push []
   P_OBJ_TO_IDX[obj] = idx
   idx
 
@@ -396,6 +428,10 @@ def _ensure_mpv_initialized idx:i64 -> ()
   P_PLAYERS[idx] = p
   if ok
     ui_core.write_raw P_OBJS[idx] "handle" (ui_js.num (p.handle as f64))
+    pending = P_PENDING_PROPS[idx]
+    P_PENDING_PROPS[idx] = []
+    for kv in pending
+      mpv.set_prop P_PLAYERS[idx] kv.0 kv.1
 
 def _init_mpv_player obj:i64 -> ()
   _ = _ensure_mpv_player obj
@@ -434,10 +470,12 @@ def mp_command r:ui_js.HostReq -> ui_js.Val
 
 def mp_set_prop r:ui_js.HostReq -> ui_js.Val
   idx = _ensure_mpv_player r.h
-  _ensure_mpv_initialized idx
   name = ui_js.to_str (ui_js.arg r.args 0)
   val = ui_js.to_str (ui_js.arg r.args 1)
-  mpv.set_prop P_PLAYERS[idx] name val
+  if P_PLAYERS[idx].ready
+    mpv.set_prop P_PLAYERS[idx] name val
+  else
+    P_PENDING_PROPS[idx].push (name, val)
   ui_js.Val.Undef
 
 def mp_fetch r:ui_js.HostReq -> ui_js.Val
