@@ -220,7 +220,7 @@ Item {
                     Column {
                         id: wHead
                         x: 10; y: 8
-                        GLabel { text: Qt.formatDate(parent.parent.day, "ddd").toUpperCase(); color: parent.parent.today ? Theme.accentBright : Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true }
+                        GLabel { text: (Qt.formatDate(parent.parent.day, "ddd") || "").toUpperCase(); color: parent.parent.today ? Theme.accentBright : Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true }
                         GLabel { text: parent.parent.day.getDate(); font.pixelSize: Theme.large; font.bold: true; color: parent.parent.today ? Theme.accentBright : Theme.fg }
                     }
                     ListView {

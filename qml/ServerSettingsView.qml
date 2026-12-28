@@ -145,7 +145,7 @@ Item {
                         id: secCol
                         x: 16; y: 12
                         width: parent.width - 32
-                        GLabel { text: modelData.toUpperCase(); color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; font.letterSpacing: 1; bottomPadding: 6 }
+                        GLabel { text: String(modelData || "").toUpperCase(); color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; font.letterSpacing: 1; bottomPadding: 6 }
                         Repeater {
                             model: sv.shown.filter(s => s.section === modelData)
                             delegate: SettingRow { width: secCol.width; setting: modelData; view: sv }

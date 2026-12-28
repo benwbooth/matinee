@@ -37,7 +37,7 @@ Rectangle {
                     font.weight: b.index === seg.current ? Font.DemiBold : Font.Normal
                 }
                 onClicked: seg.picked(b.index)
-                GTip { visible: b.hovered && (b.modelData.tip || "") !== ""; text: b.modelData.tip || "" }
+                GTip { visible: b.hovered && ((b.modelData && b.modelData.tip) || "") !== ""; text: (b.modelData && b.modelData.tip) || "" }
             }
         }
     }

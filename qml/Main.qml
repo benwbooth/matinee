@@ -432,7 +432,7 @@ ApplicationWindow {
                             GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                             GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
                         }
-                        GTip { visible: rowHover.hovered; text: Help.tip(parent.modelData.tip, parent.modelData.id) }
+                        GTip { visible: rowHover.hovered; text: (parent && parent.modelData) ? Help.tip(parent.modelData.tip, parent.modelData.id) : "" }
                     }
                 }
                 Item { width: 1; height: 12 }
@@ -461,7 +461,7 @@ ApplicationWindow {
                             GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
                             GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
                         }
-                        GTip { visible: rowHover2.hovered; text: parent.modelData.tip }
+                        GTip { visible: rowHover2.hovered; text: (parent && parent.modelData) ? parent.modelData.tip : "" }
                     }
                 }
             }
