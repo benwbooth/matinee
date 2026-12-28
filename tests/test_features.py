@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,29 @@ TINY_PNG = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
     b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00"
     b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+# 120-second 8 kHz 8-bit mono silence WAV for real libmpv seeking tests.
+TEST_WAV_DURATION = 120
+_WAV_DATA_LEN = 8000 * TEST_WAV_DURATION
+TEST_WAV_BYTES = (
+    struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + _WAV_DATA_LEN,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        8000,
+        8000,
+        1,
+        8,
+        b"data",
+        _WAV_DATA_LEN,
+    )
+    + b"\x80" * _WAV_DATA_LEN
 )
 
 
@@ -331,15 +355,58 @@ class MockMatineeHandler(BaseHTTPRequestHandler):
                 ]
             )
             return
+        if path == "/api/stream/test.wav":
+            rng = self.headers.get("Range", "")
+            start, end, status = 0, len(TEST_WAV_BYTES) - 1, 200
+            if rng.startswith("bytes="):
+                part = rng[6:].split(",", 1)[0]
+                a, b = part.split("-", 1)
+                if a:
+                    start = int(a)
+                if b:
+                    end = int(b)
+                end = min(end, len(TEST_WAV_BYTES) - 1)
+                status = 206
+            chunk = TEST_WAV_BYTES[start : end + 1]
+            self.send_response(status)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(TEST_WAV_BYTES)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
         if path == "/api/calendar/feed":
             self._send_json({"url": ""})
             return
         self._send_json({})
 
     def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length > 0:
             self.rfile.read(length)
+        if parsed.path == "/api/play":
+            self._send_json(
+                {
+                    "url": "/api/stream/test.wav",
+                    "method": "direct",
+                    "hls": False,
+                    "start": 0,
+                    "resume": 0,
+                    "duration": TEST_WAV_DURATION,
+                    "file_id": 501,
+                    "session": "test-seek-session",
+                    "title": "Dune: Part Two",
+                    "subtitle": "",
+                    "subtitles": [],
+                }
+            )
+            return
+        self._send_json({"ok": True})
+
+    def do_DELETE(self) -> None:  # noqa: N802
         self._send_json({"ok": True})
 
 
@@ -397,12 +464,15 @@ def run_probe(
     name: str,
     server_url: str,
     timeout: int = 45,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, list[str], list[str]]:
     pdir = td / name
     pdir.mkdir(parents=True, exist_ok=True)
     spath = pdir / "probe.txt"
     spath.write_text("\n".join(script_lines) + "\n")
     env = isolated_env(pdir, spath, pdir, server_url=server_url)
+    if extra_env:
+        env.update(extra_env)
     r = subprocess.run([binary], env=env, capture_output=True, text=True, timeout=timeout)
     crash_dir = pdir / "crashes"
     crashes = [p.name for p in crash_dir.iterdir() if p.is_file()] if crash_dir.exists() else []
@@ -884,6 +954,128 @@ def main() -> int:
                 return f"10 rows x 20 items rendered in {discover_ms:.0f}ms (budget < 750ms)"
 
             record("discover_load_speed", test_discover_load_speed)
+
+            # 14. Player seeking (click-to-seek, drag-to-seek, Left/Right, J/L, Shift+Left/Right, 0-9)
+            def test_player_seeking() -> str:
+                def parse_clock(s: str) -> int:
+                    parts = [int(x) for x in s.strip().split(":")]
+                    return parts[0] * 60 + parts[1] if len(parts) == 2 else parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+                def elapsed_sec(root: dict[str, Any]) -> int:
+                    for p, n in walk_tree(root):
+                        if "Row#seekRow/GLabel" in p and n.get("text") and not str(n.get("text")).startswith("−"):
+                            return parse_clock(str(n["text"]))
+                    raise AssertionError("elapsed GLabel not found in PlayerView seekRow")
+
+                play_env = {
+                    "MATINEE_PLAYER_AO": "null",
+                    "MATINEE_TEST": 'play={"title_id":101};wait=999',
+                }
+                r0, d0, c0, js0 = run_probe(
+                    binary,
+                    ["wait 2200", "paint", "dump p_init", "quit"],
+                    td,
+                    "pass_seek_discover",
+                    server_url,
+                    extra_env=play_env,
+                )
+                assert_clean("player_seeking_discover", r0, c0, js0, baseline_js)
+                p_init = load_dump(d0 / "p_init.json")
+                seek_hit = find_first(p_init, lambda p, n: "Row#seekRow" in p and n.get("t") == "GSlider")
+                assert seek_hit is not None, "GSlider inside PlayerView seekRow not found"
+                sn = seek_hit[1]
+                sx50 = round(float(sn["x"]) + float(sn["w"]) * 0.50)
+                sx75 = round(float(sn["x"]) + float(sn["w"]) * 0.75)
+                sy = round(float(sn["y"]) + float(sn["h"]) * 0.50)
+
+                r, d, c, js = run_probe(
+                    binary,
+                    [
+                        "wait 2200",
+                        "paint",
+                        "dump s0_start",
+                        f"click {sx50} {sy}",
+                        "wait 500",
+                        "paint",
+                        "dump s1_click50",
+                        f"press {sx50} {sy}",
+                        f"move {sx75} {sy}",
+                        "paint",
+                        "dump s2a_drag_preview",
+                        f"release {sx75} {sy}",
+                        "wait 500",
+                        "paint",
+                        "dump s2b_drag75",
+                        "key 2",
+                        "wait 500",
+                        "paint",
+                        "dump s3_key2",
+                        "key Right shift",
+                        "wait 500",
+                        "paint",
+                        "dump s4_shift_right",
+                        "key Left shift",
+                        "wait 500",
+                        "paint",
+                        "dump s5_shift_left",
+                        "key Right",
+                        "wait 500",
+                        "paint",
+                        "dump s6_right",
+                        "key l",
+                        "wait 500",
+                        "paint",
+                        "dump s7_key_l",
+                        "key Left",
+                        "wait 500",
+                        "paint",
+                        "dump s8_left",
+                        "key j",
+                        "wait 500",
+                        "paint",
+                        "dump s9_key_j",
+                        "quit",
+                    ],
+                    td,
+                    "pass_player_seeking",
+                    server_url,
+                    extra_env=play_env,
+                )
+                assert_clean("player_seeking", r, c, js, baseline_js)
+
+                t = {
+                    k: elapsed_sec(load_dump(d / f"{k}.json"))
+                    for k in (
+                        "s0_start",
+                        "s1_click50",
+                        "s2a_drag_preview",
+                        "s2b_drag75",
+                        "s3_key2",
+                        "s4_shift_right",
+                        "s5_shift_left",
+                        "s6_right",
+                        "s7_key_l",
+                        "s8_left",
+                        "s9_key_j",
+                    )
+                }
+                assert 55 <= t["s1_click50"] <= 65, f"click 50% expected ~60s, got {t}"
+                assert 85 <= t["s2a_drag_preview"] <= 95, f"drag 75% preview expected ~90s, got {t}"
+                assert 85 <= t["s2b_drag75"] <= 95, f"drag 75% release expected ~90s, got {t}"
+                assert 20 <= t["s3_key2"] <= 28, f"key 2 (20%) expected ~24s, got {t}"
+                assert 24 <= (t["s4_shift_right"] - t["s3_key2"]) <= 36, f"Shift+Right expected +30s, got {t}"
+                assert -36 <= (t["s5_shift_left"] - t["s4_shift_right"]) <= -24, f"Shift+Left expected -30s, got {t}"
+                assert 6 <= (t["s6_right"] - t["s5_shift_left"]) <= 15, f"Right expected +10s, got {t}"
+                assert 6 <= (t["s7_key_l"] - t["s6_right"]) <= 15, f"L expected +10s, got {t}"
+                assert -15 <= (t["s8_left"] - t["s7_key_l"]) <= -6, f"Left expected -10s, got {t}"
+                assert -15 <= (t["s9_key_j"] - t["s8_left"]) <= -6, f"J expected -10s, got {t}"
+                return (
+                    f"click50={t['s1_click50']}s, drag75={t['s2b_drag75']}s, key2={t['s3_key2']}s, "
+                    f"Shift+R={t['s4_shift_right']}s, Shift+L={t['s5_shift_left']}s, "
+                    f"R={t['s6_right']}s, L={t['s7_key_l']}s, Left={t['s8_left']}s, J={t['s9_key_j']}s"
+                )
+
+            record("player_seeking", test_player_seeking)
 
     finally:
         srv.shutdown()

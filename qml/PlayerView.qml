@@ -243,8 +243,18 @@ Item {
     function setSubScale(v) { subPanel.setScale(v) }                // tests
     function showSubtitles() { subPanel.visible = true; poke() }   // tests
     function showInfo() { infoPanel.visible = true; poke() }        // tests
-    function seekBy(s) { mp.command(JSON.stringify(["seek", String(s), "relative"])); poke() }
-    function seekTo(abs) { mp.command(JSON.stringify(["seek", String(Math.max(0, abs - offset)), "absolute"])); poke() }
+    function seekBy(s) {
+        const next = position + s
+        position = total > 0 ? Math.max(0, Math.min(total, next)) : Math.max(0, next)
+        mp.command(JSON.stringify(["seek", String(s), "relative"]))
+        poke()
+    }
+    function seekTo(abs) {
+        const target = total > 0 ? Math.max(0, Math.min(total, abs)) : Math.max(0, abs)
+        position = target
+        mp.command(JSON.stringify(["seek", String(Math.max(0, target - offset)), "absolute"]))
+        poke()
+    }
     // mpv flips it itself: reading mp.paused first (it lags a moment) made
     // quick presses pause twice or do nothing.
     function togglePause() { mp.command(JSON.stringify(["cycle", "pause"])); poke() }
@@ -444,7 +454,7 @@ Item {
         function onHeightChanged() { pv.liftSubtitles() }
     }
     function poke() { controlsShown = true; hideTimer.restart() }
-    Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu) pv.controlsShown = false }
+    Timer { id: hideTimer; interval: 3000; onTriggered: if (!mp.paused && !anyMenu && !seek.pressed) pv.controlsShown = false }
     readonly property bool anyMenu: subMenu.visible || audioMenu.visible || subPanel.visible
     MouseArea {
         anchors.fill: parent
@@ -511,24 +521,34 @@ Item {
             height: Math.round(24 * Theme.pt)
             width: parent.width - 40
             spacing: 12
-            GLabel { id: elapsed; anchors.verticalCenter: parent.verticalCenter; text: App.clock(pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
+            GLabel { id: elapsed; anchors.verticalCenter: parent.verticalCenter; text: App.clock(seek.pressed && seek.pendingSeek >= 0 ? seek.pendingSeek : pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
             GSlider {
                 // The arrow keys seek ±10 s (Keys below): a focused slider
                 // took them for itself (a nudge of its own).
                 focusPolicy: Qt.NoFocus
                 id: seek
+                property real pendingSeek: -1
                 // Whatever the two times leave (they grow with hours).
                 width: parent.width - elapsed.implicitWidth - remaining.implicitWidth - 2 * parent.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 from: 0
                 to: Math.max(1, pv.total)
-                value: pressed ? value : pv.position
+                value: pressed && pendingSeek >= 0 ? pendingSeek : pv.position
                 tip: "Drag to jump"
                 fill: Theme.accent
-                onMoved: pv.poke()
-                onPressedChanged: if (!pressed) pv.seekTo(value)
+                onMoved: { pendingSeek = value; pv.poke() }
+                onPressedChanged: {
+                    if (pressed) {
+                        pendingSeek = value
+                        pv.poke()
+                    } else if (pendingSeek >= 0) {
+                        const target = pendingSeek
+                        pendingSeek = -1
+                        pv.seekTo(target)
+                    }
+                }
             }
-            GLabel { id: remaining; anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(pv.total - pv.position); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
+            GLabel { id: remaining; anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(Math.max(0, pv.total - (seek.pressed && seek.pendingSeek >= 0 ? seek.pendingSeek : pv.position))); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
         }
         Row {
             x: 16
@@ -784,26 +804,48 @@ Item {
     Keys.onPressed: e => {
         if (!pv.active) return
         const k = e.key
+        const mods = e.modifiers || 0
+        const shift = Math.floor(mods / 33554432) % 2 === 1
+        const noCtrlAlt = Math.floor(mods / 67108864) === 0
+        const isLeft = k === Qt.Key_Left || k === 16777234
+        const isRight = k === Qt.Key_Right || k === 16777236
+        const isUp = k === Qt.Key_Up || k === 16777235
+        const isDown = k === Qt.Key_Down || k === 16777237
+        const isJ = k === Qt.Key_J || k === 74
+        const isL = k === Qt.Key_L || k === 76
+        const isK = k === Qt.Key_K || k === 75
+        const isM = k === Qt.Key_M || k === 77
+        const isF = k === Qt.Key_F || k === 70
+        const isC = k === Qt.Key_C || k === 67
+        const isI = k === Qt.Key_I || k === 73
+        const isS = k === Qt.Key_S || k === 83
+        const isA = k === Qt.Key_A || k === 65
+        const isN = k === Qt.Key_N || k === 78
+        const isBrLeft = k === Qt.Key_BracketLeft || k === 91
+        const isBrRight = k === Qt.Key_BracketRight || k === 93
         // A held key repeats: only seeking and volume should (Space held a
         // moment too long played, then paused again).
-        if (e.isAutoRepeat && [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_J, Qt.Key_L, Qt.Key_BracketLeft, Qt.Key_BracketRight].indexOf(k) < 0) { e.accepted = true; return }
+        if (e.isAutoRepeat && !(isLeft || isRight || isUp || isDown || isJ || isL || isBrLeft || isBrRight)) { e.accepted = true; return }
         let done = true
-        if (k === Qt.Key_Space || k === Qt.Key_K) togglePause()
-        else if (k === Qt.Key_Left || k === Qt.Key_J) seekBy(-10)
-        else if (k === Qt.Key_Right || k === Qt.Key_L) seekBy(10)
-        else if (k === Qt.Key_Up) { mp.setProp("volume", String(Math.min(130, mp.volume + 5))); toast.show("Volume " + Math.round(Math.min(130, mp.volume + 5)) + "%") }
-        else if (k === Qt.Key_Down) { mp.setProp("volume", String(Math.max(0, mp.volume - 5))); toast.show("Volume " + Math.round(Math.max(0, mp.volume - 5)) + "%") }
-        else if (k === Qt.Key_M) mp.setProp("mute", mp.muted ? "no" : "yes")
-        else if (k === Qt.Key_F) toggleFullScreen()
-        else if (k === Qt.Key_C) toggleAutoCrop()
-        else if (k === Qt.Key_I) infoPanel.visible = !infoPanel.visible
-        else if (k === Qt.Key_S) cycle("sub")
-        else if (k === Qt.Key_BracketLeft || k === Qt.Key_BracketRight) {
-            const s = subPanel.setScale(subPanel.subScale + (k === Qt.Key_BracketRight ? 1 : -1) * (subPanel.subScale > 0.5 || (k === Qt.Key_BracketRight && subPanel.subScale >= 0.5) ? 0.1 : 0.05))
+        if (k === Qt.Key_Space || isK) togglePause()
+        else if (isLeft || isJ) seekBy(shift ? -30 : -10)
+        else if (isRight || isL) seekBy(shift ? 30 : 10)
+        else if (noCtrlAlt && !shift && k >= 48 && k <= 57) {
+            if (pv.total > 0) seekTo(pv.total * (k - 48) / 10)
+        }
+        else if (isUp) { mp.setProp("volume", String(Math.min(130, mp.volume + 5))); toast.show("Volume " + Math.round(Math.min(130, mp.volume + 5)) + "%") }
+        else if (isDown) { mp.setProp("volume", String(Math.max(0, mp.volume - 5))); toast.show("Volume " + Math.round(Math.max(0, mp.volume - 5)) + "%") }
+        else if (isM) mp.setProp("mute", mp.muted ? "no" : "yes")
+        else if (isF) toggleFullScreen()
+        else if (isC) toggleAutoCrop()
+        else if (isI) infoPanel.visible = !infoPanel.visible
+        else if (isS) cycle("sub")
+        else if (isBrLeft || isBrRight) {
+            const s = subPanel.setScale(subPanel.subScale + (isBrRight ? 1 : -1) * (subPanel.subScale > 0.5 || (isBrRight && subPanel.subScale >= 0.5) ? 0.1 : 0.05))
             toast.show("Subtitle size " + Math.round(s * 100) + "%")
         }
-        else if (k === Qt.Key_A) cycle("audio")
-        else if (k === Qt.Key_N) playNext()
+        else if (isA) cycle("audio")
+        else if (isN) playNext()
         else if (k === Qt.Key_Escape) {
             const w = pv.Window.window
             if (w && w.visibility === Window.FullScreen) w.showNormal(); else stop()
