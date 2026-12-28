@@ -77,7 +77,10 @@ Item {
             GLabel { anchors.centerIn: parent; text: "🔒"; font.pixelSize: 28 }
         }
         GButton {
-            visible: card.hovered && card.item.playable === true && card.item.locked !== true
+            readonly property bool showPlay: card.hovered && card.item.playable === true && card.item.locked !== true
+            opacity: showPlay ? 1 : 0
+            visible: opacity > 0.01
+            Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
             anchors.centerIn: parent
             width: 48; height: 48
             capsule: true
