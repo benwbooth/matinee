@@ -172,7 +172,12 @@ Item {
         model: dv.results !== null ? [{ key: "results", title: dv.results.length ? "Results for “" + dv.query.trim() + "”" : "Nothing found for “" + dv.query.trim() + "”", items: dv.results }]
              : (dv.rows || [])
         delegate: Column {
+            id: rowDel
+            required property int index
             required property var modelData
+            property bool mounted: index < 4 || (index * 300 <= list.contentY + list.height + 400)
+            onMountedChanged: if (mounted) everMounted = true
+            property bool everMounted: index < 4
             width: list.width
             spacing: 10
             Row {
@@ -201,7 +206,7 @@ Item {
                     topMargin: 6
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
-                    model: modelData.items
+                    model: rowDel.everMounted ? modelData.items : []
                     delegate: DiscoverCard {
                         required property var modelData
                         item: modelData

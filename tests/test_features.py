@@ -93,6 +93,8 @@ MOCK_SHOWS = [
 
 
 class MockMatineeHandler(BaseHTTPRequestHandler):
+    last_discover_ts: float = 0.0
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
@@ -251,24 +253,51 @@ class MockMatineeHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/discover":
-            self._send_json(
-                [
+            MockMatineeHandler.last_discover_ts = time.monotonic()
+            rows = [
+                {
+                    "key": "trending",
+                    "title": "Trending Now",
+                    "items": [
+                        {
+                            "name": "Project Hail Mary" if i == 0 else f"Trending Title {i}",
+                            "title": "Project Hail Mary" if i == 0 else f"Trending Title {i}",
+                            "kind": "movie" if i % 2 == 0 else "series",
+                            "year": 2026 - (i % 5),
+                            "rating": 8.8 - (i % 10) * 0.1,
+                            "tmdb_id": 9901 + i,
+                            "poster": f"/api/img/{9901 + i}/poster.png",
+                            "overview": "A thrilling sci-fi adventure across deep space.",
+                            "status": "available" if i % 3 == 0 else "",
+                            "on_video": i % 2 == 0,
+                        }
+                        for i in range(20)
+                    ],
+                }
+            ]
+            for r in range(1, 10):
+                rows.append(
                     {
-                        "key": "trending",
-                        "title": "Trending Now",
+                        "key": f"row_{r}",
+                        "title": f"Discover Row {r}",
                         "items": [
                             {
-                                "title": "Project Hail Mary",
-                                "kind": "movie",
-                                "year": 2026,
-                                "rating": 8.8,
-                                "tmdb_id": 9901,
-                                "poster": "/api/img/9901/poster.png",
+                                "name": f"Discover Title {r}-{i}",
+                                "title": f"Discover Title {r}-{i}",
+                                "kind": "movie" if i % 2 == 0 else "series",
+                                "year": 2024,
+                                "rating": 8.1,
+                                "tmdb_id": 10000 + r * 100 + i,
+                                "poster": f"/api/img/{10000 + r * 100 + i}/poster.png",
+                                "overview": "Mock discover overview.",
+                                "status": "",
+                                "on_video": False,
                             }
+                            for i in range(20)
                         ],
                     }
-                ]
-            )
+                )
+            self._send_json(rows)
             return
         if path == "/api/discover/genres":
             self._send_json(["Sci-Fi", "Drama", "Action"])
@@ -794,6 +823,67 @@ def main() -> int:
                 return f"clicked ChromeButtons close at ({cx},{cy}), clean exit rc=0"
 
             record("window_close", test_window_close)
+
+            # 12. Fullscreen toggle via Ctrl+Shift+F (Window.FullScreen <-> Window.Windowed)
+            def test_fullscreen_toggle() -> str:
+                r, d, c, js = run_probe(
+                    binary,
+                    [
+                        "wait 400",
+                        "paint",
+                        "dump fs_init",
+                        "key F ctrl+shift",
+                        "wait 150",
+                        "paint",
+                        "dump fs_on",
+                        "key F ctrl+shift",
+                        "wait 150",
+                        "paint",
+                        "dump fs_off",
+                        "quit",
+                    ],
+                    td,
+                    "pass_fullscreen",
+                    server_url,
+                )
+                assert_clean("fullscreen_toggle", r, c, js, baseline_js)
+                v_init = json.loads((d / "fs_init.json").read_text())[0].get("visibility")
+                v_on = json.loads((d / "fs_on.json").read_text())[0].get("visibility")
+                v_off = json.loads((d / "fs_off.json").read_text())[0].get("visibility")
+                assert v_init == 2, f"expected initial visibility=2 (Windowed), got {v_init}"
+                assert v_on == 5, f"expected fullscreen visibility=5 (FullScreen), got {v_on}"
+                assert v_off == 2, f"expected restored visibility=2 (Windowed), got {v_off}"
+                return f"visibility transitioned {v_init} -> {v_on} (FullScreen) -> {v_off} (Windowed)"
+
+            record("fullscreen_toggle", test_fullscreen_toggle)
+
+            # 13. Discover pane load speed (10 rows x 20 items = 200 cards)
+            def test_discover_load_speed() -> str:
+                dx, dy = find_sidebar_item(init_root, "Discover")
+                MockMatineeHandler.last_discover_ts = 0.0
+                r, _, c, js = run_probe(
+                    binary,
+                    [
+                        "wait 400",
+                        "paint",
+                        f"click {dx} {dy}",
+                        "wait 200",
+                        "paint",
+                        "quit",
+                    ],
+                    td,
+                    "pass_discover_speed",
+                    server_url,
+                )
+                done_ts = time.monotonic()
+                assert_clean("discover_load_speed", r, c, js, baseline_js)
+                assert MockMatineeHandler.last_discover_ts > 0.0, "/api/discover was never requested"
+                # Elapsed from /api/discover response to painted frame + quit (minus 200ms probe wait)
+                discover_ms = max(0.0, (done_ts - MockMatineeHandler.last_discover_ts) * 1000.0 - 200.0)
+                assert discover_ms < 750.0, f"Discover 10x20 load too slow: {discover_ms:.0f}ms (budget < 750ms)"
+                return f"10 rows x 20 items rendered in {discover_ms:.0f}ms (budget < 750ms)"
+
+            record("discover_load_speed", test_discover_load_speed)
 
     finally:
         srv.shutdown()

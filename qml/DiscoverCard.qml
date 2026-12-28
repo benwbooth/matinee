@@ -104,47 +104,50 @@ Item {
             color: Qt.rgba(0.05, 0.58, 0.53, 0.95)
             GLabel { id: videoText; anchors.centerIn: parent; text: "ON VIDEO"; color: "white"; font.pixelSize: 9.5 * Theme.pt; font.weight: Font.Black; font.letterSpacing: 0.8 }
         }
-        // Details and actions on hover.
-        Rectangle {
+        // Details and actions on hover (lazily instantiated so Discover rows stay snappy).
+        Loader {
             anchors.fill: parent
-            opacity: dc.hovered ? 1 : 0
-            visible: opacity > 0
-            Behavior on opacity { NumberAnimation { duration: 140 } }
-            gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(0.04, 0.04, 0.06, 0.35) }
-                GradientStop { position: 0.45; color: Qt.rgba(0.04, 0.04, 0.06, 0.85) }
-                GradientStop { position: 1.0; color: Qt.rgba(0.04, 0.04, 0.06, 0.97) }
-            }
-            Column {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                anchors.margins: 10
-                spacing: 4
-                GLabel {
-                    width: parent.width
-                    text: [dc.item.year ? String(dc.item.year) : "", dc.item.on_video ? (dc.item.video_date ? "on video since " + dc.item.video_date : "on video") : ""].filter(t => t).join(" · ")
-                    color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; wrapMode: Text.Wrap; visible: text !== ""
-                }
-                GLabel { width: parent.width; text: dc.item.name || ""; font.bold: true; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 2 }
-                GLabel {
-                    width: parent.width
-                    text: dc.item.overview || ""
-                    color: Qt.rgba(1, 1, 1, 0.78)
-                    font.pixelSize: Theme.caption
-                    wrapMode: Text.Wrap
-                    elide: Text.ElideRight
-                    maximumLineCount: 4
-                    visible: text !== ""
-                }
-                Flow {
-                    width: parent.width
-                    spacing: 5
-                    topPadding: 4
-                    CardButton { visible: dc.canAdd; primary: true; text: dc.owner ? "＋ Add" : "Request"; tip: dc.owner ? "Add it: Matinee watches for it and downloads it" : "Ask for it to be added"; onClicked: dc.add(dc.item) }
-                    CardButton { visible: !dc.kid; text: "▶ Stream"; tip: "Stream it now: nothing is saved on the drive"; onClicked: dc.stream(dc.item) }
-                    CardButton { visible: dc.kid; primary: true; text: "Ask"; tip: "A grown-up gets a message and can say yes"; onClicked: dc.open(dc.item) }
-                    CardButton { text: dc.item.on_watchlist ? "✓" : "☆"; tip: dc.item.on_watchlist ? "On your watchlist" : "Add to your watchlist"; onClicked: dc.watchlist(dc.item) }
+            active: dc.hovered
+            sourceComponent: Component {
+                Rectangle {
+                    anchors.fill: parent
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: Qt.rgba(0.04, 0.04, 0.06, 0.35) }
+                        GradientStop { position: 0.45; color: Qt.rgba(0.04, 0.04, 0.06, 0.85) }
+                        GradientStop { position: 1.0; color: Qt.rgba(0.04, 0.04, 0.06, 0.97) }
+                    }
+                    Column {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 10
+                        spacing: 4
+                        GLabel {
+                            width: parent.width
+                            text: [dc.item.year ? String(dc.item.year) : "", dc.item.on_video ? (dc.item.video_date ? "on video since " + dc.item.video_date : "on video") : ""].filter(t => t).join(" · ")
+                            color: Theme.fgSecondary; font.pixelSize: Theme.caption; font.bold: true; wrapMode: Text.Wrap; visible: text !== ""
+                        }
+                        GLabel { width: parent.width; text: dc.item.name || ""; font.bold: true; wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 2 }
+                        GLabel {
+                            width: parent.width
+                            text: dc.item.overview || ""
+                            color: Qt.rgba(1, 1, 1, 0.78)
+                            font.pixelSize: Theme.caption
+                            wrapMode: Text.Wrap
+                            elide: Text.ElideRight
+                            maximumLineCount: 4
+                            visible: text !== ""
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: 5
+                            topPadding: 4
+                            CardButton { visible: dc.canAdd; primary: true; text: dc.owner ? "＋ Add" : "Request"; tip: dc.owner ? "Add it: Matinee watches for it and downloads it" : "Ask for it to be added"; onClicked: dc.add(dc.item) }
+                            CardButton { visible: !dc.kid; text: "▶ Stream"; tip: "Stream it now: nothing is saved on the drive"; onClicked: dc.stream(dc.item) }
+                            CardButton { visible: dc.kid; primary: true; text: "Ask"; tip: "A grown-up gets a message and can say yes"; onClicked: dc.open(dc.item) }
+                            CardButton { text: dc.item.on_watchlist ? "✓" : "☆"; tip: dc.item.on_watchlist ? "On your watchlist" : "Add to your watchlist"; onClicked: dc.watchlist(dc.item) }
+                        }
+                    }
                 }
             }
         }
