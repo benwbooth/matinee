@@ -136,6 +136,7 @@ def _load_egl_syms tbl:i64 -> bool
     _mset tbl 60 (_egl_proc fn_egp "glClientWaitSync")
     _mset tbl 61 (_egl_proc fn_egp "glDeleteSync")
     _mset tbl 62 (_egl_proc fn_egp "glDeleteBuffers")
+    _mset tbl 63 (_egl_proc fn_egp "glFlush")
   (_mget tbl 25) != 0 and (_mget tbl 26) != 0 and (_mget tbl 27) != 0 and (_mget tbl 28) != 0 and (_mget tbl 29) != 0 and (_mget tbl 30) != 0 and (_mget tbl 31) != 0 and (_mget tbl 32) != 0 and (_mget tbl 33) != 0 and (_mget tbl 34) != 0 and (_mget tbl 35) != 0 and (_mget tbl 36) != 0 and (_mget tbl 37) != 0 and (_mget tbl 38) != 0 and (_mget tbl 39) != 0 and (_mget tbl 40) != 0 and (_mget tbl 41) != 0 and (_mget tbl 54) != 0 and (_mget tbl 55) != 0 and (_mget tbl 56) != 0 and (_mget tbl 57) != 0 and (_mget tbl 58) != 0 and (_mget tbl 59) != 0 and (_mget tbl 60) != 0 and (_mget tbl 61) != 0
 
 def _ensure_wl_display tbl:i64 -> i64
@@ -1177,6 +1178,7 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
   fn_waitsync = _mget tbl 60
   fn_delsync = _mget tbl 61
   fn_delbuf = _mget tbl 62
+  fn_flush = _mget tbl 63
   fn_report = _mget tbl 19
   need_bytes = w * h * 4
   mut resized = false
@@ -1232,7 +1234,7 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
   if p.gl_sync != 0
     mut st: i64 = 0
     unsafe
-      st = _s32_gl (ffi.call3 fn_waitsync p.gl_sync 0 0)
+      st = _s32_gl (ffi.call3 fn_waitsync p.gl_sync 1 0)
     if st == 37146 or st == 37148
       unsafe
         _ = ffi.call2 fn_bindbuf 35051 p.gl_pbo
@@ -1244,6 +1246,9 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
         _ = ffi.call2 fn_bindbuf 35051 0
         _ = ffi.call1 fn_delsync p.gl_sync
       p.gl_sync = 0
+      if ready and fn_report != 0
+        unsafe
+          _ = ffi.call1 fn_report p.render_ctx
     else
       return ready
   mut need_draw = false
@@ -1254,9 +1259,6 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
   if resized
     need_draw = true
   if not need_draw
-    if ready and fn_report != 0
-      unsafe
-        _ = ffi.call1 fn_report p.render_ctx
     return ready
   # Ensure a pixel-pack buffer exists for async readback.
   if p.gl_pbo == 0 or p.gl_pbo_size != need_bytes
@@ -1302,9 +1304,8 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
     _ = ffi.call7 fn_readpx 0 0 w h 6408 5121 0
     _ = ffi.call2 fn_bindbuf 35051 0
     p.gl_sync = ffi.call2 fn_fencesync 37143 0
-  if ready and fn_report != 0
-    unsafe
-      _ = ffi.call1 fn_report p.render_ctx
+    if fn_flush != 0
+      _ = ffi.call0 fn_flush
   ready
 
 def _s32_gl v:i64 -> i64
