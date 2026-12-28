@@ -1,6 +1,7 @@
 ## Retained BenUI QObject bridge for `Matinee`, `MpvPlayer`, and `MpvGlView`
 ## (replaces cxx-qt `crates/desktop/src/bridge.rs` + `mpv.rs` + `cpp/mpv_gl.cpp`).
 import api
+import dbus
 import env
 import fs
 import http_client
@@ -33,8 +34,15 @@ static mut M_IMG_WORK_TX: Array[Channel[String]] = []
 static mut P_OBJS: Array[i64] = []
 static mut P_PLAYERS: Array[mpv.MpvPlayer] = []
 static mut P_PENDING_PROPS: Array[Array[(String, String)]] = []
+static mut P_FRAME_GEN: Array[i64] = []
+static mut P_PHYS_W: Array[i64] = []
+static mut P_PHYS_H: Array[i64] = []
+static mut P_LAST_POS: Array[f64] = []
+static mut P_LAST_INFO_MS: Array[i64] = []
 static mut P_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
 
+static mut G_IDLE_WANT: bool = false
+static mut G_IDLE_TX: Array[Channel[String]] = []
 static mut G_REGISTERED: bool = false
 
 def _cache_img_dir -> Path
@@ -396,14 +404,58 @@ def m_grab_windows r:ui_js.HostReq -> ui_js.Val
   ui_items.polish_all
   sw = math.max_i64 1 ((ui_core.peek_num w "width" + 0.5) as i64)
   sh = math.max_i64 1 ((ui_core.peek_num w "height" + 0.5) as i64)
+  ts_str = env.get "BENUI_TEST_SCALE" ?? ""
+  mut sc: i64 = 1
+  if ts_str == "2"
+    sc = 2
+  elif ts_str == "3"
+    sc = 3
+  elif ts_str == "4"
+    sc = 4
   cid = ui_canvas.canvas_new sw sh
-  ui_canvas.canvas_resize cid sw sh 1
+  ui_canvas.canvas_resize cid sw sh sc
   ui_scene.paint_window w cid
-  _ = ui_canvas.canvas_save_png cid out_path
+  _ = ui.ui_canvas_save_png cid out_path
   ui_canvas.canvas_free cid
   ui_js.Val.Undef
 
-def m_inhibit_idle _r:ui_js.HostReq -> ui_js.Val
+def _ensure_idle_worker -> Channel[String]
+  if not G_IDLE_TX.is_empty
+    return G_IDLE_TX[0]
+  ch = channel
+  G_IDLE_TX.push ch.0
+  rx = ch.1
+  _ = spawn fn () -> ()
+    mut cookie: i64 = 0
+    while true
+      match rx.recv
+        Some(cmd) ->
+          if cmd == "1"
+            if cookie == 0
+              if let Ok(v) = dbus.call_sig_json 0 "org.freedesktop.ScreenSaver" "/org/freedesktop/ScreenSaver" "org.freedesktop.ScreenSaver" "Inhibit" "ss" ["Matinee", "Playing video"] 1000
+                c = v.to_i64
+                if c > 0
+                  cookie = c
+          elif cmd == "0"
+            if cookie != 0
+              _ = dbus.call_sig_json 0 "org.freedesktop.ScreenSaver" "/org/freedesktop/ScreenSaver" "org.freedesktop.ScreenSaver" "UnInhibit" "u" ["$cookie"] 1000
+              cookie = 0
+          elif cmd == "quit"
+            if cookie != 0
+              _ = dbus.call_sig_json 0 "org.freedesktop.ScreenSaver" "/org/freedesktop/ScreenSaver" "org.freedesktop.ScreenSaver" "UnInhibit" "u" ["$cookie"] 1000
+              cookie = 0
+            break
+        None ->
+          break
+  ch.0
+
+def m_inhibit_idle r:ui_js.HostReq -> ui_js.Val
+  on = ui_js.truthy (ui_js.arg r.args 0)
+  if on == G_IDLE_WANT
+    return ui_js.Val.Undef
+  G_IDLE_WANT = on
+  tx = _ensure_idle_worker ()
+  _ = tx.send (if on then "1" else "0")
   ui_js.Val.Undef
 
 def m_host_name _r:ui_js.HostReq -> ui_js.Val
@@ -418,6 +470,11 @@ def _ensure_mpv_player obj:i64 -> i64
   P_OBJS.push obj
   P_PLAYERS.push mpv.new_player
   P_PENDING_PROPS.push []
+  P_FRAME_GEN.push 0
+  P_PHYS_W.push 0
+  P_PHYS_H.push 0
+  P_LAST_POS.push -1.0
+  P_LAST_INFO_MS.push 0
   P_OBJ_TO_IDX[obj] = idx
   idx
 
@@ -466,6 +523,8 @@ def mp_command r:ui_js.HostReq -> ui_js.Val
   idx = _ensure_mpv_player r.h
   _ensure_mpv_initialized idx
   args_json = ui_js.to_str (ui_js.arg r.args 0)
+  if args_json.contains "\"seek\"" or args_json.contains "\"loadfile\""
+    P_LAST_POS[idx] = -1.0
   mpv.command P_PLAYERS[idx] args_json
   ui_js.Val.Undef
 
@@ -517,17 +576,32 @@ def _paint_mpv_gl_view item:i64 cid:i64 x:f64 y:f64 w:f64 h:f64 -> ()
     i += 1
   if found < 0
     return ()
+  sc_raw = ui_canvas.canvas_scale cid
+  sc = if sc_raw > 0 then sc_raw else 1
+  phys_w = iw * sc
+  phys_h = ih * sc
+  P_PHYS_W[found] = phys_w
+  P_PHYS_H[found] = phys_h
   mut p = P_PLAYERS[found]
-  _ = mpv.render_frame p iw ih
-  P_PLAYERS[found] = p
+  if p.frame_buf == 0 or p.frame_w != phys_w or p.frame_h != phys_h
+    got = mpv.render_frame p phys_w phys_h
+    P_PLAYERS[found] = p
+    if got
+      P_FRAME_GEN[found] = P_FRAME_GEN[found] + 1
   if p.frame_buf != 0 and p.frame_w > 0 and p.frame_h > 0
-    ui.ui_blit_custom_surface cid p.frame_buf p.frame_w p.frame_h (x as i64) (y as i64) iw ih true 0 255
+    ui.ui_blit_custom_surface_gen cid p.frame_buf p.frame_w p.frame_h (x as i64) (y as i64) iw ih P_FRAME_GEN[found] true 0 255
 
-def _sync_mpv_props obj:i64 p:mpv.MpvPlayer -> ()
+def _sync_mpv_props obj:i64 p:mpv.MpvPlayer pi:i64 -> ()
+  state_edge = (ui_core.peek_bool obj "paused") != p.paused or (ui_core.peek_bool obj "eof") != p.eof or (ui_core.peek_bool obj "idle") != p.idle
   if (ui_core.peek_bool obj "paused") != p.paused
     ui_core.write_raw obj "paused" (ui_js.bool p.paused)
-  if (ui_core.peek_num obj "position") != p.position
-    ui_core.write_raw obj "position" (ui_js.num p.position)
+  mut pos_diff = p.position - P_LAST_POS[pi]
+  if pos_diff < 0.0
+    pos_diff = 0.0 - pos_diff
+  if P_LAST_POS[pi] < 0.0 or pos_diff >= 0.25 or state_edge
+    if (ui_core.peek_num obj "position") != p.position
+      ui_core.write_raw obj "position" (ui_js.num p.position)
+    P_LAST_POS[pi] = p.position
   if (ui_core.peek_num obj "duration") != p.duration
     ui_core.write_raw obj "duration" (ui_js.num p.duration)
   if (ui_core.peek_num obj "volume") != p.volume
@@ -635,6 +709,7 @@ pub def pump -> ()
                 fpath = (v.get "path").to_str
                 M_IMG_REGISTERED[uri] = true
                 ui_canvas.register_image_alias uri fpath
+                ui_core.mark_dirty ()
           None ->
             break
     idx += 1
@@ -645,17 +720,28 @@ pub def pump -> ()
     if ui_core.alive obj and P_PLAYERS[pi].ready
       mut p = P_PLAYERS[pi]
       changed = mpv.drain p
+      mut info_flushed = false
+      if p.info_dirty
+        now_ms = os_monotonic_ms ()
+        if P_LAST_INFO_MS[pi] == 0 or (now_ms - P_LAST_INFO_MS[pi]) >= 500
+          if mpv.flush_info p
+            P_LAST_INFO_MS[pi] = now_ms
+            info_flushed = true
+      mut got_frame = false
+      if p.render_ctx != 0 and P_PHYS_W[pi] > 0 and P_PHYS_H[pi] > 0 and ((not p.paused) or changed or p.gl_sync != 0)
+        got_frame = mpv.render_frame p P_PHYS_W[pi] P_PHYS_H[pi]
       evts = p.pending_events
       p.pending_events = []
       P_PLAYERS[pi] = p
-      if changed
-        _sync_mpv_props obj p
-      if not p.paused and p.render_ctx != 0
+      if changed or info_flushed
+        _sync_mpv_props obj p pi
+      if got_frame
+        P_FRAME_GEN[pi] = P_FRAME_GEN[pi] + 1
         ui_core.mark_dirty ()
       for ev in evts
-        if ev.kind == "event"
+        if ev.kind == "mpv_event"
           ui_core.emit obj "mpvEvent" [(ui_js.str ev.key), (ui_js.str ev.data)]
-        elif ev.kind == "prop"
+        elif ev.kind == "property_reply"
           ui_core.emit obj "propertyReply" [(ui_js.str ev.key), (ui_js.str ev.data)]
         elif ev.kind == "log"
           ui_core.emit obj "logMessage" [(ui_js.str ev.key), (ui_js.str ev.data)]
@@ -664,12 +750,15 @@ pub def pump -> ()
 pub def is_playing -> bool
   mut pi: i64 = 0
   while pi < P_PLAYERS.length
-    if P_PLAYERS[pi].ready and not P_PLAYERS[pi].paused and P_PLAYERS[pi].render_ctx != 0
+    if P_PLAYERS[pi].ready and ((not P_PLAYERS[pi].paused) or P_PLAYERS[pi].gl_sync != 0) and P_PLAYERS[pi].render_ctx != 0
       return true
     pi += 1
   false
 
 pub def shutdown -> ()
+  if G_IDLE_WANT and (not G_IDLE_TX.is_empty)
+    G_IDLE_WANT = false
+    _ = G_IDLE_TX[0].send "quit"
   mut pi: i64 = 0
   while pi < P_PLAYERS.length
     if P_PLAYERS[pi].ready
