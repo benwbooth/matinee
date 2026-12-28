@@ -467,6 +467,20 @@ Item {
         // back (two atomic flips) and toggles full screen.
         onClicked: pv.togglePause()
         onDoubleClicked: { pv.togglePause(); pv.toggleFullScreen() }
+        // Dragging anywhere on the video or top bar moves the window (when not
+        // fullscreen), matching ChromeTitleArea's DragHandler pattern.
+        DragHandler {
+            target: null
+            acceptedButtons: Qt.LeftButton
+            grabPermissions: PointerHandler.CanTakeOverFromAnything
+            onActiveChanged: {
+                if (!active) return
+                const w = pv.Window.window
+                if (!w || w.visibility === Window.FullScreen) return
+                if (w.visibility === Window.Maximized) w.showNormal()
+                w.startSystemMove()
+            }
+        }
     }
     function toggleFullScreen() {
         const w = pv.Window.window

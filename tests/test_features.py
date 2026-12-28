@@ -1077,6 +1077,85 @@ def main() -> int:
 
             record("player_seeking", test_player_seeking)
 
+            # 15. Player window drag (video + top bar drag moves window without toggling pause; normal click toggles pause)
+            def test_player_window_drag() -> str:
+                def parse_clock(s: str) -> int:
+                    parts = [int(x) for x in s.strip().split(":")]
+                    return parts[0] * 60 + parts[1] if len(parts) == 2 else parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+                def elapsed_sec(root: dict[str, Any]) -> int:
+                    for p, n in walk_tree(root):
+                        if "Row#seekRow/GLabel" in p and n.get("text") and not str(n.get("text")).startswith("−"):
+                            return parse_clock(str(n["text"]))
+                    raise AssertionError("elapsed GLabel not found in PlayerView seekRow")
+
+                play_env = {
+                    "MATINEE_PLAYER_AO": "null",
+                    "MATINEE_TEST": 'play={"title_id":101};wait=999',
+                }
+                r, d, c, js = run_probe(
+                    binary,
+                    [
+                        "wait 2200",
+                        "paint",
+                        "dump d0_before_drag",
+                        # Drag on video area -> triggers DragHandler / startSystemMove, must NOT pause playback
+                        "press 640 300",
+                        "wait 30",
+                        "move 700 340",
+                        "wait 30",
+                        "release 700 340",
+                        "wait 1800",
+                        "paint",
+                        "dump d1_after_video_drag",
+                        # Drag on top bar -> triggers DragHandler / startSystemMove, must NOT pause playback
+                        "press 640 40",
+                        "wait 30",
+                        "move 700 70",
+                        "wait 30",
+                        "release 700 70",
+                        "wait 1800",
+                        "paint",
+                        "dump d2_after_topbar_drag",
+                        # Normal click on video area -> MUST togglePause (playing -> paused)
+                        "click 640 300",
+                        "wait 300",
+                        "paint",
+                        "dump d3_after_click_pause",
+                        "wait 1800",
+                        "paint",
+                        "dump d4_still_paused",
+                        # Second normal click on video area -> MUST togglePause (paused -> playing)
+                        "click 640 300",
+                        "wait 1800",
+                        "paint",
+                        "dump d5_after_click_resume",
+                        "quit",
+                    ],
+                    td,
+                    "pass_player_window_drag",
+                    server_url,
+                    extra_env=play_env,
+                )
+                assert_clean("player_window_drag", r, c, js, baseline_js)
+
+                t0 = elapsed_sec(load_dump(d / "d0_before_drag.json"))
+                t1 = elapsed_sec(load_dump(d / "d1_after_video_drag.json"))
+                t2 = elapsed_sec(load_dump(d / "d2_after_topbar_drag.json"))
+                t3 = elapsed_sec(load_dump(d / "d3_after_click_pause.json"))
+                t4 = elapsed_sec(load_dump(d / "d4_still_paused.json"))
+                t5 = elapsed_sec(load_dump(d / "d5_after_click_resume.json"))
+                assert t1 > t0, f"video drag paused playback! elapsed stayed {t0}s -> {t1}s"
+                assert t2 > t1, f"top bar drag paused playback! elapsed stayed {t1}s -> {t2}s"
+                assert t4 == t3, f"normal click on video did NOT pause playback! elapsed moved {t3}s -> {t4}s"
+                assert t5 > t4, f"second click on video did NOT resume playback! elapsed stayed {t4}s -> {t5}s"
+                return (
+                    f"elapsed: start={t0}s -> video_drag={t1}s -> topbar_drag={t2}s "
+                    f"-> click_pause={t3}s..{t4}s -> click_resume={t5}s"
+                )
+
+            record("player_window_drag", test_player_window_drag)
+
     finally:
         srv.shutdown()
         srv.server_close()
