@@ -43,6 +43,7 @@ const MPV_RENDER_PARAM_API_TYPE: i64 = 1
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: i64 = 2
 const MPV_RENDER_PARAM_OPENGL_FBO: i64 = 3
 const MPV_RENDER_PARAM_FLIP_Y: i64 = 4
+const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: i64 = 12
 const MPV_RENDER_PARAM_SW_SIZE: i64 = 17
 const MPV_RENDER_PARAM_SW_FORMAT: i64 = 18
 const MPV_RENDER_PARAM_SW_STRIDE: i64 = 19
@@ -698,6 +699,7 @@ pub def initialize inout p:MpvPlayer -> bool
     demux_back = (env.get "MATINEE_PLAYER_DEMUXER_BACK") ?? "8MiB"
     opts: Array[(String, String)] = [
       ("vo", "libmpv"), ("hwdec", hwdec), ("vd-lavc-threads", "0"),
+      ("video-timing-offset", "0"),
       ("keep-open", "yes"), ("idle", "yes"),
       ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("osc", "no"),
       ("osd-level", "0"), ("terminal", "no"), ("config", "no"),
@@ -1249,9 +1251,11 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
         _ = ffi.call2 fn_bindbuf 35051 0
         _ = ffi.call1 fn_delsync p.gl_sync
       p.gl_sync = 0
-      if ready and fn_report != 0
-        unsafe
-          _ = ffi.call1 fn_report p.render_ctx
+      if ready
+        if fn_report != 0
+          unsafe
+            _ = ffi.call1 fn_report p.render_ctx
+        return true
     else
       return ready
   mut need_draw = false
@@ -1286,15 +1290,20 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
     ffi.write_i32 fbo_struct 12 32856
     flip = ffi.alloc 8
     ffi.write_i32 flip 0 0
-    params = ffi.alloc 48
-    ffi.memset params 0 48
+    block_target = ffi.alloc 8
+    ffi.write_i32 block_target 0 0
+    params = ffi.alloc 64
+    ffi.memset params 0 64
     ffi.write_i32 params 0 MPV_RENDER_PARAM_OPENGL_FBO
     ffi.write_i64 params 8 fbo_struct
     ffi.write_i32 params 16 MPV_RENDER_PARAM_FLIP_Y
     ffi.write_i64 params 24 flip
-    ffi.write_i32 params 32 MPV_RENDER_PARAM_INVALID
+    ffi.write_i32 params 32 MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME
+    ffi.write_i64 params 40 block_target
+    ffi.write_i32 params 48 MPV_RENDER_PARAM_INVALID
     rc = ffi.sext_i32 (ffi.call2 fn_rren p.render_ctx params)
     ffi.free params
+    ffi.free block_target
     ffi.free flip
     ffi.free fbo_struct
     if rc < 0
