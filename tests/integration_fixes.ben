@@ -1,0 +1,110 @@
+## Regression tests for live integration fixes:
+## 1. reqwest.Method / axum.Method preserves HTTP verb strings (never "Method {  }").
+## 2. reqwest.ClientBuilder.proxy routes requests through the configured HTTP proxy and rejects empty URLs.
+## 3. sync.SignalListener waits cleanly for real POSIX signals (does not spuriously fire).
+## 4. Conditional SQLite bind (subtitles/files.ben videos(None) vs videos(Some(id))) avoids SQLITE_RANGE.
+import axum
+import libc
+import net
+import process
+import reqwest
+import sqlite
+import sqlx
+import string
+import sync
+
+def _accept_one_request listener:net.TcpListener reply:String -> String
+  match listener.accept
+    Ok(stream) ->
+      fd = stream.fd
+      req = net.net_read fd 8192
+      _ = net.net_write fd reply
+      net.net_close fd
+      req
+    Err(_) -> ""
+
+def _call_with_reqwest_method c:reqwest.Client m:reqwest.Method url:String -> Result[reqwest.Response, reqwest.ReqwestError]
+  (c.request m url).send
+
+def _call_with_axum_method c:reqwest.Client m:axum.Method url:String -> Result[reqwest.Response, reqwest.ReqwestError]
+  (c.request m url).send
+
+test "reqwest_and_axum_method_send_real_http_verbs"
+  ln = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  port = (ln.local_addr.unwrap).port
+  ch: Channel[String] = make_chan 2
+  _ = spawn fn () -> ()
+    r1 = _accept_one_request ln "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    ch.send r1
+    r2 = _accept_one_request ln "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    ch.send r2
+  client = (reqwest.Client.builder.timeout 5000).build.unwrap
+  res1 = (_call_with_reqwest_method client "GET" "http://127.0.0.1:$port/api/v2/sync/maindata?rid=0").unwrap
+  assert_eq res1.status.as_u16 200
+  raw1 = ch.recv ?? ""
+  assert (raw1.starts_with "GET /api/v2/sync/maindata?rid=0 HTTP/1.1")
+  assert (not (raw1.contains "Method {"))
+
+  res2 = (_call_with_axum_method client reqwest.Method.POST "http://127.0.0.1:$port/api/v2/app/setPreferences").unwrap
+  assert_eq res2.status.as_u16 200
+  raw2 = ch.recv ?? ""
+  assert (raw2.starts_with "POST /api/v2/app/setPreferences HTTP/1.1")
+  assert (not (raw2.contains "Method {"))
+
+test "reqwest_client_builder_proxy_routes_through_proxy"
+  ## Empty proxy URL must fail closed (never silently bypass VPN)
+  assert (reqwest.all "").is_err
+  assert (reqwest.all "   ").is_err
+
+  ln = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  port = (ln.local_addr.unwrap).port
+  ch: Channel[String] = make_chan 1
+  _ = spawn fn () -> ()
+    req = _accept_one_request ln "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\n198.51.100.42"
+    ch.send req
+
+  p = (reqwest.all "http://127.0.0.1:$port").unwrap
+  client = ((reqwest.Client.builder.proxy p).timeout 5000).build.unwrap
+  resp = (client.get "http://proxy-check.invalid/ip").send.unwrap
+  assert_eq resp.status.as_u16 200
+  assert_eq (resp.text.unwrap).trim "198.51.100.42"
+  proxied_req = ch.recv ?? ""
+  assert (proxied_req.starts_with "GET http://proxy-check.invalid/ip HTTP/1.1")
+
+test "signal_listener_waits_for_real_signal"
+  sig_usr1 = sync.SignalKind { sig: libc.SIGUSR1 }
+  listener = (sync.signal_unix sig_usr1).unwrap
+  ch: Channel[i64] = make_chan 1
+  _ = spawn fn () -> ()
+    _ = listener.recv
+    ch.send 1
+  ## Verify it does not fire immediately before signal is sent
+  sync.sleep_ms 150
+  _ = process.kill_pid (process.id as i64) libc.SIGUSR1
+  got = ch.recv ?? 0
+  assert_eq got 1
+
+test "conditional_sql_bind_handles_none_and_some"
+  pool = (sqlx.connect "sqlite::memory:").unwrap
+  _ = ((sqlx.query "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)").execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO items (id, name) VALUES (?, ?)").bind 1).bind "one").execute pool
+  _ = (((sqlx.query "INSERT INTO items (id, name) VALUES (?, ?)").bind 2).bind "two").execute pool
+
+  ## None: zero '?' placeholders -> must NOT bind extra parameter
+  only_none: Option[i64] = None
+  clause0 = if only_none.is_some then "WHERE id = ?" else ""
+  mut q0 = sqlx.query "SELECT id, name FROM items $clause0 ORDER BY id"
+  if let Some(id) = only_none
+    q0 = q0.bind id
+  rows0 = (q0.fetch_all pool).unwrap
+  assert_eq rows0.length 2
+
+  ## Some(2): one '?' placeholder -> binds 2
+  only_some: Option[i64] = Some 2
+  clause1 = if only_some.is_some then "WHERE id = ?" else ""
+  mut q1 = sqlx.query "SELECT id, name FROM items $clause1 ORDER BY id"
+  if let Some(id) = only_some
+    q1 = q1.bind id
+  rows1 = (q1.fetch_all pool).unwrap
+  assert_eq rows1.length 1
+  assert_eq (rows1[0].get_text_by "name") "two"

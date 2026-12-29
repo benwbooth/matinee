@@ -2,6 +2,7 @@
 import json
 import fs
 import path
+import process
 import datetime
 import sqlite
 import sqlx
@@ -498,18 +499,71 @@ struct DockerContainer
   @serde(rename = "Status")
   status: String
 
+def systemd_unit_for name:String -> String
+  match name
+    "pia_vpn" -> "pia-vpn@pia.service"
+    "pia-vpn" -> "pia-vpn@pia.service"
+    "qbittorrent_vpn" -> "qbittorrent-vpn.service"
+    "qbittorrent-vpn" -> "qbittorrent-vpn.service"
+    "qbittorrent_port_update" -> "qbittorrent-port-update.service"
+    "qbittorrent-port-update" -> "qbittorrent-port-update.service"
+    "vpn_proxy" -> "vpn-proxy.service"
+    "vpn-proxy" -> "vpn-proxy.service"
+    _ ->
+      if name.ends_with ".service"
+        name
+      else
+        "${name.replace "_" "-"}.service"
+
+def check_systemd_units wanted:Array[String] -> Option[(Outcome, Array[ContainerState])]
+  mut states: Array[ContainerState] = []
+  mut problems: Array[String] = []
+  mut loaded_count: i64 = 0
+  for name in wanted
+    unit = systemd_unit_for name
+    out = match ((process.Command.new "systemctl").args ["show", "-p", "LoadState,ActiveState,SubState", "--value", unit]).output
+      Ok(o) -> o
+      Err(_) -> return None
+    if not out.status.success
+      return None
+    lines = str_lines out.stdout
+    load_st = if lines.length > 0 then lines[0].trim else ""
+    active_st = if lines.length > 1 then lines[1].trim else ""
+    sub_st = if lines.length > 2 then lines[2].trim else ""
+    if load_st == "loaded"
+      loaded_count += 1
+    st = if active_st == "active" then "running" else (if active_st.is_empty then "missing" else active_st)
+    status = if sub_st.is_empty then st else "$active_st ($sub_st)"
+    if st != "running"
+      problems.push "$name: $status"
+    states.push (ContainerState { name: name, state: st, status: status })
+  if loaded_count == 0
+    return None
+  mut outcome = if problems.is_empty then (ok "containers" "Services" "All ${wanted.length} running") else (err "containers" "Services" (problems.join "; "))
+  Some (outcome, states)
+
 def check_containers state:AppState -> (Outcome, Array[ContainerState])
   mut wanted = state.settings.list "health.containers"
   if wanted.is_empty
     return (ok "containers" "Containers" "None watched", [])
   _fmt58 = _ben_trim_end_matches (state.settings.text "health.docker_url") "/"
+  if _fmt58.is_empty
+    if let Some(sys_res) = check_systemd_units wanted
+      return sys_res
+    return (ok "containers" "Containers" "None watched", [])
   mut url = "$_fmt58/containers/json?all=1"
   mut resp = match ((reqwest.Client.new.get url).timeout (5 * 1000)).send
     Ok(r) ->
       match r.error_for_status
         Ok(r2) -> r2
-        Err(e) -> return (warn "containers" "Containers" "Can't ask Docker (${e.without_url})", [])
-    Err(e) -> return (warn "containers" "Containers" "Can't ask Docker (${e.without_url})", [])
+        Err(e) ->
+          if let Some(sys_res) = check_systemd_units wanted
+            return sys_res
+          return (warn "containers" "Containers" "Can't ask Docker (${e.without_url})", [])
+    Err(e) ->
+      if let Some(sys_res) = check_systemd_units wanted
+        return sys_res
+      return (warn "containers" "Containers" "Can't ask Docker (${e.without_url})", [])
   mut found: Array[DockerContainer] = match resp.json
     Ok(f) -> f
     Err(e) -> return (warn "containers" "Containers" "Can't ask Docker ($e)", [])

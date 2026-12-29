@@ -297,7 +297,10 @@ impl Video
 
 pub def videos state:AppState only:Option[i64] -> Result[Array[Video], String]
   _fmt19 = if (only.is_some) == true then "AND f.id = ?" else ""
-  mut rows = (((sqlx.query "SELECT f.id, f.title_id, f.path, f.size, f.release_group, t.kind, t.title, e.season, e.number, e.name,\n                (SELECT value FROM external_ids x WHERE x.title_id = t.id AND x.kind = 'imdb' LIMIT 1) AS imdb,\n                (SELECT release FROM file_downloads d WHERE d.path = f.path AND d.release != '' LIMIT 1) AS release\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 AND t.kind IN ('movie', 'series') $_fmt19 ORDER BY t.sort_title, e.season, e.number").bind only).fetch_all state.db)?
+  mut q = sqlx.query "SELECT f.id, f.title_id, f.path, f.size, f.release_group, t.kind, t.title, e.season, e.number, e.name,\n                (SELECT value FROM external_ids x WHERE x.title_id = t.id AND x.kind = 'imdb' LIMIT 1) AS imdb,\n                (SELECT release FROM file_downloads d WHERE d.path = f.path AND d.release != '' LIMIT 1) AS release\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 AND t.kind IN ('movie', 'series') $_fmt19 ORDER BY t.sort_title, e.season, e.number"
+  if let Some(id) = only
+    q = q.bind id
+  mut rows = (q.fetch_all state.db)?
   _call25 = rows.map fn (r)
     mut path: String = r.get_text_by "path"
     _mv23 = do

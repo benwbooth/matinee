@@ -1,6 +1,7 @@
 ## Auto-ported from qbit.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
 import json
 import fs
+import libc
 import sync
 import datetime
 import log
@@ -96,7 +97,7 @@ pub struct Reply
 
 impl Reply
   pub def json self -> Result[json.Json, String]
-    Ok ((json.try_parse self.body)?)
+    Ok ((json.try_parse (self.body.to_str?))?)
 
   pub def ok self what:String -> Result[Reply, String]
     if self.status.is_success
@@ -127,7 +128,8 @@ impl Qbit
     mut _guard = self.login.get
     if self.cookie.get != stale
       return Ok ()
-    mut res = (((self.http.post "${Qbit.base state}/auth/login").form [("username", state.settings.text "qbit.username"), ("password", state.settings.text "qbit.password")]).send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
+    mut base_origin = _ben_trim_end_matches (state.settings.text "qbit.url") "/"
+    mut res = ((((self.http.post "${Qbit.base state}/auth/login").r_header "Referer" base_origin).form [("username", state.settings.text "qbit.username"), ("password", state.settings.text "qbit.password")]).send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
     mut status = res.status
     mut cookie = ((((res.headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).filter_map (fn (v) = (v.split ";").next)).find (fn (kv) = kv.contains "=")).map (fn (_s) = "$_s")
     mut text = res.text ?? ""
@@ -143,7 +145,7 @@ impl Qbit
             self.cookie.set (Some c)
             _mres3 = Some (Ok ())
       if not _mf2
-        if (status == StatusCode.FORBIDDEN)
+        if (status.as_u16 == 403)
           _mf2 = true
           return (Err "qBittorrent has banned Matinee's address after failed logins")
       if not _mf2
@@ -153,7 +155,7 @@ impl Qbit
     _mv4
 
   ## One API call, signing in (again) when needed.
-  pub def call self state:AppState method:Method path:String query:Option[String] body:Option[(Bytes, String)] -> Result[Reply, String]
+  pub def call self state:AppState method:String path:String query:Option[String] body:Option[(Array[u8], String)] -> Result[Reply, String]
     for attempt in 0..2
       mut cookie = self.cookie.get
       if cookie.is_none
@@ -170,15 +172,16 @@ impl Qbit
       if (_ifl7.is_some)
         mut bytes = ((_ifl7.unwrap)).0
         mut ctype = ((_ifl7.unwrap)).1
-        req = (req.r_header reqwest.r_header.CONTENT_TYPE ctype).body bytes
+        req = (req.r_header reqwest.r_header.CONTENT_TYPE ctype).body_bytes bytes
       mut res = (req.send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
       mut status = res.status
-      if (status == StatusCode.FORBIDDEN) and (attempt == 0)
+      if (status.as_u16 == 403) and (attempt == 0)
         (self.sign_in state cookie)?
         continue
-      mut headers = res.headers
-      mut body = res.bytes?
-      return Ok (Reply { status: status, headers: headers, body: body })
+      mut ax_status = StatusCode { code: status.as_u16 }
+      mut ax_headers = HeaderMap { items: res.headers.items }
+      mut raw_body = res.bytes?
+      return Ok (Reply { status: ax_status, headers: ax_headers, body: Bytes.r_from raw_body })
     return (Err "qBittorrent keeps refusing Matinee's session")
 
   pub def get_json self state:AppState path:String query:Option[String] -> Result[json.Json, String]
@@ -186,7 +189,7 @@ impl Qbit
 
   pub def post_form self state:AppState path:String form:Array[(String, String)] -> Result[Reply, String]
     mut body = (url.form_encode_pairs form)?
-    ((self.call state "POST" path None (Some (body, "application/x-www-form-urlencoded")))?).ok path
+    ((self.call state "POST" path None (Some (libc.string_to_bytes body, "application/x-www-form-urlencoded")))?).ok path
 
   pub def set_preferences self state:AppState prefs:json.Json -> Result[(), String]
     (self.post_form state "app/setPreferences" [("json", "$prefs")]).map (fn (_x) = ())
@@ -409,7 +412,7 @@ pub def routes -> Router[AppState]
   Router.new.route "/api/qbit/{*path}" ((any pass).layer (DefaultBodyLimit.max ((64 * 1024) * 1024)))
 
 ## `/api/qbit/<path>` → qBittorrent's `/api/v2/<path>`, for the owner only.
-def pass _arg0:State[AppState] _arg1:Owner method:Method _arg3:axum.AxumPath[String] _arg4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
+def pass _arg0:State[AppState] _arg1:Owner method:String _arg3:axum.AxumPath[String] _arg4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
   mut state = _arg0.inner
   mut _owner = _arg1._0
   mut path = _arg3.inner
@@ -417,18 +420,18 @@ def pass _arg0:State[AppState] _arg1:Owner method:Method _arg3:axum.AxumPath[Str
   if (method != "GET") and (method != "POST")
     return Err AppError.NotFound
   mut ctype = ((headers.get "content-type").and_then (fn (v) = v.to_str.ok)) ?? ""
-  mut form = if (ctype.starts_with "application/x-www-form-urlencoded") == true then body else ""
+  mut form = if (ctype.starts_with "application/x-www-form-urlencoded") == true then (body.to_str ?? "") else ""
   if let Some(_ifb47) = blocked path form
     mut reason = _ifb47
     return Err (bad reason)
-  mut body = if ((method == "POST")) == true then Some (body, if (ctype.is_empty) == true then "application/x-www-form-urlencoded" else ctype) else None
-  mut reply = ((state.qbit.call state method path query body).map_err (fn (e) = AppError.BadRequest "$e"))?
+  mut body_opt = if ((method == "POST")) == true then Some (body.data, if (ctype.is_empty) == true then "application/x-www-form-urlencoded" else ctype) else None
+  mut reply = ((state.qbit.call state method path query body_opt).map_err (fn (e) = AppError.BadRequest "$e"))?
   mut res = Response.builder.status reply.status
   for name in [reqwest.r_header.CONTENT_TYPE, reqwest.r_header.CONTENT_DISPOSITION]
     if let Some(_ifb48) = reply.headers.get name
       mut v = _ifb48
       res = res.r_header_bytes name v.bytes
-  Ok (((res.body (Body.r_from reply.body)).map_err (fn (_e) = error.anyhow "$_e"))?)
+  Ok (((res.body (Body.r_from reply.body.data)).map_err (fn (_e) = error.anyhow "$_e"))?)
 
 @test
 def test_the_browser_cant_take_over_the_login -> ()
