@@ -345,6 +345,8 @@ Item {
                         required property var modelData
                         height: Math.round(30 * Theme.pt)
                         width: ratingRow.implicitWidth + 20
+                        leftPadding: 10
+                        rightPadding: 10
                         hoverEnabled: true
                         readonly property color tone: ({ imdb: "#f5c518", rotten_tomatoes: parseInt(modelData.value) >= 60 ? "#fa320a" : "#3fb83f", metacritic: parseInt(modelData.value) >= 61 ? "#66cc33" : parseInt(modelData.value) >= 40 ? "#ffcc33" : "#ff0000", tmdb: "#01b4e4" })[modelData.source] || Theme.blue
                         background: Rectangle { radius: 8; color: Qt.rgba(1, 1, 1, parent.hovered ? 0.12 : 0.07); border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.1) }
