@@ -1,0 +1,650 @@
+## Auto-ported from debrid.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import path
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import regex
+import torrent_stream
+import reqwest
+from events import EventInput
+from premiumize import PmError
+from premiumize import Premiumize
+from premiumize import RemoteFile
+from premiumize import Transfer
+from datetime import DateTime
+from datetime import TimeDelta
+from datetime import Utc
+from matinee_core import Level
+from sync import Notify
+
+pub const PROVIDER: String = "premiumize"
+@derive(Debug)
+pub struct Row
+  id: i64
+  provider: String
+  transfer_id: Option[String]
+  folder_id: Option[String]
+  file_id: Option[String]
+  hash: Option[String]
+  name: String
+  src: String
+  category: String
+  dest: String
+  cloud_only: bool
+  state: String
+  paused: bool
+  cloud_progress: f64
+  done_bytes: i64
+  total_bytes: i64
+  files: String
+  error: Option[String]
+  attempts: i64
+  created_at: String
+  cloud_done_at: Option[String]
+  completed_at: Option[String]
+  cleanup_at: Option[String]
+  cleaned: bool
+
+impl Row
+  pub def from_row r:sqlite.Row -> Result[Row, String]
+    Ok (Row { id: r.get_int_by "id", provider: r.get_text_by "provider", transfer_id: r.get_opt_text_by "transfer_id", folder_id: r.get_opt_text_by "folder_id", file_id: r.get_opt_text_by "file_id", hash: r.get_opt_text_by "hash", name: r.get_text_by "name", src: r.get_text_by "src", category: r.get_text_by "category", dest: r.get_text_by "dest", cloud_only: r.get_bool_by "cloud_only", state: r.get_text_by "state", paused: r.get_bool_by "paused", cloud_progress: r.get_float_by "cloud_progress", done_bytes: r.get_int_by "done_bytes", total_bytes: r.get_int_by "total_bytes", files: r.get_text_by "files", error: r.get_opt_text_by "error", attempts: r.get_int_by "attempts", created_at: r.get_text_by "created_at", cloud_done_at: r.get_opt_text_by "cloud_done_at", completed_at: r.get_opt_text_by "completed_at", cleanup_at: r.get_opt_text_by "cleanup_at", cleaned: r.get_bool_by "cleaned" })
+
+## Bytes per second the downloader may use; 0 = unlimited, `PAUSED` = stop.
+pub const PAUSED: u64 = 0xffffffffffffffff
+@derive(Default)
+struct Live
+  ## Download id → (bytes so far, speed sampler).
+  progress: Dict[i64, (u64, f64, i64, u64)]
+  running: Dict[i64, AbortHandle]
+
+impl Live
+  pub def default -> Live
+    Live
+      progress: Dict {}
+      running: Dict {}
+  pub def default_val -> Live = Live.default
+
+pub struct Debrid
+  api: Premiumize
+  wake: Notify
+  live: Mutex[Live]
+  ## Current speed limit (bytes/s), shared by every running download.
+  limit: Mutex[u64]
+  ## Account info cache for health checks.
+  account: Mutex[Option[(i64, Result[Account, String])]]
+
+impl Debrid
+  pub def new base:String -> Debrid
+    Debrid { api: Premiumize.new base, wake: Arc.default_val, live: Arc.default_val, limit: Mutex.new 0, account: Arc.default_val }
+
+  pub def nudge self -> ()
+    self.wake.notify_one
+
+  pub def set_limit self bytes_per_sec:u64 -> ()
+    self.limit.set bytes_per_sec
+    if bytes_per_sec == PAUSED
+      for _for0 in self.live.get.running.drain
+        mut h = _for0.1
+        h.abort
+    else
+      self.nudge
+
+  pub def limit self -> u64
+    self.limit.get
+
+  ## Bytes downloaded so far and current speed, for rows being downloaded.
+  pub def progress self id:i64 -> Option[(u64, f64)]
+    (self.live.get.progress.get id).map (fn (_cp0) = (_cp0.0, _cp0.1))
+
+  pub def stop self id:i64 -> ()
+    _rmk1 = id
+    _rmv2 = self.live.get.running.get _rmk1
+    _ = self.live.get.running.remove _rmk1
+    _ifl3 = _rmv2
+    if (_ifl3.is_some)
+      mut h = (_ifl3.unwrap)
+      h.abort
+
+  pub def start state:AppState -> ()
+    _sp7 = fn ()
+      while true
+        if let Err(_ifb4) = tick state
+          mut e = _ifb4
+          log.debug "debrid: $e"
+        _call6 = (env.var "MATINEE_DEBRID_TICK_MS").ok.and_then fn (v:String)
+          _prs5 = v.parse[i64]
+          (if (_prs5.is_some) == true then Ok (_prs5.unwrap) else Err "parse error").ok
+        mut every = _call6 ?? 10000
+        sync.sleep_ms every
+      ()
+    spawn _sp7
+
+
+pub def key state:AppState -> String
+  state.settings.text "premiumize.api_key"
+
+pub def rows state:AppState filter:String -> Result[Array[Row], String]
+  Ok (((sqlx.query_as "SELECT * FROM debrid_downloads $filter ORDER BY id DESC").fetch_all_as state.db Row.from_row)?)
+
+## Keep only safe path parts: no "..", no empty parts, no leading slash.
+pub def safe_rel path:String -> Path
+  _call8 = ((path.split ["/", "\\"]).filter (fn (p) = ((not p.is_empty) and (p != ".")) and (p != ".."))).map fn (p_in)
+    mut p = p_in
+    p.replace "\0" ""
+  _call8
+
+def filter_files state:AppState files:Array[RemoteFile] -> (Array[RemoteFile], Array[String])
+  mut re = (regex.Regex.new (state.settings.text "downloads.exclude_regex")).ok
+  _mx9 = state.settings.number "downloads.min_file_mb"
+  _mx10 = 0
+  mut min = (trunc_u64 (if (_mx9 > _mx10) == true then _mx9 else _mx10)) * 1000000
+  mut skipped = []
+  _call11 = files.filter fn (f:RemoteFile)
+    mut bad = (re.is_some_and (fn (r) = r.is_match f.path)) or (f.size < min)
+    if (bad and true)
+      skipped.push f.path
+    not bad
+  mut kept = _call11
+  (kept, skipped)
+
+def set state:AppState id:i64 sql:String binds:Array[json.Json] -> Result[(), String]
+  mut q = sqlx.query sql
+  for b in binds
+    _mv16 = do
+      _ms12 = b
+      mut _mf13 = false
+      mut _mres14 = None
+      if not _mf13
+        if (_ms12.is_null)
+          _mf13 = true
+          mut _opt15: Option[String] = None
+          _mres14 = Some (q.bind _opt15)
+      if not _mf13
+        if (_ms12.as_bool.is_some)
+          mut v = (_ms12.as_bool.unwrap)
+          _mf13 = true
+          _mres14 = Some (q.bind v)
+      if not _mf13
+        if (_ms12.as_f64.is_some)
+          mut n = (_ms12.as_f64.unwrap)
+          if (n.is_i64)
+            _mf13 = true
+            _mres14 = Some (q.bind n.as_i64)
+      if not _mf13
+        if (_ms12.as_f64.is_some)
+          mut n = (_ms12.as_f64.unwrap)
+          _mf13 = true
+          _mres14 = Some (q.bind n.as_f64)
+      if not _mf13
+        if (_ms12.as_str.is_some)
+          mut s = (_ms12.as_str.unwrap)
+          _mf13 = true
+          _mres14 = Some (q.bind s)
+      if not _mf13
+        mut other = _ms12
+        _mf13 = true
+        _mres14 = Some (q.bind "$other")
+      _mres14.unwrap
+    q = _mv16
+  ((q.bind id).execute state.db)?
+  Ok ()
+
+def r_fail state:AppState row:Row message:String -> Result[(), String]
+  (set state row.id "UPDATE debrid_downloads SET state = 'failed', error = ?, cleanup_at = ? WHERE id = ?" [message, datetime.Utc.now.to_rfc3339])?
+  mut hash_j199 = match row.hash
+    Some(h) -> json.from_str h
+    None -> json.null_val
+  state.events.emit ((EventInput.new "download.failed" Level.Warning "downloads" "${row.name}: $message").data (json.from_entries [("source", json.from_str PROVIDER), ("id", json.from_i64 row.id), ("hash", hash_j199)]))
+  Ok ()
+
+def tick state:AppState -> Result[(), String]
+  mut key = key state
+  if key.is_empty
+    return Ok ()
+  mut api = state.debrid.api
+  mut active = (rows state "WHERE state IN ('cloud', 'downloading') OR (cleaned = 0 AND cleanup_at IS NOT NULL)")?
+  if active.is_empty
+    return Ok ()
+  _mv21 = do
+    _ms17 = api.transfers key
+    mut _mf18 = false
+    mut _mres19: Option[Dict[String, Transfer]] = None
+    if not _mf18
+      if (_ms17.is_ok)
+        mut list = (_ms17.unwrap)
+        _mf18 = true
+        _mres19 = Some (list.map (fn (t) = (t.id, t)))
+    if not _mf18
+      match _ms17
+        Err(_vp20) ->
+          if (_vp20 == PmError.RateLimited)
+            _mf18 = true
+            return Ok ()
+        _ -> ()
+    if not _mf18
+      match _ms17
+        Err(e) ->
+          _mf18 = true
+          return (Err "$e")
+        _ -> ()
+    _mres19.unwrap
+  mut transfers: Dict[String, Transfer] = _mv21
+  _mx22 = state.settings.number "downloads.debrid_lifetime_hours"
+  _mx23 = 1
+  mut lifetime = TimeDelta.hours (if (_mx22 > _mx23) == true then _mx22 else _mx23)
+  for row in active
+    _m24 = row.state
+    mut _mf25 = false
+    if not _mf25
+      if (_m24 == "cloud")
+        _mf25 = true
+        (follow_cloud state key row (transfers.get (row.transfer_id ?? "")) lifetime)?
+    if not _mf25
+      if (_m24 == "downloading")
+        if (not row.paused)
+          _mf25 = true
+          ensure_download state row
+    if not _mf25
+      _mf25 = true
+      ()
+    if (not row.cleaned) and ((row.cleanup_at.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).is_some_and (fn (t) = t.to_utc <= datetime.Utc.now))
+      remove_cloud_copy state key row
+  Ok ()
+
+def follow_cloud state:AppState key:String row:Row t:Option[Transfer] lifetime:TimeDelta -> Result[(), String]
+  _le26 = t
+  if _le26.is_none
+    return r_fail state row "the transfer disappeared from Premiumize"
+  mut t = (_le26.unwrap)
+  mut age = ((datetime.DateTime.parse_from_rfc3339 row.created_at).map (fn (c) = datetime.Utc.now.sub_duration c.to_utc)) ?? ""
+  _m27 = t.status
+  mut _mf28 = false
+  if not _mf28
+    if (_m27 == "finished")
+      _mf28 = true
+      mut files = ((state.debrid.api.files key t).map_err (fn (e) = "$e"))?
+      mut (kept, skipped) = filter_files state files
+      if kept.is_empty
+        _ifv31 = do
+          if skipped.is_empty
+            "Premiumize has no files for it"
+          else
+            _fmt30 = skipped.join ", "
+            "nothing left after the file filter (skipped $_fmt30)"
+        return r_fail state row _ifv31
+      mut total: u64 = (kept.map (fn (f:RemoteFile) = f.size)).sum
+      mut next = if (row.cloud_only) == true then "in_cloud" else "downloading"
+      (set state row.id "UPDATE debrid_downloads SET state = ?, cloud_progress = 1, files = ?, total_bytes = ?, folder_id = ?, file_id = ?, cloud_done_at = ? WHERE id = ?" [next, (Ok (kept.to_json))?, trunc_i64 total, t.folder_id, t.file_id, datetime.Utc.now.to_rfc3339])?
+      if not skipped.is_empty
+        _fmt32 = skipped.join ", "
+        state.events.emit ((EventInput.new "download.filtered" Level.Info "downloads" "${row.name}: skipped $_fmt32").data (json.from_entries [("id", json.from_i64 row.id)]))
+      state.debrid.nudge
+  if not _mf28
+    if (_m27 == "seeding")
+      _mf28 = true
+      mut files = ((state.debrid.api.files key t).map_err (fn (e) = "$e"))?
+      mut (kept, skipped) = filter_files state files
+      if kept.is_empty
+        _ifv35 = do
+          if skipped.is_empty
+            "Premiumize has no files for it"
+          else
+            _fmt34 = skipped.join ", "
+            "nothing left after the file filter (skipped $_fmt34)"
+        return r_fail state row _ifv35
+      mut total: u64 = (kept.map (fn (f:RemoteFile) = f.size)).sum
+      mut next = if (row.cloud_only) == true then "in_cloud" else "downloading"
+      (set state row.id "UPDATE debrid_downloads SET state = ?, cloud_progress = 1, files = ?, total_bytes = ?, folder_id = ?, file_id = ?, cloud_done_at = ? WHERE id = ?" [next, (Ok (kept.to_json))?, trunc_i64 total, t.folder_id, t.file_id, datetime.Utc.now.to_rfc3339])?
+      if not skipped.is_empty
+        _fmt36 = skipped.join ", "
+        state.events.emit ((EventInput.new "download.filtered" Level.Info "downloads" "${row.name}: skipped $_fmt36").data (json.from_entries [("id", json.from_i64 row.id)]))
+      state.debrid.nudge
+  if not _mf28
+    if (_m27 == "error")
+      _mf28 = true
+      _opt37 = t.message
+      mut why = _opt37 ?? t.status
+      _mx38 = state.settings.number "downloads.debrid_retries"
+      _mx39 = 0
+      mut max = if (_mx38 > _mx39) == true then _mx38 else _mx39
+      if row.attempts <= max
+        state.debrid.api.delete_transfer key t.id
+        _m40 = state.debrid.api.create key row.src
+        mut _mf41 = false
+        if not _mf41
+          if (_m40.is_ok)
+            mut id = ((_m40.unwrap)).0
+            _mf41 = true
+            (set state row.id "UPDATE debrid_downloads SET transfer_id = ?, attempts = attempts + 1, error = ? WHERE id = ?" [id, "retrying after: $why"])?
+        if not _mf41
+          match _m40
+            Err(e) ->
+              _mf41 = true
+              (r_fail state row "$why; retry failed: $e")?
+            _ -> ()
+      else
+        state.debrid.api.delete_transfer key t.id
+        (r_fail state row "Premiumize: $why")?
+  if not _mf28
+    if (_m27 == "deleted")
+      _mf28 = true
+      _opt42 = t.message
+      mut why = _opt42 ?? t.status
+      _mx43 = state.settings.number "downloads.debrid_retries"
+      _mx44 = 0
+      mut max = if (_mx43 > _mx44) == true then _mx43 else _mx44
+      if row.attempts <= max
+        state.debrid.api.delete_transfer key t.id
+        _m45 = state.debrid.api.create key row.src
+        mut _mf46 = false
+        if not _mf46
+          if (_m45.is_ok)
+            mut id = ((_m45.unwrap)).0
+            _mf46 = true
+            (set state row.id "UPDATE debrid_downloads SET transfer_id = ?, attempts = attempts + 1, error = ? WHERE id = ?" [id, "retrying after: $why"])?
+        if not _mf46
+          match _m45
+            Err(e) ->
+              _mf46 = true
+              (r_fail state row "$why; retry failed: $e")?
+            _ -> ()
+      else
+        state.debrid.api.delete_transfer key t.id
+        (r_fail state row "Premiumize: $why")?
+  if not _mf28
+    if (_m27 == "banned")
+      _mf28 = true
+      _opt47 = t.message
+      mut why = _opt47 ?? t.status
+      _mx48 = state.settings.number "downloads.debrid_retries"
+      _mx49 = 0
+      mut max = if (_mx48 > _mx49) == true then _mx48 else _mx49
+      if row.attempts <= max
+        state.debrid.api.delete_transfer key t.id
+        _m50 = state.debrid.api.create key row.src
+        mut _mf51 = false
+        if not _mf51
+          if (_m50.is_ok)
+            mut id = ((_m50.unwrap)).0
+            _mf51 = true
+            (set state row.id "UPDATE debrid_downloads SET transfer_id = ?, attempts = attempts + 1, error = ? WHERE id = ?" [id, "retrying after: $why"])?
+        if not _mf51
+          match _m50
+            Err(e) ->
+              _mf51 = true
+              (r_fail state row "$why; retry failed: $e")?
+            _ -> ()
+      else
+        state.debrid.api.delete_transfer key t.id
+        (r_fail state row "Premiumize: $why")?
+  if not _mf28
+    if (_m27 == "timeout")
+      _mf28 = true
+      _opt52 = t.message
+      mut why = _opt52 ?? t.status
+      _mx53 = state.settings.number "downloads.debrid_retries"
+      _mx54 = 0
+      mut max = if (_mx53 > _mx54) == true then _mx53 else _mx54
+      if row.attempts <= max
+        state.debrid.api.delete_transfer key t.id
+        _m55 = state.debrid.api.create key row.src
+        mut _mf56 = false
+        if not _mf56
+          if (_m55.is_ok)
+            mut id = ((_m55.unwrap)).0
+            _mf56 = true
+            (set state row.id "UPDATE debrid_downloads SET transfer_id = ?, attempts = attempts + 1, error = ? WHERE id = ?" [id, "retrying after: $why"])?
+        if not _mf56
+          match _m55
+            Err(e) ->
+              _mf56 = true
+              (r_fail state row "$why; retry failed: $e")?
+            _ -> ()
+      else
+        state.debrid.api.delete_transfer key t.id
+        (r_fail state row "Premiumize: $why")?
+  if not _mf28
+    if (age > lifetime)
+      _mf28 = true
+      state.debrid.api.delete_transfer key t.id
+      (r_fail state row "Premiumize didn't finish it within ${lifetime.num_hours} hours")?
+  if not _mf28
+    _mf28 = true
+    _cl57 = t.progress ?? 0.0
+    mut progress = if (_cl57 < 0.0) == true then 0.0 else (if (_cl57 > 1.0) == true then 1.0 else _cl57)
+    mut msg = t.message.filter (fn (m) = not m.is_empty)
+    (set state row.id "UPDATE debrid_downloads SET cloud_progress = ?, error = ? WHERE id = ?" [progress, msg])?
+  Ok ()
+
+## Removes Matinee's download `id` from the provider too, if it's still there.
+pub def forget state:AppState key:String id:i64 -> ()
+  if let Ok(_ifb58) = rows state "WHERE id = $id"
+    mut rows = _ifb58
+    if let Some(_ifb59) = rows.next
+      mut row = _ifb59
+      if not row.cleaned
+        remove_cloud_copy state key row
+
+## Incognito: removes the cloud transfers an Incognito stream started for
+## this release, from Premiumize and from Matinee's own list, leaving no trace.
+pub def forget_private state:AppState key:String link:String hash:String -> ()
+  mut rows: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND (src = ? OR (? <> '' AND lower(hash) = ?))").bind link).bind hash).bind hash).fetch_all state.db) ?? []
+  for _for60 in rows
+    mut id = _for60
+    drop_private state key id
+
+def drop_private state:AppState key:String id:i64 -> ()
+  drop_row state key id true
+
+## Removes a transfer from Premiumize (its cloud copy too) and from Matinee.
+def drop_row state:AppState key:String id:i64 private_only:bool -> ()
+  if let Ok(_ifb61) = rows state "WHERE id = $id"
+    mut rows = _ifb61
+    if let Some(_ifb62) = rows.next
+      mut row = _ifb62
+      mut api = state.debrid.api
+      if let Some(_ifb63) = row.transfer_id
+        mut t = _ifb63
+        api.delete_transfer key t
+      if let Some(_ifb64) = row.folder_id.filter (fn (f:String) = not f.is_empty)
+        mut f = _ifb64
+        api.delete_folder key f
+      elif let Some(_ifb65) = row.file_id.filter (fn (f:String) = not f.is_empty)
+        mut f = _ifb65
+        api.delete_item key f
+  mut sql = if (private_only) == true then "DELETE FROM debrid_downloads WHERE id = ? AND private = 1" else "DELETE FROM debrid_downloads WHERE id = ?"
+  ((sqlx.query sql).bind id).execute state.db
+
+## Cloud fetches made for streaming: one stuck at nothing for half an hour
+## (no seeders) is given up, and a finished one leaves the cloud after a day
+## (Premiumize's cache keeps the release, so streaming it again is instant).
+pub def sweep_streams state:AppState -> String
+  mut key = key state
+  if key.is_empty
+    return ""
+  mut now = datetime.Utc.now
+  mut stuck = (now.sub_duration (datetime.Duration.minutes 30)).to_rfc3339
+  mut old = (now.sub_duration (datetime.Duration.hours 24)).to_rfc3339
+  mut ids: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE category = ? AND ((state = 'cloud' AND cloud_progress <= 0 AND created_at < ?) OR created_at < ?)").bind torrent_stream.CATEGORY).bind stuck).bind old).fetch_all state.db) ?? []
+  for _for66 in ids
+    mut id = _for66
+    drop_row state key id false
+  if ids.is_empty
+    ""
+  else
+    "; removed ${ids.length} stream fetch(es) from Premiumize"
+
+## Incognito transfers nobody went on to play: removed after a day.
+pub def sweep_private state:AppState -> String
+  mut key = key state
+  if key.is_empty
+    return ""
+  mut cutoff = (datetime.Utc.now.sub_duration (datetime.Duration.hours 24)).to_rfc3339
+  mut ids: Array[i64] = (((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND created_at < ?").bind cutoff).fetch_all state.db) ?? []
+  for _for67 in ids
+    mut id = _for67
+    drop_private state key id
+  if ids.is_empty
+    ""
+  else
+    "; removed ${ids.length} Incognito transfer(s) from Premiumize"
+
+def remove_cloud_copy state:AppState key:String row:Row -> ()
+  mut api = state.debrid.api
+  if let Some(_ifb68) = row.transfer_id
+    mut t = _ifb68
+    api.delete_transfer key t
+  if let Some(_ifb69) = row.folder_id.filter (fn (f:String) = not f.is_empty)
+    mut f = _ifb69
+    api.delete_folder key f
+  elif let Some(_ifb70) = row.file_id.filter (fn (f:String) = not f.is_empty)
+    mut f = _ifb70
+    api.delete_item key f
+  ((sqlx.query "UPDATE debrid_downloads SET cleaned = 1 WHERE id = ?").bind row.id).execute state.db
+  if row.state == "completed"
+    state.events.emit ((EventInput.new "download.cloud_removed" Level.Info "downloads" "Removed ${row.name} from Premiumize").data (json.from_entries [("id", json.from_i64 row.id)]))
+
+## Start downloading a row if a slot is free and it isn't already running.
+def ensure_download state:AppState row:Row -> ()
+  mut debrid = state.debrid
+  if debrid.limit == PAUSED
+    return ()
+  _mx71 = state.settings.number "downloads.debrid_parallel"
+  _mx72 = 1
+  mut parallel = trunc_i64 (if (_mx71 > _mx72) == true then _mx71 else _mx72)
+  _mtx73 = debrid.live
+  mut live = _mtx73.raw_lock
+  mut _held74 = true
+  defer
+    if _held74
+      _mtx73.raw_store live
+      _mtx73.unlock
+  live.running.retain (fn (_, h) = not h.is_finished)
+  if (live.running.contains_key row.id) or (live.running.length >= parallel)
+    return ()
+  st = state
+  mut id = row.id
+  _sp78 = fn ()
+    mut result = download st row
+    st.debrid.live.get.progress.remove row.id
+    mut _mf75 = false
+    if not _mf75
+      if ((result.is_ok) and ((result.unwrap) == ()))
+        _mf75 = true
+        _mx76 = st.settings.number "downloads.debrid_cleanup_minutes"
+        _mx77 = 0
+        mut delay = if (_mx76 > _mx77) == true then _mx76 else _mx77
+        mut now = datetime.Utc.now
+        set st row.id "UPDATE debrid_downloads SET state = 'completed', done_bytes = total_bytes, error = NULL, completed_at = ?, cleanup_at = ? WHERE id = ?" [now.to_rfc3339, (now.add_duration (TimeDelta.minutes delay)).to_rfc3339]
+        mut hash_j541 = match row.hash
+          Some(h) -> json.from_str h
+          None -> json.null_val
+        st.events.emit ((EventInput.new "download.completed" Level.Info "downloads" "Finished downloading ${row.name} from Premiumize").data (json.from_entries [("source", json.from_str PROVIDER), ("id", json.from_i64 row.id), ("hash", hash_j541), ("path", json.from_str row.dest), ("size", json.from_i64 row.total_bytes)]))
+    if not _mf75
+      match result
+        Err(e) ->
+          _mf75 = true
+          r_fail st row "$e"
+        _ -> ()
+    st.debrid.nudge
+    ()
+  mut handle = spawn _sp78
+  live.running.insert id handle.abort_handle
+
+def download state:AppState row:Row -> Result[(), String]
+  mut files: Array[RemoteFile] = (json.try_parse row.files)?
+  mut base = Path row.dest
+  mut client = ((reqwest.Client.builder.connect_timeout (20 * 1000)).read_timeout (60 * 1000)).build?
+  mut done_before: u64 = 0
+  for file in files
+    mut path = base.join (safe_rel file.path)
+    if not (path.starts_with base)
+      return (Err "unsafe file name ${file.path}")
+    if (fs.metadata path).is_ok_and (fn (m) = m.length == file.size)
+      done_before += file.size
+      continue
+    if let Some(_ifb79) = Some (path.parent)
+      mut dir = _ifb79
+      (fs.mkdir_p dir)?
+    mut attempt = 0
+    while true
+      _m80 = fetch state row.id client file path done_before
+      mut _mf81 = false
+      if not _mf81
+        if ((_m80.is_ok) and ((_m80.unwrap) == ()))
+          _mf81 = true
+          break
+      if not _mf81
+        match _m80
+          Err(e) ->
+            if (attempt < 3)
+              _mf81 = true
+              attempt += 1
+              log.warn "${file.path}: $e; retrying"
+              sync.sleep_ms ((5 * attempt) * 1000)
+          _ -> ()
+      if not _mf81
+        match _m80
+          Err(e) ->
+            _mf81 = true
+            _ctx82 = e
+            return Err (if (_ctx82.is_ok) == true then Ok (_ctx82.unwrap) else Err "downloading ${file.path}")
+          _ -> ()
+    done_before += file.size
+    (((sqlx.query "UPDATE debrid_downloads SET done_bytes = ? WHERE id = ?").bind (trunc_i64 done_before)).bind row.id).execute state.db
+  Ok ()
+
+## One file, resuming a `.part` file, at the shared speed limit.
+def fetch state:AppState id:i64 client:Client file:RemoteFile path:Path before:u64 -> Result[(), String]
+  _pext83 = path.extension
+  _fmt84 = ((if (_pext83.is_empty) == true then None else Some _pext83).map (fn (e:String) = "$e.")) ?? ""
+  mut part = path.with_extension "${_fmt84}part"
+  mut have = ((fs.metadata part).map (fn (m) = m.length)) ?? 0
+  mut req = client.get file.link
+  if have > 0
+    req = req.r_header reqwest.r_header.RANGE "bytes=$have-"
+  mut res = (req.send?).error_for_status?
+  mut resumed = res.status == reqwest.StatusCode.PARTIAL_CONTENT
+  mut out = (((((fs.OpenOptions.new.create true).write true).append resumed).truncate (not resumed)).open part)?
+  mut got = if (resumed) == true then have else 0
+  mut window_start = os_monotonic_ms ()
+  mut window_bytes: u64 = 0
+  mut last_save = os_monotonic_ms ()
+  while let Some(chunk) = res.chunk?
+    (out.write_all chunk)?
+    got += trunc_u64 chunk.length
+    window_bytes += trunc_u64 chunk.length
+    mut limit = state.debrid.limit
+    if (limit != 0) and (limit != PAUSED)
+      mut should = Duration.from_secs_f64 (((trunc_i64 window_bytes) as f64) / ((trunc_i64 limit) as f64))
+      mut elapsed = (os_monotonic_ms ()) - window_start
+      if should > elapsed
+        sync.sleep_ms (should - elapsed)
+    if ((os_monotonic_ms ()) - window_start) > (2 * 1000)
+      mut speed = ((trunc_i64 window_bytes) as f64) / (((trunc_i64 ((os_monotonic_ms ()) - window_start)) as f64) / 1000.0)
+      state.debrid.live.get.progress.insert id (before + got, speed, os_monotonic_ms (), 0)
+      window_start = os_monotonic_ms ()
+      window_bytes = 0
+    if ((os_monotonic_ms ()) - last_save) > (5 * 1000)
+      (((sqlx.query "UPDATE debrid_downloads SET done_bytes = ? WHERE id = ?").bind (trunc_i64 (before + got))).bind id).execute state.db
+      last_save = os_monotonic_ms ()
+  out.flush?
+  if (file.size > 0) and (got != file.size)
+    return (Err "got $got of ${file.size} bytes")
+  (fs.rename part path)?
+  Ok ()
+
+@test
+def test_remote_paths_stay_inside -> ()
+  assert_eq (safe_rel "../../etc/passwd") (Path "etc/passwd")
+  assert_eq (safe_rel "/Show/./S01E01.mkv") (Path "Show/S01E01.mkv")
+  assert_eq (safe_rel "a\\..\\b") (Path "a/b")
+
+test "remote_paths_stay_inside"
+  test_remote_paths_stay_inside
+

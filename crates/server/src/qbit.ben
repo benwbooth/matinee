@@ -1,0 +1,461 @@
+## Auto-ported from qbit.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import sync
+import datetime
+import log
+import axum
+import reqwest
+import url
+import error
+from auth import Owner
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from events import EventInput
+from axum import Body
+from axum import Bytes
+from axum import DefaultBodyLimit
+from axum import AxumPath
+from axum import RawQuery
+from axum import State
+from axum import HeaderMap
+from axum import Method
+from axum import StatusCode
+from axum import Response
+from axum import any
+from axum import Router
+from datetime import Utc
+from matinee_core import Level
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+## What Matinee knows about qBittorrent from its last sync.
+@derive(Default)
+pub struct Snapshot
+  connected: bool
+  error: Option[String]
+  version: Option[String]
+  api_version: Option[String]
+  torrents: Dict[String, Map[String, json.Json]]
+  categories: Map[String, json.Json]
+  tags: Array[String]
+  server_state: Map[String, json.Json]
+  ## The preferences Matinee checks (refreshed every minute).
+  preferences: Map[String, json.Json]
+  synced_at: Option[datetime.DateTime]
+
+impl Snapshot
+  pub def default -> Snapshot
+    Snapshot
+      connected: false
+      error: None
+      version: None
+      api_version: None
+      torrents: Dict {}
+      categories: Dict {}
+      tags: []
+      server_state: Dict {}
+      preferences: Dict {}
+      synced_at: None
+  pub def default_val -> Snapshot = Snapshot.default
+
+@derive(Default)
+pub struct Qbit
+  http: Client
+  ## `name=value` of qBittorrent's session cookie.
+  cookie: Mutex[Option[String]]
+  login: Mutex[()]
+  snapshot: Mutex[Snapshot]
+
+impl Qbit
+  pub def default -> Qbit
+    Qbit
+      http: Client.default_val
+      cookie: Mutex.new (None)
+      login: Mutex.new (())
+      snapshot: Mutex.new (Snapshot.default_val)
+  pub def default_val -> Qbit = Qbit.default
+
+pub struct Reply
+  status: StatusCode
+  headers: HeaderMap
+  body: Bytes
+
+impl Reply
+  pub def json self -> Result[json.Json, String]
+    Ok ((json.try_parse self.body)?)
+
+  pub def ok self what:String -> Result[Reply, String]
+    if self.status.is_success
+      Ok self
+    else
+      return (Err "qBittorrent refused $what (HTTP ${self.status.as_u16}): ${self.body.trim}")
+
+
+impl Qbit
+  pub def new -> Qbit
+    Qbit { http: (reqwest.Client.builder.timeout (30 * 1000)).build.expect "HTTP client", cookie: Mutex.new (None), login: Mutex.new (()), snapshot: Mutex.new (Snapshot.default_val) }
+
+  pub def snapshot self -> Snapshot
+    self.snapshot.get
+
+  pub def with_snapshot[T] self f:fn (Snapshot) -> T -> T
+    f self.snapshot.get
+
+  def base state:AppState -> String
+    _fmt0 = _ben_trim_end_matches (state.settings.text "qbit.url") "/"
+    "$_fmt0/api/v2"
+
+  ## Forget the session (the address or login changed).
+  pub def reset self -> ()
+    self.cookie.set None
+
+  def sign_in self state:AppState stale:Option[String] -> Result[(), String]
+    mut _guard = self.login.get
+    if self.cookie.get != stale
+      return Ok ()
+    mut res = (((self.http.post "${Qbit.base state}/auth/login").form [("username", state.settings.text "qbit.username"), ("password", state.settings.text "qbit.password")]).send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
+    mut status = res.status
+    mut cookie = ((((res.headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).filter_map (fn (v) = (v.split ";").next)).find (fn (kv) = kv.contains "=")).map (fn (_s) = "$_s")
+    mut text = res.text ?? ""
+    _mv4 = do
+      _ms1 = cookie
+      mut _mf2 = false
+      mut _mres3: Option[Result[(), String]] = None
+      if not _mf2
+        if (_ms1.is_some)
+          mut c = (_ms1.unwrap)
+          if (status.is_success and (text.trim != "Fails."))
+            _mf2 = true
+            self.cookie.set (Some c)
+            _mres3 = Some (Ok ())
+      if not _mf2
+        if (status == StatusCode.FORBIDDEN)
+          _mf2 = true
+          return (Err "qBittorrent has banned Matinee's address after failed logins")
+      if not _mf2
+        _mf2 = true
+        return (Err "qBittorrent rejected the user name or password")
+      _mres3.unwrap
+    _mv4
+
+  ## One API call, signing in (again) when needed.
+  pub def call self state:AppState method:Method path:String query:Option[String] body:Option[(Bytes, String)] -> Result[Reply, String]
+    for attempt in 0..2
+      mut cookie = self.cookie.get
+      if cookie.is_none
+        (self.sign_in state None)?
+        continue
+      _fmt5 = _ben_trim_start_matches path "/"
+      mut url = "${Qbit.base state}/$_fmt5"
+      if let Some(_ifb6) = query.filter (fn (q:String) = not q.is_empty)
+        mut q = _ifb6
+        url += "?"
+        url += q
+      mut req = (self.http.request method url).r_header reqwest.r_header.COOKIE cookie.unwrap
+      _ifl7 = body
+      if (_ifl7.is_some)
+        mut bytes = ((_ifl7.unwrap)).0
+        mut ctype = ((_ifl7.unwrap)).1
+        req = (req.r_header reqwest.r_header.CONTENT_TYPE ctype).body bytes
+      mut res = (req.send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
+      mut status = res.status
+      if (status == StatusCode.FORBIDDEN) and (attempt == 0)
+        (self.sign_in state cookie)?
+        continue
+      mut headers = res.headers
+      mut body = res.bytes?
+      return Ok (Reply { status: status, headers: headers, body: body })
+    return (Err "qBittorrent keeps refusing Matinee's session")
+
+  pub def get_json self state:AppState path:String query:Option[String] -> Result[json.Json, String]
+    ((((self.call state "GET" path query None)?).ok path)?).json
+
+  pub def post_form self state:AppState path:String form:Array[(String, String)] -> Result[Reply, String]
+    mut body = (url.form_encode_pairs form)?
+    ((self.call state "POST" path None (Some (body, "application/x-www-form-urlencoded")))?).ok path
+
+  pub def set_preferences self state:AppState prefs:json.Json -> Result[(), String]
+    (self.post_form state "app/setPreferences" [("json", "$prefs")]).map (fn (_x) = ())
+
+  ## Follow `sync/maindata` every two seconds for as long as the server runs.
+  pub def start state:AppState -> ()
+    _sp13 = fn ()
+      mut rid: i64 = 0
+      mut prefs_at: Option[i64] = None
+      while true
+        _m8 = state.qbit.sync_once state rid
+        match _m8
+          Ok(next) ->
+            mut next = next
+            rid = next
+          Err(e) ->
+            mut e = e
+            rid = 0
+            _blk11 = do
+              _mtx9 = state.qbit.snapshot
+              mut snap = _mtx9.raw_lock
+              mut _held10 = true
+              defer
+                if _held10
+                  _mtx9.raw_store snap
+                  _mtx9.unlock
+              mut was = snap.connected
+              snap.connected = false
+              snap.error = Some "$e"
+              was
+            mut changed = _blk11
+            if (changed and true)
+              log.warn "lost qBittorrent: $e"
+        if (prefs_at.is_none_or (fn (t) = ((os_monotonic_ms ()) - t) > (60 * 1000))) and (state.qbit.with_snapshot (fn (s) = s.connected))
+          if let Err(_ifb12) = state.qbit.refresh_meta state
+            mut e = _ifb12
+            log.debug "qBittorrent preferences: $e"
+          prefs_at = Some (os_monotonic_ms ())
+        sync.sleep_ms (2 * 1000)
+      ()
+    spawn _sp13
+
+  def refresh_meta self state:AppState -> Result[(), String]
+    mut prefs = (self.get_json state "app/preferences" None)?
+    mut version = (((self.call state "GET" "app/version" None None)?).ok "version")?
+    mut api = (((self.call state "GET" "app/webapiVersion" None None)?).ok "API version")?
+    _mtx14 = self.snapshot
+    mut snap = _mtx14.raw_lock
+    mut _held15 = true
+    defer
+      if _held15
+        _mtx14.raw_store snap
+        _mtx14.unlock
+    snap.preferences = prefs.as_object ?? Dict {}
+    snap.version = Some version.body.trim
+    snap.api_version = Some api.body.trim
+    Ok ()
+
+  ## Apply one maindata reply; returns the next `rid`.
+  def sync_once self state:AppState rid:i64 -> Result[i64, String]
+    mut data = (self.get_json state "sync/maindata" (Some "rid=$rid"))?
+    mut events = self.apply data
+    for e in events
+      state.events.emit e
+    Ok (((data.get_opt "rid").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0)
+
+  ## Merge a maindata reply into the snapshot and work out what happened.
+  pub def apply self data:json.Json -> Array[EventInput]
+    _mtx16 = self.snapshot
+    mut snap = _mtx16.raw_lock
+    mut _held17 = true
+    defer
+      if _held17
+        _mtx16.raw_store snap
+        _mtx16.unlock
+    mut first = (not snap.connected) or snap.synced_at.is_none
+    mut full = ((data.get_opt "full_update").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+    mut before: Dict[String, (f64, String, String)] = snap.torrents.map (fn (_cp0) = (_cp0.0, (num _cp0.1 "progress", text _cp0.1 "state", text _cp0.1 "name")))
+    if (full and true)
+      snap.torrents.clear
+      snap.categories.clear
+      snap.tags.clear
+    if let Some(_ifb18) = (data.get_opt "torrents").and_then (fn (_jv:json.Json) = _jv.as_object)
+      mut torrents = _ifb18
+      _dmap19 = torrents
+      for _dk20 in _dmap19.keys
+        mut hash = _dk20
+        mut delta = _dmap19[_dk20]
+        mut entry = (snap.torrents.entry hash).or_default
+        if let Some(_ifb21) = delta.as_object
+          mut d = _ifb21
+          _dmap22 = d
+          for _dk23 in _dmap22.keys
+            mut k = _dk23
+            mut v = _dmap22[_dk23]
+            entry.insert k v
+    mut removed: Array[String] = []
+    for hash in ((data.get_opt "torrents_removed").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
+      _rmk24 = hash
+      _rmv25 = snap.torrents.get _rmk24
+      _ = snap.torrents.remove _rmk24
+      if _rmv25.is_some
+        removed.push hash
+    if let Some(_ifb26) = (data.get_opt "categories").and_then (fn (_jv:json.Json) = _jv.as_object)
+      mut cats = _ifb26
+      _dmap27 = cats
+      for _dk28 in _dmap27.keys
+        mut k = _dk28
+        mut v = _dmap27[_dk28]
+        mut entry = (snap.categories.entry k).or_insert_with (fn () = Dict {})
+        _ifl29 = (entry.as_object_mut, v.as_object)
+        if ((_ifl29.0.is_some) and (_ifl29.1.is_some))
+          mut e = (_ifl29.0.unwrap)
+          mut d = (_ifl29.1.unwrap)
+          _dmap30 = d
+          for _dk31 in _dmap30.keys
+            mut dk = _dk31
+            mut dv = _dmap30[_dk31]
+            e.insert dk dv
+    for c in ((data.get_opt "categories_removed").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
+      _ = snap.categories.remove c
+    for t in ((data.get_opt "tags").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
+      if not (snap.tags.any (fn (x:String) = x == t))
+        snap.tags.push t
+    if let Some(_ifb32) = (data.get_opt "tags_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
+      mut gone = _ifb32
+      snap.tags.retain fn (t)
+        not (gone.any (fn (g:json.Json) = g.as_str == (Some t)))
+    if let Some(_ifb33) = (data.get_opt "server_state").and_then (fn (_jv:json.Json) = _jv.as_object)
+      mut ss = _ifb33
+      _dmap34 = ss
+      for _dk35 in _dmap34.keys
+        mut k = _dk35
+        mut v = _dmap34[_dk35]
+        snap.server_state.insert k v
+    snap.connected = true
+    snap.error = None
+    snap.synced_at = Some datetime.Utc.now
+    if (first and true)
+      return []
+    mut events = []
+    _dmap36 = snap.torrents
+    for _dk37 in _dmap36.keys
+      mut hash = _dk37
+      mut t = _dmap36[_dk37]
+      mut name = text t "name"
+      mut st = text t "state"
+      _m38 = before.get hash
+      mut _mf39 = false
+      if not _mf39
+        if (_m38.is_none)
+          if (not full)
+            _mf39 = true
+            events.push ((EventInput.new "download.added" Level.Info "downloads" "Added torrent $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent")]))
+      if not _mf39
+        if (_m38.is_some)
+          mut progress = ((_m38.unwrap)).0
+          mut old_state = ((_m38.unwrap)).1
+          _mf39 = true
+          if (progress < 1.0) and ((num t "progress") >= 1.0)
+            mut sz_j = (t.get "size") ?? json.null_val
+            events.push ((EventInput.new "download.completed" Level.Info "downloads" "Finished downloading $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent"), ("size", sz_j)]))
+          _ca40 = do
+            mut s: String = st
+            (s == "error") or (s == "missingFiles")
+          mut _sc42 = _ca40
+          if _sc42
+            _ca41 = do
+              mut s: String = old_state
+              (s == "error") or (s == "missingFiles")
+            _sc42 = (not _ca41)
+          if (_sc42 and true)
+            events.push ((EventInput.new "download.failed" Level.Warning "downloads" "$name: ${describe_error st}").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent"), ("state", json.from_str st)]))
+      if not _mf39
+        _mf39 = true
+        ()
+    for hash in removed
+      _ifl43 = before.get hash
+      if (_ifl43.is_some)
+        mut name = ((_ifl43.unwrap)).2
+        events.push ((EventInput.new "download.removed" Level.Info "downloads" "Removed torrent $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent")]))
+    events
+
+
+def describe_error state:String -> String
+  match state
+    "missingFiles" ->
+      "its files are missing"
+    _ ->
+      "qBittorrent reports an error"
+
+pub def num t:Map[String, json.Json] key:String -> f64
+  ((t.get key).and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0
+
+pub def text t:Map[String, json.Json] key:String -> String
+  ((t.get key).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+## Calls the browser may not pass through: Matinee owns qBittorrent's login.
+def blocked path:String form:String -> Option[String]
+  mut path = _ben_trim_start_matches path "/"
+  if path.starts_with "auth/"
+    return Some "Matinee signs in to qBittorrent itself."
+  _ifl44 = path
+  if ((_ifl44 == "app/rotateAPIKey") or (_ifl44 == "app/deleteAPIKey"))
+    return Some "Matinee manages qBittorrent's access."
+  if path == "app/setPreferences"
+    _call45 = (url.form_decode_pairs form).ok.and_then fn (kv)
+      kv.find (fn (_cp0) = _cp0.0 == "json")
+    mut json = _call45.and_then (fn (_cp0) = (json.try_parse _cp0.1).ok)
+    _le46 = json
+    if not (((_le46.is_some) and ((_le46.unwrap).as_object.is_some)))
+      return Some "Preferences must be sent as json=..."
+    mut prefs = ((_le46.unwrap).as_object.unwrap)
+    mut locked = ["web_ui_username", "web_ui_password", "web_ui_api_key", "bypass_local_auth", "bypass_auth_subnet_whitelist_enabled", "bypass_auth_subnet_whitelist", "web_ui_port", "web_ui_address"]
+    if prefs.keys.any (fn (k) = locked.contains k)
+      return Some "qBittorrent's login, address and port are Matinee's connection; change them in Matinee's settings and home-services instead."
+  None
+
+pub def routes -> Router[AppState]
+  Router.new.route "/api/qbit/{*path}" ((any pass).layer (DefaultBodyLimit.max ((64 * 1024) * 1024)))
+
+## `/api/qbit/<path>` → qBittorrent's `/api/v2/<path>`, for the owner only.
+def pass _arg0:State[AppState] _arg1:Owner method:Method _arg3:axum.AxumPath[String] _arg4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
+  mut state = _arg0.inner
+  mut _owner = _arg1._0
+  mut path = _arg3.inner
+  mut query = _arg4.inner
+  if (method != "GET") and (method != "POST")
+    return Err AppError.NotFound
+  mut ctype = ((headers.get "content-type").and_then (fn (v) = v.to_str.ok)) ?? ""
+  mut form = if (ctype.starts_with "application/x-www-form-urlencoded") == true then body else ""
+  if let Some(_ifb47) = blocked path form
+    mut reason = _ifb47
+    return Err (bad reason)
+  mut body = if ((method == "POST")) == true then Some (body, if (ctype.is_empty) == true then "application/x-www-form-urlencoded" else ctype) else None
+  mut reply = ((state.qbit.call state method path query body).map_err (fn (e) = AppError.BadRequest "$e"))?
+  mut res = Response.builder.status reply.status
+  for name in [reqwest.r_header.CONTENT_TYPE, reqwest.r_header.CONTENT_DISPOSITION]
+    if let Some(_ifb48) = reply.headers.get name
+      mut v = _ifb48
+      res = res.r_header_bytes name v.bytes
+  Ok (((res.body (Body.r_from reply.body)).map_err (fn (_e) = error.anyhow "$_e"))?)
+
+@test
+def test_the_browser_cant_take_over_the_login -> ()
+  assert (blocked "auth/login" "").is_some
+  assert (blocked "app/rotateAPIKey" "").is_some
+  assert (blocked "app/setPreferences" "json=%7B%22web_ui_password%22%3A%22x%22%7D").is_some
+  assert (blocked "app/setPreferences" "json=%7B%22dht%22%3Afalse%7D").is_none
+  assert (blocked "torrents/info" "").is_none
+
+test "the_browser_cant_take_over_the_login"
+  test_the_browser_cant_take_over_the_login
+
+@test
+def test_maindata_merges_and_reports_changes -> ()
+  mut q = Qbit.new
+  assert (q.apply (Dict { "rid": 1, "full_update": true, "torrents": Dict { "aa": Dict { "name": "One", "progress": 0.5, "state": "downloading" } }, "server_state": Dict { "connection_status": "connected" } })).is_empty
+  mut events = q.apply (Dict { "rid": 2, "torrents": Dict { "aa": Dict { "progress": 1.0, "state": "uploading" }, "bb": Dict { "name": "Two", "progress": 0.0, "state": "metaDL" } } })
+  mut kinds = events.map (fn (e) = e.kind)
+  assert ((kinds.contains "download.completed") and (kinds.contains "download.added"))
+  mut events = q.apply (Dict { "rid": 3, "torrents": Dict { "bb": Dict { "state": "missingFiles" } }, "torrents_removed": ["aa"] })
+  mut kinds = events.map (fn (e) = e.kind)
+  assert_eq kinds ["download.failed", "download.removed"]
+  mut snap = q.snapshot
+  assert_eq snap.torrents.length 1
+  assert_eq (text snap.torrents["bb"] "name") "Two"
+  assert_eq (text snap.server_state "connection_status") "connected"
+
+test "maindata_merges_and_reports_changes"
+  test_maindata_merges_and_reports_changes
+

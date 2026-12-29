@@ -1,0 +1,452 @@
+## Auto-ported from api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import sync
+import datetime
+import sqlite
+import sqlx
+import axum
+import files
+import text
+import matinee_core
+import stream
+import app_sync
+import error
+from files import Offer
+from files import Video
+from auth import User
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from events import EventInput
+from axum import AxumPath
+from axum import Query
+from axum import State
+from axum import Response
+from axum import delete
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import Utc
+from sqlx import Row
+from files import Profile
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+## Offers shown in a manual search, so a pick can be downloaded (no open proxy).
+static mut OFFERS: Mutex[Dict[String, Offer]] = Mutex.new (Dict {})
+## What the last pass found missing.
+pub static mut WANTED: Mutex[Array[SubtitleWanted]] = Mutex.new ([])
+def grown_up user:User -> AppResult[()]
+  _ifl0 = user.role
+  if ((_ifl0 == Role.Kid) or (_ifl0 == Role.Guest))
+    Err AppError.Forbidden
+  else
+    Ok ()
+
+def missing_text _arg0:(String, bool) -> String
+  mut lang = _arg0.0
+  mut forced = _arg0.1
+  if (forced and true)
+    "$lang (forced)"
+  else
+    lang
+
+def video state:AppState file_id:i64 -> AppResult[Video]
+  _opt1 = ((files.videos state (Some file_id))?).next
+  _tv2 = if (_opt1.is_some) == true then Ok (_opt1.unwrap) else Err AppError.NotFound
+  _tv2
+
+def describe state:AppState v:Video profile:files.Profile -> AppResult[FileSubtitles]
+  mut (_, missing) = (files.state_of state v profile)?
+  _call4 = ((((sqlx.query "SELECT id, path, language, hi, forced, provider, score, synced, manual FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced").bind v.file_id).fetch_all state.db)?).map fn (r)
+    mut _su3 = SubtitleHave.default
+    _su3.id = Some (r.get_by_name "id")
+    _su3.language = r.get_by_name "language"
+    _su3.hi = r.get_by_name "hi"
+    _su3.forced = r.get_by_name "forced"
+    _su3.provider = r.get_by_name "provider"
+    _su3.score = r.get_by_name "score"
+    _su3.synced = r.get_by_name "synced"
+    _su3.manual = r.get_by_name "manual"
+    _su3.path = r.get_by_name "path"
+    _su3
+  mut have: Array[SubtitleHave] = _call4
+  if let Ok(_ifb5) = stream.probe state v.file_id v.path
+    mut p = _ifb5
+    for _for6 in p.subs
+      mut i = _for6.0
+      mut s = _for6.1
+      mut codec = stream.sv s "codec_name"
+      mut _su7 = SubtitleHave.default
+      _su7.track = Some (trunc_i64 i)
+      _opt8 = files.lang3 (stream.tag s "language")
+      _su7.language = _opt8 ?? "und"
+      _su7.hi = stream.disposition s "hearing_impaired"
+      _su7.forced = stream.disposition s "forced"
+      _su7.embedded = true
+      _su7.image = stream.is_image_sub codec
+      _su7.provider = codec
+      have.push _su7
+  Ok (FileSubtitles { file_id: v.file_id, label: v.label, path: v.path, have: have, missing: missing.map missing_text })
+
+## Every video of a title with its subtitles.
+def for_title _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Array[FileSubtitles]]]
+  mut state = _arg0.inner
+  mut title = _arg2.inner
+  (grown_up user)?
+  mut profile = Profile.r_from state
+  mut ids: Array[i64] = (((sqlx.query_scalar "SELECT f.id FROM media_files f LEFT JOIN episodes e ON e.id = f.episode_id WHERE f.title_id = ? AND f.present = 1 ORDER BY e.season, e.number, f.path").bind title).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut out: Array[FileSubtitles] = []
+  for id in ids
+    if let Some(_ifb9) = ((files.videos state (Some id))?).next
+      mut v = _ifb9
+      out.push ((describe state v profile)?)
+  Ok (Json out)
+
+## Search now for what a video is missing.
+def search_now _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut file = _arg2.inner
+  (grown_up user)?
+  mut v = (video state file)?
+  mut (_, missing) = (files.state_of state v (Profile.r_from state))?
+  if missing.is_empty
+    return Ok (Json "Nothing missing.")
+  mut n = ((files.fill state v missing).map_err (fn (e) = bad "$e"))?
+  _ifv12 = do
+    if n == 0
+      "Nothing good enough found; Matinee keeps looking."
+    else
+      _fmt11 = if (n == 1) == true then "" else "s"
+      "Saved $n subtitle$_fmt11."
+  Ok (Json _ifv12)
+
+@derive(FromJson, Default)
+@serde(default)
+struct OfferQuery
+  lang: String
+
+impl OfferQuery
+  pub def default -> OfferQuery
+    OfferQuery
+      lang: ""
+  pub def default_val -> OfferQuery = OfferQuery.default
+
+## Every offer for a language, scores and matches shown (Bazarr's manual search).
+def offers _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Query[OfferQuery] -> AppResult[Json[Array[SubtitleOffer]]]
+  mut state = _arg0.inner
+  mut file = _arg2.inner
+  mut q = _arg3.inner
+  (grown_up user)?
+  mut v = (video state file)?
+  _mv14 = do
+    _m13 = files.lang3 q.lang
+    match _m13
+      Some(l) ->
+        mut l = l
+        [l]
+      None -> (Profile.r_from state).languages
+  mut langs = _mv14
+  mut found = ((files.search state v langs true).map_err (fn (e) = bad "$e"))?
+  mut min = state.settings.number (if (v.episode.is_some) == true then "subtitles.min_score_episodes" else "subtitles.min_score_movies")
+  _mtx15 = OFFERS
+  mut cache = _mtx15.raw_lock
+  mut _held16 = true
+  defer
+    if _held16
+      _mtx15.raw_store cache
+      _mtx15.unlock
+  _call17 = (found.take 80).map fn (o)
+    mut key = "$file:${o.provider}:${o.id}"
+    mut out = SubtitleOffer { key: key, provider: o.provider, language: o.language, release: o.release, hi: o.hi, forced: o.forced, hash: o.hash, score: o.score, matches: o.matches.names.map (fn (_s) = "$_s"), uploader: o.uploader, below_minimum: o.score < min }
+    cache.insert key o
+    out
+  Ok (Json _call17)
+
+@derive(FromJson)
+struct Pick
+  key: String
+
+def download _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Pick] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut file = _arg2.inner
+  mut p = _arg3.inner
+  (grown_up user)?
+  _opt19 = OFFERS.with_lock (fn (_mg18) = _mg18.get p.key)
+  mut o = (if (_opt19.is_some) == true then Ok (_opt19.unwrap) else Err (bad "Search again; that result has expired."))?
+  if not (p.key.starts_with "$file:")
+    return Err AppError.NotFound
+  mut v = (video state file)?
+  ((files.save state v o o.forced true).map_err (fn (e) = bad "$e"))?
+  Ok (Json "Saved ${language_name o.language} subtitles (${o.score}%).")
+
+@derive(FromJson)
+struct Extract
+  track: i64
+
+## A text track inside the video, saved as a file next to it.
+def extract _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Extract] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut file = _arg2.inner
+  x = _arg3.inner
+  (grown_up user)?
+  mut v = (video state file)?
+  mut p = (stream.probe state file v.path)?
+  _opt20 = (p.subs.find (fn (_cp0) = _cp0.0 == x.track)).map (fn (_cp0) = _cp0.1)
+  mut s = (if (_opt20.is_some) == true then Ok (_opt20.unwrap) else Err AppError.NotFound)?
+  if stream.is_image_sub (stream.sv s "codec_name")
+    return Err (bad "That's a picture subtitle; only text tracks can be saved as a file.")
+  _opt21 = files.lang3 (stream.tag s "language")
+  mut lang = _opt21 ?? "und"
+  mut forced = stream.disposition s "forced"
+  mut hi = stream.disposition s "hearing_impaired"
+  path = v.path
+  mut cues = (((Ok ((spawn (fn () = app_sync.embedded_cues path x.track)).join)).map_err (fn (_e) = error.anyhow "$_e"))?)?
+  if cues.is_empty
+    return Err (bad "That track has no lines.")
+  mut dest = files.sidecar_name (Path v.path) lang hi forced "srt"
+  ((fs.write dest (text.write_srt cues)).map_err (fn (_e) = error.anyhow "$_e"))?
+  ((((((((sqlx.query "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, provider, manual, added_at) VALUES (?, ?, ?, ?, ?, 'extracted', 1, ?) ON CONFLICT (path) DO UPDATE SET provider = 'extracted'").bind file).bind dest).bind lang).bind hi).bind forced).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+  _fmt22 = dest.file_name ?? ""
+  Ok (Json "Saved as $_fmt22")
+
+def saved state:AppState id:i64 -> AppResult[(String, i64)]
+  _opt23 = (((sqlx.query "SELECT path, media_file_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db)?
+  mut r = (if (_opt23.is_some) == true then Ok (_opt23.unwrap) else Err AppError.NotFound)?
+  Ok (r.get_by_name "path", r.get_by_name "media_file_id")
+
+@derive(FromJson, Default)
+@serde(default)
+struct OffsetQuery
+  offset: f64
+  ## For an HLS subtitle playlist (iOS): the timestamp map AVPlayer wants.
+  @serde(default)
+  hls: bool
+
+impl OffsetQuery
+  pub def default -> OffsetQuery
+    OffsetQuery
+      offset: 0.0
+      hls: false
+  pub def default_val -> OffsetQuery = OffsetQuery.default
+
+## A saved subtitle as WebVTT, for the player.
+def vtt _arg0:State[AppState] _user:User _arg2:axum.AxumPath[String] _arg3:Query[OffsetQuery] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut q = _arg3.inner
+  _prs24 = (_ben_trim_end_matches id ".vtt").parse[i64]
+  mut id: i64 = ((if (_prs24.is_some) == true then Ok (_prs24.unwrap) else Err "parse error").map_err (fn (_) = AppError.NotFound))?
+  mut (path, _) = (saved state id)?
+  mut raw = ((fs.read_bytes path).map_err (fn (_) = AppError.NotFound))?
+  mut body = text.decode raw
+  mut cues = files.cues_of body
+  mut out = "WEBVTT\n\n"
+  for c in cues
+    _tmp26 = fn (ms:i64)
+      _mx25 = 0
+      mut ms = if (ms > _mx25) == true then ms else _mx25
+      "${_ben_fmt_dec ((ms / 3600000) as i64) 2}:${_ben_fmt_dec (((ms / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((ms / 1000) % 60) as i64) 2}.${_ben_fmt_dec ((ms % 1000) as i64) 3}"
+    _ca28 = do
+      mut ms: i64 = c.start_ms
+      _mx27 = 0
+      mut ms = if (ms > _mx27) == true then ms else _mx27
+      "${_ben_fmt_dec ((ms / 3600000) as i64) 2}:${_ben_fmt_dec (((ms / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((ms / 1000) % 60) as i64) 2}.${_ben_fmt_dec ((ms % 1000) as i64) 3}"
+    _ca30 = do
+      mut ms: i64 = c.end_ms
+      _mx29 = 0
+      mut ms = if (ms > _mx29) == true then ms else _mx29
+      "${_ben_fmt_dec ((ms / 3600000) as i64) 2}:${_ben_fmt_dec (((ms / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((ms / 1000) % 60) as i64) 2}.${_ben_fmt_dec ((ms % 1000) as i64) 3}"
+    out += "$_ca28 --> $_ca30\n${c.text}\n\n"
+  mut out = if (q.offset > 0.0) == true then (stream.shift_vtt out q.offset) else out
+  mut out = if (q.hls) == true then (stream.hls_vtt out) else out
+  Ok (axum.response_text "" 200)
+
+def preview _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (grown_up user)?
+  mut (path, _) = (saved state id)?
+  mut raw = ((fs.read_bytes path).map_err (fn (_) = AppError.NotFound))?
+  Ok (axum.response_text "" 200)
+
+@derive(FromJson)
+struct Shift
+  ms: i64
+
+## Moves every line (the player's offset, saved to the file).
+def shift _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Shift] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut s = _arg3.inner
+  (grown_up user)?
+  mut (path, _) = (saved state id)?
+  mut body = text.decode (((fs.read_bytes path).map_err (fn (_e) = error.anyhow "$_e"))?)
+  ((fs.write path (text.shift body s.ms)).map_err (fn (_e) = error.anyhow "$_e"))?
+  record state id "subtitles.shifted" "Moved $path by ${_ben_fmt_float (((trunc_i64 s.ms) as f64) / 1000.0) 2} s"
+  Ok (Json "Moved by ${_ben_fmt_float (((trunc_i64 s.ms) as f64) / 1000.0) 2} s.")
+
+def sync_now _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (grown_up user)?
+  mut (_, file) = (saved state id)?
+  mut v = (video state file)?
+  mut m = ((app_sync.sync_file state v id).map_err (fn (e) = bad "Couldn't sync: $e"))?
+  record state id "subtitles.synced" "Synced subtitles for ${v.title} ${v.label}: $m"
+  Ok (Json "Done: $m.")
+
+@derive(FromJson)
+struct Fix
+  ## hi (remove sound descriptions) or common (tidy)
+  what: String
+
+def fix _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Fix] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut f = _arg3.inner
+  (grown_up user)?
+  mut (path, _) = (saved state id)?
+  mut body = text.decode (((fs.read_bytes path).map_err (fn (_e) = error.anyhow "$_e"))?)
+  if (text.format_of body) == "ass"
+    return Err (bad "Clean-ups work on SubRip subtitles only.")
+  mut cues = text.parse_srt body
+  mut cues = if (f.what == "hi") == true then (text.remove_hi cues) else (text.common_fixes cues)
+  ((fs.write path (text.write_srt cues)).map_err (fn (_e) = error.anyhow "$_e"))?
+  Ok (Json "Done.")
+
+@derive(FromJson, Default)
+@serde(default)
+struct DeleteQuery
+  blacklist: bool
+
+impl DeleteQuery
+  pub def default -> DeleteQuery
+    DeleteQuery
+      blacklist: false
+  pub def default_val -> DeleteQuery = DeleteQuery.default
+
+## Deletes a subtitle file; with `blacklist`, that subtitle is never taken again (and another is looked for).
+def remove _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Query[DeleteQuery] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut q = _arg3.inner
+  (grown_up user)?
+  _opt31 = (((sqlx.query "SELECT path, media_file_id, language, provider, provider_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db)?
+  mut r = (if (_opt31.is_some) == true then Ok (_opt31.unwrap) else Err AppError.NotFound)?
+  mut (path, file) = (r.get_text_by "path", r.get_int_by "media_file_id")
+  _m32 = fs.remove_file path
+  mut _mf33 = false
+  if not _mf33
+    if ((_m32.is_ok) and ((_m32.unwrap) == ()))
+      _mf33 = true
+      ()
+  if not _mf33
+    match _m32
+      Err(e) ->
+        if (e.kind == "NotFound")
+          _mf33 = true
+          ()
+      _ -> ()
+  if not _mf33
+    match _m32
+      Err(e) ->
+        _mf33 = true
+        return Err "couldn't delete $path: $e"
+      _ -> ()
+  (((sqlx.query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db)?
+  mut provider_id: Option[String] = r.get_opt_text_by "provider_id"
+  if q.blacklist
+    if let Some(_ifb34) = provider_id
+      mut pid = _ifb34
+      (((((((sqlx.query "INSERT OR IGNORE INTO subtitle_blacklist (provider, provider_id, media_file_id, language, reason, at) VALUES (?, ?, ?, ?, 'Removed by hand', ?)").bind (r.get_text_by "provider")).bind pid).bind file).bind (r.get_text_by "language")).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+      (((sqlx.query "DELETE FROM subtitle_searches WHERE media_file_id = ?").bind file).execute state.db)?
+      st = state
+      file_cap = file
+      _sp37 = fn ()
+        if let Ok(_ifb35) = video st file_cap
+          mut v = _ifb35
+          _ifl36 = files.state_of st v (Profile.r_from st)
+          if (_ifl36.is_ok)
+            mut missing = ((_ifl36.unwrap)).1
+            files.fill st v missing
+            ()
+          else
+            ()
+        else
+          ()
+      spawn _sp37
+  _fmt38 = if (q.blacklist) == true then " and blacklisted it" else ""
+  record state id "subtitles.deleted" "Deleted $path$_fmt38"
+  Ok (Json "Deleted.")
+
+def record state:AppState id:i64 kind:String msg:String -> ()
+  state.events.emit ((EventInput.new kind Level.Info "subtitles" msg).data (json.from_entries [("subtitle_id", json.from_i64 id)]))
+
+def wanted _arg0:State[AppState] user:User -> AppResult[Json[Array[SubtitleWanted]]]
+  mut _state = _arg0.inner
+  (grown_up user)?
+  Ok (Json WANTED.get)
+
+def blacklist _arg0:State[AppState] user:User -> AppResult[Json[Array[SubtitleBlacklisted]]]
+  mut state = _arg0.inner
+  (grown_up user)?
+  mut rows = ((sqlx.query "SELECT b.id, b.provider, b.provider_id, b.language, b.reason, b.at, COALESCE(t.title, '') AS title\n         FROM subtitle_blacklist b LEFT JOIN media_files f ON f.id = b.media_file_id LEFT JOIN titles t ON t.id = f.title_id ORDER BY b.id DESC").fetch_all state.db)?
+  Ok (Json (rows.map (fn (r) = SubtitleBlacklisted { id: r.get_by_name "id", provider: r.get_by_name "provider", provider_id: r.get_by_name "provider_id", language: r.get_by_name "language", reason: r.get_by_name "reason", at: r.get_by_name "at", title: r.get_by_name "title" })))
+
+def unblacklist _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[()]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (grown_up user)?
+  (((sqlx.query "DELETE FROM subtitle_blacklist WHERE id = ?").bind id).execute state.db)?
+  Ok (Json ())
+
+pub def routes -> Router[AppState]
+  (((((((((((((Router.new.route "/api/subtitles/title/{id}" (get for_title)).route "/api/subtitles/file/{id}/search" (post search_now)).route "/api/subtitles/file/{id}/offers" (get offers)).route "/api/subtitles/file/{id}/download" (post download)).route "/api/subtitles/file/{id}/extract" (post extract)).route "/api/subtitles/saved/{id}" (delete remove)).route "/api/subtitles/saved/{id}/vtt" (get vtt)).route "/api/subtitles/saved/{id}/text" (get preview)).route "/api/subtitles/saved/{id}/shift" (post shift)).route "/api/subtitles/saved/{id}/sync" (post sync_now)).route "/api/subtitles/saved/{id}/fix" (post fix)).route "/api/subtitles/wanted" (get wanted)).route "/api/subtitles/blacklist" (get blacklist)).route "/api/subtitles/blacklist/{id}" (delete unblacklist)
+

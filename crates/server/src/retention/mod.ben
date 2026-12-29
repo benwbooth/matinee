@@ -1,0 +1,1070 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import legacy
+import axum
+import library
+import health
+import debrid
+import error
+from auth import Owner
+from app_error import AppError
+from app_error import AppResult
+from events import EventInput
+from axum import AxumPath as UrlPath
+from axum import State
+from axum import delete
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import DateTime
+from datetime import TimeDelta
+from datetime import Utc
+from matinee_core import CleanupAction
+from matinee_core import CleanupFile
+from matinee_core import CleanupItem
+from matinee_core import CleanupReport
+from matinee_core import CleanupStatus
+from matinee_core import Level
+from matinee_core import RecycledFile
+from sqlx import Row
+from sync import AtomicBool
+from sync import Ordering
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+## Clean-up: the janitor's retention rules, exactly, in the one place that
+## deletes (phase 8). Watched files go once they and their download are old
+## enough and a real torrent has seeded enough; when the drive is nearly full,
+## TV and sports files go one at a time (watched first, oldest first) until
+## there's room. Movies never go for space, Keep titles never go at all.
+## 
+## It fails closed: if anything it needs can't be read (the drive, Jellyfin's
+## watched marks, qBittorrent), the pass stops and nothing is deleted. A file
+## with no record of its download stays. A download goes only once no library
+## file needs it, and its data stays while another download shares it.
+static mut RUNNING: sync.AtomicBool = sync.AtomicBool.new false
+@derive(Debug, Default)
+pub struct Rules
+  enabled: bool
+  movies: bool
+  shows: bool
+  sports: bool
+  require_ended: bool
+  min_age_days: i64
+  min_ratio: f64
+  emergency: bool
+  emergency_unwatched: bool
+  min_free_percent: i64
+  ## The download categories Matinee looks after, per kind. A download in any
+  ## other category (ROMs, something added by hand) is never touched.
+  movie_categories: Array[String]
+  show_categories: Array[String]
+  sports_categories: Array[String]
+
+impl Rules
+  pub def default -> Rules
+    Rules
+      enabled: false
+      movies: false
+      shows: false
+      sports: false
+      require_ended: false
+      min_age_days: 0
+      min_ratio: 0.0
+      emergency: false
+      emergency_unwatched: false
+      min_free_percent: 0
+      movie_categories: []
+      show_categories: []
+      sports_categories: []
+  pub def default_val -> Rules = Rules.default
+
+impl Rules
+  pub def categories self kind:String -> Array[String]
+    match kind
+      "movie" ->
+        self.movie_categories
+      "sports" ->
+        self.sports_categories
+      _ ->
+        self.show_categories
+
+  pub def allows self kind:String category:String -> bool
+    (self.categories kind).any (fn (c) = c.eq_ignore_ascii_case category)
+
+  pub def r_from state:AppState -> Rules
+    mut s = state.settings
+    _prs0 = (s.text "cleanup.min_ratio").trim.parse[f64]
+    Rules { enabled: s.bool "cleanup.enabled", movies: s.bool "cleanup.movies", shows: s.bool "cleanup.shows", sports: s.bool "cleanup.sports", require_ended: s.bool "cleanup.require_ended", min_age_days: s.number "cleanup.min_age_days", min_ratio: (if (_prs0.is_some) == true then Ok (_prs0.unwrap) else Err "parse error") ?? 2.0, emergency: s.bool "cleanup.emergency", emergency_unwatched: s.bool "cleanup.emergency_unwatched", min_free_percent: s.number "cleanup.min_free_percent", movie_categories: s.list "cleanup.categories_movies", show_categories: s.list "cleanup.categories_shows", sports_categories: s.list "cleanup.categories_sports" }
+
+
+## One library file and what's known about it.
+@derive(Debug, Default)
+pub struct FileInfo
+  id: i64
+  title_id: i64
+  kind: String
+  title: String
+  title_status: String
+  keep: bool
+  delete_after_days: i64
+  path: String
+  size: i64
+  added_at: String
+  episode_ids: Array[i64]
+  label: String
+  part: Option[String]
+  air_date: Option[String]
+
+impl FileInfo
+  pub def default -> FileInfo
+    FileInfo
+      id: 0
+      title_id: 0
+      kind: ""
+      title: ""
+      title_status: ""
+      keep: false
+      delete_after_days: 0
+      path: ""
+      size: 0
+      added_at: ""
+      episode_ids: []
+      label: ""
+      part: None
+      air_date: None
+  pub def default_val -> FileInfo = FileInfo.default
+
+@derive(Debug, Default)
+pub struct Torrent
+  hash: String
+  category: String
+  ratio: f64
+  added_on: i64
+  content_path: String
+
+impl Torrent
+  pub def default -> Torrent
+    Torrent
+      hash: ""
+      category: ""
+      ratio: 0.0
+      added_on: 0
+      content_path: ""
+  pub def default_val -> Torrent = Torrent.default
+
+@derive(Debug, Default)
+pub struct DebridRow
+  id: i64
+  category: String
+  dest: String
+  created_at: String
+
+impl DebridRow
+  pub def default -> DebridRow
+    DebridRow
+      id: 0
+      category: ""
+      dest: ""
+      created_at: ""
+  pub def default_val -> DebridRow = DebridRow.default
+
+@derive(Debug, Default)
+pub struct Inputs
+  now: datetime.DateTime
+  files: Array[FileInfo]
+  ## Path → (watched, last played).
+  watched: Dict[String, (bool, Option[String])]
+  playing_paths: Set[String]
+  playing_titles: Set[i64]
+  playing_episodes: Set[i64]
+  links: Dict[String, Array[legacy.Link]]
+  ## None: qBittorrent isn't set up.
+  torrents: Option[Dict[String, Torrent]]
+  debrid: Dict[String, DebridRow]
+  watcher: String
+
+impl Inputs
+  pub def default -> Inputs
+    Inputs
+      now: datetime.DateTime.default_val
+      files: []
+      watched: Dict {}
+      playing_paths: Set {}
+      playing_titles: Set {}
+      playing_episodes: Set {}
+      links: Dict {}
+      torrents: None
+      debrid: Dict {}
+      watcher: ""
+  pub def default_val -> Inputs = Inputs.default
+
+def parse_time s:String -> Option[datetime.DateTime]
+  _call1 = ((datetime.DateTime.parse_from_rfc3339 s).ok.map (fn (t) = t.to_utc)).or_else fn ()
+    (datetime.NaiveDateTime.parse_from_str ((s.get 0..19)?) "%Y-%m-%d %H:%M:%S").ok.map (fn (t) = t.and_utc)
+  _call1.or_else fn ()
+    (datetime.NaiveDateTime.parse_from_str ((s.get 0..19)?) "%Y-%m-%dT%H:%M:%S").ok.map (fn (t) = t.and_utc)
+
+def days n:i64 -> String
+  if n == 1
+    "1 day"
+  else
+    "$n days"
+
+## Why the download behind a file isn't ready to go (empty: it is).
+def download_reasons inp:Inputs rules:Rules f:FileInfo -> Array[String]
+  _le2 = (inp.links.get f.path).filter (fn (l:Array[legacy.Link]) = not l.is_empty)
+  if _le2.is_none
+    return ["No record of which download it came from"]
+  mut links = (_le2.unwrap)
+  mut min_age = TimeDelta.days rules.min_age_days
+  mut out: Array[String] = []
+  for l in links
+    _mv7 = do
+      _m3 = l.client
+      match _m3
+        "qbittorrent" ->
+          _le4 = inp.torrents
+          if _le4.is_none
+            out.push "qBittorrent isn't set up in Matinee"
+            continue
+          mut torrents = (_le4.unwrap)
+          _le5 = torrents.get l.hash
+          if _le5.is_none
+            out.push "Its torrent is no longer in qBittorrent"
+            continue
+          mut t = (_le5.unwrap)
+          mut added = (if ((t.added_on > 0)) == true then Some (datetime.DateTime.from_timestamp t.added_on 0) else None).flatten
+          (t.category, added, Some t.ratio)
+        "premiumize" ->
+          _le6 = inp.debrid.get l.hash
+          if _le6.is_none
+            out.push "Its Premiumize download is no longer in Matinee"
+            continue
+          mut d = (_le6.unwrap)
+          (d.category, parse_time d.created_at, None)
+        _ ->
+          if l.content_path.is_none or l.added_at.is_none
+            out.push "RDTClient no longer lists its download"
+            continue
+          (l.category, l.added_at.and_then parse_time, None)
+    mut (category, added, ratio) = _mv7
+    if not (rules.allows f.kind category)
+      out.push "Its download is in the category \"$category\", which Matinee doesn't look after"
+    mut _mf8 = false
+    if not _mf8
+      if (added.is_none)
+        _mf8 = true
+        out.push "Unknown when its download started"
+    if not _mf8
+      if (added.is_some)
+        mut a = (added.unwrap)
+        if ((inp.now.sub_duration a) < min_age)
+          _mf8 = true
+          out.push "Its download started ${days (inp.now.sub_duration a).num_days} ago (needs ${days rules.min_age_days})"
+    if not _mf8
+      _mf8 = true
+      ()
+    _ifl9 = ratio
+    mut _ifm10 = false
+    if not _ifm10
+      if (_ifl9.is_some)
+        mut r = (_ifl9.unwrap)
+        if ((r + 1.0e-9) < rules.min_ratio)
+          _ifm10 = true
+          out.push "Seed ratio ${_ben_fmt_float r 2} (needs ${_ben_fmt_float rules.min_ratio 1})"
+  out
+
+def playing inp:Inputs f:FileInfo -> bool
+  ((inp.playing_paths.contains f.path) or (inp.playing_titles.contains f.title_id)) or (f.episode_ids.any (fn (e) = inp.playing_episodes.contains e))
+
+def kind_on rules:Rules kind:String -> bool
+  match kind
+    "movie" ->
+      rules.movies
+    "sports" ->
+      rules.sports
+    _ ->
+      rules.shows
+
+## Past a sports title's "delete after N days".
+def league_expired inp:Inputs f:FileInfo -> bool
+  ((f.kind == "sports") and (f.delete_after_days > 0)) and ((f.air_date.and_then (fn (d:String) = (datetime.NaiveDate.parse_from_str ((d.get 0..10)?) "%Y-%m-%d").ok)).is_some_and (fn (d) = (inp.now.date_naive - d).num_days >= f.delete_after_days))
+
+## Every file with its verdict, the normal queue, and the low-space order.
+pub def plan inp:Inputs rules:Rules -> (Array[CleanupFile], Array[CleanupItem], Array[CleanupItem])
+  mut files: Array[CleanupFile] = []
+  mut queue: Array[CleanupItem] = []
+  mut min_age = TimeDelta.days rules.min_age_days
+  for f in inp.files
+    mut (watched, last) = (inp.watched.get f.path) ?? (false, None)
+    mut league = league_expired inp f
+    mut reasons: Array[String] = []
+    if not rules.enabled
+      reasons.push "Clean-up of watched files is off"
+    elif not (kind_on rules f.kind)
+      _mv12 = do
+        _m11 = f.kind
+        match _m11
+          "movie" -> "movies"
+          "sports" -> "sports"
+          _ -> "shows"
+      reasons.push "Clean-up of $_mv12 is off"
+    if f.keep
+      reasons.push "Keep is on for this title"
+    if playing inp f
+      reasons.push "Playing right now"
+    if (not watched) and (not league)
+      reasons.push (if (inp.watcher.is_empty) == true then "Not watched yet" else "Not watched yet by ${inp.watcher}")
+    if (f.kind == "series") and f.episode_ids.is_empty
+      reasons.push "Not matched to an episode"
+    if (rules.require_ended and (f.kind == "series")) and (not (f.title_status.eq_ignore_ascii_case "ended"))
+      reasons.push "The show hasn't ended (only ended shows are cleaned up)"
+    if not league
+      _m13 = parse_time f.added_at
+      mut _mf14 = false
+      if not _mf14
+        if (_m13.is_none)
+          _mf14 = true
+          reasons.push "Unknown when it arrived"
+      if not _mf14
+        if (_m13.is_some)
+          mut a = (_m13.unwrap)
+          if ((inp.now.sub_duration a) < min_age)
+            _mf14 = true
+            reasons.push "Arrived ${days (inp.now.sub_duration a).num_days} ago (needs ${days rules.min_age_days})"
+      if not _mf14
+        _mf14 = true
+        ()
+    reasons.extend (download_reasons inp rules f)
+    mut eligible = reasons.is_empty
+    if (eligible and true)
+      mut (policy, reason) = if (league and (not watched)) == true then ("league", "${f.delete_after_days} days after the event") else ("retention", "Watched and old enough; its download has seeded enough")
+      queue.push (item f watched policy reason)
+    files.push (CleanupFile { file_id: f.id, title_id: f.title_id, kind: f.kind, title: f.title, label: f.label, path: f.path, size: f.size, watched: watched, last_played: last, added_at: f.added_at, eligible: eligible, reasons: reasons, emergency_rank: None })
+  mut going: Set[i64] = queue.map (fn (q:CleanupItem) = q.file_id)
+  _call19 = (files.enumerate.filter (fn (_cp0) = not (going.contains _cp0.1.file_id))).filter_map fn (_cp0)
+    mut i = _cp0.0
+    mut c = _cp0.1
+    mut f = inp.files[i]
+    mut ok = (((f.kind == "series") and (not f.episode_ids.is_empty)) and (c.watched or rules.emergency_unwatched)) or ((f.kind == "sports") and c.watched)
+    _tmp16 = fn ()
+      _opt15 = c.last_played.filter (fn (l) = not l.is_empty)
+      (i, c.watched, _opt15 ?? c.added_at)
+    _opt17 = c.last_played.filter (fn (l) = not l.is_empty)
+    _tv18 = if ((((ok and (f.size > 0)) and (not f.keep)) and (not (playing inp f)))) == true then Some (i, c.watched, _opt17 ?? c.added_at) else None
+    _tv18
+  mut order: Array[(i64, bool, String)] = _call19
+  order.sort_by fn (a, b)
+    _ord20 = if (b.1 < a.1) == true then -1 else (if (b.1 > a.1) == true then 1 else 0)
+    _ord21 = if (_ord20 != 0) == true then _ord20 else (if (a.2 < b.2) == true then -1 else (if (a.2 > b.2) == true then 1 else 0))
+    if (_ord21 != 0) == true then _ord21 else (if (inp.files[a.0].title < inp.files[b.0].title) == true then -1 else (if (inp.files[a.0].title > inp.files[b.0].title) == true then 1 else 0))
+  mut emergency: Array[CleanupItem] = []
+  for _for22 in order.enumerate
+    mut rank = _for22.0
+    mut i = (_for22.1).0
+    mut watched = (_for22.1).1
+    files[i].emergency_rank = Some ((trunc_i64 rank) + 1)
+    emergency.push (item inp.files[i] watched "emergency" "Low on space")
+  (files, queue, emergency)
+
+def item f:FileInfo watched:bool policy:String reason:String -> CleanupItem
+  CleanupItem { file_id: f.id, title_id: f.title_id, kind: f.kind, title: f.title, label: f.label, path: f.path, size: f.size, watched: watched, policy: policy, reason: reason }
+
+## Space needed to get back to the floor (0 = fine).
+pub def needed free:i64 total:i64 floor_percent:i64 -> i64
+  ((trunc_i32 (math_ceil ((((trunc_i64 total) as f64) * ((trunc_i64 floor_percent) as f64)) / 100.0))) as i64) - free
+
+## The shortest start of the low-space order that frees `need`.
+pub def emergency_prefix order:Array[CleanupItem] need:i64 -> (Array[CleanupItem], bool)
+  mut freed = 0
+  mut out = []
+  for o in order
+    if freed >= need
+      break
+    freed += o.size
+    out.push o
+  (out, freed < need)
+
+def load_files state:AppState -> Result[Array[FileInfo], String]
+  mut rows = ((sqlx.query "SELECT f.id, f.title_id, f.episode_id, f.path, f.size, f.added_at, f.part, t.kind, t.title, t.status, t.keep, t.delete_after_days,\n                e.season, e.number, e.air_date\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 ORDER BY t.sort_title, e.season, e.number, f.path").fetch_all state.db)?
+  mut multi: Array[(String, i64)] = ((sqlx.query_as "SELECT file_path, id FROM episodes WHERE file_path IS NOT NULL").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1)))?
+  mut by_path: Dict[String, Array[i64]] = Dict {}
+  for _for23 in multi
+    mut p = _for23.0
+    mut e = _for23.1
+    (by_path.entry p).or_default.push e
+  _call32 = rows.map fn (r)
+    mut path: String = r.get_text_by "path"
+    mut kind: String = r.get_text_by "kind"
+    mut eps: Array[i64] = (by_path.get path) ?? []
+    _ifl24 = r.get_opt_int_by "episode_id"
+    mut _ifm25 = false
+    if not _ifm25
+      if (_ifl24.is_some)
+        mut e = (_ifl24.unwrap)
+        if (not (eps.contains e))
+          _ifm25 = true
+          eps.push e
+    eps.sort
+    mut part: Option[String] = (r.get_opt_text_by "part").filter (fn (p) = not p.is_empty)
+    _mv31 = do
+      match kind
+        "movie" -> ""
+        "sports" -> part ?? ((r.get_opt_text_by "air_date") ?? "")
+        _ ->
+          _mv30 = do
+            _ms26 = (r.get_opt_int_by "season", r.get_opt_int_by "number")
+            mut _mf27 = false
+            mut _mres28: Option[String] = None
+            if not _mf27
+              if ((_ms26.0.is_some) and (_ms26.1.is_some))
+                mut s = (_ms26.0.unwrap)
+                mut n = (_ms26.1.unwrap)
+                _mf27 = true
+                _fmt29 = if (eps.length > 1) == true then "+${eps.length - 1}" else ""
+                _mres28 = Some ("S${_ben_fmt_dec (s as i64) 2}E${_ben_fmt_dec (n as i64) 2}$_fmt29")
+            if not _mf27
+              _mf27 = true
+              _mres28 = Some ("")
+            _mres28.unwrap
+          _mv30
+    mut label = _mv31
+    FileInfo { id: r.get_int_by "id", title_id: r.get_int_by "title_id", kind: kind, title: r.get_text_by "title", title_status: r.get_text_by "status", keep: (r.get_int_by "keep") != 0, delete_after_days: r.get_int_by "delete_after_days", path: path, size: r.get_int_by "size", added_at: r.get_text_by "added_at", episode_ids: eps, label: label, part: part, air_date: r.get_opt_text_by "air_date" }
+  Ok _call32
+
+## The watched marks of the person whose watching counts, by file path, and
+## what's playing in Jellyfin; once Jellyfin is retired, the marks from its
+## database. Fails when neither can be read.
+def jellyfin state:AppState inout inp:Inputs -> Result[(), String]
+  mut want = state.settings.text "cleanup.watched_by"
+  mut want = if (want.trim.is_empty) == true then (state.settings.text "library.jellyfin_username") else want
+  _le33 = (library.app_import.Jellyfin.sign_in state)?
+  if _le33.is_none
+    _opt34 = (library.jellyfin_db.marks state)?
+    mut marks = (if (_opt34.is_some) == true then Ok (_opt34.unwrap) else Err "neither Jellyfin nor its database is set up, so Matinee can't tell what was watched before it")?
+    mut want = want.trim.to_lower
+    if (not (marks.any (fn (m) = m.user == want))) and (not marks.is_empty)
+      return (Err "Jellyfin's database has no watching by $want")
+    inp.watcher = want
+    for m in marks.filter (fn (m) = (m.user == want) and m.played)
+      inp.watched.insert m.path (true, m.last_played)
+    return Ok ()
+  mut jf = (_le33.unwrap)
+  mut users = (jf.get "Users")?
+  _call35 = users.as_array.flatten.find fn (u:json.Json)
+    ((u.get_opt "Name").and_then (fn (_jv:json.Json) = _jv.as_str)).is_some_and (fn (n:String) = n.eq_ignore_ascii_case want.trim)
+  mut user = (if (_call35.is_some) == true then Ok (_call35.unwrap) else Err "Jellyfin has no user called $want")?
+  mut uid = ((user.get_opt "Id").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  inp.watcher = ((user.get_opt "Name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut items = (jf.get "Users/$uid/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path&EnableUserData=true&Filters=IsPlayed")?
+  for it in ((items.get_opt "Items").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+    _le36 = (it.get_opt "Path").and_then (fn (_jv:json.Json) = _jv.as_str)
+    if _le36.is_none
+      continue
+    mut p = (_le36.unwrap)
+    mut ud = it.get_opt "UserData"
+    mut played = ((ud.and_then (fn (u:json.Json) = u.get_opt "Played")).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+    mut last = ((ud.and_then (fn (u:json.Json) = u.get_opt "LastPlayedDate")).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+    if (played and true)
+      inp.watched.insert (library.app_import.map_path state p) (true, last)
+  mut sessions = (jf.get "Sessions?ActiveWithinSeconds=960")?
+  for s in sessions.as_array.flatten
+    if let Some(_ifb37) = (s.pointer "/NowPlayingItem/Path").and_then (fn (_jv:json.Json) = _jv.as_str)
+      mut p = _ifb37
+      inp.playing_paths.insert (library.app_import.map_path state p)
+  Ok ()
+
+def torrents state:AppState -> Result[Option[Dict[String, Torrent]], String]
+  if (state.settings.text "qbit.url").trim.is_empty
+    return Ok None
+  mut v = (state.qbit.get_json state "torrents/info" None)?
+  _opt38 = v.as_array
+  mut list = (if (_opt38.is_some) == true then Ok (_opt38.unwrap) else Err "qBittorrent sent no torrent list")?
+  _call39 = list.map fn (t:json.Json)
+    mut hash = (((t.get_opt "hash").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "").to_lower
+    (hash, Torrent { hash: hash, category: ((t.get_opt "category").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ratio: ((t.get_opt "ratio").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0, added_on: ((t.get_opt "added_on").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0, content_path: ((t.get_opt "content_path").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "" })
+  Ok (Some _call39)
+
+pub def gather state:AppState -> Result[Inputs, String]
+  mut inp = Inputs { now: datetime.Utc.now, files: (load_files state)?, watched: Dict {}, playing_paths: Set {}, playing_titles: Set {}, playing_episodes: Set {}, links: Dict {}, torrents: None, debrid: Dict {}, watcher: "" }
+  (jellyfin state inp)?
+  mut mine: Array[(String, Option[String])] = ((sqlx.query_as "SELECT f.path, w.last_played FROM watch_state w JOIN users u ON u.id = w.user_id AND u.role = 'owner'\n         JOIN media_files f ON f.present = 1 AND ((w.episode_id IS NOT NULL AND f.episode_id = w.episode_id) OR (w.title_id IS NOT NULL AND f.title_id = w.title_id AND f.episode_id IS NULL))\n         WHERE w.played = 1").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_opt_text 1)))?
+  for _for40 in mine
+    mut p = _for40.0
+    mut last = _for40.1
+    (inp.watched.entry p).or_insert (true, last)
+  for _for41 in state.sessions.playing
+    mut t = _for41.0
+    mut e = _for41.1
+    match e
+      Some(e) ->
+        mut e = e
+        inp.playing_episodes.insert e
+      None ->
+        inp.playing_titles.extend t
+  mut folders: Array[(i64, Option[String])] = ((sqlx.query_as "SELECT id, path FROM titles WHERE path IS NOT NULL").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_opt_text 1)))?
+  mut known: Set[String] = inp.files.map (fn (f:FileInfo) = f.path)
+  for p in inp.playing_paths.filter (fn (p) = not (known.contains p))
+    for _for42 in folders
+      mut id = _for42.0
+      mut dir = _for42.1
+      _call45 = dir.is_some_and fn (d)
+        mut _sc44 = (not d.is_empty)
+        if _sc44
+          _fmt43 = _ben_trim_end_matches d "/"
+          _sc44 = (p.starts_with "$_fmt43/")
+        _sc44
+      if (_call45 and true)
+        inp.playing_titles.insert id
+  mut links = ((sqlx.query "SELECT path, hash, client, category, content_path, added_at FROM file_downloads").fetch_all state.db)?
+  for r in links
+    (inp.links.entry (r.get_by_name "path")).or_default.push (legacy.Link { hash: r.get_by_name "hash", client: r.get_by_name "client", category: r.get_by_name "category", content_path: r.get_by_name "content_path", added_at: r.get_by_name "added_at", release: "" })
+  inp.torrents = (torrents state)?
+  mut debrid = ((sqlx.query "SELECT id, hash, category, dest, created_at FROM debrid_downloads WHERE hash IS NOT NULL").fetch_all state.db)?
+  for r in debrid
+    mut hash: String = (r.get_text_by "hash").to_lower
+    inp.debrid.insert hash (DebridRow { id: r.get_int_by "id", category: r.get_text_by "category", dest: r.get_text_by "dest", created_at: r.get_text_by "created_at" })
+  Ok inp
+
+def media_root state:AppState -> String
+  _ben_trim_end_matches (state.settings.text "health.media_path") "/"
+
+## Free and total bytes on the media drive; refuses when it isn't mounted.
+pub def disk state:AppState -> Result[(i64, i64), String]
+  mut root = media_root state
+  if not ((Path root).is_dir and ((health.is_mount_point root) or ((Path root).join ".matinee-media").exists))
+    return (Err "$root isn't mounted; nothing is cleaned up until it's back")
+  mut st = (fs.statvfs root)?
+  Ok (trunc_i64 (st.f_bavail * st.f_frsize), trunc_i64 (st.f_blocks * st.f_frsize))
+
+## Removes a file or folder, but only inside the media drive's Downloads folder.
+def remove_download_data state:AppState path:String -> Result[(), String]
+  mut root = "${media_root state}/Downloads/"
+  mut p = Path path
+  if ((not (path.starts_with root)) or (path.contains "/../")) or (p.components.length < ((Path root).components.length + 2))
+    return (Err "$path isn't inside $root; left alone")
+  _mv49 = do
+    _ms46 = fs.symlink_metadata p
+    mut _mf47 = false
+    mut _mres48 = None
+    if not _mf47
+      if (_ms46.is_ok)
+        mut m = (_ms46.unwrap)
+        if (m.is_dir)
+          _mf47 = true
+          _mres48 = Some (fs.remove_dir_all p)
+    if not _mf47
+      if (_ms46.is_ok)
+        _mf47 = true
+        _mres48 = Some (fs.remove_file p)
+    if not _mf47
+      match _ms46
+        Err(e) ->
+          if (e.kind == "NotFound")
+            _mf47 = true
+            _mres48 = Some (Ok ())
+        _ -> ()
+    if not _mf47
+      match _ms46
+        Err(e) ->
+          _mf47 = true
+          _mres48 = Some (Err e)
+        _ -> ()
+    _mres48.unwrap
+  mut r = _mv49
+  r.map_err (fn (e) = "couldn't remove $path: $e")
+
+## Moves a library file into the recycle bin, or deletes it when there's none
+## (or `force`). The media_files row is kept in the bin for a restore.
+pub def r_discard state:AppState path:String reason:String force:bool -> Result[(), String]
+  mut bin = state.settings.text "cleanup.recycle_bin"
+  if ((not force) and (not bin.trim.is_empty)) and (Path path).exists
+    mut file = (((sqlx.query "SELECT title_id, episode_id, size, quality, release_group, added_at, part, part_number FROM media_files WHERE path = ?").bind path).fetch_optional state.db)?
+    mut now = datetime.Utc.now
+    _sp50 = path
+    _pfx51 = "${media_root state}/"
+    mut rel = (if (_sp50.starts_with _pfx51) == true then Some _sp50[_pfx51.length:] else None) ?? (_ben_trim_start_matches path "/")
+    _ts52 = now.format "%Y%m%d-%H%M%S%.3f"
+    mut dest = ((Path bin.trim).join "$_ts52").join rel
+    if let Some(_ifb53) = Some (dest.parent)
+      mut d = _ifb53
+      (fs.mkdir_p d)?
+    if (fs.rename path dest).is_err
+      (fs.copy_file path dest)?
+      (fs.remove_file path)?
+    _mv54 = do
+      match file
+        Some(r) ->
+          mut r = r
+          (r.get_opt_int_by "title_id", r.get_opt_int_by "episode_id", r.get_int_by "size", Dict { "quality": r.get_text_by "quality", "release_group": r.get_text_by "release_group", "added_at": r.get_text_by "added_at", "part": r.get_opt_text_by "part", "part_number": r.get_opt_int_by "part_number" })
+        None -> (None, None, 0, Dict {})
+    mut (title, episode, size, info) = _mv54
+    _mx55 = state.settings.number "cleanup.recycle_days"
+    _mx56 = 1
+    mut purge = now.add_duration (TimeDelta.days (if (_mx55 > _mx56) == true then _mx55 else _mx56))
+    (((((((((((sqlx.query "INSERT INTO recycle_bin (path, bin_path, size, title_id, episode_id, file, reason, deleted_at, purge_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind path).bind dest).bind size).bind title).bind episode).bind "$info").bind reason).bind now.to_rfc3339).bind purge.to_rfc3339).execute state.db)?
+    return Ok ()
+  _mv60 = do
+    _ms57 = fs.remove_file path
+    mut _mf58 = false
+    mut _mres59: Option[Result[(), String]] = None
+    if not _mf58
+      if ((_ms57.is_ok) and ((_ms57.unwrap) == ()))
+        _mf58 = true
+        _mres59 = Some (Ok ())
+    if not _mf58
+      match _ms57
+        Err(e) ->
+          if (e.kind == "NotFound")
+            _mf58 = true
+            _mres59 = Some (Ok ())
+        _ -> ()
+    if not _mf58
+      match _ms57
+        Err(e) ->
+          _mf58 = true
+          _mres59 = Some (Err "couldn't delete $path: $e")
+        _ -> ()
+    _mres59.unwrap
+  _mv60
+
+## Stop downloading what the file was for: the episodes (or that card part,
+## or the movie). The show and its other episodes keep their monitoring.
+def unmonitor state:AppState f:FileInfo -> Result[(), String]
+  _m61 = f.kind
+  match _m61
+    "movie" ->
+      (((sqlx.query "UPDATE titles SET monitored = 0 WHERE id = ?").bind f.title_id).execute state.db)?
+    "sports" ->
+      for e in f.episode_ids
+        mut parts: Option[String] = ((((sqlx.query_scalar "SELECT monitored_parts FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?).flatten
+        mut left: Array[String] = (((parts ?? "").split ",").map (fn (_s) = _s.trim)).filter (fn (p) = (not p.is_empty) and ((Some p) != f.part))
+        if f.part.is_none or left.is_empty
+          (((sqlx.query "UPDATE episodes SET monitored = 0 WHERE id = ?").bind e).execute state.db)?
+        else
+          ((((sqlx.query "UPDATE episodes SET monitored_parts = ? WHERE id = ?").bind (left.join ",")).bind e).execute state.db)?
+    _ ->
+      for e in f.episode_ids
+        (((sqlx.query "UPDATE episodes SET monitored = 0 WHERE id = ?").bind e).execute state.db)?
+  Ok ()
+
+## Removes a download no library file needs any more. Returns whether it went.
+def remove_download state:AppState inout inp:Inputs rules:Rules link:legacy.Link kind:String -> Result[bool, String]
+  mut still: i64 = (((sqlx.query_scalar "SELECT COUNT(*) FROM file_downloads d JOIN media_files f ON f.path = d.path AND f.present = 1 WHERE d.hash = ?").bind link.hash).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  if still > 0
+    return Ok false
+  _m62 = link.client
+  match _m62
+    "qbittorrent" ->
+      _le63 = inp.torrents
+      if _le63.is_none
+        return Ok false
+      mut torrents = (_le63.unwrap)
+      _le64 = torrents.get link.hash
+      if _le64.is_none
+        return Ok false
+      mut t = (_le64.unwrap)
+      if not (rules.allows kind t.category)
+        log.warn "kept torrent ${t.hash} (category ${t.category} isn't Matinee's)"
+        return Ok false
+      mut shared = torrents.values.any (fn (o) = ((o.hash != t.hash) and (not t.content_path.is_empty)) and (o.content_path == t.content_path))
+      (state.qbit.post_form state "torrents/delete" [("hashes", t.hash), ("deleteFiles", if (shared) == true then "false" else "true")])?
+      _ = torrents.remove t.hash
+    "premiumize" ->
+      _le65 = inp.debrid.get link.hash
+      if _le65.is_none
+        return Ok false
+      mut d = (_le65.unwrap)
+      if not (rules.allows kind d.category)
+        return Ok false
+      mut shared = inp.debrid.values.any (fn (o) = (o.id != d.id) and (o.dest == d.dest))
+      if not shared
+        (remove_download_data state d.dest)?
+      mut key = debrid.key state
+      if not key.is_empty
+        debrid.forget state key d.id
+      (((sqlx.query "DELETE FROM debrid_downloads WHERE id = ?").bind d.id).execute state.db)?
+      _ = inp.debrid.remove link.hash
+    _ ->
+      _le66 = link.content_path
+      if _le66.is_none
+        return Ok false
+      mut content = (_le66.unwrap)
+      if not (rules.allows kind link.category)
+        return Ok false
+      mut shared: i64 = ((((sqlx.query_scalar "SELECT COUNT(*) FROM file_downloads WHERE content_path = ? AND hash != ?").bind content).bind link.hash).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      if shared == 0
+        (remove_download_data state content)?
+  Ok true
+
+## Deletes one library file the janitor's way: unmonitor, delete, then its
+## download once nothing else needs it. Returns the downloads removed.
+def delete_one state:AppState inout inp:Inputs rules:Rules f:FileInfo it:CleanupItem -> Result[i64, String]
+  (unmonitor state f)?
+  (r_discard state f.path it.reason (it.policy == "emergency"))?
+  _rmk67 = f.path
+  _rmv68 = inp.links.get _rmk67
+  _ = inp.links.remove _rmk67
+  mut links = _rmv68 ?? []
+  (((sqlx.query "UPDATE media_files SET present = 0 WHERE id = ?").bind f.id).execute state.db)?
+  (((sqlx.query "UPDATE episodes SET file_path = NULL WHERE file_path = ?").bind f.path).execute state.db)?
+  mut removed = 0
+  for l in links
+    _m69 = remove_download state inp rules l f.kind
+    mut _mf70 = false
+    if not _mf70
+      if ((_m69.is_ok) and ((_m69.unwrap) == true))
+        _mf70 = true
+        removed += 1
+    if not _mf70
+      if ((_m69.is_ok) and ((_m69.unwrap) == false))
+        _mf70 = true
+        ()
+    if not _mf70
+      match _m69
+        Err(e) ->
+          _mf70 = true
+          log.warn "clean-up: ${f.path}: $e"
+        _ -> ()
+  (((sqlx.query "DELETE FROM file_downloads WHERE path = ?").bind f.path).execute state.db)?
+  mut what = if (f.label.is_empty) == true then f.title else "${f.title} ${f.label}"
+  mut verb = if (it.policy == "emergency") == true then "Deleted to free space" else "Cleaned up"
+  _mx71 = f.size
+  _mx72 = 0
+  state.events.emit ((EventInput.new "cleanup.deleted" Level.Info "cleanup" "$verb: $what (${health.human_bytes (trunc_u64 (if (_mx71 > _mx72) == true then _mx71 else _mx72))})").data (json.from_entries [("file_id", json.from_i64 f.id), ("title_id", json.from_i64 f.title_id), ("path", json.from_str f.path), ("size", json.from_i64 f.size), ("policy", json.from_str it.policy), ("reason", json.from_str it.reason), ("downloads_removed", json.from_i64 removed)]))
+  Ok removed
+
+## Empties recycle-bin entries past their date.
+def purge_bin state:AppState -> Result[i64, String]
+  mut now = datetime.Utc.now.to_rfc3339
+  mut rows: Array[(i64, String)] = (((sqlx.query_as "SELECT id, bin_path FROM recycle_bin WHERE purge_at <= ?").bind now).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
+  for _for73 in rows
+    mut id = _for73.0
+    mut p = _for73.1
+    _m74 = fs.remove_file p
+    mut _mf75 = false
+    if not _mf75
+      if ((_m74.is_ok) and ((_m74.unwrap) == ()))
+        _mf75 = true
+        ()
+    if not _mf75
+      match _m74
+        Err(e) ->
+          if (e.kind == "NotFound")
+            _mf75 = true
+            ()
+        _ -> ()
+    if not _mf75
+      match _m74
+        Err(e) ->
+          _mf75 = true
+          log.warn "recycle bin: $p: $e"
+          continue
+        _ -> ()
+    mut bin = state.settings.text "cleanup.recycle_bin"
+    mut dir = Some ((Path p).parent)
+    while let Some(d) = dir
+      if (((Path bin.trim) == d) or (not (d.starts_with bin.trim))) or (fs.remove_dir d).is_err
+        break
+      dir = Some (d.parent)
+    (((sqlx.query "DELETE FROM recycle_bin WHERE id = ?").bind id).execute state.db)?
+  Ok rows.length
+
+def save state:AppState id:i64 report:CleanupReport -> ()
+  ((((((sqlx.query "UPDATE cleanup_passes SET finished_at = ?, ok = ?, error = ?, report = ? WHERE id = ?").bind report.finished_at).bind report.ok).bind report.error).bind ((Ok (report.to_json)) ?? "")).bind id).execute state.db
+  (sqlx.query "DELETE FROM cleanup_passes WHERE id NOT IN (SELECT id FROM cleanup_passes ORDER BY id DESC LIMIT 48)").execute state.db
+
+## One clean-up pass (the hourly task).
+pub def run state:AppState -> Result[String, String]
+  if RUNNING.swap true 0
+    return Ok "Already running"
+  mut out = run_inner state
+  RUNNING.store false 0
+  out
+
+def run_inner state:AppState -> Result[String, String]
+  mut started = datetime.Utc.now.to_rfc3339
+  mut id: i64 = (((sqlx.query_scalar "INSERT INTO cleanup_passes (started_at) VALUES (?) RETURNING id").bind started).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut rules = Rules.r_from state
+  mut dry = state.settings.bool "cleanup.dry_run"
+  mut _su76 = CleanupReport.default
+  _su76.started_at = Some started
+  _su76.dry_run = dry
+  _su76.min_free_percent = rules.min_free_percent
+  mut report = _su76
+  _blk86 = do
+    mut done: i64 = ((sqlx.query_scalar "SELECT COUNT(*) FROM events WHERE kind = 'cleanup.legacy'").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    if done == 0
+      (legacy.r_import state)?
+    mut (free, total) = (disk state)?
+    report.free_bytes = free
+    report.total_bytes = total
+    mut inp = (gather state)?
+    mut (files, queue, order) = plan inp rules
+    mut need_after = needed (free + (queue.map (fn (q:CleanupItem) = q.size)).sum) total rules.min_free_percent
+    mut (emergency, short) = if (rules.emergency and (need_after > 0)) == true then (emergency_prefix order need_after) else ([], rules.emergency and (need_after > 0))
+    report.short = short
+    report.free_after = free + ((queue.chain emergency).map (fn (q:CleanupItem) = q.size)).sum
+    report.files = files
+    report.queue = queue.chain emergency
+    if (dry and true)
+      _call79 = report.queue.map fn (q)
+        _mx77 = q.size
+        _mx78 = 0
+        trunc_u64 (if (_mx77 > _mx78) == true then _mx77 else _mx78)
+      return Ok "Practice run: ${report.queue.length} would go (${health.human_bytes _call79.sum})"
+    mut by_id: Dict[i64, FileInfo] = inp.files.map (fn (f:FileInfo) = (f.id, f))
+    for it in queue
+      _le80 = by_id.get it.file_id
+      if _le80.is_none
+        continue
+      mut f = (_le80.unwrap)
+      _m81 = delete_one state inp rules f it
+      match _m81
+        Ok(n) ->
+          mut n = n
+          report.deleted += 1
+          report.freed += f.size
+          report.torrents_removed += n
+        Err(e) ->
+          mut e = e
+          log.warn "clean-up: ${f.path}: $e"
+    if rules.emergency
+      mut short = false
+      for it in order
+        mut (free, total) = (disk state)?
+        if (needed free total rules.min_free_percent) <= 0
+          break
+        _le82 = by_id.get it.file_id
+        if _le82.is_none
+          continue
+        mut f = (_le82.unwrap)
+        _m83 = delete_one state inp rules f it
+        match _m83
+          Ok(n) ->
+            mut n = n
+            report.deleted += 1
+            report.freed += f.size
+            report.torrents_removed += n
+          Err(e) ->
+            mut e = e
+            log.warn "clean-up: ${f.path}: $e"
+      mut (free, total) = (disk state)?
+      if (needed free total rules.min_free_percent) > 0
+        short = true
+        state.events.emit (EventInput.new "cleanup.short" Level.Error "cleanup" "The media drive is still below ${rules.min_free_percent}% free, and nothing else is allowed to go")
+      report.short = short
+    (purge_bin state)?
+    mut (free, _) = (disk state)?
+    report.free_after = free
+    _mx84 = report.freed
+    _mx85 = 0
+    Ok "Deleted ${report.deleted} files (${health.human_bytes (trunc_u64 (if (_mx84 > _mx85) == true then _mx84 else _mx85))}), removed ${report.torrents_removed} downloads"
+  mut result: Result[String, String] = _blk86
+  report.finished_at = Some datetime.Utc.now.to_rfc3339
+  match result
+    Ok(_) ->
+      report.ok = true
+    Err(e) ->
+      mut e = e
+      report.error = Some "$e"
+  save state id report
+  result
+
+pub def latest state:AppState -> Result[Option[CleanupReport], String]
+  mut r: Option[String] = ((sqlx.query_scalar "SELECT report FROM cleanup_passes WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  Ok (r.and_then (fn (r:String) = (json.try_parse r).ok))
+
+def status _arg0:State[AppState] _unused1:Owner -> AppResult[Json[CleanupStatus]]
+  mut state = _arg0.inner
+  mut report = (latest state)?
+  mut recycle = (((sqlx.query "SELECT b.id, b.path, b.size, b.title_id, COALESCE(t.title, '') AS title, b.reason, b.deleted_at, b.purge_at FROM recycle_bin b LEFT JOIN titles t ON t.id = b.title_id ORDER BY b.id DESC LIMIT 500").fetch_all state.db)?).map (fn (r) = RecycledFile { id: r.get_by_name "id", path: r.get_by_name "path", size: r.get_by_name "size", title_id: r.get_by_name "title_id", title: r.get_by_name "title", reason: r.get_by_name "reason", deleted_at: r.get_by_name "deleted_at", purge_at: r.get_by_name "purge_at" })
+  mut actions = (((sqlx.query "SELECT at, kind, message FROM events WHERE kind LIKE 'cleanup.%' ORDER BY id DESC LIMIT 100").fetch_all state.db)?).map (fn (r) = CleanupAction { at: r.get_by_name "at", kind: r.get_by_name "kind", message: r.get_by_name "message" })
+  Ok (Json (CleanupStatus { report: report, running: RUNNING.load 0, recycle: recycle, actions: actions }))
+
+def run_now _arg0:State[AppState] _unused1:Owner -> AppResult[Json[String]]
+  state = _arg0.inner
+  if RUNNING.load 0
+    return Ok (Json "Already running")
+  _sp88 = fn ()
+    if let Err(_ifb87) = run state
+      mut e = _ifb87
+      log.warn "clean-up: $e"
+      ()
+    else
+      ()
+  spawn _sp88
+  Ok (Json "Started")
+
+def import_legacy _arg0:State[AppState] _unused1:Owner -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  Ok (Json ((legacy.r_import state)?))
+
+## Puts a file back where it was.
+pub def restore state:AppState id:i64 -> AppResult[String]
+  _opt89 = (((sqlx.query "SELECT path, bin_path, size, title_id, episode_id, file FROM recycle_bin WHERE id = ?").bind id).fetch_optional state.db)?
+  mut r = (if (_opt89.is_some) == true then Ok (_opt89.unwrap) else Err AppError.NotFound)?
+  mut (path, bin) = (r.get_text_by "path", r.get_text_by "bin_path")
+  if (Path path).exists
+    return Err (AppError.BadRequest "There's already a file at $path")
+  if let Some(_ifb90) = Some ((Path path).parent)
+    mut d = _ifb90
+    ((fs.mkdir_p d).map_err (fn (_e) = error.anyhow "$_e"))?
+  if (fs.rename bin path).is_err
+    ((fs.copy_file bin path).map_err (fn (_e) = error.anyhow "$_e"))?
+    ((fs.remove_file bin).map_err (fn (_e) = error.anyhow "$_e"))?
+  mut info: json.Json = (json.try_parse (r.get_text_by "file")) ?? json.null_val
+  _tmp91 = fn (k:String)
+    ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  mut (title, episode) = (r.get_opt_int_by "title_id", r.get_opt_int_by "episode_id")
+  _ca92 = do
+    mut k: String = "quality"
+    ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  _ca93 = do
+    mut k: String = "release_group"
+    ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  _ca94 = do
+    mut k: String = "added_at"
+    ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  _ca95 = do
+    mut k: String = "part"
+    ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  (((((((((((sqlx.query "INSERT INTO media_files (title_id, episode_id, path, size, quality, release_group, added_at, present, part, part_number) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)\n         ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size, quality = excluded.quality,\n            release_group = excluded.release_group, added_at = excluded.added_at, present = 1, part = excluded.part, part_number = excluded.part_number").bind title).bind episode).bind path).bind (r.get_int_by "size")).bind (_ca92 ?? "")).bind (_ca93 ?? "")).bind (_ca94 ?? datetime.Utc.now.to_rfc3339)).bind _ca95).bind ((info.get_opt "part_number").and_then (fn (_jv:json.Json) = _jv.as_i64))).execute state.db)?
+  _call97 = episode.filter fn (_)
+    _ca96 = do
+      mut k: String = "part"
+      ((info.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+    _ca96.is_none
+  _ifl98 = _call97
+  if (_ifl98.is_some)
+    mut e = (_ifl98.unwrap)
+    ((((sqlx.query "UPDATE episodes SET file_path = ? WHERE id = ? AND file_path IS NULL").bind path).bind e).execute state.db)?
+  (((sqlx.query "DELETE FROM recycle_bin WHERE id = ?").bind id).execute state.db)?
+  state.events.emit (EventInput.new "cleanup.restored" Level.Info "cleanup" "Put back $path")
+  Ok path
+
+def restore_api _arg0:State[AppState] _unused1:Owner _arg2:UrlPath[i64] -> AppResult[Json[String]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  Ok (Json ((restore state id)?))
+
+def purge_api _arg0:State[AppState] _unused1:Owner _arg2:UrlPath[i64] -> AppResult[Json[()]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  _opt99 = (((sqlx.query_scalar "SELECT bin_path FROM recycle_bin WHERE id = ?").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  mut p: String = (if (_opt99.is_some) == true then Ok (_opt99.unwrap) else Err AppError.NotFound)?
+  _m100 = fs.remove_file p
+  mut _mf101 = false
+  if not _mf101
+    if ((_m100.is_ok) and ((_m100.unwrap) == ()))
+      _mf101 = true
+      ()
+  if not _mf101
+    match _m100
+      Err(e) ->
+        if (e.kind == "NotFound")
+          _mf101 = true
+          ()
+      _ -> ()
+  if not _mf101
+    match _m100
+      Err(e) ->
+        _mf101 = true
+        return Err "couldn't delete $p: $e"
+      _ -> ()
+  (((sqlx.query "DELETE FROM recycle_bin WHERE id = ?").bind id).execute state.db)?
+  Ok (Json ())
+
+pub def routes -> Router[AppState]
+  ((((Router.new.route "/api/cleanup" (get status)).route "/api/cleanup/run" (post run_now)).route "/api/cleanup/import-legacy" (post import_legacy)).route "/api/cleanup/recycle/{id}/restore" (post restore_api)).route "/api/cleanup/recycle/{id}" (delete purge_api)
+
+## Records which download a freshly imported file came from.
+pub def link_import state:AppState paths:Array[String] hash:String route:String category:String content_path:String release:String -> Result[(), String]
+  mut now = datetime.Utc.now.to_rfc3339
+  mut added: Option[String] = if (route == "premiumize") == true then ((((sqlx.query_scalar "SELECT created_at FROM debrid_downloads WHERE hash = ? ORDER BY id DESC LIMIT 1").bind hash.to_lower).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?) else None
+  for p in paths
+    (((sqlx.query "DELETE FROM file_downloads WHERE path = ?").bind p).execute state.db)?
+    ((((((((((sqlx.query "INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at, release) VALUES (?, ?, ?, ?, ?, ?, 'matinee', ?, ?)").bind p).bind hash.to_lower).bind route).bind category).bind content_path).bind added).bind now).bind release).execute state.db)?
+  Ok ()
+
+## The free-space floor, for the downloader: whether `size` more bytes fit.
+pub def fits state:AppState size:i64 -> bool
+  _mv106 = do
+    _ms102 = disk state
+    mut _mf103 = false
+    mut _mres104: Option[bool] = None
+    if not _mf103
+      if (_ms102.is_ok)
+        mut free = ((_ms102.unwrap)).0
+        mut total = ((_ms102.unwrap)).1
+        _mf103 = true
+        _mx105 = 0
+        _mres104 = Some ((needed (free - (if (size > _mx105) == true then size else _mx105)) total (state.settings.number "cleanup.min_free_percent")) <= 0)
+    if not _mf103
+      match _ms102
+        Err(_) ->
+          _mf103 = true
+          _mres104 = Some (true)
+        _ -> ()
+    _mres104.unwrap
+  _mv106
+

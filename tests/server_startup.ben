@@ -1,0 +1,174 @@
+## End-to-end startup, migrations, settings, auth, and shutdown tests for `matinee-server`.
+## Always runs against isolated `/tmp/mat-test-*` directories — never touches `/dev/shm/matinee` or `/srv/matinee/data`.
+import crypto
+import env
+import fs
+import http
+import json
+import libc
+import net
+import process
+import string
+import sync
+
+def _server_bin -> String
+  if let Ok(p) = env.var "MATINEE_SERVER_BIN"
+    if not p.is_empty
+      return p
+  home = (env.var "HOME") ?? "/home/ben"
+  "$home/.local/state/ben-dev/matinee/bin/matinee-server"
+
+def _web_dir -> String
+  "/home/ben/src/matinee/web"
+
+def _http_raw port:i64 method:String req_path:String cookie:String body:String -> Result[(i64, String, String), String]
+  stream = match net.TcpStream.connect "127.0.0.1:$port"
+    Ok(s) -> s
+    Err(e) -> return Err "$e"
+  fd = stream.fd
+  mut req = "$method $req_path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n"
+  if not cookie.is_empty
+    req += "Cookie: $cookie\r\n"
+  if not body.is_empty
+    req += "Content-Type: application/json\r\nContent-Length: ${body.length}\r\n"
+  req += "\r\n$body"
+  _ = net.net_write fd req
+  mut chunks: Array[String] = []
+  while true
+    part = net.net_read fd 65536
+    if part.is_empty
+      break
+    chunks.push part
+  net.net_close fd
+  raw = chunks.join ""
+  if raw.is_empty
+    return Err "empty HTTP response"
+  sep = str_index_of raw "\r\n\r\n"
+  if sep < 0
+    return Err "malformed HTTP response: $raw"
+  head = raw[0:sep]
+  resp_body = raw[(sep + 4):]
+  first_nl = str_index_of head "\r\n"
+  status_line = if first_nl >= 0 then head[0:first_nl] else head
+  parts = status_line.split " "
+  mut code: i64 = 0
+  if parts.length >= 2
+    code = parts[1].parse[i64] ?? 0
+  Ok (code, head, resp_body)
+
+def _extract_set_cookie head:String -> String
+  for line in head.split "\r\n"
+    if line.to_ascii_lower.starts_with "set-cookie:"
+      val = line[11:].trim
+      semi = str_index_of val ";"
+      return if semi >= 0 then val[0:semi] else val
+  ""
+
+def _wait_for_server port:i64 timeout_ms:i64 -> bool
+  mut elapsed: i64 = 0
+  while elapsed < timeout_ms
+    match _http_raw port "GET" "/healthz" "" ""
+      Ok(r) ->
+        if r.0 == 200 and r.2 == "ok"
+          return true
+      Err(_) -> ()
+    sync.sleep_ms 100
+    elapsed += 100
+  false
+
+test "server_fails_nonzero_on_missing_migrations"
+  bin = _server_bin
+  assert (fs.path_exists bin)
+  base = "/tmp/mat-test-err-${process.id}"
+  _ = fs.remove_dir_all base
+  _ = fs.mkdir_p "$base/data"
+  _ = fs.mkdir_p "$base/ram"
+  cmd = "cd /tmp && BEN_NO_CRASH_UI=1 MATINEE_LISTEN=127.0.0.1:19127 MATINEE_DB=sqlite://$base/data/matinee.db MATINEE_DATA_DIR=$base/data MATINEE_RAM_DIR=$base/ram MATINEE_MIGRATIONS_DIR=$base/no-such-migrations '$bin' serve >'$base/out.log' 2>'$base/err.log'"
+  res = process.run_sh cmd
+  err_txt = (fs.read_text "$base/err.log") ?? ""
+  _ = fs.remove_dir_all base
+  assert res.is_err
+  assert (err_txt.contains "MATINEE_MIGRATIONS_DIR")
+
+test "server_starts_serves_http_and_stops_on_sigterm"
+  bin = _server_bin
+  assert (fs.path_exists bin)
+  port: i64 = 19126
+  base = "/tmp/mat-test-srv-${process.id}"
+  _ = fs.remove_dir_all base
+  _ = fs.mkdir_p "$base/data"
+  _ = fs.mkdir_p "$base/ram"
+  pid_file = "$base/server.pid"
+  start_cmd = "(cd /tmp && exec env BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$base/crash' MATINEE_LISTEN=127.0.0.1:$port MATINEE_DB=sqlite://$base/data/matinee.db MATINEE_DATA_DIR='$base/data' MATINEE_RAM_DIR='$base/ram' MATINEE_WEB_DIR='${_web_dir}' '$bin' serve) </dev/null >'$base/out.log' 2>'$base/err.log' & echo \$! > '$pid_file'"
+  _ = process.spawn_detached "/bin/sh" ["-c", start_cmd]
+  ready = _wait_for_server port 8000
+  pid_s = ((fs.read_text pid_file) ?? "").trim
+  pid_i = pid_s.parse[i64] ?? 0
+  assert ready
+  assert (pid_i > 0)
+
+  ## 1. Health endpoint & UI version header
+  (c_hz, h_hz, b_hz) = (_http_raw port "GET" "/healthz" "" "").unwrap
+  assert_eq c_hz 200
+  assert_eq b_hz "ok"
+  assert (h_hz.to_ascii_lower.contains "x-matinee-ui:")
+
+  ## 2. Web UI index page
+  (c_root, _, b_root) = (_http_raw port "GET" "/" "" "").unwrap
+  assert_eq c_root 200
+  assert (b_root.contains "<title>Matinee</title>")
+
+  ## 3. Initial setup state & unauthenticated /api/me
+  (c_setup0, _, b_setup0) = (_http_raw port "GET" "/api/setup" "" "").unwrap
+  assert_eq c_setup0 200
+  assert (b_setup0.contains "\"needs_setup\":true")
+  (c_me0, _, _) = (_http_raw port "GET" "/api/me" "" "").unwrap
+  assert_eq c_me0 401
+
+  ## 4. Create ephemeral owner with high-entropy random password
+  pw_hex = crypto.hex_encode ((crypto.random_bytes 16) ?? [])
+  setup_body = "{\"username\":\"testowner\",\"display_name\":\"Test Owner\",\"password\":\"$pw_hex\"}"
+  (c_setup1, h_setup1, b_setup1) = (_http_raw port "POST" "/api/setup" "" setup_body).unwrap
+  assert_eq c_setup1 200
+  assert (b_setup1.contains "\"username\":\"testowner\"")
+  cookie = _extract_set_cookie h_setup1
+  assert (cookie.starts_with "matinee_session=")
+
+  ## 5. Setup complete and authenticated API endpoints work
+  (c_setup2, _, b_setup2) = (_http_raw port "GET" "/api/setup" "" "").unwrap
+  assert_eq c_setup2 200
+  assert (b_setup2.contains "\"needs_setup\":false")
+
+  (c_me1, _, b_me1) = (_http_raw port "GET" "/api/me" cookie "").unwrap
+  assert_eq c_me1 200
+  assert (b_me1.contains "\"username\":\"testowner\"")
+
+  (c_set, _, b_set) = (_http_raw port "GET" "/api/settings" cookie "").unwrap
+  assert_eq c_set 200
+  assert (b_set.contains "\"logs.level\"")
+  assert (b_set.contains "\"general.server_name\"")
+
+  (c_hlth, _, _) = (_http_raw port "GET" "/api/health" cookie "").unwrap
+  assert_eq c_hlth 200
+
+  (c_tasks, _, _) = (_http_raw port "GET" "/api/tasks" cookie "").unwrap
+  assert_eq c_tasks 200
+
+  (c_logs, _, _) = (_http_raw port "GET" "/api/logs" cookie "").unwrap
+  assert_eq c_logs 200
+
+  ## 6. Clean SIGTERM shutdown and zero leftover processes or crashes
+  crashes = (fs.list_dir "$base/crash") ?? []
+  assert_eq crashes.length 0
+  _ = process.kill_pid pid_i 15
+  mut gone = false
+  mut waited: i64 = 0
+  while waited < 3000
+    if (process.kill_pid pid_i 0) != 0
+      gone = true
+      break
+    sync.sleep_ms 100
+    waited += 100
+  _ = fs.remove_dir_all base
+  assert gone
+  assert (net.TcpStream.connect "127.0.0.1:$port").is_err

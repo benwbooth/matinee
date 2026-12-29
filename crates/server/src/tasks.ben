@@ -1,0 +1,502 @@
+## Auto-ported from tasks.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import axum
+import health
+import backup
+import library
+import downloads
+import indexers
+import requests
+import acquire
+import subtitles
+import retention
+import discover
+import debrid
+import torrent_stream
+from auth import Owner
+from app_error import AppError
+from app_error import AppResult
+from events import EventInput
+from axum import AxumPath
+from axum import State
+from axum import StatusCode
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import DateTime
+from datetime import TimeDelta
+from datetime import Utc
+from matinee_core import Level
+from matinee_core import TaskInfo
+from matinee_core import TaskState
+from sync import Notify
+
+type TaskFuture = Result[String, String]
+pub struct TaskDef
+  name: String
+  label: String
+  help: String
+  ## Seconds between runs (0: only when asked).
+  interval: fn (AppState) -> u64
+  run: fn (AppState) -> TaskFuture
+  ## Record a successful run in the history log (for rare jobs; frequent
+  ## ones only log failures and recoveries).
+  log_success: bool
+
+pub def defs -> Array[TaskDef]
+  _tmp2 = fn (s:AppState)
+    _mx0 = s.settings.number "backup.every_hours"
+    _mx1 = 1
+    (trunc_u64 (if (_mx0 > _mx1) == true then _mx0 else _mx1)) * 3600
+  _tmp5 = fn (s:AppState)
+    _mx3 = s.settings.number "acquire.rss_minutes"
+    _mx4 = 0
+    (trunc_u64 (if (_mx3 > _mx4) == true then _mx3 else _mx4)) * 60
+  _tmp7 = fn (s:AppState)
+    _blk6 = do
+      mut shows = (acquire.series.refresh s)?
+      mut movies = (acquire.movies.refresh s)?
+      mut sports = (acquire.leagues.refresh s)?
+      Ok "$shows; $movies; $sports"
+    _blk6
+  _tmp10 = fn (s:AppState)
+    _mx8 = s.settings.number "subtitles.every_hours"
+    _mx9 = 1
+    (trunc_u64 (if (_mx8 > _mx9) == true then _mx8 else _mx9)) * 3600
+  _tmp13 = fn (s:AppState)
+    _mx11 = s.settings.number "cleanup.every_minutes"
+    _mx12 = 5
+    (trunc_u64 (if (_mx11 > _mx12) == true then _mx11 else _mx12)) * 60
+  _tmp15 = fn (s:AppState)
+    _blk14 = do
+      mut private = debrid.sweep_private s
+      mut streams = debrid.sweep_streams s
+      (torrent_stream.sweep s).map (fn (m) = (m + private) + streams)
+    _blk14
+  [TaskDef { name: "health", label: "Check health", help: "Checks the media drive, free space, the VPN, its proxy and the containers Matinee relies on.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = health.run s, log_success: false }, TaskDef { name: "backup", label: "Back up", help: "Copies Matinee's database (accounts, settings, history) to the backups folder and removes old scheduled copies.", interval: _tmp2, run: fn (s:AppState) = backup.scheduled s, log_success: true }, TaskDef { name: "library_import", label: "Import the library", help: "Reads series, movies and sports from Sonarr, Radarr and Sportarr, and cast, collections and watched state from Jellyfin.", interval: fn (_:AppState) = 30 * 60, run: fn (s:AppState) = library.app_import.run s, log_success: false }, TaskDef { name: "library_scan", label: "Scan the library folders", help: "Finds video files the other apps don't know about and notices files that went away.", interval: fn (_:AppState) = 6 * 3600, run: fn (s:AppState) = library.scan.run s, log_success: false }, TaskDef { name: "speed", label: "Download speed", help: "Applies the download windows: full speed inside them, slow or paused outside.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = downloads.apply_speed s, log_success: false }, TaskDef { name: "space_guard", label: "Free-space guard", help: "Pauses downloads when the media drive gets nearly full and resumes them when there's room again.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = downloads.guard_space s, log_success: false }, TaskDef { name: "indexer_definitions", label: "Update indexer definitions", help: "Downloads the latest indexer definitions (Prowlarr's files), so sites that change their pages keep working.", interval: fn (_:AppState) = 24 * 3600, run: fn (s:AppState) = indexers.sync_definitions s, log_success: true }, TaskDef { name: "requests", label: "Follow up requests", help: "Links approved requests to the library as titles arrive (allowing them for the kid who asked) and says when they're ready.", interval: fn (_:AppState) = 5 * 60, run: fn (s:AppState) = requests.follow_up s, log_success: false }, TaskDef { name: "acquire_rss", label: "Check for new releases", help: "Reads every indexer's newest releases and picks the best for each wanted episode or movie (in shadow mode it only writes the pick down).", interval: _tmp5, run: fn (s:AppState) = acquire.app_sync.rss s, log_success: false }, TaskDef { name: "acquire_search", label: "Search for wanted", help: "Searches a few missing episodes and movies (then upgrades) each hour.", interval: fn (_:AppState) = 3600, run: fn (s:AppState) = acquire.app_sync.search s, log_success: false }, TaskDef { name: "acquire_queue", label: "Follow downloads", help: "Follows Matinee's own downloads: imports finished ones into the library, and replaces any that stall or fail with the next best release.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = acquire.queue.tick s, log_success: false }, TaskDef { name: "title_refresh", label: "Refresh show, movie and sports details", help: "Fetches fresh details for the shows and movies Matinee looks after itself: new episodes and seasons, air and release dates, posters. Each title is refreshed about twice a day.", interval: fn (_:AppState) = 3 * 3600, run: _tmp7, log_success: false }, TaskDef { name: "subtitles", label: "Find missing subtitles", help: "Looks for subtitles in your languages for every movie and episode that's missing them, saves the best match next to the video, upgrades recent ones and syncs them to the speech (Bazarr's job). Long-missing ones are searched less often.", interval: _tmp10, run: fn (s:AppState) = subtitles.files.run s, log_success: false }, TaskDef { name: "cleanup", label: "Clean up watched files", help: "Deletes watched files once they and their download are old enough (and a torrent has seeded enough), and frees space when the drive is nearly full. Practice run shows what would go without deleting. Also empties old recycle-bin files.", interval: _tmp13, run: fn (s:AppState) = retention.run s, log_success: false }, TaskDef { name: "discover_warm", label: "Keep Discover ready", help: "Fetches Discover's lists (trending, popular, coming soon, top rated) ahead of time, so the page opens at once.", interval: fn (_:AppState) = 20 * 60, run: fn (s:AppState) = discover.warm s, log_success: false }, TaskDef { name: "stream_cleanup", label: "Remove streamed torrents", help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent), so streaming never fills the drive. Also removes Premiumize transfers an Incognito stream started that nobody played within a day.", interval: fn (_:AppState) = 5 * 60, run: _tmp15, log_success: false }, TaskDef { name: "acquire_compare", label: "Compare with Sonarr and Radarr", help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).", interval: fn (_:AppState) = 30 * 60, run: fn (s:AppState) = acquire.app_sync.compare s, log_success: false }, TaskDef { name: "housekeeping", label: "Housekeeping", help: "Removes old history and expired sign-ins, and tidies the database.", interval: fn (_:AppState) = 24 * 3600, run: fn (s:AppState) = housekeeping s, log_success: false }]
+
+def r_def name:String -> Option[TaskDef]
+  defs.find (fn (d:TaskDef) = d.name == name)
+
+@derive(Default)
+struct Runtime
+  running: Option[(datetime.DateTime, AbortHandle)]
+  queued: bool
+  next_run: Option[datetime.DateTime]
+  last_started: Option[String]
+  last_finished: Option[String]
+  last_result: Option[String]
+  last_message: Option[String]
+  last_duration_ms: Option[i64]
+
+impl Runtime
+  pub def default -> Runtime
+    Runtime
+      running: None
+      queued: false
+      next_run: None
+      last_started: None
+      last_finished: None
+      last_result: None
+      last_message: None
+      last_duration_ms: None
+  pub def default_val -> Runtime = Runtime.default
+
+@derive(Default)
+pub struct Scheduler
+  tasks: Mutex[Dict[String, Runtime]]
+  wake: Notify
+
+impl Scheduler
+  pub def default -> Scheduler
+    Scheduler
+      tasks: Mutex.new (Dict {})
+      wake: Notify.default_val
+  pub def default_val -> Scheduler = Scheduler.default
+
+impl Scheduler
+  ## Load the last runs and start the loop.
+  pub def start state:AppState -> Result[(), String]
+    mut rows: Array[(String, Option[String], Option[String], Option[String], Option[String], Option[i64])] = ((sqlx.query_as "SELECT name, last_started, last_finished, last_result, last_message, last_duration_ms FROM task_runs").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_opt_text 1, _row.get_opt_text 2, _row.get_opt_text 3, _row.get_opt_text 4, _row.get_opt_int 5)))?
+    mut now = datetime.Utc.now
+    _mtx16 = state.scheduler.tasks
+    mut tasks = _mtx16.raw_lock
+    mut _held17 = true
+    defer
+      if _held17
+        _mtx16.raw_store tasks
+        _mtx16.unlock
+    for _for18 in defs.enumerate
+      mut i = _for18.0
+      mut d = _for18.1
+      mut rt = Runtime.default_val
+      if let Some(_ifb19) = rows.find (fn (r:(String, Option[String], Option[String], Option[String], Option[String], Option[i64])) = r.0 == d.name)
+        mut row = _ifb19
+        rt.last_started = row.1
+        rt.last_finished = row.2
+        rt.last_result = row.3
+        rt.last_message = row.4
+        rt.last_duration_ms = row.5
+      mut interval = d.interval state
+      mut delay = if (d.name == "library_scan") == true then 120 else (5 + (3 * (trunc_i64 i)))
+      mut soon = now.add_duration (TimeDelta.seconds delay)
+      _tmp21 = fn ()
+        mut last = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+        match last
+          Some(t) ->
+            mut t = t
+            _mx20 = t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
+            if (_mx20 > soon) == true then _mx20 else soon
+          None ->
+            soon
+      _blk23 = do
+        mut last = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+        match last
+          Some(t) ->
+            mut t = t
+            _mx22 = t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
+            if (_mx22 > soon) == true then _mx22 else soon
+          None ->
+            soon
+      rt.next_run = if ((interval > 0)) == true then Some _blk23 else None
+      tasks.insert d.name rt
+    if (env.get "MATINEE_NO_TASKS").is_some
+      log.warn "MATINEE_NO_TASKS: the scheduler is off"
+      return Ok ()
+    _sp24 = fn ()
+      state.scheduler.run_loop state
+    spawn _sp24
+    Ok ()
+
+  def run_loop self state:AppState -> ()
+    while true
+      mut now = datetime.Utc.now
+      _blk28 = do
+        _mtx25 = self.tasks
+        mut tasks = _mtx25.raw_lock
+        mut _held26 = true
+        defer
+          if _held26
+            _mtx25.raw_store tasks
+            _mtx25.unlock
+        _call27 = defs.filter fn (d:TaskDef)
+          (tasks.get d.name).is_some_and fn (rt:Runtime)
+            rt.running.is_none and (rt.queued or (rt.next_run.is_some_and (fn (t:datetime.DateTime) = t <= now)))
+        _call27
+      mut due: Array[TaskDef] = _blk28
+      for d in due
+        self.spawn d state
+      _blk34 = do
+        _mtx29 = self.tasks
+        mut tasks = _mtx29.raw_lock
+        mut _held30 = true
+        defer
+          if _held30
+            _mtx29.raw_store tasks
+            _mtx29.unlock
+        mut min_ms: i64 = 60000
+        mut now2 = datetime.Utc.now
+        for d2 in defs
+          if let Some(rt2) = tasks.get d2.name
+            if rt2.running.is_none
+              if let Some(nr) = rt2.next_run
+                mut diff_ms = (nr.signed_duration_since now2).num_milliseconds
+                if diff_ms < min_ms
+                  min_ms = if diff_ms < 250 then 250 else diff_ms
+        min_ms
+      mut sleep = _blk34
+      sync.sleep_ms sleep
+
+  def spawn self d:TaskDef state:AppState -> ()
+    started = datetime.Utc.now
+    scheduler = self
+    _sp36 = fn ()
+      mut result = d.run state
+      _mv35 = do
+        match result
+          Ok(msg) ->
+            mut msg = msg
+            ("ok", msg)
+          Err(e) ->
+            mut e = e
+            ("failed", "$e")
+      scheduler.finish state d started _mv35
+      ()
+    mut handle = spawn _sp36
+    _mtx37 = self.tasks
+    mut tasks = _mtx37.raw_lock
+    mut _held38 = true
+    defer
+      if _held38
+        _mtx37.raw_store tasks
+        _mtx37.unlock
+    mut rt = (tasks.get d.name) ?? Runtime.default_val
+    rt.queued = false
+    rt.last_started = Some started.to_rfc3339
+    rt.running = Some (started, handle.abort_handle)
+    tasks.insert d.name rt
+
+  def finish self state:AppState d:TaskDef started:datetime.DateTime _arg4:(String, String) -> ()
+    mut result = _arg4.0
+    mut message = _arg4.1
+    mut finished = datetime.Utc.now
+    mut duration = (finished.signed_duration_since started).num_milliseconds
+    _blk41 = do
+      _mtx39 = self.tasks
+      mut tasks = _mtx39.raw_lock
+      mut _held40 = true
+      defer
+        if _held40
+          _mtx39.raw_store tasks
+          _mtx39.unlock
+      mut rt = (tasks.get d.name) ?? Runtime.default_val
+      if rt.running.is_none_or (fn (_cp0) = _cp0.0 != started)
+        return ()
+      mut previous = rt.last_result
+      rt.running = None
+      rt.last_finished = Some finished.to_rfc3339
+      rt.last_result = Some result
+      rt.last_message = Some message
+      rt.last_duration_ms = Some duration
+      mut interval = d.interval state
+      rt.next_run = if ((interval > 0)) == true then Some (finished.add_duration (TimeDelta.seconds (trunc_i64 interval))) else None
+      tasks.insert d.name rt
+      previous
+    mut previous = _blk41
+    self.save state d.name
+    _mv45 = do
+      _ms42 = (result, previous)
+      mut _mf43 = false
+      mut _mres44 = None
+      if not _mf43
+        if ((_ms42.0 == "failed"))
+          _mf43 = true
+          _mres44 = Some (Some (EventInput.new "task.failed" Level.Warning "tasks" "${d.label} failed: $message"))
+      if not _mf43
+        if ((_ms42.0 == "ok") and ((_ms42.1.is_some) and ((_ms42.1.unwrap) == "failed")))
+          _mf43 = true
+          _mres44 = Some (Some (EventInput.new "task.recovered" Level.Info "tasks" "${d.label} works again"))
+      if not _mf43
+        if ((_ms42.0 == "ok"))
+          if (d.log_success)
+            _mf43 = true
+            _mres44 = Some (Some (EventInput.new "task.finished" Level.Info "tasks" "${d.label}: $message"))
+      if not _mf43
+        _mf43 = true
+        _mres44 = Some (None)
+      _mres44.unwrap
+    mut event = _mv45
+    if let Some(_ifb46) = event
+      mut e = _ifb46
+      state.events.emit (e.data (json.from_entries [("task", json.from_str d.name), ("duration_ms", json.from_i64 duration)]))
+    self.wake.notify_one
+
+  def save self state:AppState name:String -> ()
+    _blk50 = do
+      _mtx47 = self.tasks
+      mut tasks = _mtx47.raw_lock
+      mut _held48 = true
+      defer
+        if _held48
+          _mtx47.raw_store tasks
+          _mtx47.unlock
+      _le49 = tasks.get name
+      if _le49.is_none
+        return ()
+      mut rt = (_le49.unwrap)
+      (rt.last_started, rt.last_finished, rt.last_result, rt.last_message, rt.last_duration_ms)
+    mut row = _blk50
+    mut saved = (((((((sqlx.query "INSERT INTO task_runs (name, last_started, last_finished, last_result, last_message, last_duration_ms)\n             VALUES (?, ?, ?, ?, ?, ?)\n             ON CONFLICT (name) DO UPDATE SET last_started = excluded.last_started, last_finished = excluded.last_finished,\n               last_result = excluded.last_result, last_message = excluded.last_message, last_duration_ms = excluded.last_duration_ms").bind name).bind row.0).bind row.1).bind row.2).bind row.3).bind row.4).execute state.db
+    if let Err(_ifb51) = saved
+      mut e = _ifb51
+      log.error "couldn't save the $name task's result: $e"
+
+  ## Run a task as soon as possible (no-op if it's already running).
+  pub def run_now self name:String -> bool
+    _mtx52 = self.tasks
+    mut tasks = _mtx52.raw_lock
+    mut _held53 = true
+    defer
+      if _held53
+        _mtx52.raw_store tasks
+        _mtx52.unlock
+    _le54 = tasks.get name
+    if _le54.is_none
+      return false
+    mut rt = (_le54.unwrap)
+    if rt.running.is_none
+      rt.queued = true
+      tasks.insert name rt
+      self.wake.notify_one
+    true
+
+  ## The schedule changed (e.g. the backup interval setting): recompute when each runs next.
+  pub def reschedule self state:AppState -> ()
+    _mtx55 = self.tasks
+    mut tasks = _mtx55.raw_lock
+    mut _held56 = true
+    defer
+      if _held56
+        _mtx55.raw_store tasks
+        _mtx55.unlock
+    for d in defs
+      if let Some(_ifb57) = tasks.get d.name
+        mut rt = _ifb57
+        mut interval = d.interval state
+        mut base = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+        _mv59 = do
+          match base
+            Some(t) ->
+              mut t = t
+              t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
+            None -> datetime.Utc.now
+        rt.next_run = if ((interval > 0)) == true then Some _mv59 else None
+        tasks.insert d.name rt
+    self.wake.notify_one
+
+  def cancel self state:AppState name:String -> bool
+    _blk67 = do
+      _mtx60 = self.tasks
+      mut tasks = _mtx60.raw_lock
+      mut _held61 = true
+      defer
+        if _held61
+          _mtx60.raw_store tasks
+          _mtx60.unlock
+      _le62 = tasks.get name
+      if _le62.is_none
+        return false
+      mut rt = (_le62.unwrap)
+      _mv66 = do
+        _ms63 = rt.running.take
+        mut _mf64 = false
+        mut _mres65: Option[bool] = None
+        if not _mf64
+          if (_ms63.is_some)
+            mut started = ((_ms63.unwrap)).0
+            mut handle = ((_ms63.unwrap)).1
+            _mf64 = true
+            handle.abort
+            mut now = datetime.Utc.now
+            rt.running = None
+            rt.last_finished = Some now.to_rfc3339
+            rt.last_result = Some "cancelled"
+            rt.last_message = Some "Cancelled"
+            rt.last_duration_ms = Some (now.signed_duration_since started).num_milliseconds
+            mut interval = ((r_def name).map (fn (d:TaskDef) = d.interval state)) ?? 0
+            rt.next_run = if ((interval > 0)) == true then Some (now.add_duration (TimeDelta.seconds (trunc_i64 interval))) else None
+            tasks.insert name rt
+            _mres65 = Some (true)
+        if not _mf64
+          if (_ms63.is_none)
+            _mf64 = true
+            _mres65 = Some (false)
+        _mres65.unwrap
+      _mv66
+    mut cancelled = _blk67
+    if (cancelled and true)
+      self.save state name
+    cancelled
+
+  pub def list self state:AppState -> Array[TaskInfo]
+    _mtx68 = self.tasks
+    mut tasks = _mtx68.raw_lock
+    mut _held69 = true
+    defer
+      if _held69
+        _mtx68.raw_store tasks
+        _mtx68.unlock
+    _call76 = defs.map fn (d:TaskDef)
+      mut rt = tasks.get d.name
+      _mv73 = do
+        _ms70 = rt
+        mut _mf71 = false
+        mut _mres72 = None
+        if not _mf71
+          if (_ms70.is_some)
+            mut rt = (_ms70.unwrap)
+            if (rt.running.is_some)
+              _mf71 = true
+              _mres72 = Some (TaskState.Running)
+        if not _mf71
+          if (_ms70.is_some)
+            mut rt = (_ms70.unwrap)
+            if (rt.queued)
+              _mf71 = true
+              _mres72 = Some (TaskState.Queued)
+        if not _mf71
+          _mf71 = true
+          _mres72 = Some (TaskState.Idle)
+        _mres72.unwrap
+      _call74 = rt.and_then fn (rt:Runtime)
+        rt.running.map (fn (_cp0) = _cp0.0.to_rfc3339)
+      _call75 = rt.and_then fn (rt)
+        rt.next_run.map (fn (t:datetime.DateTime) = t.to_rfc3339)
+      TaskInfo { name: d.name, label: d.label, help: d.help, interval_secs: d.interval state, state: _mv73, started_at: _call74, last_finished_at: rt.and_then (fn (rt) = rt.last_finished), last_result: rt.and_then (fn (rt) = rt.last_result), last_message: rt.and_then (fn (rt) = rt.last_message), last_duration_ms: rt.and_then (fn (rt) = rt.last_duration_ms), next_run_at: _call75 }
+    _call76
+
+  ## The last result of each task (for the health check).
+  pub def failures self -> Array[(String, String)]
+    _mtx77 = self.tasks
+    mut tasks = _mtx77.raw_lock
+    mut _held78 = true
+    defer
+      if _held78
+        _mtx77.raw_store tasks
+        _mtx77.unlock
+    _call80 = defs.filter_map fn (d:TaskDef)
+      mut rt = (tasks.get d.name)?
+      _tv79 = if ((rt.last_result == (Some "failed"))) == true then Some (d.label, rt.last_message ?? "") else None
+      _tv79
+    _call80
+
+
+def housekeeping state:AppState -> Result[String, String]
+  mut events = (state.events.prune (state.settings.number "history.keep_days"))?
+  mut sessions = ((((sqlx.query "DELETE FROM sessions WHERE expires_at < ?").bind datetime.Utc.now.to_rfc3339).execute state.db)?).rows_affected
+  mut subs = 0
+  if let Ok(_ifb81) = fs.read_dir (state.config.data_dir.join "subtitles")
+    mut dir = _ifb81
+    for e in dir.flatten
+      mut old = ((e.metadata.and_then (fn (m) = m.modified)).ok.and_then (fn (t) = ((os_monotonic_ms ()) - t).ok)).is_some_and (fn (age) = (age / 1000) > (7 * 86400))
+      if (old and (e.file_name.starts_with "remote-")) and (fs.remove_dir_all e.path).is_ok
+        subs += 1
+  (((sqlx.query "DELETE FROM indexer_queries WHERE at < ?").bind (datetime.Utc.now.sub_duration (datetime.TimeDelta.days 30)).to_rfc3339).execute state.db)?
+  ((sqlx.query "PRAGMA optimize").execute state.db)?
+  Ok "Removed $events old history entries, $sessions expired sign-ins and $subs old stream subtitles"
+
+pub def routes -> Router[AppState]
+  ((Router.new.route "/api/tasks" (get list)).route "/api/tasks/{name}/run" (post run)).route "/api/tasks/{name}/cancel" (post cancel)
+
+def list _arg0:State[AppState] _owner:Owner -> Json[Array[TaskInfo]]
+  mut state = _arg0.inner
+  Json (state.scheduler.list state)
+
+def run _arg0:State[AppState] _arg1:Owner _arg2:axum.AxumPath[String] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut name = _arg2.inner
+  _opt82 = r_def name
+  mut d = (if (_opt82.is_some) == true then Ok (_opt82.unwrap) else Err AppError.NotFound)?
+  state.scheduler.run_now d.name
+  log.info ("user=${owner.id} " + "${d.label} started by hand")
+  Ok StatusCode.ACCEPTED
+
+def cancel _arg0:State[AppState] _arg1:Owner _arg2:axum.AxumPath[String] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut name = _arg2.inner
+  _opt83 = r_def name
+  mut d = (if (_opt83.is_some) == true then Ok (_opt83.unwrap) else Err AppError.NotFound)?
+  if state.scheduler.cancel state d.name
+    state.events.emit ((EventInput.new "task.cancelled" Level.Info "tasks" "${d.label} cancelled").by owner.id)
+  Ok StatusCode.NO_CONTENT
+

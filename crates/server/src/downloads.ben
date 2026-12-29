@@ -1,0 +1,928 @@
+## Auto-ported from downloads.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import path
+import datetime
+import sqlite
+import sqlx
+import axum
+import debrid
+import health
+import library
+import torrent_stream
+import url
+from auth import Owner
+from debrid import PAUSED
+from debrid import PROVIDER
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from events import EventInput
+from premiumize import magnet_hash
+from qbit import num
+from qbit import text
+from axum import AxumPath
+from axum import Query
+from axum import State
+from axum import StatusCode
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import Local
+from datetime import Utc
+from matinee_core import Level
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+@derive(Debug, Eq, Json, FromJson)
+@serde(rename_all = "lowercase")
+pub enum SpeedMode
+  ## Follow the download windows.
+  Auto
+  Full
+  Slow
+
+@derive(Debug, Json)
+pub struct SpeedState
+  mode: SpeedMode
+  ## What applies right now: full, slow or paused.
+  effective: String
+  reason: String
+
+@derive(Default)
+pub struct Control
+  mode: Option[SpeedMode]
+  effective: String
+  reason: String
+  ## Torrents the free-space guard stopped (to start again later).
+  guard_stopped: Set[String]
+  guard: Option[String]
+
+impl Control
+  pub def default -> Control
+    Control
+      mode: None
+      effective: ""
+      reason: ""
+      guard_stopped: Set {}
+      guard: None
+  pub def default_val -> Control = Control.default
+
+@derive(Default)
+pub struct Downloads
+  control: Mutex[Control]
+
+impl Downloads
+  pub def default -> Downloads
+    Downloads
+      control: Mutex.new (Control.default_val)
+  pub def default_val -> Downloads = Downloads.default
+
+## A download in the merged list.
+@derive(Debug, Json)
+pub struct Item
+  id: String
+  source: String
+  name: String
+  state: String
+  ## dl, up, done, stalled, stopped, queued, checking, error, cloud
+  r_class: String
+  progress: f64
+  size: f64
+  done: f64
+  speed: f64
+  eta: Option[i64]
+  category: String
+  added: String
+  error: Option[String]
+  path: String
+  ## The library title Matinee grabbed it for (matched by info hash), and its name.
+  title_id: Option[i64]
+  title: Option[String]
+  ## The torrent's info hash (lower case), when known.
+  @serde(skip)
+  hash: Option[String]
+
+## "Mon-Fri 01:00-07:00", "Sat,Sun 00:00-24:00", "Daily 02:00-06:30".
+pub def in_window lines:Array[String] weekday:u32 minute_of_day:u32 -> Option[bool]
+  mut days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+  mut any = false
+  for line in lines
+    mut parts = line.split_whitespace
+    _le0 = (parts.next, parts.next)
+    if not (((_le0.0.is_some) and (_le0.1.is_some)))
+      continue
+    mut d = (_le0.0.unwrap)
+    mut t = (_le0.1.unwrap)
+    _so1 = t
+    _dlm2 = "-"
+    _soi3 = str_index_of _so1 _dlm2
+    _le4 = if _soi3 >= 0 then Some (_so1[0:_soi3], _so1[(_soi3 + _dlm2.length):]) else None
+    if _le4.is_none
+      continue
+    mut r_from = ((_le4.unwrap)).0
+    mut to = ((_le4.unwrap)).1
+    _tmp10 = fn (s:String)
+      _so5 = s
+      _dlm6 = ":"
+      _soi7 = str_index_of _so5 _dlm6
+      (if _soi7 >= 0 then Some (_so5[0:_soi7], _so5[(_soi7 + _dlm6.length):]) else None).and_then fn (_cp0)
+        mut h = _cp0.0
+        mut m = _cp0.1
+        _prs8 = h.parse[u32]
+        _prs9 = m.parse[u32]
+        Some ((((if (_prs8.is_some) == true then Ok (_prs8.unwrap) else Err "parse error").ok?) * 60) + ((if (_prs9.is_some) == true then Ok (_prs9.unwrap) else Err "parse error").ok?))
+    _ca16 = do
+      mut s: String = r_from
+      _so11 = s
+      _dlm12 = ":"
+      _soi13 = str_index_of _so11 _dlm12
+      (if _soi13 >= 0 then Some (_so11[0:_soi13], _so11[(_soi13 + _dlm12.length):]) else None).and_then fn (_cp0)
+        mut h = _cp0.0
+        mut m = _cp0.1
+        _prs14 = h.parse[u32]
+        _prs15 = m.parse[u32]
+        Some ((((if (_prs14.is_some) == true then Ok (_prs14.unwrap) else Err "parse error").ok?) * 60) + ((if (_prs15.is_some) == true then Ok (_prs15.unwrap) else Err "parse error").ok?))
+    _ca22 = do
+      mut s: String = to
+      _so17 = s
+      _dlm18 = ":"
+      _soi19 = str_index_of _so17 _dlm18
+      (if _soi19 >= 0 then Some (_so17[0:_soi19], _so17[(_soi19 + _dlm18.length):]) else None).and_then fn (_cp0)
+        mut h = _cp0.0
+        mut m = _cp0.1
+        _prs20 = h.parse[u32]
+        _prs21 = m.parse[u32]
+        Some ((((if (_prs20.is_some) == true then Ok (_prs20.unwrap) else Err "parse error").ok?) * 60) + ((if (_prs21.is_some) == true then Ok (_prs21.unwrap) else Err "parse error").ok?))
+    _le23 = (_ca16, _ca22)
+    if not (((_le23.0.is_some) and (_le23.1.is_some)))
+      continue
+    mut r_from = (_le23.0.unwrap)
+    mut to = (_le23.1.unwrap)
+    any = true
+    mut d = d.to_lower
+    _tmp37 = fn (wd:u32)
+      mut _sc36 = ((d == "daily") or (d == "every"))
+      if not _sc36
+        _call35 = (d.split ",").any fn (part)
+          _mv34 = do
+            _so24 = part
+            _dlm25 = "-"
+            _soi26 = str_index_of _so24 _dlm25
+            _ms27 = if _soi26 >= 0 then Some (_so24[0:_soi26], _so24[(_soi26 + _dlm25.length):]) else None
+            mut _mf28 = false
+            mut _mres29: Option[bool] = None
+            if not _mf28
+              if (_ms27.is_some)
+                mut a = ((_ms27.unwrap)).0
+                mut b = ((_ms27.unwrap)).1
+                _mf28 = true
+                _mv33 = do
+                  _ms30 = (days.position (fn (x) = a.starts_with x), days.position (fn (x) = b.starts_with x))
+                  mut _mf31 = false
+                  mut _mres32: Option[bool] = None
+                  if not _mf31
+                    if ((_ms30.0.is_some) and (_ms30.1.is_some))
+                      mut a = (_ms30.0.unwrap)
+                      mut b = (_ms30.1.unwrap)
+                      _mf31 = true
+                      _mres32 = Some (if (a <= b) == true then ((wd >= (trunc_u32 a)) and (wd <= (trunc_u32 b))) else ((wd >= (trunc_u32 a)) or (wd <= (trunc_u32 b))))
+                  if not _mf31
+                    _mf31 = true
+                    _mres32 = Some (false)
+                  _mres32.unwrap
+                _mres29 = Some (_mv33)
+            if not _mf28
+              if (_ms27.is_none)
+                _mf28 = true
+                _mres29 = Some ((days.position (fn (x) = part.starts_with x)) == (Some (trunc_i64 wd)))
+            _mres29.unwrap
+          _mv34
+        _sc36 = _call35
+      _sc36
+    _ifv124 = do
+      if r_from <= to
+        _ca94 = do
+          mut wd: u32 = weekday
+          mut _sc93 = ((d == "daily") or (d == "every"))
+          if not _sc93
+            _call92 = (d.split ",").any fn (part)
+              _mv91 = do
+                _so81 = part
+                _dlm82 = "-"
+                _soi83 = str_index_of _so81 _dlm82
+                _ms84 = if _soi83 >= 0 then Some (_so81[0:_soi83], _so81[(_soi83 + _dlm82.length):]) else None
+                mut _mf85 = false
+                mut _mres86: Option[bool] = None
+                if not _mf85
+                  if (_ms84.is_some)
+                    mut a = ((_ms84.unwrap)).0
+                    mut b = ((_ms84.unwrap)).1
+                    _mf85 = true
+                    _mv90 = do
+                      _ms87 = (days.position (fn (x) = a.starts_with x), days.position (fn (x) = b.starts_with x))
+                      mut _mf88 = false
+                      mut _mres89: Option[bool] = None
+                      if not _mf88
+                        if ((_ms87.0.is_some) and (_ms87.1.is_some))
+                          mut a = (_ms87.0.unwrap)
+                          mut b = (_ms87.1.unwrap)
+                          _mf88 = true
+                          _mres89 = Some (if (a <= b) == true then ((wd >= (trunc_u32 a)) and (wd <= (trunc_u32 b))) else ((wd >= (trunc_u32 a)) or (wd <= (trunc_u32 b))))
+                      if not _mf88
+                        _mf88 = true
+                        _mres89 = Some (false)
+                      _mres89.unwrap
+                    _mres86 = Some (_mv90)
+                if not _mf85
+                  if (_ms84.is_none)
+                    _mf85 = true
+                    _mres86 = Some ((days.position (fn (x) = part.starts_with x)) == (Some (trunc_i64 wd)))
+                _mres86.unwrap
+              _mv91
+            _sc93 = _call92
+          _sc93
+        (_ca94 and (minute_of_day >= r_from)) and (minute_of_day < to)
+      else
+        _ca108 = do
+          mut wd: u32 = weekday
+          mut _sc107 = ((d == "daily") or (d == "every"))
+          if not _sc107
+            _call106 = (d.split ",").any fn (part)
+              _mv105 = do
+                _so95 = part
+                _dlm96 = "-"
+                _soi97 = str_index_of _so95 _dlm96
+                _ms98 = if _soi97 >= 0 then Some (_so95[0:_soi97], _so95[(_soi97 + _dlm96.length):]) else None
+                mut _mf99 = false
+                mut _mres100: Option[bool] = None
+                if not _mf99
+                  if (_ms98.is_some)
+                    mut a = ((_ms98.unwrap)).0
+                    mut b = ((_ms98.unwrap)).1
+                    _mf99 = true
+                    _mv104 = do
+                      _ms101 = (days.position (fn (x) = a.starts_with x), days.position (fn (x) = b.starts_with x))
+                      mut _mf102 = false
+                      mut _mres103: Option[bool] = None
+                      if not _mf102
+                        if ((_ms101.0.is_some) and (_ms101.1.is_some))
+                          mut a = (_ms101.0.unwrap)
+                          mut b = (_ms101.1.unwrap)
+                          _mf102 = true
+                          _mres103 = Some (if (a <= b) == true then ((wd >= (trunc_u32 a)) and (wd <= (trunc_u32 b))) else ((wd >= (trunc_u32 a)) or (wd <= (trunc_u32 b))))
+                      if not _mf102
+                        _mf102 = true
+                        _mres103 = Some (false)
+                      _mres103.unwrap
+                    _mres100 = Some (_mv104)
+                if not _mf99
+                  if (_ms98.is_none)
+                    _mf99 = true
+                    _mres100 = Some ((days.position (fn (x) = part.starts_with x)) == (Some (trunc_i64 wd)))
+                _mres100.unwrap
+              _mv105
+            _sc107 = _call106
+          _sc107
+        mut _sc123 = (_ca108 and (minute_of_day >= r_from))
+        if not _sc123
+          _ca122 = do
+            mut wd: u32 = (weekday + 6) % 7
+            mut _sc121 = ((d == "daily") or (d == "every"))
+            if not _sc121
+              _call120 = (d.split ",").any fn (part)
+                _mv119 = do
+                  _so109 = part
+                  _dlm110 = "-"
+                  _soi111 = str_index_of _so109 _dlm110
+                  _ms112 = if _soi111 >= 0 then Some (_so109[0:_soi111], _so109[(_soi111 + _dlm110.length):]) else None
+                  mut _mf113 = false
+                  mut _mres114: Option[bool] = None
+                  if not _mf113
+                    if (_ms112.is_some)
+                      mut a = ((_ms112.unwrap)).0
+                      mut b = ((_ms112.unwrap)).1
+                      _mf113 = true
+                      _mv118 = do
+                        _ms115 = (days.position (fn (x) = a.starts_with x), days.position (fn (x) = b.starts_with x))
+                        mut _mf116 = false
+                        mut _mres117: Option[bool] = None
+                        if not _mf116
+                          if ((_ms115.0.is_some) and (_ms115.1.is_some))
+                            mut a = (_ms115.0.unwrap)
+                            mut b = (_ms115.1.unwrap)
+                            _mf116 = true
+                            _mres117 = Some (if (a <= b) == true then ((wd >= (trunc_u32 a)) and (wd <= (trunc_u32 b))) else ((wd >= (trunc_u32 a)) or (wd <= (trunc_u32 b))))
+                        if not _mf116
+                          _mf116 = true
+                          _mres117 = Some (false)
+                        _mres117.unwrap
+                      _mres114 = Some (_mv118)
+                  if not _mf113
+                    if (_ms112.is_none)
+                      _mf113 = true
+                      _mres114 = Some ((days.position (fn (x) = part.starts_with x)) == (Some (trunc_i64 wd)))
+                  _mres114.unwrap
+                _mv119
+              _sc121 = _call120
+            _sc121
+          _sc123 = (_ca122 and (minute_of_day < to))
+        _sc123
+    mut hit = _ifv124
+    if (hit and true)
+      return Some true
+  _tv125 = if (any) == true then Some false else None
+  _tv125
+
+## Work out and apply the speed (every minute, and when changed by hand).
+pub def apply_speed state:AppState -> Result[String, String]
+  mut windows = state.settings.list "downloads.windows"
+  mut now = datetime.Local.now
+  mut in_win = in_window windows now.weekday.num_days_from_monday ((now.hour * 60) + now.minute)
+  _blk128 = do
+    _mtx126 = state.downloads.control
+    mut c = _mtx126.raw_lock
+    mut _held127 = true
+    defer
+      if _held127
+        _mtx126.raw_store c
+        _mtx126.unlock
+    (c.mode ?? SpeedMode.Auto, c.guard)
+  mut (mode, guard) = _blk128
+  mut outside = state.settings.text "downloads.outside_window"
+  _mv132 = do
+    _ms129 = (mode, in_win)
+    mut _mf130 = false
+    mut _mres131: Option[(String, String)] = None
+    if not _mf130
+      if (guard.is_some)
+        _mf130 = true
+        _mres131 = Some (("paused", guard.unwrap))
+    if not _mf130
+      if ((_ms129.0 == SpeedMode.Full))
+        _mf130 = true
+        _mres131 = Some (("full", "Set to full speed by hand"))
+    if not _mf130
+      if ((_ms129.0 == SpeedMode.Slow))
+        _mf130 = true
+        _mres131 = Some (("slow", "Set to slow by hand"))
+    if not _mf130
+      if ((_ms129.0 == SpeedMode.Auto) and (_ms129.1.is_none))
+        _mf130 = true
+        _mres131 = Some (("full", "No download windows set"))
+    if not _mf130
+      if ((_ms129.0 == SpeedMode.Auto) and ((_ms129.1.is_some) and ((_ms129.1.unwrap) == true)))
+        _mf130 = true
+        _mres131 = Some (("full", "Inside a download window"))
+    if not _mf130
+      if ((_ms129.0 == SpeedMode.Auto) and ((_ms129.1.is_some) and ((_ms129.1.unwrap) == false)))
+        _mf130 = true
+        _mres131 = Some ((if (outside == "pause") == true then "paused" else "slow", "Outside the download windows"))
+    _mres131.unwrap
+  mut (effective, reason) = _mv132
+  _tmp135 = fn (k:String)
+    _mx133 = state.settings.number k
+    _mx134 = 0
+    (trunc_u64 (if (_mx133 > _mx134) == true then _mx133 else _mx134)) * 1024
+  _mv143 = do
+    match effective
+      "paused" -> PAUSED
+      "slow" ->
+        _ca138 = do
+          mut k: String = "downloads.debrid_slow_kib"
+          _mx136 = state.settings.number k
+          _mx137 = 0
+          (trunc_u64 (if (_mx136 > _mx137) == true then _mx136 else _mx137)) * 1024
+        _mx139 = 1024
+        if (_ca138 > _mx139) == true then _ca138 else _mx139
+      _ ->
+        _ca142 = do
+          mut k: String = "downloads.debrid_speed_kib"
+          _mx140 = state.settings.number k
+          _mx141 = 0
+          (trunc_u64 (if (_mx140 > _mx141) == true then _mx140 else _mx141)) * 1024
+        _ca142
+  state.debrid.set_limit _mv143
+  mut managed = in_win.is_some or (mode != SpeedMode.Auto)
+  if (managed and guard.is_none) and (state.qbit.with_snapshot (fn (s) = s.connected))
+    mut want_alt = effective != "full"
+    _tmp144 = fn (s)
+      ((s.server_state.get "use_alt_speed_limits").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+    _call145 = state.qbit.with_snapshot fn (s)
+      ((s.server_state.get "use_alt_speed_limits").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+    mut is_alt = _call145
+    if want_alt != is_alt
+      (state.qbit.post_form state "transfer/toggleSpeedLimitsMode" [])?
+  _blk148 = do
+    _mtx146 = state.downloads.control
+    mut c = _mtx146.raw_lock
+    mut _held147 = true
+    defer
+      if _held147
+        _mtx146.raw_store c
+        _mtx146.unlock
+    mut changed = c.effective != effective
+    c.effective = effective
+    c.reason = reason
+    changed
+  mut changed = _blk148
+  if (changed and true)
+    state.events.emit ((EventInput.new "downloads.speed" Level.Info "downloads" "Download speed: $effective ($reason)").data (json.from_entries [("effective", json.from_str "$effective")]))
+  Ok "$effective: $reason"
+
+## Stop downloading when the media drive is nearly full; carry on when there's room.
+pub def guard_space state:AppState -> Result[String, String]
+  mut path = state.settings.text "health.media_path"
+  _le149 = fs.statvfs path
+  if _le149.is_err
+    return Ok "Media drive not readable; nothing to do"
+  mut st = (_le149.unwrap)
+  if not (health.is_mount_point path)
+    return Ok "Media drive not mounted; the health check reports it"
+  mut pct = if (st.f_blocks > 0) == true then ((((trunc_i64 st.f_bavail) as f64) * 100.0) / ((trunc_i64 st.f_blocks) as f64)) else 100.0
+  mut floor = (trunc_i64 (state.settings.number "health.min_free_percent")) as f64
+  mut active = state.downloads.control.get.guard.is_some
+  if (pct < floor) and (not active)
+    _tmp152 = fn (s)
+      _call151 = s.torrents.filter fn (_cp0)
+        mut t = _cp0.1
+        _ms150 = text t "state"
+        (_ms150 == "downloading") or (_ms150 == "forcedDL") or (_ms150 == "stalledDL") or (_ms150 == "metaDL") or (_ms150 == "queuedDL")
+      _call151.map (fn (_cp0) = _cp0.0)
+    _call153 = state.qbit.with_snapshot fn (s)
+      _call151 = s.torrents.filter fn (_cp0)
+        mut t = _cp0.1
+        _ms150 = text t "state"
+        (_ms150 == "downloading") or (_ms150 == "forcedDL") or (_ms150 == "stalledDL") or (_ms150 == "metaDL") or (_ms150 == "queuedDL")
+      _call151.map (fn (_cp0) = _cp0.0)
+    mut hashes: Array[String] = _call153
+    if not hashes.is_empty
+      (state.qbit.post_form state "torrents/stop" [("hashes", hashes.join "|")])?
+    mut message = "Downloads paused: only ${_ben_fmt_float pct 1}% free on the media drive (floor ${_ben_fmt_float floor 0}%)"
+    _mtx154 = state.downloads.control
+    mut c = _mtx154.raw_lock
+    mut _held155 = true
+    defer
+      if _held155
+        _mtx154.raw_store c
+        _mtx154.unlock
+    c.guard = Some message
+    c.guard_stopped = hashes.string.join ""
+    state.events.emit (EventInput.new "downloads.space_low" Level.Error "downloads" message)
+    (apply_speed state)?
+    return Ok message
+  if active and (pct >= (floor + 2.0))
+    _blk158 = do
+      _mtx156 = state.downloads.control
+      mut c = _mtx156.raw_lock
+      mut _held157 = true
+      defer
+        if _held157
+          _mtx156.raw_store c
+          _mtx156.unlock
+      c.guard = None
+      c.guard_stopped.drain
+    mut hashes: Array[String] = _blk158
+    if not hashes.is_empty
+      (state.qbit.post_form state "torrents/start" [("hashes", hashes.join "|")])?
+    state.events.emit (EventInput.new "downloads.space_ok" Level.Info "downloads" "Downloads resumed: ${_ben_fmt_float pct 1}% free on the media drive")
+    (apply_speed state)?
+    return Ok "Space is back; downloads resumed"
+  Ok "${_ben_fmt_float pct 1}% free"
+
+pub def routes -> Router[AppState]
+  (((((Router.new.route "/api/downloads" (get list)).route "/api/downloads/add" (post add)).route "/api/downloads/speed" ((get speed).post set_speed)).route "/api/downloads/mine" (get mine)).route "/api/downloads/debrid/{id}/{action}" (post debrid_action)).route "/api/downloads/debrid/account" (get account)
+
+@derive(Json)
+struct Listing
+  items: Array[Item]
+  speed: SpeedState
+  guard: Option[String]
+  premiumize: bool
+
+def qbit_class st:String -> (String, String)
+  match st
+    "downloading" ->
+      ("Downloading", "dl")
+    "forcedDL" ->
+      ("Downloading", "dl")
+    "metaDL" ->
+      ("Getting metadata", "dl")
+    "forcedMetaDL" ->
+      ("Getting metadata", "dl")
+    "stalledDL" ->
+      ("Stalled", "stalled")
+    "queuedDL" ->
+      ("Queued", "queued")
+    "queuedUP" ->
+      ("Queued", "queued")
+    "pausedDL" ->
+      ("Stopped", "stopped")
+    "stoppedDL" ->
+      ("Stopped", "stopped")
+    "uploading" ->
+      ("Seeding", "up")
+    "forcedUP" ->
+      ("Seeding", "up")
+    "stalledUP" ->
+      ("Seeding", "up")
+    "pausedUP" ->
+      ("Completed", "done")
+    "stoppedUP" ->
+      ("Completed", "done")
+    "checkingDL" ->
+      ("Checking", "checking")
+    "checkingUP" ->
+      ("Checking", "checking")
+    "checkingResumeData" ->
+      ("Checking", "checking")
+    "allocating" ->
+      ("Checking", "checking")
+    "moving" ->
+      ("Checking", "checking")
+    "error" ->
+      ("Error", "error")
+    "missingFiles" ->
+      ("Error", "error")
+    _ ->
+      ("Unknown", "queued")
+
+def list _arg0:State[AppState] _owner:Owner -> AppResult[Json[Listing]]
+  mut state = _arg0.inner
+  _tmp160 = fn (s)
+    _call159 = s.torrents.map fn (_cp0)
+      mut h = _cp0.0
+      mut t = _cp0.1
+      mut (label, r_class) = qbit_class (text t "state")
+      Item { id: "qbit:$h", source: "qbittorrent", name: text t "name", state: label, r_class: r_class, progress: num t "progress", size: num t "size", done: num t "completed", speed: num t "dlspeed", eta: if ((((num t "progress") < 1.0) and ((num t "eta") < 8640000.0))) == true then Some (trunc_i64 (num t "eta")) else None, category: text t "category", added: ((datetime.DateTime.from_timestamp (trunc_i64 (num t "added_on")) 0).map (fn (d) = d.to_rfc3339)) ?? "", error: None, path: library.app_import.map_path state (text t "content_path"), title_id: None, title: None, hash: Some h.to_lower }
+    _call159
+  _call161 = state.qbit.with_snapshot fn (s)
+    _call159 = s.torrents.map fn (_cp0)
+      mut h = _cp0.0
+      mut t = _cp0.1
+      mut (label, r_class) = qbit_class (text t "state")
+      Item { id: "qbit:$h", source: "qbittorrent", name: text t "name", state: label, r_class: r_class, progress: num t "progress", size: num t "size", done: num t "completed", speed: num t "dlspeed", eta: if ((((num t "progress") < 1.0) and ((num t "eta") < 8640000.0))) == true then Some (trunc_i64 (num t "eta")) else None, category: text t "category", added: ((datetime.DateTime.from_timestamp (trunc_i64 (num t "added_on")) 0).map (fn (d) = d.to_rfc3339)) ?? "", error: None, path: library.app_import.map_path state (text t "content_path"), title_id: None, title: None, hash: Some h.to_lower }
+    _call159
+  mut items: Array[Item] = _call161
+  for r in ((debrid.rows state "")?).filter (fn (r) = r.category != torrent_stream.CATEGORY)
+    mut live = state.debrid.progress r.id
+    mut done = (live.map (fn (l) = (trunc_i64 l.0) as f64)) ?? ((trunc_i64 r.done_bytes) as f64)
+    mut speed = (live.map (fn (l) = l.1)) ?? 0.0
+    mut total = (trunc_i64 r.total_bytes) as f64
+    _mv165 = do
+      _ms162 = r.state
+      mut _mf163 = false
+      mut _mres164: Option[(String, String, f64)] = None
+      if not _mf163
+        if (_ms162 == "cloud")
+          _mf163 = true
+          _mres164 = Some (("On Premiumize ${_ben_fmt_float (r.cloud_progress * 100.0) 0}%", "cloud", r.cloud_progress))
+      if not _mf163
+        if (_ms162 == "downloading")
+          if (r.paused)
+            _mf163 = true
+            _mres164 = Some (("Paused", "stopped", if (total > 0.0) == true then (done / total) else 0.0))
+      if not _mf163
+        if (_ms162 == "downloading")
+          _mf163 = true
+          _mres164 = Some (("Downloading", "dl", if (total > 0.0) == true then (done / total) else 0.0))
+      if not _mf163
+        if (_ms162 == "completed")
+          _mf163 = true
+          _mres164 = Some (("Completed", "done", 1.0))
+      if not _mf163
+        if (_ms162 == "in_cloud")
+          _mf163 = true
+          _mres164 = Some (("On Premiumize only", "up", 1.0))
+      if not _mf163
+        _mf163 = true
+        _mres164 = Some (("Failed", "error", 0.0))
+      _mres164.unwrap
+    mut (label, r_class, progress) = _mv165
+    items.push (Item { id: "pm:${r.id}", source: PROVIDER, name: r.name, state: label, r_class: r_class, progress: progress, size: total, done: done, speed: speed, eta: if (((speed > 0.0) and (total > done))) == true then Some ((trunc_i32 ((total - done) / speed)) as i64) else None, category: r.category, added: r.created_at, error: r.error, path: r.dest, title_id: None, title: None, hash: r.hash.map (fn (h) = h.to_lower) })
+  mut grabs: Dict[String, (i64, String)] = (((sqlx.query_as "SELECT lower(d.hash), d.title_id, t.title FROM acquire_downloads d JOIN titles t ON t.id = d.title_id WHERE d.hash IS NOT NULL ORDER BY d.id").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_text 2)))?).map (fn (_cp0) = (_cp0.0, (_cp0.1, _cp0.2)))
+  for _it in items
+    mut it = _it
+    _ifl166 = it.hash.and_then (fn (h:String) = grabs.get h)
+    if (_ifl166.is_some)
+      mut id = ((_ifl166.unwrap)).0
+      mut t = ((_ifl166.unwrap)).1
+      it.title_id = Some id
+      it.title = Some t
+  items.sort_by (fn (a, b) = if (b.added < a.added) == true then -1 else (if (b.added > a.added) == true then 1 else 0))
+  _mtx167 = state.downloads.control
+  mut c = _mtx167.raw_lock
+  mut _held168 = true
+  defer
+    if _held168
+      _mtx167.raw_store c
+      _mtx167.unlock
+  Ok (Json (Listing { items: items, speed: SpeedState { mode: c.mode ?? SpeedMode.Auto, effective: c.effective, reason: c.reason }, guard: c.guard, premiumize: not (debrid.key state).is_empty }))
+
+@derive(FromJson)
+struct AddRequest
+  links: Array[String]
+  ## auto, qbittorrent or premiumize
+  @serde(default = "auto")
+  route: String
+  @serde(default)
+  category: String
+  ## Premiumize only: keep it there for streaming, don't download.
+  @serde(default)
+  cloud_only: bool
+
+def auto -> String
+  "auto"
+
+@derive(Json)
+struct AddResult
+  link: String
+  route: String
+  ok: bool
+  message: String
+
+def add _arg0:State[AppState] _arg1:Owner _arg2:Json[AddRequest] -> AppResult[Json[Array[AddResult]]]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut req = _arg2.inner
+  mut links: Array[String] = (req.links.map (fn (l) = l.trim)).filter (fn (l) = not l.is_empty)
+  if links.is_empty
+    return Err (bad "Paste at least one magnet link or URL.")
+  mut key = debrid.key state
+  mut hashes: Array[Option[String]] = links.map (fn (l:String) = magnet_hash l)
+  _ifv170 = do
+    if (req.route == "auto") and (not key.is_empty)
+      mut known: Array[String] = hashes.flatten
+      _opt169 = state.debrid.api.cached key known
+      mut answers = _opt169 ?? [false; known.length]
+      mut it = answers
+      hashes.map (fn (h:Option[String]) = h.is_some and (it.next ?? false))
+    else
+      [false; links.length]
+  mut cached: Array[bool] = _ifv170
+  mut out: Array[AddResult] = []
+  for _for171 in links.enumerate
+    mut i = _for171.0
+    mut link = _for171.1
+    _mv175 = do
+      _ms172 = req.route
+      mut _mf173 = false
+      mut _mres174: Option[String] = None
+      if not _mf173
+        if (_ms172 == "premiumize")
+          if (not key.is_empty)
+            _mf173 = true
+            _mres174 = Some ("premiumize")
+      if not _mf173
+        if (_ms172 == "qbittorrent")
+          _mf173 = true
+          _mres174 = Some ("qbittorrent")
+      if not _mf173
+        if (_ms172 == "auto")
+          if (cached[i])
+            _mf173 = true
+            _mres174 = Some ("premiumize")
+      if not _mf173
+        if (_ms172 == "premiumize")
+          _mf173 = true
+          return Err (bad "Set the Premiumize API key first (System › Settings).")
+      if not _mf173
+        _mf173 = true
+        _mres174 = Some ("qbittorrent")
+      _mres174.unwrap
+    mut route = _mv175
+    mut result = if (route == "premiumize") == true then (add_debrid state owner.id link hashes[i] req.category req.cloud_only false) else (add_qbit state link req.category)
+    _mv176 = do
+      match result
+        Ok(message) ->
+          mut message = message
+          AddResult { link: link, route: route, ok: true, message: message }
+        Err(e) ->
+          mut e = e
+          AddResult { link: link, route: route, ok: false, message: "$e" }
+    out.push _mv176
+  Ok (Json out)
+
+## Which qBittorrent torrents are Matinee's: its categories (the media
+## categories clean-up knows, and streams) and every hash it grabbed or
+## linked to a library file. The torrent list shows only these by default.
+def mine _arg0:State[AppState] _owner:Owner -> AppResult[Json[json.Json]]
+  mut state = _arg0.inner
+  mut categories: Array[String] = []
+  for key in ["cleanup.categories_movies", "cleanup.categories_shows", "cleanup.categories_sports"]
+    categories.extend (state.settings.list key)
+  categories.push torrent_stream.CATEGORY
+  categories.sort
+  categories.dedup
+  mut hashes: Array[String] = ((sqlx.query_scalar "SELECT DISTINCT lower(hash) FROM (SELECT hash FROM acquire_downloads UNION SELECT hash FROM file_downloads UNION SELECT hash FROM debrid_downloads) WHERE hash IS NOT NULL AND hash <> ''").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  Ok (Json (Dict { "categories": categories, "hashes": hashes }))
+
+pub def add_qbit state:AppState link:String category:String -> Result[String, String]
+  (state.qbit.post_form state "torrents/add" [("urls", link), ("category", category)])?
+  Ok "Added to qBittorrent"
+
+def display_name link:String -> String
+  _call179 = (link.split ["?", "&"]).find_map fn (p)
+    _sp177 = p
+    _pfx178 = "dn="
+    if (_sp177.starts_with _pfx178) == true then Some _sp177[_pfx178.length:] else None
+  _call181 = _call179.map fn (dn)
+    _opt180 = ((url.form_decode_pairs "x=$dn").ok.and_then (fn (v) = v.next)).map (fn (_cp0) = _cp0.1)
+    _opt180 ?? dn
+  _call181 ?? ((_ben_arr_take_str (_ben_utf8_chars ((link.rsplit "/").next ?? link)) (80 as i64)).string.join "")
+
+pub def add_debrid state:AppState owner:i64 link:String hash:Option[String] category:String cloud_only:bool private:bool -> Result[String, String]
+  mut key = debrid.key state
+  mut (transfer, name) = ((state.debrid.api.create key link).map_err (fn (e) = "$e"))?
+  mut name = if (name.is_empty) == true then (display_name link) else name
+  mut dest = Path (state.settings.text "downloads.debrid_dir")
+  if not category.is_empty
+    dest = dest.join (debrid.safe_rel category)
+  dest = dest.join (debrid.safe_rel name)
+  ((((((((((((sqlx.query "INSERT INTO debrid_downloads (provider, transfer_id, hash, name, src, category, dest, cloud_only, private, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cloud', ?)").bind PROVIDER).bind transfer).bind hash).bind name).bind link).bind category).bind dest).bind cloud_only).bind private).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+  if not private
+    state.events.emit (((EventInput.new "download.added" Level.Info "downloads" "Added $name to Premiumize").by owner).data (json.from_entries [("source", json.from_str PROVIDER), ("hash", json.from_str hash)]))
+  state.debrid.nudge
+  Ok "Added to Premiumize"
+
+@derive(FromJson)
+struct ActionQuery
+  @serde(default)
+  files: bool
+
+## pause, resume, retry or delete one Premiumize download.
+def debrid_action _arg0:State[AppState] _arg1:Owner _arg2:axum.AxumPath[(i64, String)] _arg3:Query[ActionQuery] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut id = (_arg2.inner).0
+  mut action = (_arg2.inner).1
+  mut q = _arg3.inner
+  _opt182 = ((debrid.rows state "WHERE id = $id")?).next
+  mut row = (if (_opt182.is_some) == true then Ok (_opt182.unwrap) else Err AppError.NotFound)?
+  mut key = debrid.key state
+  mut _mf183 = false
+  if not _mf183
+    if (action == "pause")
+      _mf183 = true
+      state.debrid.stop id
+      (((sqlx.query "UPDATE debrid_downloads SET paused = 1 WHERE id = ?").bind id).execute state.db)?
+  if not _mf183
+    if (action == "resume")
+      _mf183 = true
+      (((sqlx.query "UPDATE debrid_downloads SET paused = 0 WHERE id = ?").bind id).execute state.db)?
+  if not _mf183
+    if (action == "retry")
+      _mf183 = true
+      mut (transfer, _) = ((state.debrid.api.create key row.src).map_err (fn (e) = bad e))?
+      ((((sqlx.query "UPDATE debrid_downloads SET state = 'cloud', transfer_id = ?, error = NULL, attempts = attempts + 1, cleanup_at = NULL, cleaned = 0, paused = 0 WHERE id = ?").bind transfer).bind id).execute state.db)?
+  if not _mf183
+    if (action == "download")
+      if (row.state == "in_cloud")
+        _mf183 = true
+        (((sqlx.query "UPDATE debrid_downloads SET state = 'downloading', cloud_only = 0 WHERE id = ?").bind id).execute state.db)?
+  if not _mf183
+    if (action == "delete")
+      _mf183 = true
+      state.debrid.stop id
+      if not row.cleaned
+        if let Some(_ifb184) = row.transfer_id
+          mut t = _ifb184
+          state.debrid.api.delete_transfer key t
+        if let Some(_ifb185) = row.folder_id.filter (fn (f) = not f.is_empty)
+          mut f = _ifb185
+          state.debrid.api.delete_folder key f
+      if q.files
+        mut base = Path (state.settings.text "downloads.debrid_dir")
+        mut dest = Path row.dest
+        if (dest.starts_with base) and (dest != base)
+          fs.remove_dir_all dest
+      (((sqlx.query "DELETE FROM debrid_downloads WHERE id = ?").bind id).execute state.db)?
+      _fmt186 = if (q.files) == true then " and its files" else ""
+      state.events.emit ((EventInput.new "download.removed" Level.Info "downloads" "Removed ${row.name}$_fmt186").by owner.id)
+  if not _mf183
+    _mf183 = true
+    return Err AppError.NotFound
+  state.debrid.nudge
+  Ok StatusCode.NO_CONTENT
+
+def speed _arg0:State[AppState] _owner:Owner -> Json[SpeedState]
+  mut state = _arg0.inner
+  _mtx187 = state.downloads.control
+  mut c = _mtx187.raw_lock
+  mut _held188 = true
+  defer
+    if _held188
+      _mtx187.raw_store c
+      _mtx187.unlock
+  Json (SpeedState { mode: c.mode ?? SpeedMode.Auto, effective: c.effective, reason: c.reason })
+
+@derive(FromJson)
+struct SetSpeed
+  mode: SpeedMode
+
+def set_speed _arg0:State[AppState] _owner:Owner _arg2:Json[SetSpeed] -> AppResult[Json[SpeedState]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  state.downloads.control.get.mode = Some req.mode
+  ((apply_speed state).map_err (fn (e) = bad "$e"))?
+  _mtx189 = state.downloads.control
+  mut c = _mtx189.raw_lock
+  mut _held190 = true
+  defer
+    if _held190
+      _mtx189.raw_store c
+      _mtx189.unlock
+  Ok (Json (SpeedState { mode: c.mode ?? SpeedMode.Auto, effective: c.effective, reason: c.reason }))
+
+def account _arg0:State[AppState] _owner:Owner -> AppResult[Json[json.Json]]
+  mut state = _arg0.inner
+  mut key = debrid.key state
+  if key.is_empty
+    return Ok (Json (Dict { "configured": false }))
+  _m191 = state.debrid.api.account key
+  match _m191
+    Ok(a) ->
+      mut a = a
+      Ok (Json (Dict { "configured": true, "premium_until": a.premium_until, "limit_used": a.limit_used, "space_used": a.space_used }))
+    Err(e) ->
+      mut e = e
+      Ok (Json (Dict { "configured": true, "error": "$e" }))
+
+def w lines:Array[String] -> Array[String]
+  lines.map (fn (s:String) = s)
+
+@test
+def test_download_windows -> ()
+  mut night = w ["Mon-Fri 01:00-07:00", "Sat,Sun 00:00-24:00"]
+  assert_eq (in_window night 0 (2 * 60)) (Some true)
+  assert_eq (in_window night 0 (8 * 60)) (Some false)
+  assert_eq (in_window night 5 (15 * 60)) (Some true)
+  assert_eq (in_window [] 0 0) None
+  mut late = w ["Fri 23:00-06:00"]
+  assert_eq (in_window late 4 ((23 * 60) + 30)) (Some true)
+  assert_eq (in_window late 5 (3 * 60)) (Some true)
+  assert_eq (in_window late 6 (3 * 60)) (Some false)
+  assert_eq (in_window (w ["Daily 02:00-03:00"]) 3 150) (Some true)
+
+test "download_windows"
+  test_download_windows
+
+@test
+def test_names_from_magnets -> ()
+  assert_eq (display_name "magnet:?xt=urn:btih:aa&dn=Some.Show.S01E01") "Some.Show.S01E01"
+  assert_eq (display_name "magnet:?xt=urn:btih:aa&dn=A%20B") "A B"
+
+test "names_from_magnets"
+  test_names_from_magnets
+

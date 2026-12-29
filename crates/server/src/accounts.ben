@@ -1,0 +1,540 @@
+## Auto-ported from accounts.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import datetime
+import sqlite
+import sqlx
+import axum
+import auth
+import matinee_core
+import app_error
+from auth import Owner
+from auth import User
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from events import EventInput
+from axum import AxumPath
+from axum import State
+from axum import HeaderMap
+from axum import StatusCode
+from axum import Response
+from axum import delete
+from axum import get
+from axum import patch
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import Utc
+from sqlx import SqlitePool
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+pub def routes -> Router[AppState]
+  ((((((((((((((Router.new.route "/api/setup" ((get setup_state).post setup)).route "/api/login" (post login)).route "/api/logout" (post logout)).route "/api/me" ((get me).patch update_me)).route "/api/me/password" (post change_password)).route "/api/me/pin" (post change_pin)).route "/api/me/private" (post set_private)).route "/api/me/sessions" (get my_sessions)).route "/api/me/sessions/{id}" (delete end_session)).route "/api/me/tokens" ((get my_tokens).post create_token)).route "/api/me/tokens/{id}" (delete revoke_token)).route "/api/profiles" (get profiles)).route "/api/switch" (post switch)).route "/api/users" ((get list_users).post create_user)).route "/api/users/{id}" ((patch update_user).delete delete_user)
+
+struct UserRecord
+  id: i64
+  username: String
+  display_name: String
+  role: String
+  avatar: String
+  password_hash: Option[String]
+  pin_hash: Option[String]
+  disabled: bool
+  created_at: String
+  last_seen: Option[String]
+  subtitles: String
+  subtitle_language: String
+
+impl UserRecord
+  pub def from_row r:sqlite.Row -> Result[UserRecord, String]
+    Ok (UserRecord { id: r.get_int_by "id", username: r.get_text_by "username", display_name: r.get_text_by "display_name", role: r.get_text_by "role", avatar: r.get_text_by "avatar", password_hash: r.get_opt_text_by "password_hash", pin_hash: r.get_opt_text_by "pin_hash", disabled: r.get_bool_by "disabled", created_at: r.get_text_by "created_at", last_seen: r.get_opt_text_by "last_seen", subtitles: r.get_text_by "subtitles", subtitle_language: r.get_text_by "subtitle_language" })
+
+impl UserRecord
+  def role self -> Role
+    (Role.parse self.role) ?? Role.Guest
+
+  def me self -> Me
+    Me { id: self.id, username: self.username, display_name: self.display_name, role: self.role, avatar: self.avatar, has_pin: self.pin_hash.is_some, private: false, subtitles: self.subtitles, subtitle_language: self.subtitle_language }
+
+  def row self -> UserRow
+    UserRow { id: self.id, username: self.username, display_name: self.display_name, role: self.role, avatar: self.avatar, has_password: self.password_hash.is_some, has_pin: self.pin_hash.is_some, disabled: self.disabled, created_at: self.created_at, last_seen: self.last_seen }
+
+  ## Switching to this profile from the picker asks for a secret.
+  def locked self -> bool
+    self.role.needs_pin_to_switch or self.pin_hash.is_some
+
+
+const USER_COLUMNS: String = "id, username, display_name, role, avatar, password_hash, pin_hash, disabled, created_at, last_seen, subtitles, subtitle_language"
+def user_by_id db:SqlitePool id:i64 -> AppResult[UserRecord]
+  _opt0 = (((sqlx.query_as "SELECT $USER_COLUMNS FROM users WHERE id = ?").bind id).fetch_optional_as db UserRecord.from_row)?
+  _tv1 = if (_opt0.is_some) == true then Ok (_opt0.unwrap) else Err AppError.NotFound
+  _tv1
+
+def all_users db:SqlitePool -> AppResult[Array[UserRecord]]
+  Ok (((sqlx.query_as "SELECT $USER_COLUMNS FROM users ORDER BY role = 'kid', role = 'guest', display_name").fetch_all_as db UserRecord.from_row)?)
+
+def user_count db:SqlitePool -> AppResult[i64]
+  Ok (((sqlx.query_scalar "SELECT COUNT(*) FROM users").fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+
+## Owners still able to sign in, other than `except`.
+def other_active_owners db:SqlitePool except:i64 -> AppResult[i64]
+  Ok ((((sqlx.query_scalar "SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0 AND id != ?").bind except).fetch_one_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+
+def check_password password:String -> AppResult[()]
+  if (_ben_utf8_chars password).length < MIN_PASSWORD_CHARS
+    return Err (bad "Use at least $MIN_PASSWORD_CHARS characters for the password.")
+  Ok ()
+
+def check_pin pin:String -> AppResult[()]
+  if not (valid_pin pin)
+    return Err (bad "A PIN is 4 to 6 digits.")
+  Ok ()
+
+def check_display_name name:String -> AppResult[String]
+  mut name = name.trim
+  if name.is_empty or ((_ben_utf8_chars name).length > 40)
+    return Err (bad "Give the profile a name (up to 40 characters).")
+  Ok name
+
+def check_avatar avatar:String -> AppResult[String]
+  if avatar.is_empty
+    return Ok AVATARS[0]
+  if not (AVATARS.contains avatar)
+    return Err (bad "Unknown avatar.")
+  Ok avatar
+
+## Owners and adults sign in with a password.
+def check_role_secrets role:Role has_password:bool -> AppResult[()]
+  if role.needs_pin_to_switch and (not has_password)
+    return Err (bad "${role.label} accounts need a password.")
+  Ok ()
+
+## A new session for `user_id` on this device, as a response carrying its cookie.
+def start_session state:AppState headers:HeaderMap user_id:i64 device:String -> AppResult[Response]
+  mut token = auth.new_token
+  mut now = datetime.Utc.now
+  mut device: String = (_ben_arr_take_str (_ben_utf8_chars device.trim) (80 as i64)).string.join ""
+  ((((((((sqlx.query "INSERT INTO sessions (token_hash, user_id, device, created_at, last_seen, expires_at) VALUES (?, ?, ?, ?, ?, ?)").bind (auth.hash_token token)).bind user_id).bind device).bind now.to_rfc3339).bind now.to_rfc3339).bind (now.add_duration auth.SESSION_LIFETIME).to_rfc3339).execute state.db)?
+  mut user = (user_by_id state.db user_id)?
+  mut cookie = auth.session_cookie token (auth.is_https headers)
+  mut resp = (((axum.Response.builder.status StatusCode.OK).header "content-type" "application/json; charset=utf-8").header "set-cookie" cookie.raw).body (axum.Body.from user.me.to_json)
+  Ok resp.unwrap
+
+def setup_state _arg0:State[AppState] -> AppResult[Json[SetupState]]
+  mut state = _arg0.inner
+  Ok (Json (SetupState { needs_setup: ((user_count state.db)?) == 0 }))
+
+def setup _arg0:State[AppState] headers:HeaderMap _arg2:Json[SetupRequest] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  mut username = req.username.trim.to_lower
+  if not (valid_username username)
+    return Err (bad "User names use lowercase letters, digits, '.', '-' and '_'.")
+  mut display_name = (check_display_name req.display_name)?
+  (check_password req.password)?
+  mut hash = (auth.hash_secret_blocking req.password)?
+  mut inserted = ((((((sqlx.query "INSERT INTO users (username, display_name, role, password_hash, created_at)\n         SELECT ?, ?, 'owner', ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)").bind username).bind display_name).bind hash).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+  if inserted.rows_affected == 0
+    return Err AppError.Forbidden
+  mut id = inserted.last_insert_rowid
+  state.events.emit ((EventInput.new "user.created" Level.Info "accounts" "Set up Matinee with owner account $username").by id)
+  start_session state headers id ""
+
+def login _arg0:State[AppState] headers:HeaderMap _arg2:Json[LoginRequest] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  mut username = req.username.trim.to_lower
+  mut key = "login:$username"
+  (state.throttle.check key)?
+  mut user: Option[UserRecord] = (((sqlx.query_as "SELECT $USER_COLUMNS FROM users WHERE username = ? AND disabled = 0").bind username).fetch_optional_as state.db UserRecord.from_row)?
+  _mv3 = do
+    _m2 = user.and_then (fn (u:UserRecord) = u.password_hash)
+    match _m2
+      Some(hash) ->
+        mut hash = hash
+        auth.verify_secret_blocking hash req.password
+      None -> false
+  mut ok = _mv3
+  _mv9 = do
+    _ms4 = (ok, user)
+    mut _mf5 = false
+    mut _mres6: Option[AppResult[Response]] = None
+    if not _mf5
+      if ((_ms4.0 == true) and (_ms4.1.is_some))
+        mut user = (_ms4.1.unwrap)
+        _mf5 = true
+        state.throttle.clear key
+        mut device = if (req.device.trim.is_empty) == true then "an unknown device" else req.device.trim
+        state.events.emit ((EventInput.new "user.login" Level.Info "accounts" "${user.display_name} signed in on $device").by user.id)
+        _mres6 = Some (start_session state headers user.id req.device)
+    if not _mf5
+      mut user = _ms4.1
+      _mf5 = true
+      state.throttle.r_fail key
+      _mv7 = do
+        match user
+          Some(u) ->
+            mut u = u
+            "Wrong password for ${u.display_name}"
+          None -> "Sign-in attempt for unknown user name $username"
+      mut message = _mv7
+      mut event = EventInput.new "user.login_failed" Level.Warning "accounts" message
+      if let Some(_ifb8) = user
+        mut u = _ifb8
+        event = event.by u.id
+      state.events.emit event
+      _mres6 = Some (Err (bad "That user name and password don't match."))
+    _mres6.unwrap
+  _mv9
+
+def logout _arg0:State[AppState] user:Result[User, AppError] -> AppResult[Response]
+  mut state = _arg0.inner
+  if let Ok(_ifb10) = user
+    mut user = _ifb10
+    (((sqlx.query "DELETE FROM sessions WHERE id = ?").bind user.session_id).execute state.db)?
+  Ok ((axum.response_text "" StatusCode.NO_CONTENT.code).header "set-cookie" auth.clear_cookie.raw)
+
+def me _arg0:State[AppState] user:User -> AppResult[Json[Me]]
+  mut state = _arg0.inner
+  mut me = ((user_by_id state.db user.id)?).me
+  me.private = user.private
+  Ok (Json me)
+
+## Private mode for this device: while on, nothing watched is recorded.
+## Kids and guests are always tracked, so they can't turn it on.
+def set_private _arg0:State[AppState] user:User _arg2:Json[PrivateMode] -> AppResult[Json[Me]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  if req.on and (not (User.may_go_private user.role))
+    return Err AppError.Forbidden
+  if user.session_id == 0
+    return Err (bad "Private mode is for a signed-in device, not an access token.")
+  ((((sqlx.query "UPDATE sessions SET private = ? WHERE id = ?").bind req.on).bind user.session_id).execute state.db)?
+  mut _su11 = user
+  _su11.private = req.on and (User.may_go_private user.role)
+  me (State state) _su11
+
+## Your own name and avatar (nothing else: role and secrets have their own rules).
+def update_me _arg0:State[AppState] user:User _arg2:Json[UserUpdate] -> AppResult[Json[Me]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  if let Some(_ifb12) = req.display_name
+    mut name = _ifb12
+    ((((sqlx.query "UPDATE users SET display_name = ? WHERE id = ?").bind ((check_display_name name)?)).bind user.id).execute state.db)?
+  if let Some(_ifb13) = req.avatar
+    mut avatar = _ifb13
+    ((((sqlx.query "UPDATE users SET avatar = ? WHERE id = ?").bind ((check_avatar avatar)?)).bind user.id).execute state.db)?
+  if let Some(_ifb14) = req.subtitles
+    mut mode = _ifb14
+    if (mode != "off") and (mode != "on")
+      return Err (app_error.bad "Subtitles are \"off\" or \"on\".")
+    ((((sqlx.query "UPDATE users SET subtitles = ? WHERE id = ?").bind mode).bind user.id).execute state.db)?
+  if let Some(_ifb15) = req.subtitle_language
+    mut lang = _ifb15
+    mut lang = lang.trim.to_lower
+    mut _sc18 = (lang.length > 8)
+    if not _sc18
+      _call17 = (_ben_utf8_chars lang).all fn (c:String)
+        _asc16 = c
+        ((((if (_asc16.is_empty) == true then -1 else (str_byte_at _asc16 0)) >= 65) and ((if (_asc16.is_empty) == true then -1 else (str_byte_at _asc16 0)) <= 90)) or (((if (_asc16.is_empty) == true then -1 else (str_byte_at _asc16 0)) >= 97) and ((if (_asc16.is_empty) == true then -1 else (str_byte_at _asc16 0)) <= 122))) or (c == "-")
+      _sc18 = (not _call17)
+    if (_sc18 and true)
+      return Err (app_error.bad "That isn't a language code.")
+    ((((sqlx.query "UPDATE users SET subtitle_language = ? WHERE id = ?").bind lang).bind user.id).execute state.db)?
+  me (State state) user
+
+def change_password _arg0:State[AppState] user:User _arg2:Json[PasswordChange] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  _ifl19 = user.role
+  if ((_ifl19 == Role.Kid) or (_ifl19 == Role.Guest))
+    return Err AppError.Forbidden
+  mut record = (user_by_id state.db user.id)?
+  mut key = "password:${user.id}"
+  (state.throttle.check key)?
+  _ifl20 = record.password_hash
+  mut _ifm21 = false
+  if not _ifm21
+    if (_ifl20.is_some)
+      mut hash = (_ifl20.unwrap)
+      if (not (auth.verify_secret_blocking hash req.current))
+        _ifm21 = true
+        state.throttle.r_fail key
+        return Err (bad "The current password isn't right.")
+  state.throttle.clear key
+  (check_password req.new)?
+  mut hash = (auth.hash_secret_blocking req.new)?
+  ((((sqlx.query "UPDATE users SET password_hash = ? WHERE id = ?").bind hash).bind user.id).execute state.db)?
+  state.events.emit ((EventInput.new "user.password_changed" Level.Info "accounts" "${record.display_name} changed their password").by user.id)
+  ((((sqlx.query "DELETE FROM sessions WHERE user_id = ? AND id != ?").bind user.id).bind user.session_id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+
+def change_pin _arg0:State[AppState] user:User _arg2:Json[PinChange] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  _ifl22 = user.role
+  if ((_ifl22 == Role.Kid) or (_ifl22 == Role.Guest))
+    return Err AppError.Forbidden
+  _ifv23 = do
+    if req.pin.is_empty
+      None
+    else
+      (check_pin req.pin)?
+      Some ((auth.hash_secret_blocking req.pin)?)
+  mut hash = _ifv23
+  ((((sqlx.query "UPDATE users SET pin_hash = ? WHERE id = ?").bind hash).bind user.id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+
+def my_sessions _arg0:State[AppState] user:User -> AppResult[Json[Array[SessionRow]]]
+  mut state = _arg0.inner
+  mut rows: Array[(i64, String, String, String)] = ((((sqlx.query_as "SELECT id, device, created_at, last_seen FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen DESC").bind user.id).bind datetime.Utc.now.to_rfc3339).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2, _row.get_text 3)))?
+  Ok (Json (rows.map (fn (_cp0) = SessionRow { id: _cp0.0, device: _cp0.1, created_at: _cp0.2, last_seen: _cp0.3, current: _cp0.0 == user.session_id })))
+
+def end_session _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut done = ((((sqlx.query "DELETE FROM sessions WHERE id = ? AND user_id = ?").bind id).bind user.id).execute state.db)?
+  if done.rows_affected == 0
+    Err AppError.NotFound
+  else
+    Ok StatusCode.NO_CONTENT
+
+## Every profile that can be switched to on this device (locked ones ask for
+## a PIN when picked).
+def profiles _arg0:State[AppState] _user:User -> AppResult[Json[Array[Profile]]]
+  mut state = _arg0.inner
+  Ok (Json ((((all_users state.db)?).filter (fn (u:UserRecord) = not u.disabled)).map (fn (u:UserRecord) = Profile { id: u.id, display_name: u.display_name, role: u.role, avatar: u.avatar, locked: u.locked })))
+
+## Change the profile this device is signed in as. Owner and adult profiles,
+## and any with a PIN, ask for the PIN (or the password when there's no PIN).
+def switch _arg0:State[AppState] user:User _arg2:Json[SwitchRequest] -> AppResult[Json[Me]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  if user.session_id == 0
+    return Err (bad "Access tokens can't switch profiles.")
+  mut target = (user_by_id state.db req.id)?
+  if target.disabled
+    return Err AppError.NotFound
+  if (target.id != user.id) and target.locked
+    mut key = "switch:${user.session_id}"
+    (state.throttle.check key)?
+    mut hash = target.pin_hash.or_else (fn () = target.password_hash)
+    _mv24 = do
+      match hash
+        Some(hash) ->
+          mut hash = hash
+          auth.verify_secret_blocking hash req.secret
+        None -> false
+    mut ok = _mv24
+    if not ok
+      state.throttle.r_fail key
+      state.events.emit ((EventInput.new "user.pin_failed" Level.Warning "accounts" "Wrong PIN for ${target.display_name}").by target.id)
+      return Err (bad "That PIN isn't right.")
+    state.throttle.clear key
+  ((((sqlx.query "UPDATE sessions SET user_id = ?, private = 0 WHERE id = ?").bind target.id).bind user.session_id).execute state.db)?
+  Ok (Json target.me)
+
+def list_users _arg0:State[AppState] _owner:Owner -> AppResult[Json[Array[UserRow]]]
+  mut state = _arg0.inner
+  Ok (Json (((all_users state.db)?).map UserRecord.row))
+
+def create_user _arg0:State[AppState] _arg1:Owner _arg2:Json[NewUser] -> AppResult[Json[UserRow]]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut req = _arg2.inner
+  mut username = req.username.trim.to_lower
+  if not (valid_username username)
+    return Err (bad "User names use lowercase letters, digits, '.', '-' and '_'.")
+  mut display_name = (check_display_name req.display_name)?
+  mut avatar = (check_avatar req.avatar)?
+  (check_role_secrets req.role (not req.password.is_empty))?
+  _ifv25 = do
+    if req.password.is_empty
+      None
+    else
+      (check_password req.password)?
+      Some ((auth.hash_secret_blocking req.password)?)
+  mut password = _ifv25
+  _ifv26 = do
+    if req.pin.is_empty
+      None
+    else
+      (check_pin req.pin)?
+      Some ((auth.hash_secret_blocking req.pin)?)
+  mut pin = _ifv26
+  mut inserted = (((((((((sqlx.query "INSERT INTO users (username, display_name, role, avatar, password_hash, pin_hash, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING").bind username).bind display_name).bind req.role).bind avatar).bind password).bind pin).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+  if inserted.rows_affected == 0
+    return Err (bad "There's already an account called $username.")
+  mut row = ((user_by_id state.db inserted.last_insert_rowid)?).row
+  state.events.emit ((EventInput.new "user.created" Level.Info "accounts" "Added ${row.display_name} (${row.role.label})").by owner.id)
+  Ok (Json row)
+
+def update_user _arg0:State[AppState] _arg1:Owner _arg2:axum.AxumPath[i64] _arg3:Json[UserUpdate] -> AppResult[Json[UserRow]]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut id = _arg2.inner
+  mut req = _arg3.inner
+  mut user = (user_by_id state.db id)?
+  mut new_role = req.role ?? user.role
+  mut disabling = req.disabled == (Some true)
+  if ((user.role == Role.Owner) and ((new_role != Role.Owner) or disabling)) and (((other_active_owners state.db id)?) == 0)
+    return Err (bad "Keep at least one owner account that can sign in.")
+  _mv30 = do
+    _ms27 = req.password
+    mut _mf28 = false
+    mut _mres29: Option[Option[String]] = None
+    if not _mf28
+      if (_ms27.is_none)
+        _mf28 = true
+        _mres29 = Some (user.password_hash)
+    if not _mf28
+      if ((_ms27.is_some) and ((_ms27.unwrap) == ""))
+        _mf28 = true
+        _mres29 = Some (None)
+    if not _mf28
+      if (_ms27.is_some)
+        mut p = (_ms27.unwrap)
+        _mf28 = true
+        (check_password p)?
+        _mres29 = Some (Some ((auth.hash_secret_blocking p)?))
+    _mres29.unwrap
+  mut password = _mv30
+  (check_role_secrets new_role password.is_some)?
+  _mv34 = do
+    _ms31 = req.pin
+    mut _mf32 = false
+    mut _mres33: Option[Option[String]] = None
+    if not _mf32
+      if (_ms31.is_none)
+        _mf32 = true
+        _mres33 = Some (user.pin_hash)
+    if not _mf32
+      if ((_ms31.is_some) and ((_ms31.unwrap) == ""))
+        _mf32 = true
+        _mres33 = Some (None)
+    if not _mf32
+      if (_ms31.is_some)
+        mut p = (_ms31.unwrap)
+        _mf32 = true
+        (check_pin p)?
+        _mres33 = Some (Some ((auth.hash_secret_blocking p)?))
+    _mres33.unwrap
+  mut pin = _mv34
+  _mv36 = do
+    _m35 = req.display_name
+    match _m35
+      Some(n) ->
+        mut n = n
+        (check_display_name n)?
+      None -> user.display_name
+  mut display_name = _mv36
+  _mv38 = do
+    _m37 = req.avatar
+    match _m37
+      Some(a) ->
+        mut a = a
+        (check_avatar a)?
+      None -> user.avatar
+  mut avatar = _mv38
+  mut disabled = req.disabled ?? user.disabled
+  (((((((((sqlx.query "UPDATE users SET display_name = ?, role = ?, avatar = ?, password_hash = ?, pin_hash = ?, disabled = ? WHERE id = ?").bind display_name).bind new_role).bind avatar).bind password).bind pin).bind disabled).bind id).execute state.db)?
+  if disabling or (req.password.is_some and (password != user.password_hash))
+    ((((sqlx.query "DELETE FROM sessions WHERE user_id = ? AND id != ?").bind id).bind owner.session_id).execute state.db)?
+  mut row = ((user_by_id state.db id)?).row
+  mut changes: Array[String] = []
+  if row.role != user.role
+    changes.push "role ${row.role.label}"
+  if req.password.is_some
+    changes.push "password"
+  if req.pin.is_some
+    changes.push "PIN"
+  if row.disabled != user.disabled
+    changes.push (if (row.disabled) == true then "disabled" else "enabled")
+  if (row.display_name != user.display_name) or (row.avatar != user.avatar)
+    changes.push "name or picture"
+  if not changes.is_empty
+    _fmt39 = changes.join ", "
+    state.events.emit ((EventInput.new "user.changed" Level.Info "accounts" "Changed ${row.display_name}: $_fmt39").by owner.id)
+  Ok (Json row)
+
+def delete_user _arg0:State[AppState] _arg1:Owner _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut id = _arg2.inner
+  mut user = (user_by_id state.db id)?
+  if id == owner.id
+    return Err (bad "You can't delete the account you're using.")
+  if (user.role == Role.Owner) and (((other_active_owners state.db id)?) == 0)
+    return Err (bad "Keep at least one owner account that can sign in.")
+  (((sqlx.query "DELETE FROM users WHERE id = ?").bind id).execute state.db)?
+  state.events.emit ((EventInput.new "user.deleted" Level.Info "accounts" "Deleted ${user.display_name}'s account").by owner.id)
+  Ok StatusCode.NO_CONTENT
+
+## For the `reset-password` command: set a user's password from the server's terminal.
+pub def reset_password db:SqlitePool username:String password:String -> Result[(), String]
+  if (_ben_utf8_chars password).length < MIN_PASSWORD_CHARS
+    return (Err "use at least $MIN_PASSWORD_CHARS characters")
+  mut hash = (auth.hash_secret password)?
+  mut done = ((((sqlx.query "UPDATE users SET password_hash = ?, disabled = 0 WHERE username = ?").bind hash).bind username).execute db)?
+  if done.rows_affected == 0
+    return (Err "no account called $username")
+  (((sqlx.query "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)").bind username).execute db)?
+  Ok ()
+
+def my_tokens _arg0:State[AppState] user:User -> AppResult[Json[Array[AccessToken]]]
+  mut state = _arg0.inner
+  mut rows: Array[(i64, String, String, Option[String])] = (((sqlx.query_as "SELECT id, name, created_at, last_used FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC").bind user.id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2, _row.get_opt_text 3)))?
+  Ok (Json (rows.map (fn (_cp0) = AccessToken { id: _cp0.0, name: _cp0.1, created_at: _cp0.2, last_used: _cp0.3 })))
+
+## A token for a script or widget (Hearth, the updater's health check). It
+## acts as this account; the secret is shown only in this reply.
+def create_token _arg0:State[AppState] user:User _arg2:Json[NewAccessToken] -> AppResult[Json[CreatedToken]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  _ifl40 = user.role
+  if ((_ifl40 == Role.Kid) or (_ifl40 == Role.Guest))
+    return Err AppError.Forbidden
+  if user.session_id == 0
+    return Err (bad "Sign in to make access tokens.")
+  mut name = req.name.trim
+  if name.is_empty or ((_ben_utf8_chars name).length > 60)
+    return Err (bad "Name the token after what will use it (up to 60 characters).")
+  mut secret = "${auth.TOKEN_PREFIX}${auth.new_token}"
+  mut now = datetime.Utc.now.to_rfc3339
+  mut id = (((((((sqlx.query "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?)").bind user.id).bind name).bind (auth.hash_token secret)).bind now).execute state.db)?).last_insert_rowid
+  state.events.emit ((EventInput.new "token.created" Level.Info "accounts" "Made access token \"$name\"").by user.id)
+  Ok (Json (CreatedToken { token: AccessToken { id: id, name: name, created_at: now, last_used: None }, secret: secret }))
+
+def revoke_token _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut name: Option[String] = ((((sqlx.query_scalar "DELETE FROM api_tokens WHERE id = ? AND user_id = ? RETURNING name").bind id).bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  mut name = (if (name.is_some) == true then Ok (name.unwrap) else Err AppError.NotFound)?
+  state.events.emit ((EventInput.new "token.revoked" Level.Info "accounts" "Revoked access token \"$name\"").by user.id)
+  Ok StatusCode.NO_CONTENT
+
