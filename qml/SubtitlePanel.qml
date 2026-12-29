@@ -16,6 +16,9 @@ Rectangle {
     property string note: ""
     property var offers: null            // search results
     property string lang: ""
+    property int syncSeq: 0
+    property string activeSyncReq: ""
+    onInfoChanged: activeSyncReq = ""
     signal closeRequested()
     width: Math.round(380 * Theme.pt)
     color: Qt.rgba(0.05, 0.05, 0.07, 0.96)
@@ -100,22 +103,52 @@ Rectangle {
         if (["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].indexOf(current.codec) >= 0) return -1
         return subs.filter(t => !t.external).indexOf(current)
     }
-    readonly property bool canSync: savedId > 0 || embeddedIndex >= 0
+    readonly property bool isImageSub: current !== null && ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"].indexOf(current.codec) >= 0
+    readonly property bool canStreamSync: !onDrive && current !== null && info !== null && !isImageSub && (current.external ? !!current["external-filename"] : true)
+    readonly property bool canSync: savedId > 0 || embeddedIndex >= 0 || canStreamSync
     function autoSync() {
         if (savedId) { syncSaved(savedId, false); return }
-        if (embeddedIndex < 0 || !info) return
-        busy = true
-        note = "Saving the track beside the file…"
-        const file = info.file_id, title = info.title_id, lang = String(current.lang || "").toLowerCase()
-        Async.send(App.m, "POST", "/api/subtitles/file/" + file + "/extract", { track: embeddedIndex }, () => {
-            Async.get(App.m, "/api/subtitles/title/" + title, files => {
-                const f = (files || []).find(x => x.file_id === file)
-                const have = ((f && f.have) || []).filter(h => h.id > 0 && !h.embedded && (!lang || String(h.language).toLowerCase() === lang))
-                const pick = have.filter(h => h.provider === "extracted").sort((a, b) => b.id - a.id)[0] || have.sort((a, b) => b.id - a.id)[0]
-                if (!pick) { busy = false; note = "Couldn't find the saved copy to sync."; return }
-                syncSaved(pick.id, true)
+        if (embeddedIndex >= 0 && info) {
+            busy = true
+            note = "Saving the track beside the file…"
+            const file = info.file_id, title = info.title_id, lang = String(current.lang || "").toLowerCase()
+            Async.send(App.m, "POST", "/api/subtitles/file/" + file + "/extract", { track: embeddedIndex }, () => {
+                Async.get(App.m, "/api/subtitles/title/" + title, files => {
+                    const f = (files || []).find(x => x.file_id === file)
+                    const have = ((f && f.have) || []).filter(h => h.id > 0 && !h.embedded && (!lang || String(h.language).toLowerCase() === lang))
+                    const pick = have.filter(h => h.provider === "extracted").sort((a, b) => b.id - a.id)[0] || have.sort((a, b) => b.id - a.id)[0]
+                    if (!pick) { busy = false; note = "Couldn't find the saved copy to sync."; return }
+                    syncSaved(pick.id, true)
+                }, e => { busy = false; note = e })
             }, e => { busy = false; note = e })
-        }, e => { busy = false; note = e })
+            return
+        }
+        if (!canStreamSync || !App.m) return
+        busy = true
+        note = "Syncing subtitles to stream audio…"
+        const reqId = "ss" + (++syncSeq)
+        activeSyncReq = reqId
+        const videoUrl = App.m.url(info.url || "")
+        const subUrl = current.external ? String(current["external-filename"] || "") : ""
+        const embIdx = current.external ? -1 : subs.filter(t => !t.external).indexOf(current)
+        const audioIdx = Math.max(0, audios.findIndex(t => t.id === aid))
+        const pos = player ? player.position : 0
+        const dur = (info && info.duration > 0) ? info.duration : (player ? player.duration : 0)
+        App.m.syncStreamSub(reqId, videoUrl, subUrl, embIdx, audioIdx, pos, dur)
+    }
+    Connections {
+        target: App.m
+        function onStreamSyncDone(reqId, ok, delaySec, msg) {
+            if (sp.activeSyncReq !== "" && reqId !== sp.activeSyncReq) return
+            sp.activeSyncReq = ""
+            sp.busy = false
+            if (ok) {
+                sp.setDelay(delaySec)
+                sp.note = msg || "Synced to stream speech."
+            } else {
+                sp.note = msg || "Couldn't sync subtitles to stream audio."
+            }
+        }
     }
     // add: show the synced copy (a new subtitle file) once it's done.
     function syncSaved(id, add) {
@@ -299,7 +332,7 @@ Rectangle {
                         text: "Auto Sync"
                         visible: sp.grownUp
                         enabled: sp.canSync && !sp.busy
-                        tip: sp.canSync ? "Line the subtitles up with the speech (and the words spoken) automatically" : "For text subtitles from the drive, or ones found online and saved (Find More)"
+                        tip: "Line the subtitles up with the speech automatically"
                         onClicked: sp.autoSync()
                     }
                 }

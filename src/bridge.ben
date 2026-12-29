@@ -11,6 +11,7 @@ import mpv
 import path
 import session
 import string
+import sub_sync
 import sync
 import ui
 import ui_canvas
@@ -466,6 +467,46 @@ def m_inhibit_idle r:ui_js.HostReq -> ui_js.Val
 def m_host_name _r:ui_js.HostReq -> ui_js.Val
   ui_js.str _host_name
 
+def _fmt_sync_msg delay_sec:f64 -> String
+  neg = delay_sec < 0.0
+  av = if neg then (0.0 - delay_sec) else delay_sec
+  t = ((av * 10.0) + 0.5) as i64
+  whole = t / 10
+  frac = t % 10
+  sign = if t == 0 then "" else (if neg then "-" else "+")
+  "Synced to stream speech (${sign}${whole}.${frac} s)."
+
+def m_sync_stream_sub r:ui_js.HostReq -> ui_js.Val
+  idx = _ensure_matinee r.h
+  req_id = ui_js.to_str (ui_js.arg r.args 0)
+  video_url = ui_js.to_str (ui_js.arg r.args 1)
+  sub_url = ui_js.to_str (ui_js.arg r.args 2)
+  embedded_sub_idx = (ui_js.to_num (ui_js.arg r.args 3)) as i64
+  audio_idx = (ui_js.to_num (ui_js.arg r.args 4)) as i64
+  pos_sec = ui_js.to_num (ui_js.arg r.args 5)
+  duration_sec = ui_js.to_num (ui_js.arg r.args 6)
+  tok = api.get_auth.token
+  tx = M_STATES[idx].tx
+  _ = spawn fn () -> ()
+    match sub_sync.sync_stream video_url sub_url embedded_sub_idx audio_idx pos_sec duration_sec tok
+      Ok(delay_sec) ->
+        _send_msg tx [
+          ("kind", json.from_str "stream_sync_done"),
+          ("req_id", json.from_str req_id),
+          ("ok", json.from_bool true),
+          ("delay_sec", json.from_f64 delay_sec),
+          ("message", json.from_str (_fmt_sync_msg delay_sec))
+        ]
+      Err(err_msg) ->
+        _send_msg tx [
+          ("kind", json.from_str "stream_sync_done"),
+          ("req_id", json.from_str req_id),
+          ("ok", json.from_bool false),
+          ("delay_sec", json.from_f64 0.0),
+          ("message", json.from_str err_msg)
+        ]
+  ui_js.str req_id
+
 ## ── MpvPlayer & MpvGlView ────────────────────────────────────────────────────
 
 def _ensure_mpv_player obj:i64 -> i64
@@ -736,6 +777,12 @@ pub def pump -> ()
                 M_IMG_REGISTERED[uri] = true
                 ui_canvas.register_image_alias uri fpath
                 ui_core.mark_dirty ()
+              elif kind == "stream_sync_done"
+                req_id = (v.get "req_id").to_str
+                ok_b = (v.get "ok").as_bool ?? false
+                delay_sec = (v.get "delay_sec").as_f64 ?? 0.0
+                msg = (v.get "message").to_str
+                ui_core.emit obj "streamSyncDone" [(ui_js.str req_id), (ui_js.bool ok_b), (ui_js.num delay_sec), (ui_js.str msg)]
           None ->
             break
     idx += 1
@@ -815,6 +862,7 @@ pub def register_matinee -> ()
   ui_core.type_init "Matinee" _init_matinee
   ui_core.type_signal "Matinee" "asyncReply" ["key", "json"]
   ui_core.type_signal "Matinee" "notify" ["level", "message"]
+  ui_core.type_signal "Matinee" "streamSyncDone" ["reqId", "ok", "delaySec", "message"]
   ui_core.native_method "Matinee" "start" m_start
   ui_core.native_method "Matinee" "signIn" m_sign_in
   ui_core.native_method "Matinee" "probe" m_probe
@@ -831,6 +879,7 @@ pub def register_matinee -> ()
   ui_core.native_method "Matinee" "grabWindows" m_grab_windows
   ui_core.native_method "Matinee" "inhibitIdle" m_inhibit_idle
   ui_core.native_method "Matinee" "hostName" m_host_name
+  ui_core.native_method "Matinee" "syncStreamSub" m_sync_stream_sub
 
   ui_core.register_type "MpvPlayer" "QtObject" false [
     ui_core.prop "handle" "real" (ui_js.num 0.0),

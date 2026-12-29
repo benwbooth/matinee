@@ -332,6 +332,22 @@ def alloc_wav_seconds secs:i64 -> (i64, i64)
 def alloc_test_wav -> (i64, i64)
   alloc_wav_seconds TEST_WAV_DURATION
 
+def alloc_speech_wav -> (i64, i64)
+  ## 20s 8kHz 8-bit unsigned mono WAV with 400Hz speech-like tone bursts at:
+  ## [3.0..4.5s], [7.0..8.5s], [11.5..13.0s], [15.5..17.0s]
+  pair = alloc_wav_seconds 20
+  ptr = pair.0
+  bursts: Array[(i64, i64)] = [(24000, 36000), (56000, 68000), (92000, 104000), (124000, 136000)]
+  unsafe
+    for b in bursts
+      mut si = b.0
+      while si < b.1
+        phase = si % 20
+        sample = if phase < 10 then 212 else 44
+        ffi.write_u8 ptr (44 + si) sample
+        si += 1
+  pair
+
 def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
   if fd < 0 or ptr == 0 or len <= 0
     return ()
@@ -484,7 +500,7 @@ def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
     fd_write_str fd body
   ()
 
-def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 short_wav_ptr:i64 short_wav_len:i64 discover_body:String -> ()
+def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 short_wav_ptr:i64 short_wav_len:i64 speech_wav_ptr:i64 speech_wav_len:i64 discover_body:String -> ()
   fd_set_timeouts fd 5000
   raw = read_http_request fd
   if raw.is_empty
@@ -510,6 +526,10 @@ def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i
       if (body.contains "\"episode_id\":2205") or (body.contains "\"episode_id\": 2205")
         attempt = append_log_line "${state_dir}/play_2205.log" body
         play_json = "{\"url\":\"/api/stream/short1s.wav\",\"method\":\"direct\",\"hls\":true,\"start\":600,\"resume\":600,\"duration\":2400,\"file_id\":625,\"title_id\":204,\"next_episode\":2206,\"session\":\"s2e5-attempt-${attempt}\",\"title\":\"The Expanse\",\"subtitle\":\"S02E05 · Home\",\"subtitles\":[]}"
+        send_json_resp fd 200 play_json false
+        return ()
+      if (body.contains "\"title_id\":901") or (body.contains "\"title_id\": 901")
+        play_json = "{\"url\":\"/api/stream/remote/speech.wav\",\"method\":\"remux\",\"hls\":false,\"start\":0,\"resume\":0,\"duration\":20,\"file_id\":0,\"title_id\":901,\"session\":\"remote-sync-session\",\"title\":\"Remote Stream Test\",\"subtitle\":\"Premiumize · 1080p\",\"subtitle_pick\":1001,\"subtitles\":[{\"index\":1001,\"language\":\"eng\",\"title\":\"English (OpenSubtitles)\",\"codec\":\"webvtt\",\"image\":false,\"url\":\"/api/subtitles/remote/en.vtt\"}]}"
         send_json_resp fd 200 play_json false
         return ()
       play_json = "{\"url\":\"/api/stream/test.wav\",\"method\":\"direct\",\"hls\":false,\"start\":0,\"resume\":0,\"duration\":${TEST_WAV_DURATION},\"file_id\":501,\"session\":\"test-seek-session\",\"title\":\"Dune: Part Two\",\"subtitle\":\"\",\"subtitles\":[]}"
@@ -609,6 +629,20 @@ def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i
     serve_wav_response fd rng head_only short_wav_ptr short_wav_len
     return ()
 
+  if req_path == "/api/stream/remote/speech.wav"
+    rng = (http.header_get req.headers "range") ?? ""
+    serve_wav_response fd rng head_only speech_wav_ptr speech_wav_len
+    return ()
+
+  if req_path == "/api/subtitles/remote/en.vtt"
+    ## Cues are 2.0s earlier than speech bursts -> Auto Sync computes +2.0 s delay
+    vtt_body = "WEBVTT\n\n00:01.000 --> 00:02.500\nFirst remote line.\n\n00:05.000 --> 00:06.500\nSecond remote line.\n\n00:09.500 --> 00:11.000\nThird remote line.\n\n00:13.500 --> 00:15.000\nFourth remote line.\n"
+    hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: ${vtt_body.length}\r\nConnection: close\r\n\r\n"
+    fd_write_str fd hdr
+    if not head_only
+      fd_write_str fd vtt_body
+    return ()
+
   if req_path == "/api/calendar/feed"
     send_json_resp fd 200 "{\"url\":\"\"}" head_only
     return ()
@@ -633,6 +667,9 @@ def run_mock_server port_file:String state_dir:String -> i64
   short_wav_pair = alloc_wav_seconds 1
   short_wav_ptr = short_wav_pair.0
   short_wav_len = short_wav_pair.1
+  speech_wav_pair = alloc_speech_wav ()
+  speech_wav_ptr = speech_wav_pair.0
+  speech_wav_len = speech_wav_pair.1
   discover_body = build_discover_json ()
 
   listener = match net.TcpListener.bind "127.0.0.1:0"
@@ -662,7 +699,7 @@ def run_mock_server port_file:String state_dir:String -> i64
           pid = _sext32 (ffi.call0 fn_fork)
           if pid == 0
             _ = ffi.call1 fn_close listener.as_raw_fd
-            handle_mock_client cfd state_dir png_ptr png_len wav_ptr wav_len short_wav_ptr short_wav_len discover_body
+            handle_mock_client cfd state_dir png_ptr png_len wav_ptr wav_len short_wav_ptr short_wav_len speech_wav_ptr speech_wav_len discover_body
             _ = ffi.call1 fn_close cfd
             _ = ffi.call1 fn_exit 0
           else
@@ -1979,6 +2016,109 @@ def test_premature_eof_retries_exhausted inout tr:TestRunner binary:String td:St
     return ()
   record tr "premature_eof_retries_exhausted" true "4 /api/play calls (1 initial + 3 retries) -> stayed on Try Again screen, zero ended:true, no Up Next"
 
+def test_stream_subtitle_auto_sync inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST", "BENUI_TEST_SCALE"]
+  evals = ["null", "play={\"title_id\":901};subpanel;wait=999", "2"]
+
+  ## Pass 1: open remote stream + SubtitlePanel, capture 2x HiDPI screenshot & locate Auto Sync button.
+  pr0 = run_probe binary [
+    "wait 3500",
+    "paint",
+    "shot autosync_stream_2x",
+    "dump subpanel_before",
+    "quit"
+  ] td "pass_stream_autosync_init" server_url 60 ekeys evals
+  err0 = check_clean "stream_autosync_init" pr0 baseline_js true
+  if not err0.is_empty
+    record tr "stream_subtitle_auto_sync" false err0
+    return ()
+
+  ## Copy 2x HiDPI screenshot to the requested scratch path for visual inspection.
+  shot_src = "${pr0.out_dir}/autosync_stream_2x.png"
+  shot_dst = "/home/ben/.gemini/antigravity/brain/bd531b3e-2f42-4b02-945c-5ff8f9411afc/scratch/autosync_stream_2x.png"
+  if fs.path_exists shot_src
+    _ = fs.mkdir_p "/home/ben/.gemini/antigravity/brain/bd531b3e-2f42-4b02-945c-5ff8f9411afc/scratch"
+    _ = fs.copy_file shot_src shot_dst
+
+  r0 = match load_dump_root "${pr0.out_dir}/subpanel_before.json"
+    Some(r) -> r
+    None ->
+      record tr "stream_subtitle_auto_sync" false "missing subpanel_before.json"
+      return ()
+
+  ## Find the PushButton whose child GLabel text is "Auto Sync" inside SubtitlePanel.
+  mut sync_btn_found = false
+  mut sync_btn_enabled = false
+  mut sync_btn_pt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree r0
+    if (tn.path.contains "SubtitlePanel") and (tn.node.s "t") == "PushButton"
+      mut has_label = false
+      for child in (walk_tree tn.node)
+        if (child.node.s "text").trim == "Auto Sync"
+          has_label = true
+          break
+      if has_label
+        sync_btn_found = true
+        en_v = tn.node.g "en"
+        sync_btn_enabled = en_v.as_bool ?? true
+        sync_btn_pt = center_of tn.node
+        break
+
+  if not sync_btn_found
+    record tr "stream_subtitle_auto_sync" false "Auto Sync PushButton not found in SubtitlePanel for remote stream"
+    return ()
+  if not sync_btn_enabled
+    record tr "stream_subtitle_auto_sync" false "REGRESSION: Auto Sync button is DISABLED on remote stream!"
+    return ()
+
+  ## Pass 2: click Auto Sync button, wait for background ffmpeg + VAD + alass sync, verify delay & note!
+  ekeys2 = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals2 = ["null", "play={\"title_id\":901};subpanel;wait=999"]
+  pr1 = run_probe binary [
+    "wait 3500",
+    "paint",
+    "click ${sync_btn_pt.x} ${sync_btn_pt.y}",
+    "wait 4000",
+    "paint",
+    "dump subpanel_after",
+    "quit"
+  ] td "pass_stream_autosync_click" server_url 60 ekeys2 evals2
+  err1 = check_clean "stream_autosync_click" pr1 baseline_js true
+  if not err1.is_empty
+    record tr "stream_subtitle_auto_sync" false err1
+    return ()
+
+  r1 = match load_dump_root "${pr1.out_dir}/subpanel_after.json"
+    Some(r) -> r
+    None ->
+      record tr "stream_subtitle_auto_sync" false "missing subpanel_after.json"
+      return ()
+
+  mut sp_texts: Array[String] = []
+  mut delay_txt = ""
+  mut note_txt = ""
+  for tn in walk_tree r1
+    if (tn.path.contains "SubtitlePanel") and (tn.node.s "t") == "GLabel"
+      txt = (tn.node.s "text").trim
+      if not txt.is_empty
+        sp_texts.push txt
+        if (txt.ends_with " s") and ((txt.starts_with "+") or (txt.starts_with "-") or (txt.starts_with "0."))
+          delay_txt = txt
+        if txt.contains "Synced"
+          note_txt = txt
+
+  if note_txt.is_empty
+    record tr "stream_subtitle_auto_sync" false "expected SubtitlePanel note containing 'Synced', got labels: ${sp_texts.join " | "}"
+    return ()
+  if delay_txt.is_empty or delay_txt == "0.0 s"
+    record tr "stream_subtitle_auto_sync" false "expected non-zero synced delay label (~+2.0 s), got '${delay_txt}' (note='${note_txt}')"
+    return ()
+  if (not (delay_txt.starts_with "+1.9")) and (not (delay_txt.starts_with "+2.0")) and (not (delay_txt.starts_with "+2.1"))
+    record tr "stream_subtitle_auto_sync" false "expected delay ~+2.0 s, got '${delay_txt}' (note='${note_txt}')"
+    return ()
+
+  record tr "stream_subtitle_auto_sync" true "Auto Sync enabled on remote stream -> clicked -> delay='${delay_txt}', note='${note_txt}'"
+
 ## ── Main Coordinator ─────────────────────────────────────────────────────────
 
 def run_suite -> i64
@@ -2083,6 +2223,7 @@ def run_suite -> i64
         test_title_season_preserved_on_player_close tr binary td server_url baseline_js
         test_premature_eof_reconnects_no_upnext tr binary td server_url state_dir baseline_js
         test_premature_eof_retries_exhausted tr binary td server_url state_dir baseline_js
+        test_stream_subtitle_auto_sync tr binary td server_url baseline_js
       None ->
         record tr "pass0_discover" false "Invalid dump at ${pr0.out_dir}/home_init.json"
 
