@@ -1,0 +1,1392 @@
+## Auto-ported QML Component `Main` from Main.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import App
+import Help
+import Async
+import Theme
+import AppMenu
+import ChromeTitleArea
+import ChromeButtons
+import GButton
+import GLabel
+import GTip
+import GIcon
+import GField
+import HomeView
+import DiscoverView
+import CalendarView
+import HistoryView
+import RequestsView
+import DownloadsView
+import ServerSettingsView
+import LibraryView
+import TitleView
+import DownloadsStrip
+import Toast
+import PlayerView
+import SignInSheet
+import SourcesSheet
+import SettingsSheet
+import KeyGuide
+import HelpWindow
+import Welcome
+import Sheet
+import PushButton
+import ChromeResizeEdges
+
+def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+def _qml_char_at s:String idx:i64 -> String
+  if idx < 0 or idx >= s.length
+    return ""
+  b0 = str_byte_at s idx
+  mut w: i64 = 1
+  if b0 >= 240
+    w = 4
+  elif b0 >= 224
+    w = 3
+  elif b0 >= 192
+    w = 2
+  mut en = idx + w
+  if en > s.length
+    en = s.length
+  return s[idx:en]
+
+pub struct MainProps
+  sessionRestored: bool
+  quitting: bool
+  sessionInTests: bool
+  settings: json.Json
+  me: json.Json
+  page: String
+  titleStack: json.Json
+  openTitle: i64
+  anySheet: bool
+  pendingTitle: i64
+  menuModel: json.Json
+  sidebarShown: bool
+  testSpec: String
+  shotPath: String
+  testing: bool
+  testSteps: json.Json
+  testWait: i64
+  m: json.Json
+  id: String
+  text: String
+  title: String
+  name: String
+  source: String
+  placeholderText: String
+  displayText: String
+  currentText: String
+  selectedText: String
+  iconUrl: String
+  macStyle: String
+  elide: String
+  font: String
+  visible: bool
+  shown: bool
+  enabled: bool
+  checked: bool
+  running: bool
+  highlighted: bool
+  monoIcon: bool
+  down: bool
+  pressed: bool
+  hovered: bool
+  containsMouse: bool
+  active: bool
+  moving: bool
+  atYEnd: bool
+  atYBeginning: bool
+  canToggle: bool
+  restored: bool
+  focus: bool
+  activeFocus: bool
+  interactive: bool
+  destructive: bool
+  clip: bool
+  wrapMode: bool
+  vertical: bool
+  horizontal: bool
+  dark: bool
+  echoMode: i64
+  currentIndex: i64
+  cursorPosition: i64
+  selectionStart: i64
+  selectionEnd: i64
+  count: i64
+  columns: i64
+  columnSpacing: i64
+  rowSpacing: i64
+  flags: i64
+  visibility: i64
+  x: i64
+  y: i64
+  position: f64
+  contentX: f64
+  contentY: f64
+  width: i64
+  height: i64
+  minimumWidth: i64
+  minimumHeight: i64
+  maximumWidth: i64
+  maximumHeight: i64
+  cellWidth: i64
+  cellHeight: i64
+  contentWidth: i64
+  contentHeight: i64
+  implicitWidth: i64
+  implicitHeight: i64
+  implicitContentWidth: i64
+  implicitContentHeight: i64
+  indicator_width: i64
+  spacing: i64
+  padding: i64
+  leftPadding: i64
+  rightPadding: i64
+  topPadding: i64
+  bottomPadding: i64
+  radius: i64
+  size: i64
+  z: i64
+  opacity: f64
+  color: ui.Color
+  accent: ui.Color
+  menu: json.Json
+  subMenu: json.Json
+  popup: json.Json
+  parent: json.Json
+  contentItem: json.Json
+  cursorRectangle: json.Json
+  childrenRect: json.Json
+  modelData: json.Json
+  fill_w: bool
+  fill_h: bool
+  anchors_fill: String
+  anchors_center_in: String
+  action: String
+  buttons: Array[ui.El]
+  body: Array[ui.El]
+  children: Array[ui.El]
+
+pub def default_Main_props -> MainProps
+  mut _def_p = MainProps
+    sessionRestored: false
+    quitting: false
+    sessionInTests: false
+    settings: json.null_val
+    me: json.null_val
+    page: ""
+    titleStack: json.null_val
+    openTitle: 0
+    anySheet: false
+    pendingTitle: 0
+    menuModel: json.null_val
+    sidebarShown: false
+    testSpec: ""
+    shotPath: ""
+    testing: false
+    testSteps: json.null_val
+    testWait: 0
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+  _def_p.sessionRestored = false
+  _def_p.quitting = false
+  _def_p.sessionInTests = (((env_get "MATINEE_TEST_RESTORE") ?? "") == "1")
+  _def_p.settings = (json.parse (if ((_def_p.m.get "settingsJson").is_truthy) == true then ((_def_p.m.get "settingsJson").to_str) else "{}"))
+  _def_p.me = (json.parse (if ((_def_p.m.get "meJson").is_truthy) == true then ((_def_p.m.get "meJson").to_str) else "{}"))
+  _def_p.page = "home"
+  _def_p.titleStack = json.empty_arr
+  _def_p.openTitle = ((if ((_def_p.titleStack.length != 0)) == true then (_def_p.titleStack.at ((_def_p.titleStack.length - 1))) else (json.from_i64 0)).to_i64)
+  _def_p.anySheet = ((((((false or false) or false) or false) or true) or false) or true)
+  _def_p.pendingTitle = ((trunc_i32 (((((env_get "MATINEE_OPEN_TITLE") ?? "")) as f64))) as i64)
+  _def_p.menuModel = (json.from_array [(json.from_entries [("title", (json.from_str "Matinee")), ("items", [mk _def_p "about" "About Matinee" "help-about", Dict { "separator": "${true}" }, mk _def_p "settings" "Settings…" "preferences-system|configure", mk _def_p "signout" "Sign Out" "system-log-out" ((_def_p.m.get "signedIn").to_str), Dict { "separator": "${true}" }, mk _def_p "quit" "Quit Matinee" "application-exit"])]), (json.from_entries [("title", (json.from_str "Go")), ("items", (json.from_str ("${[mk _def_p "home" "Home" "go-home", mk _def_p "discover" "Discover" "compass|applications-internet", mk _def_p "movies" "Movies" "video-x-generic", mk _def_p "shows" "Shows" "video-television|video-x-generic", mk _def_p "sports" "Sports" "applications-games|trophy", Dict { "separator": "${true}" }, mk _def_p "calendar" "Calendar" "view-calendar|office-calendar", mk _def_p "history" "History" "document-open-recent", mk _def_p "requests" "Requests" "mail-message|dialog-question", mk _def_p "downloads" "Downloads" "folder-download|download", mk _def_p "server" "Server Settings" "preferences-system|configure", Dict { "separator": "${true}" }, mk _def_p "search" "Search" "edit-find|system-search", mk _def_p "back" "Back" "go-previous" "${(_def_p.titleStack.length > 0)}", mk _def_p "refresh" "Load Again" "view-refresh"]}")))]), (json.from_entries [("title", (json.from_str "View")), ("items", (json.from_str ("${[mk _def_p "sidebar" "Sidebar" "sidebar-show|view-left-pane", mk _def_p "fullscreenwin" "Full Screen" "view-fullscreen"]}")))]), (json.from_entries [("title", (json.from_str "Help")), ("items", (json.from_str ("${[mk _def_p "help" "Matinee Help" "help-about", mk _def_p "shortcutlist" "Keyboard Shortcuts" "input-keyboard|preferences-desktop-keyboard", mk _def_p "welcome" "Welcome Tour" "help-hint|help-about"]}")))])])
+  _def_p.sidebarShown = true
+  _def_p.testSpec = "${((env_get "MATINEE_TEST") ?? "")}"
+  _def_p.shotPath = "${((env_get "MATINEE_SCREENSHOT") ?? "")}"
+  _def_p.testing = ((_def_p.testSpec != "") or (_def_p.shotPath != ""))
+  _def_p.testSteps = (if ((not _def_p.testSpec.is_empty)) == true then ((_def_p.testSpec.string.split ";").filter (fn (s:String) = s)) else [])
+  _def_p.testWait = 4
+  _def_p.minimumWidth = 760
+  _def_p.minimumHeight = 520
+  _def_p
+
+pub def saveSession inout props:MainProps -> ()
+  if (((((props.testing and (not props.sessionInTests))) or props.quitting) or (not props.sessionRestored)) or (not ((props.m.get "signedIn").is_truthy)))
+    return ()
+  ()
+  ()
+
+pub def restoreSession inout props:MainProps -> ()
+  if props.sessionRestored
+    return ()
+  props.sessionRestored = true
+  props.sessionRestored
+  if (props.testing and (not props.sessionInTests))
+    return ()
+  mut s = ""
+  s = ((json.parse (if (not "".is_empty) == true then "" else "null")).to_str)
+  s
+  if (s.is_empty)
+    return ()
+  if s.search
+    ()
+  if s.page
+    props.page = "${s.page}"
+    props.page
+  if ("object" == "number")
+    ()
+  if (s.titles.is_array)
+    props.titleStack = (s.titles.filter (fn (t) = ("object" == "number")))
+    props.titleStack
+  if true
+    props.sidebarShown = s.sidebar
+    props.sidebarShown
+  if s.calendar
+    ()
+  if (s.playing and s.playing.request)
+    ()
+    at = (if ((s.playing.position > 0)) == true then (if (0 > (s.playing.position - 3)) == true then 0 else (s.playing.position - 3)) else s.playing.request.start)
+    ()
+
+pub def putSetting inout props:MainProps k:String="" v:String="" -> ()
+  mut s = Dict {}
+  s[k] = v
+  s[k]
+  ()
+
+pub def go inout props:MainProps p:String="" -> ()
+  props.page = p
+  props.page
+  props.titleStack = json.empty_arr
+  props.titleStack
+  if (p == "search")
+    (())
+
+pub def openTitleId inout props:MainProps id:String="" stream:String="" -> ()
+  ()
+  props.titleStack = json.null_val
+  props.titleStack
+
+pub def openItem inout props:MainProps item:json.Json=json.null_val -> ()
+  if ((not (item.is_truthy)) or (not ((item.get "id").is_truthy)))
+    return ()
+  props.titleStack = json.null_val
+  props.titleStack
+
+pub def back inout props:MainProps -> ()
+  if (props.titleStack.length != 0)
+    props.titleStack = (props.titleStack.slice 0 (-1))
+    props.titleStack
+
+pub def openFromOutside inout props:MainProps id:f64=0.0 -> ()
+  if (props.visibility == 3)
+    ()
+  else
+    ()
+  ()
+  ()
+  if (not ((id > 0.0)))
+    return ()
+  print "matinee: opening title"
+  if ((props.m.get "signedIn").is_truthy)
+    openTitleId props "${id}" "${false}"
+  else
+    props.pendingTitle = ((trunc_i32 (id)) as i64)
+    props.pendingTitle
+
+pub def playItem inout props:MainProps item:json.Json=json.null_val -> ()
+  if ((item.get "locked").is_truthy)
+    ()
+    return ()
+  play props ((if (((item.get "episode_id").is_truthy)) == true then (json.from_entries [("episode_id", (item.get "episode_id")), ("title_id", (item.get "id"))]) else (json.from_entries [("title_id", (item.get "id"))])).to_str)
+
+pub def play inout props:MainProps req:String="" -> ()
+  ()
+
+pub def reload inout props:MainProps -> ()
+  if (props.page == "home")
+    ()
+  else
+    ()
+  if (props.openTitle != 0)
+    ()
+
+pub def mk inout props:MainProps id:String="" text:String="" icon:String="" enabled:String="" -> Dict[String, String]
+  return Dict { "id": id, "text": text, "icon": icon, "enabled": "${(enabled != false)}", "shortcut": "${Help.key id}" }
+
+pub def act inout props:MainProps id:String="" -> ()
+  _qsw0 = id
+  if ((_qsw0 == "about"))
+    ()
+  elif ((_qsw0 == "settings"))
+    ()
+  elif ((_qsw0 == "signout"))
+    ()
+  elif ((_qsw0 == "quit"))
+    ()
+  elif ((_qsw0 == "home"))
+    go props "home"
+  elif ((_qsw0 == "discover"))
+    go props "discover"
+  elif ((_qsw0 == "movies"))
+    go props "movies"
+  elif ((_qsw0 == "shows"))
+    go props "shows"
+  elif ((_qsw0 == "sports"))
+    go props "sports"
+  elif ((_qsw0 == "calendar"))
+    go props "calendar"
+  elif ((_qsw0 == "history"))
+    go props "history"
+  elif ((_qsw0 == "requests"))
+    go props "requests"
+  elif ((_qsw0 == "downloads"))
+    if (App.role == "owner")
+      go props "downloads"
+  elif ((_qsw0 == "server"))
+    if (App.role == "owner")
+      go props "server"
+  elif ((_qsw0 == "search"))
+    go props "search"
+  elif ((_qsw0 == "back"))
+    back props
+  elif ((_qsw0 == "refresh"))
+    reload props
+  elif ((_qsw0 == "sidebar"))
+    props.sidebarShown = (not props.sidebarShown)
+    props.sidebarShown
+  elif ((_qsw0 == "fullscreenwin"))
+    (if ((props.visibility == 2)) == true then json.null_val else json.null_val)
+  elif ((_qsw0 == "close"))
+    ()
+  elif ((_qsw0 == "help"))
+    ()
+  elif ((_qsw0 == "shortcutlist"))
+    ()
+  elif ((_qsw0 == "welcome"))
+    ()
+  elif ((_qsw0 == "account"))
+    if ((props.m.get "signedIn").is_truthy)
+      ()
+
+pub def setIncognito inout props:MainProps on:bool=false -> ()
+  mut _qcb0 = fn (me)
+    ()
+    ()
+  Async.send props.m "POST" "/api/me/private" (Dict { "on": "${on}" }) _qcb0
+
+pub def on_windowPlace_note inout props:MainProps -> ()
+  if (not props.restored)
+    return ()
+  if (props.visibility == 4)
+    maximized = true
+    maximized
+  elif (props.visibility == 2)
+    maximized = false
+    maximized
+    props.width = props.width
+    props.width
+    props.height = props.height
+    props.height
+
+pub def on_Main_component_oncompleted_30 inout props:MainProps width_in:i64=0 height_in:i64=0 maximized_in:bool=false restored_in:bool=false maximizeWhenShown_in:bool=false -> ()
+  mut width = width_in
+  mut height = height_in
+  mut maximized = maximized_in
+  mut restored = restored_in
+  mut maximizeWhenShown = maximizeWhenShown_in
+  if ((width >= props.minimumWidth) and (height >= props.minimumHeight))
+    props.width = width
+    props.width
+    props.height = height
+    props.height
+  if maximized
+    if props.visible
+      ()
+    else
+      maximizeWhenShown = true
+      maximizeWhenShown
+  restored = true
+  restored
+
+pub def on_Main_onModeChanged inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_onSeasonChanged inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_onActiveChanged inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_ontriggered_81 inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_onWidthChanged inout props:MainProps -> ()
+  ()
+
+pub def on_Main_onHeightChanged inout props:MainProps -> ()
+  ()
+
+pub def on_Main_onVisibilityChanged inout props:MainProps -> ()
+  ()
+
+pub def on_Main_onVisibleChanged inout props:MainProps -> ()
+  if (props.visible and (not "".is_empty))
+    ()
+    ()
+
+pub def on_Main_ontriggered_158 inout props:MainProps -> ()
+  if (((not ((props.m.get "starting").is_truthy)) and (not ((props.m.get "signedIn").is_truthy))) and (not false))
+    ()
+
+pub def on_Main_onDarkChanged inout props:MainProps -> ()
+  ()
+
+pub def on_Main_onSignedInChanged inout props:MainProps -> ()
+  if ((props.m.get "signedIn").is_truthy)
+    ()
+    ()
+    ()
+    if ((not ((props.settings.get "welcomed").is_truthy)) and (not props.testing))
+      ()
+    restoreSession props
+    if (props.pendingTitle != 0)
+      openTitleId props "${props.pendingTitle}" "${false}"
+      props.pendingTitle = 0
+      props.pendingTitle
+  elif (not ((props.m.get "starting").is_truthy))
+    if false
+      ()
+    ()
+
+pub def on_Main_onStartingChanged inout props:MainProps -> ()
+  if ((not ((props.m.get "starting").is_truthy)) and (not ((props.m.get "signedIn").is_truthy)))
+    ()
+
+pub def on_Main_onNotify inout props:MainProps level:String="" message:String="" -> ()
+  ()
+
+pub def on_Main_onAboutToQuit inout props:MainProps -> ()
+  saveSession props
+  props.quitting = true
+  props.quitting
+  if false
+    ()
+
+pub def on_Main_AppMenu_ontriggered_271 inout props:MainProps flat_in:String="" popupType_in:String="" model_in:String="" id:json.Json=json.null_val -> ()
+  mut flat = flat_in
+  mut popupType = popupType_in
+  mut model = model_in
+  if ((id.to_str) == "incognito")
+    setIncognito props (not ((((props.me.get "private").is_truthy) == true)))
+  elif ((id.to_str) == "signin")
+    ()
+  else
+    act props (id.to_str)
+
+pub def on_Main_ontriggered_277 inout props:MainProps id:json.Json=json.null_val -> ()
+  act props (id.to_str)
+
+pub def on_Main_AppMenu_ontriggered_282 inout props:MainProps model_in:String="" popupType_in:String="" id:json.Json=json.null_val -> ()
+  mut model = model_in
+  mut popupType = popupType_in
+  act props (id.to_str)
+
+pub def on_Main_onactivated_296 inout props:MainProps index_in:i64=0 modelData_in:json.Json=json.null_val -> ()
+  mut index = index_in
+  mut modelData = modelData_in
+  act props (props.modelData.to_str)
+
+pub def on_Main_onactivated_300 inout props:MainProps -> ()
+  back props
+
+pub def on_Main_GButton_onclicked_339 inout props:MainProps iconName_in:String="" tip_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tip = tip_in
+  props.sidebarShown = (not props.sidebarShown)
+  props.sidebarShown
+
+pub def on_Main_GButton_onclicked_345 inout props:MainProps iconName_in:String="" tip_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tip = tip_in
+  back props
+
+pub def on_Main_onclicked_371 inout props:MainProps -> ()
+  setIncognito props false
+
+pub def on_Main_GField_ontextchanged_382 inout props:MainProps iconName_in:String="" tip_in:String="" clearable_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tip = tip_in
+  mut clearable = clearable_in
+  if (((props.text != "") and (props.page != "search")) and (props.page != "discover"))
+    props.page = "search"
+    props.page
+    props.titleStack = json.empty_arr
+    props.titleStack
+
+pub def on_Main_GField_keys_onescapepressed_383 inout props:MainProps iconName_in:String="" tip_in:String="" clearable_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tip = tip_in
+  mut clearable = clearable_in
+  props.text = ""
+  props.text
+  go props "home"
+
+pub def on_Main_GButton_onclicked_389 inout props:MainProps iconName_in:String="" tip_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tip = tip_in
+  ()
+
+pub def on_Main_ontapped_427 inout props:MainProps index_in:i64=0 modelData_in:Dict[String, String]=Dict {} current_in:bool=false -> ()
+  mut index = index_in
+  mut modelData = modelData_in
+  mut current = current_in
+  go props (_qml_dict_get props.modelData "id" "")
+
+pub def on_Main_ontapped_456 inout props:MainProps index_in:i64=0 modelData_in:json.Json=json.null_val current_in:bool=false -> ()
+  mut index = index_in
+  mut modelData = modelData_in
+  mut current = current_in
+  go props ((props.modelData.get "id").to_str)
+
+pub def on_Main_onclicked_494 inout props:MainProps -> ()
+  ()
+
+pub def on_Main_HomeView_onsigninwanted_512 inout props:MainProps signedIn_in:String="" signingIn_in:String="" -> ()
+  mut signedIn = signedIn_in
+  mut signingIn = signingIn_in
+  ()
+
+pub def on_Main_HomeView_onopen_515 inout props:MainProps signedIn_in:String="" signingIn_in:String="" i:json.Json=json.null_val -> ()
+  mut signedIn = signedIn_in
+  mut signingIn = signingIn_in
+  openItem props i
+
+pub def on_Main_HomeView_onplay_516 inout props:MainProps signedIn_in:String="" signingIn_in:String="" i:json.Json=json.null_val -> ()
+  mut signedIn = signedIn_in
+  mut signingIn = signingIn_in
+  playItem props i
+
+pub def on_Main_DiscoverView_onopentitle_523 inout props:MainProps incognito_in:bool=false query_in:String="" id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut query = query_in
+  openTitleId props (id.to_str) "${false}"
+
+pub def on_Main_DiscoverView_onstreamtitle_524 inout props:MainProps incognito_in:bool=false query_in:String="" id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut query = query_in
+  openTitleId props (id.to_str) "${true}"
+
+pub def on_Main_DiscoverView_onvisiblechanged_525 inout props:MainProps incognito_in:bool=false query_in:String="" -> ()
+  mut incognito = incognito_in
+  mut query = query_in
+  if ((props.visible and (rows == "")) and ((props.m.get "signedIn").is_truthy))
+    reload props
+
+pub def on_Main_DiscoverView_onincognitochanged_528 inout props:MainProps incognito_in:bool=false query_in:String="" -> ()
+  mut incognito = incognito_in
+  mut query = query_in
+  if (((not incognito) and browsing) and (((browsing.key == "genre_erotica") or (browseGenre == "Erotica"))))
+    browsing = ""
+    browsing
+  if ((rows != "") and ((props.m.get "signedIn").is_truthy))
+    reload props
+  else
+    genres = []
+    genres
+
+pub def on_Main_CalendarView_onopentitle_534 inout props:MainProps incognito_in:bool=false id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  openTitleId props (id.to_str) "${false}"
+
+pub def on_Main_HistoryView_onopentitle_535 inout props:MainProps incognito_in:bool=false id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  openTitleId props (id.to_str) "${false}"
+
+pub def on_Main_DownloadsView_onopentitle_537 inout props:MainProps incognito_in:bool=false id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  openTitleId props (id.to_str) "${false}"
+
+pub def on_Main_LibraryView_onopen_545 inout props:MainProps incognito_in:bool=false kind_in:String="" query_in:String="" i:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut kind = kind_in
+  mut query = query_in
+  openItem props i
+
+pub def on_Main_LibraryView_onplay_546 inout props:MainProps incognito_in:bool=false kind_in:String="" query_in:String="" i:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut kind = kind_in
+  mut query = query_in
+  playItem props i
+
+pub def on_Main_TitleView_onplay_553 inout props:MainProps incognito_in:bool=false titleId_in:String="" req:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut titleId = titleId_in
+  play props (req.to_str)
+
+pub def on_Main_TitleView_onback_554 inout props:MainProps incognito_in:bool=false titleId_in:String="" -> ()
+  mut incognito = incognito_in
+  mut titleId = titleId_in
+  back props
+
+pub def on_Main_TitleView_onsources_555 inout props:MainProps incognito_in:bool=false titleId_in:String="" t:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut titleId = titleId_in
+  ()
+
+pub def on_Main_DownloadsStrip_onshowall_566 inout props:MainProps incognito_in:bool=false live_in:String="" -> ()
+  mut incognito = incognito_in
+  mut live = live_in
+  open = false
+  open
+  go props "downloads"
+
+pub def on_Main_DownloadsStrip_onopentitle_567 inout props:MainProps incognito_in:bool=false live_in:String="" id:json.Json=json.null_val -> ()
+  mut incognito = incognito_in
+  mut live = live_in
+  open = false
+  open
+  openTitleId props (id.to_str) "${false}"
+
+pub def on_Main_onDownloadsOpen inout props:MainProps incognito_in:bool=false -> ()
+  mut incognito = incognito_in
+  ()
+  ()
+  ()
+
+pub def on_Main_PlayerView_onclosed_584 inout props:MainProps -> ()
+  if (props.visibility == 2)
+    ()
+  if (props.page == "home")
+    ()
+  if (props.openTitle != 0)
+    ()
+
+pub def on_Main_SourcesSheet_onstream_594 inout props:MainProps req:json.Json=json.null_val -> ()
+  play props (req.to_str)
+
+pub def on_Main_Welcome_onfinished_598 inout props:MainProps -> ()
+  putSetting props "welcomed" "${true}"
+
+pub def on_Main_PushButton_onclicked_603 inout props:MainProps primary_in:String="" -> ()
+  mut primary = primary_in
+  ()
+
+pub def on_Main_ontriggered_616 inout props:MainProps -> ()
+  if (props.testWait > 0)
+    props.testWait -= 1
+    props.testWait
+    return ()
+  if ((props.m.get "starting").is_truthy)
+    return ()
+  if (not (props.testSteps.length != 0))
+    ()
+    if (not props.shotPath.is_empty)
+      ()
+    ()
+    return ()
+  mut s = (props.testSteps.at 0)
+  _qarr0 = [((s.to_str).string.split "=")[0], (((s.to_str).string.split "=")[1:].string.join "=")]
+  mut cmd = (_qarr0.at 0)
+  mut arg = (_qarr0.at 1)
+  print "matinee test:"
+  props.testWait = 4
+  props.testWait
+  _qsw1 = cmd
+  if (((_qsw1.to_str) == "page"))
+    go props (arg.to_str)
+  elif (((_qsw1.to_str) == "keyguide"))
+    ()
+  elif (((_qsw1.to_str) == "title"))
+    props.titleStack = (json.from_array [(json.from_f64 (arg.to_f64))])
+    props.titleStack
+  elif (((_qsw1.to_str) == "search"))
+    ()
+  elif (((_qsw1.to_str) == "play"))
+    play props ((json.parse (arg.to_str)).to_str)
+  elif (((_qsw1.to_str) == "act"))
+    act props (arg.to_str)
+  elif (((_qsw1.to_str) == "crop"))
+    if ("".is_empty)
+      ()
+  elif (((_qsw1.to_str) == "controls"))
+    ()
+  elif (((_qsw1.to_str) == "calmode"))
+    ()
+  elif (((_qsw1.to_str) == "subpanel"))
+    ()
+  elif (((_qsw1.to_str) == "info"))
+    ()
+  elif (((_qsw1.to_str) == "subscale"))
+    ()
+  elif (((_qsw1.to_str) == "size"))
+    _qarr2 = (((arg.to_str).string.split "x").map (fn (_qn:json.Json) = _qn))
+    mut w = if (_qarr2.length > 0) == true then _qarr2[0] else ""
+    mut h = if (_qarr2.length > 1) == true then _qarr2[1] else ""
+    props.width = (w.parse[i64] ?? 0)
+    props.width
+    props.height = (h.parse[i64] ?? 0)
+    props.height
+    break
+  elif (((_qsw1.to_str) == "genre"))
+    ()
+  elif (((_qsw1.to_str) == "signin"))
+    _qarr3 = ((arg.to_str).string.split ":")
+    mut u = if (_qarr3.length > 0) == true then _qarr3[0] else ""
+    mut pw = if (_qarr3.length > 1) == true then _qarr3[1] else ""
+    mut dn = if (_qarr3.length > 2) == true then _qarr3[2] else ""
+    Async.call props.m (fn (k) = json.null_val) (fn (r) = print "matinee test: signed in:")
+    break
+  elif (((_qsw1.to_str) == "mpv"))
+    i = (str_index_of (arg.to_str) ":")
+    ()
+    break
+  elif (((_qsw1.to_str) == "wait"))
+    props.testWait = ((trunc_i32 ((((if (arg.is_truthy) == true then (arg.to_i64) else 8)) as f64))) as i64)
+    props.testWait
+  elif (((_qsw1.to_str) == "shot"))
+    ()
+  elif (((_qsw1.to_str) == "sheet"))
+    mut sh = Dict { "settings": "", "help": "", "welcome": "", "signin": "", "about": "" }
+    (_qml_dict_get sh (arg.to_str) "").open
+    break
+
+pub def on_Main_onpagechanged_75 inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_ontitlestackchanged_76 inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_onsidebarshownchanged_77 inout props:MainProps -> ()
+  saveSession props
+
+pub def on_Main_component_oncompleted_145 inout props:MainProps -> ()
+  App.m = props.m
+  App.m
+  App.toaster = (fn (msg, isError) = ())
+  App.toaster
+  App.keyGuider = (fn (service, done) = ())
+  App.keyGuider
+  Async.onError = (fn (e) = ())
+  Async.onError
+  ()
+  ()
+  ()
+  ()
+  if props.testing
+    ()
+
+pub def on_Main_onclosing_179 inout props:MainProps -> ()
+  saveSession props
+  props.quitting = true
+  props.quitting
+  if false
+    ()
+
+pub def on_Main_onvisiblechanged_278 inout props:MainProps -> ()
+  if props.visible
+    ()
+
+pub def render_Main props_in:MainProps -> ui.El
+  mut props = props_in
+  mut windowPlace = json.empty_obj
+  mut lastSession = json.empty_obj
+  if not props.m.is_truthy
+    props.m = json.empty_obj
+  mut firstSignIn = json.empty_obj
+  mut testTimer = json.empty_obj
+  props.sessionInTests = (((env_get "MATINEE_TEST_RESTORE") ?? "") == "1")
+  props.settings = (json.parse (if ((props.m.get "settingsJson").is_truthy) == true then ((props.m.get "settingsJson").to_str) else "{}"))
+  props.me = (json.parse (if ((props.m.get "meJson").is_truthy) == true then ((props.m.get "meJson").to_str) else "{}"))
+  props.openTitle = ((if ((props.titleStack.length != 0)) == true then (props.titleStack.at ((props.titleStack.length - 1))) else (json.from_i64 0)).to_i64)
+  props.anySheet = ((((((false or false) or false) or false) or true) or false) or true)
+  props.menuModel = (json.from_array [(json.from_entries [("title", (json.from_str "Matinee")), ("items", (json.from_str ("${[mk props "about" "About Matinee" "help-about", Dict { "separator": "${true}" }, mk props "settings" "Settings…" "preferences-system|configure", mk props "signout" "Sign Out" "system-log-out" ((props.m.get "signedIn").to_str), Dict { "separator": "${true}" }, mk props "quit" "Quit Matinee" "application-exit"]}")))]), (json.from_entries [("title", (json.from_str "Go")), ("items", (json.from_str ("${[mk props "home" "Home" "go-home", mk props "discover" "Discover" "compass|applications-internet", mk props "movies" "Movies" "video-x-generic", mk props "shows" "Shows" "video-television|video-x-generic", mk props "sports" "Sports" "applications-games|trophy", Dict { "separator": "${true}" }, mk props "calendar" "Calendar" "view-calendar|office-calendar", mk props "history" "History" "document-open-recent", mk props "requests" "Requests" "mail-message|dialog-question", mk props "downloads" "Downloads" "folder-download|download", mk props "server" "Server Settings" "preferences-system|configure", Dict { "separator": "${true}" }, mk props "search" "Search" "edit-find|system-search", mk props "back" "Back" "go-previous" "${(props.titleStack.length > 0)}", mk props "refresh" "Load Again" "view-refresh"]}")))]), (json.from_entries [("title", (json.from_str "View")), ("items", (json.from_str ("${[mk props "sidebar" "Sidebar" "sidebar-show|view-left-pane", mk props "fullscreenwin" "Full Screen" "view-fullscreen"]}")))]), (json.from_entries [("title", (json.from_str "Help")), ("items", (json.from_str ("${[mk props "help" "Matinee Help" "help-about", mk props "shortcutlist" "Keyboard Shortcuts" "input-keyboard|preferences-desktop-keyboard", mk props "welcome" "Welcome Tour" "help-hint|help-about"]}")))])])
+  props.testSpec = "${((env_get "MATINEE_TEST") ?? "")}"
+  props.shotPath = "${((env_get "MATINEE_SCREENSHOT") ?? "")}"
+  props.testing = ((props.testSpec != "") or (props.shotPath != ""))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = AppMenu.default_AppMenu_props
+  _cp0.m = props.m
+  _cp0.id = "accountMenu"
+  _cp0.flat = true
+  _cp0.accent = Theme.accent
+  _cp0.dark = Theme.dark
+  _cp0.popupType = Popup.Item
+  _cp0.model = [(json.from_entries [("title", (json.from_str "Account")), ("items", (json.from_str ("${[mk props "incognito" "Incognito" "view-hidden|view-private", Dict { "separator": "${true}", "inWindow": "${((App.role == "owner") or (App.role == "adult"))}" }, mk props "server" "Server Settings…" "preferences-system|configure", mk props "settings" "App Settings…" "preferences-desktop|configure", Dict { "separator": "${true}" }, mk props "signin" "Switch Server or Account…" "system-switch-user|user-identity", mk props "signout" "Sign Out" "system-log-out"]}")))])]
+  _cp0.action = "Main:ontriggered"
+  accountMenu = _cp0
+  mut _cel1 = AppMenu.render_AppMenu _cp0
+  if _cp0.visible
+    _cel1.id = "accountMenu"
+  mut _cp2 = AppMenu.default_AppMenu_props
+  _cp2.m = props.m
+  _cp2.id = "appMenu"
+  _cp2.model = props.menuModel
+  _cp2.action = "Main:ontriggered"
+  _cp2.accent = Theme.accent
+  _cp2.dark = Theme.dark
+  _cp2.popupType = Popup.Item
+  appMenu = _cp2
+  mut _cel3 = AppMenu.render_AppMenu _cp2
+  if _cp2.visible
+    _cel3.id = "appMenu"
+  mut _rep4: Array[ui.El] = []
+  mut _ridx5: i64 = 0
+  for _rmd6 in (["home", "discover", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"].map (fn (_rmds:String) = json.from_str _rmds))
+    mut modelData = _rmd6
+    mut index = _ridx5
+    _ridx5 += 1
+    _rep4.push (ui.Box)
+  mut _cp7 = ChromeTitleArea.default_ChromeTitleArea_props
+  _cp7.m = props.m
+  _cp7.anchors_fill = "parent"
+  _cp7.window = (_qml_parse_color "${props}" ui.color_none)
+  _cp7.menuDark = Theme.dark
+  _cp7.menuAccent = Theme.accent
+  mut _cel8 = ChromeTitleArea.render_ChromeTitleArea _cp7
+  if _cp7.visible
+    _cel8.anchors_fill = "parent"
+  mut _cp9 = ChromeButtons.default_ChromeButtons_props
+  _cp9.m = props.m
+  _cp9.id = "winButtons"
+  _cp9.window = (_qml_parse_color "${props}" ui.color_none)
+  _cp9.fg = Theme.fg
+  _cp9.bg = (_qml_parse_color "${Theme.toolbar}" ui.color_none)
+  winButtons = _cp9
+  mut _cel10 = ChromeButtons.render_ChromeButtons _cp9
+  if _cp9.visible
+    _cel10.id = "winButtons"
+    _cel10.anchor_right = "parent.right"
+    _cel10.anchor_vcenter = "parent.verticalCenter"
+  mut _cp11 = GButton.default_GButton_props
+  _cp11.m = props.m
+  _cp11.iconName = "sidebar-show|view-left-pane"
+  _cp11.tip = "Show or hide the sidebar"
+  _cp11.checked = props.sidebarShown
+  _cp11.action = "Main:onclicked"
+  _cel12 = GButton.render_GButton _cp11
+  mut _cp13 = GButton.default_GButton_props
+  _cp13.m = props.m
+  _cp13.iconName = "go-previous"
+  _cp13.enabled = (props.titleStack.length > 0)
+  _cp13.tip = Help.tip "Back" "back"
+  _cp13.action = "Main:onclicked"
+  _cel14 = GButton.render_GButton _cp13
+  mut _cp15 = GLabel.default_GLabel_props
+  _cp15.m = props.m
+  _cp15.leftPadding = 6
+  _cp15.text = (_qml_dict_get (Dict { "home": "Home", "discover": "Discover", "movies": "Movies", "shows": "Shows", "sports": "Sports", "search": "Search", "calendar": "Calendar", "history": "History", "requests": "Requests", "downloads": "Downloads", "server": "Server Settings" }) props.page "")
+  mut _cel16 = GLabel.render_GLabel _cp15
+  if _cp15.visible
+    _cel16.anchor_vcenter = "parent.verticalCenter"
+  mut _cp17 = GTip.default_GTip_props
+  _cp17.m = props.m
+  _cp17.visible = props.hovered
+  _cp17.text = "Incognito is on: nothing you watch here goes into your history. Click to turn it off."
+  _cel18 = GTip.render_GTip _cp17
+  mut _cp19 = GIcon.default_GIcon_props
+  _cp19.m = props.m
+  _cp19.anchors_center_in = "parent"
+  _cp19.name = Theme.glyph "view-hidden|view-private"
+  _cp19.size = 16
+  _cp19.tint = (ui.rgb 255 138 153)
+  mut _cel20 = GIcon.render_GIcon _cp19
+  if _cp19.visible
+    _cel20.anchors_center_in = "parent"
+  mut _cp21 = GField.default_GField_props
+  _cp21.m = props.m
+  _cp21.id = "search"
+  _cp21.width = ((trunc_i32 (((((220 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cp21.iconName = "edit-find|system-search"
+  _cp21.tip = Help.tip "Find a title by name" "search"
+  _cp21.clearable = true
+  _cp21.placeholderText = (if ((props.page == "discover")) == true then "Search every movie and show" else "Search the library")
+  _cp21.action = "Main:ontextchanged"
+  _cp21.action = "Main:keys_onescapepressed"
+  search = _cp21
+  mut _cel22 = GField.render_GField _cp21
+  if _cp21.visible
+    _cel22.id = "search"
+  mut _cp23 = GButton.default_GButton_props
+  _cp23.m = props.m
+  _cp23.id = "menuButton"
+  _cp23.iconName = "open-menu|application-menu"
+  _cp23.tip = "Menu"
+  _cp23.action = "Main:onclicked"
+  menuButton = _cp23
+  mut _cel24 = GButton.render_GButton _cp23
+  if _cp23.visible
+    _cel24.id = "menuButton"
+  mut _cp25 = GLabel.default_GLabel_props
+  _cp25.m = props.m
+  _cp25.leftPadding = 8
+  _cp25.text = "Library"
+  _cp25.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp25.height = Theme.sidebarRow
+  _cel26 = GLabel.render_GLabel _cp25
+  mut _rep27: Array[ui.El] = []
+  mut _ridx28: i64 = 0
+  for _rmd29 in [Dict { "id": "home", "text": "Home", "icon": "go-home", "tip": "What you're watching and what's new" }, Dict { "id": "discover", "text": "Discover", "icon": "compass|applications-internet", "tip": "Trending, popular and coming soon, in the library or not: add or stream anything" }, Dict { "id": "movies", "text": "Movies", "icon": "video-x-generic", "tip": "Every movie" }, Dict { "id": "shows", "text": "Shows", "icon": "video-television|video-x-generic", "tip": "Every show" }, Dict { "id": "sports", "text": "Sports", "icon": "applications-games|trophy", "tip": "Leagues and events" }]
+    mut modelData = _rmd29
+    mut index = _ridx28
+    _ridx28 += 1
+    mut current = (props.page == (_qml_dict_get modelData "id" ""))
+    mut _cp30 = GIcon.default_GIcon_props
+    _cp30.m = props.m
+    _cp30.name = Theme.glyph (_qml_dict_get modelData "icon" "")
+    _cp30.size = 16
+    _cp30.tint = (_qml_parse_color "${Theme.accent}" ui.color_none)
+    mut _cel31 = GIcon.render_GIcon _cp30
+    if _cp30.visible
+      _cel31.anchor_vcenter = "parent.verticalCenter"
+    mut _cp32 = GLabel.default_GLabel_props
+    _cp32.m = props.m
+    _cp32.text = (_qml_dict_get modelData "text" "")
+    mut _cel33 = GLabel.render_GLabel _cp32
+    if _cp32.visible
+      _cel33.anchor_vcenter = "parent.verticalCenter"
+    mut _cp34 = GTip.default_GTip_props
+    _cp34.m = props.m
+    _cp34.visible = props.hovered
+    _cp34.text = Help.tip (_qml_dict_get props.modelData "tip" "") (_qml_dict_get props.modelData "id" "")
+    _cel35 = GTip.render_GTip _cp34
+    _rep27.push (ui.Rectangle width=props.width height=Theme.sidebarRow radius=Theme.radius bg=(_qml_parse_color "${(if (current) == true then Theme.selectedInactive else (if (props.hovered) == true then Theme.hover else ui.color_none))}" ui.color_none) children=[ui.MouseArea id="rowHover", ui.MouseArea action="Main:ontapped", ui.Row pos_x=8 anchor_vcenter="parent.verticalCenter" spacing=8 children=[_cel31, _cel33], _cel35])
+  mut _cp36 = GLabel.default_GLabel_props
+  _cp36.m = props.m
+  _cp36.leftPadding = 8
+  _cp36.text = "Activity"
+  _cp36.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp36.height = Theme.sidebarRow
+  _cel37 = GLabel.render_GLabel _cp36
+  mut _rep38: Array[ui.El] = []
+  mut _ridx39: i64 = 0
+  for _rmd40 in (([Dict { "id": "calendar", "text": "Calendar", "icon": "view-calendar|office-calendar", "tip": "Episodes, movies and games coming up", "owner": "${false}" }, Dict { "id": "history", "text": "History", "icon": "document-open-recent|appointment-recurring", "tip": "What you watched, and Clear History", "owner": "${false}" }, Dict { "id": "requests", "text": "Requests", "icon": "mail-message|dialog-question", "tip": "What the family asked for", "owner": "${false}" }, Dict { "id": "downloads", "text": "Downloads", "icon": "folder-download|download", "tip": "What qBittorrent and Premiumize are fetching", "owner": "${true}" }, Dict { "id": "server", "text": "Server Settings", "icon": "preferences-system|configure", "tip": "Everything the server does, explained", "owner": "${true}" }].filter (fn (x) = ((not ((x.get "owner").is_truthy)) or (App.role == "owner")))).items)
+    mut modelData = _rmd40
+    mut index = _ridx39
+    _ridx39 += 1
+    mut current = ((props.page == ((modelData.get "id").to_str)) and (props.openTitle == 0))
+    mut _cp41 = GIcon.default_GIcon_props
+    _cp41.m = props.m
+    _cp41.name = Theme.glyph (modelData.get "icon")
+    _cp41.size = 16
+    _cp41.tint = (_qml_parse_color "${Theme.accent}" ui.color_none)
+    mut _cel42 = GIcon.render_GIcon _cp41
+    if _cp41.visible
+      _cel42.anchor_vcenter = "parent.verticalCenter"
+    mut _cp43 = GLabel.default_GLabel_props
+    _cp43.m = props.m
+    _cp43.text = ((modelData.get "text").to_str)
+    mut _cel44 = GLabel.render_GLabel _cp43
+    if _cp43.visible
+      _cel44.anchor_vcenter = "parent.verticalCenter"
+    mut _cp45 = GTip.default_GTip_props
+    _cp45.m = props.m
+    _cp45.visible = props.hovered
+    _cp45.text = ((props.modelData.get "tip").to_str)
+    _cel46 = GTip.render_GTip _cp45
+    _rep38.push (ui.Rectangle width=props.width height=Theme.sidebarRow radius=Theme.radius bg=(_qml_parse_color "${(if (current) == true then Theme.selectedInactive else (if (props.hovered) == true then Theme.hover else ui.color_none))}" ui.color_none) children=[ui.MouseArea id="rowHover2", ui.MouseArea action="Main:ontapped", ui.Row pos_x=8 anchor_vcenter="parent.verticalCenter" spacing=8 children=[_cel42, _cel44], _cel46])
+  mut _cp47 = GTip.default_GTip_props
+  _cp47.m = props.m
+  _cp47.visible = (props.hovered and (not accountMenu.visible))
+  _cp47.text = "Your account: Incognito, settings, sign out"
+  _cel48 = GTip.render_GTip _cp47
+  mut _cp49 = GLabel.default_GLabel_props
+  _cp49.m = props.m
+  _cp49.anchors_center_in = "parent"
+  _cp49.text = (_qml_char_at ((if ((props.me.get "display_name").is_truthy) == true then ((props.me.get "display_name").to_str) else "?")) 0).to_upper
+  _cp49.color = (ui.rgb 255 255 255)
+  mut _cel50 = GLabel.render_GLabel _cp49
+  if _cp49.visible
+    _cel50.anchors_center_in = "parent"
+  mut _cp51 = GLabel.default_GLabel_props
+  _cp51.m = props.m
+  _cp51.text = (if ((props.me.get "display_name").is_truthy) == true then ((props.me.get "display_name").to_str) else "")
+  _cp51.width = ((if (props.width > 0) == true then props.width else 120) - 80)
+  _cel52 = GLabel.render_GLabel _cp51
+  mut _cp53 = GLabel.default_GLabel_props
+  _cp53.m = props.m
+  _cp53.text = (if (((props.me.get "private").is_truthy)) == true then "Incognito" else ((if ((App.role == "owner")) == true then "Owner" else (if ((App.role == "adult")) == true then "Adult" else (if ((App.role == "kid")) == true then "Kid" else "")))))
+  _cp53.color = (if (((props.me.get "private").is_truthy)) == true then (ui.rgb 255 179 189) else Theme.fgTertiary)
+  _cel54 = GLabel.render_GLabel _cp53
+  mut _cp55 = HomeView.default_HomeView_props
+  _cp55.m = props.m
+  _cp55.id = "homeView"
+  _cp55.signedIn = (props.m.get "signedIn")
+  _cp55.signingIn = (props.m.get "starting")
+  _cp55.action = "Main:onsigninwanted"
+  _cp55.anchors_fill = "parent"
+  _cp55.visible = ((props.page == "home") and (props.openTitle == 0))
+  _cp55.action = "Main:onopen"
+  _cp55.action = "Main:onplay"
+  homeView = _cp55
+  mut _cel56 = HomeView.render_HomeView _cp55
+  if _cp55.visible
+    _cel56.id = "homeView"
+    _cel56.anchors_fill = "parent"
+  mut incognito = (((props.me.get "private").is_truthy) == true)
+  mut _cp57 = DiscoverView.default_DiscoverView_props
+  _cp57.m = props.m
+  _cp57.id = "discoverView"
+  _cp57.anchors_fill = "parent"
+  _cp57.visible = ((props.page == "discover") and (props.openTitle == 0))
+  _cp57.query = (if ((props.page == "discover")) == true then search.text else "")
+  _cp57.action = "Main:onopentitle"
+  _cp57.action = "Main:onstreamtitle"
+  _cp57.action = "Main:onvisiblechanged"
+  _cp57.action = "Main:onincognitochanged"
+  discoverView = _cp57
+  mut _cel58 = DiscoverView.render_DiscoverView _cp57
+  if _cp57.visible
+    _cel58.id = "discoverView"
+    _cel58.anchors_fill = "parent"
+  mut _cp59 = CalendarView.default_CalendarView_props
+  _cp59.m = props.m
+  _cp59.id = "calendarView"
+  _cp59.anchors_fill = "parent"
+  _cp59.visible = ((props.page == "calendar") and (props.openTitle == 0))
+  _cp59.action = "Main:onopentitle"
+  calendarView = _cp59
+  mut _cel60 = CalendarView.render_CalendarView _cp59
+  if _cp59.visible
+    _cel60.id = "calendarView"
+    _cel60.anchors_fill = "parent"
+  mut _cp61 = HistoryView.default_HistoryView_props
+  _cp61.m = props.m
+  _cp61.id = "historyView"
+  _cp61.anchors_fill = "parent"
+  _cp61.visible = ((props.page == "history") and (props.openTitle == 0))
+  _cp61.action = "Main:onopentitle"
+  historyView = _cp61
+  mut _cel62 = HistoryView.render_HistoryView _cp61
+  if _cp61.visible
+    _cel62.id = "historyView"
+    _cel62.anchors_fill = "parent"
+  mut _cp63 = RequestsView.default_RequestsView_props
+  _cp63.m = props.m
+  _cp63.id = "requestsView"
+  _cp63.anchors_fill = "parent"
+  _cp63.visible = ((props.page == "requests") and (props.openTitle == 0))
+  requestsView = _cp63
+  mut _cel64 = RequestsView.render_RequestsView _cp63
+  if _cp63.visible
+    _cel64.id = "requestsView"
+    _cel64.anchors_fill = "parent"
+  mut _cp65 = DownloadsView.default_DownloadsView_props
+  _cp65.m = props.m
+  _cp65.id = "downloadsView"
+  _cp65.anchors_fill = "parent"
+  _cp65.visible = ((props.page == "downloads") and (props.openTitle == 0))
+  _cp65.action = "Main:onopentitle"
+  downloadsView = _cp65
+  mut _cel66 = DownloadsView.render_DownloadsView _cp65
+  if _cp65.visible
+    _cel66.id = "downloadsView"
+    _cel66.anchors_fill = "parent"
+  mut _cp67 = ServerSettingsView.default_ServerSettingsView_props
+  _cp67.m = props.m
+  _cp67.id = "serverView"
+  _cp67.anchors_fill = "parent"
+  _cp67.visible = ((props.page == "server") and (props.openTitle == 0))
+  serverView = _cp67
+  mut _cel68 = ServerSettingsView.render_ServerSettingsView _cp67
+  if _cp67.visible
+    _cel68.id = "serverView"
+    _cel68.anchors_fill = "parent"
+  mut _cp69 = LibraryView.default_LibraryView_props
+  _cp69.m = props.m
+  _cp69.id = "libraryView"
+  _cp69.anchors_fill = "parent"
+  _cp69.visible = (((_qml_arr_index_str ["movies", "shows", "sports", "search"] props.page) >= 0) and (props.openTitle == 0))
+  _cp69.kind = (_qml_dict_get (Dict { "movies": "movie", "shows": "series", "sports": "sports", "search": "" }) props.page "")
+  _cp69.query = (if ((props.page == "search")) == true then search.text else "")
+  _cp69.action = "Main:onopen"
+  _cp69.action = "Main:onplay"
+  libraryView = _cp69
+  mut _cel70 = LibraryView.render_LibraryView _cp69
+  if _cp69.visible
+    _cel70.id = "libraryView"
+    _cel70.anchors_fill = "parent"
+  mut _cp71 = TitleView.default_TitleView_props
+  _cp71.m = props.m
+  _cp71.id = "titleView"
+  _cp71.anchors_fill = "parent"
+  _cp71.visible = (props.openTitle != 0)
+  _cp71.titleId = props.openTitle
+  _cp71.action = "Main:onplay"
+  _cp71.action = "Main:onback"
+  _cp71.action = "Main:onsources"
+  titleView = _cp71
+  mut _cel72 = TitleView.render_TitleView _cp71
+  if _cp71.visible
+    _cel72.id = "titleView"
+    _cel72.anchors_fill = "parent"
+  mut _cp73 = DownloadsStrip.default_DownloadsStrip_props
+  _cp73.m = props.m
+  _cp73.id = "downloadsStrip"
+  _cp73.z = 50
+  _cp73.live = (((((props.m.get "signedIn").is_truthy) and (App.role == "owner")) and (not false)) and (props.page != "downloads"))
+  _cp73.action = "Main:onshowall"
+  _cp73.action = "Main:onopentitle"
+  downloadsStrip = _cp73
+  mut _cel74 = DownloadsStrip.render_DownloadsStrip _cp73
+  if _cp73.visible
+    _cel74.id = "downloadsStrip"
+    _cel74.anchor_right = "parent.right"
+    _cel74.anchor_bottom = "parent.bottom"
+    _cel74.margin_right = 16
+    _cel74.margin_bottom = 16
+    _cel74.z_index = 50
+  mut _cp75 = Toast.default_Toast_props
+  _cp75.m = props.m
+  _cp75.id = "toast"
+  _cp75.z = 50
+  toast = _cp75
+  mut _cel76 = Toast.render_Toast _cp75
+  if _cp75.visible
+    _cel76.id = "toast"
+    _cel76.anchor_hcenter = "parent.horizontalCenter"
+    _cel76.anchor_bottom = "parent.bottom"
+    _cel76.margin_bottom = 24
+    _cel76.z_index = 50
+  mut _cp77 = PlayerView.default_PlayerView_props
+  _cp77.m = props.m
+  _cp77.id = "player"
+  _cp77.anchors_fill = "parent"
+  _cp77.visible = props.active
+  _cp77.action = "Main:onclosed"
+  player = _cp77
+  mut _cel78 = PlayerView.render_PlayerView _cp77
+  if _cp77.visible
+    _cel78.id = "player"
+    _cel78.anchors_fill = "parent"
+  mut _cp79 = SignInSheet.default_SignInSheet_props
+  _cp79.m = props.m
+  _cp79.id = "signIn"
+  signIn = _cp79
+  mut _cel80 = SignInSheet.render_SignInSheet _cp79
+  if _cp79.visible
+    _cel80.id = "signIn"
+  mut _cp81 = SourcesSheet.default_SourcesSheet_props
+  _cp81.m = props.m
+  _cp81.id = "sourcesSheet"
+  _cp81.action = "Main:onstream"
+  sourcesSheet = _cp81
+  mut _cel82 = SourcesSheet.render_SourcesSheet _cp81
+  if _cp81.visible
+    _cel82.id = "sourcesSheet"
+  mut _cp83 = SettingsSheet.default_SettingsSheet_props
+  _cp83.m = props.m
+  _cp83.id = "settingsSheet"
+  settingsSheet = _cp83
+  mut _cel84 = SettingsSheet.render_SettingsSheet _cp83
+  if _cp83.visible
+    _cel84.id = "settingsSheet"
+  mut _cp85 = KeyGuide.default_KeyGuide_props
+  _cp85.m = props.m
+  _cp85.id = "keyGuide"
+  keyGuide = _cp85
+  mut _cel86 = KeyGuide.render_KeyGuide _cp85
+  if _cp85.visible
+    _cel86.id = "keyGuide"
+  mut _cp87 = HelpWindow.default_HelpWindow_props
+  _cp87.m = props.m
+  _cp87.id = "helpWindow"
+  helpWindow = _cp87
+  mut _cel88 = HelpWindow.render_HelpWindow _cp87
+  if _cp87.visible
+    _cel88.id = "helpWindow"
+  mut _cp89 = Welcome.default_Welcome_props
+  _cp89.m = props.m
+  _cp89.id = "welcome"
+  _cp89.action = "Main:onfinished"
+  welcome = _cp89
+  mut _cel90 = Welcome.render_Welcome _cp89
+  if _cp89.visible
+    _cel90.id = "welcome"
+  mut _cp91 = Sheet.default_Sheet_props
+  _cp91.m = props.m
+  _cp91.id = "aboutSheet"
+  _cp91.title = "Matinee"
+  _cp91.message = "Your home media library on the desktop: browse, play straight from the server with mpv, pick up where you left off.\nVersion 0.1.0"
+  mut _cp92 = PushButton.default_PushButton_props
+  _cp92.m = props.m
+  _cp92.primary = true
+  _cp92.text = "OK"
+  _cp92.action = "Main:onclicked"
+  _cel93 = PushButton.render_PushButton _cp92
+  _cp91.buttons = [_cel93]
+  aboutSheet = _cp91
+  mut _cel94 = Sheet.render_Sheet _cp91
+  if _cp91.visible
+    _cel94.id = "aboutSheet"
+  mut _cp95 = ChromeResizeEdges.default_ChromeResizeEdges_props
+  _cp95.m = props.m
+  _cp95.anchors_fill = "parent"
+  _cp95.z = 10000
+  _cp95.window = (_qml_parse_color "${props}" ui.color_none)
+  mut _cel96 = ChromeResizeEdges.render_ChromeResizeEdges _cp95
+  if _cp95.visible
+    _cel96.anchors_fill = "parent"
+    _cel96.z_index = 10000
+  mut _rkids97: Array[ui.El] = [_cel1, ui.MenuBar action="Main:ontriggered", _cel3, ui.Column children=_rep4, (if ((not false)) == true then (ui.Box id="shell" anchors_fill="parent" margin_top=((trunc_i32 0.001) as i64) children=[ui.Rectangle id="toolbar" width=props.width height=Theme.toolbarHeight bg=(_qml_parse_color "${Theme.toolbar}" ui.color_none) children=[ui.Rectangle anchor_bottom="parent.bottom" width=props.width height=1 bg=(_qml_parse_color "${Theme.separator}" ui.color_none), _cel8, _cel10, ui.Row anchor_left="parent.left" margin_left=10 anchor_vcenter="parent.verticalCenter" spacing=8 children=[_cel12, _cel14, _cel16], ui.Row anchor_right="winButtons.left" margin_right=12 anchor_vcenter="parent.verticalCenter" spacing=8 children=[(if ((((props.me.get "private").is_truthy) == true)) == true then (ui.Box id="incognito" anchor_vcenter="parent.verticalCenter" width=Theme.controlHeight height=Theme.controlHeight action="Main:onclicked" children=[ui.Rectangle radius=(props.height / 2) bg=(if (props.hovered) == true then (ui.rgb 91 18 34) else ui.color_none), ui.Box children=[_cel20], _cel18]) else (ui.Box width=0 height=0)), _cel22, _cel24]], (if ((props.width > 0)) == true then (ui.Rectangle id="sidebar" anchor_top="toolbar.bottom" anchor_bottom="parent.bottom" width=((trunc_i32 ((if (props.sidebarShown) == true then (((trunc_i32 (((((190 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) else 0.0))) as i64) bg=(_qml_parse_color "${Theme.sidebar}" ui.color_none) clip=true children=[ui.Rectangle anchor_right="parent.right" width=1 height=props.height bg=(_qml_parse_color "${Theme.separator}" ui.color_none), ui.Column pos_x=10 pos_y=12 width=(props.width - 20) spacing=2 children=[_cel26, ui.Column children=_rep27, ui.Box width=1 height=12, _cel37, ui.Column children=_rep38], (if (((props.m.get "signedIn").is_truthy)) == true then (ui.Box id="meButton" anchor_bottom="parent.bottom" margin_bottom=8 pos_x=8 width=(props.width - 16) height=((trunc_i32 (((((40 * Theme.pt)) as f64)) + 0.5)) as i64) action="Main:onclicked" children=[ui.Rectangle radius=Theme.radius bg=(_qml_parse_color "${(if ((props.pressed or accountMenu.visible)) == true then Theme.pressed else (if (props.hovered) == true then Theme.hover else ui.color_none))}" ui.color_none), ui.Row spacing=8 pad_left=8 children=[ui.Rectangle anchor_vcenter="parent.verticalCenter" width=26 height=26 radius=13 bg=(_qml_parse_color "${Theme.accent}" ui.color_none) children=[_cel50], ui.Column anchor_vcenter="parent.verticalCenter" children=[_cel52, _cel54]], _cel48]) else (ui.Box width=0 height=0))]) else (ui.Box width=0 height=0)), ui.Box id="content" anchor_top="toolbar.bottom" anchor_bottom="parent.bottom" anchor_left="sidebar.right" anchor_right="parent.right" clip=true children=[_cel56, _cel58, _cel60, _cel62, _cel64, _cel66, _cel68, _cel70, _cel72, _cel74], _cel76]) else (ui.Box width=0 height=0)), _cel78, _cel80, _cel82, _cel84, _cel86, _cel88, _cel90, _cel94, _cel96]
+  for _rk in props.children
+    _rkids97.push _rk
+  return (ui.Window id="win" width=1280 height=820 title=(if ((player.active and player.info)) == true then "${player.info.title} — Matinee" else "Matinee") has_bg=true bg=(if (player.active) == true then (ui.rgb 0 0 0) else Theme.window) children=_rkids97)
+
+pub def render -> ui.El
+  return (render_Main default_Main_props)
+

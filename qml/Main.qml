@@ -218,7 +218,7 @@ ApplicationWindow {
             mk("fullscreenwin", "Full Screen", "view-fullscreen")
         ] },
         { title: "Help", items: [
-            mk("help", "Matinee Help", "help-contents|help-about"),
+            mk("help", "Matinee Help", "help-about"),
             mk("shortcutlist", "Keyboard Shortcuts", "input-keyboard|preferences-desktop-keyboard"),
             mk("welcome", "Welcome Tour", "help-hint|help-about")
         ] }
