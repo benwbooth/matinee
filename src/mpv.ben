@@ -568,6 +568,7 @@ pub struct MpvPlayer
   gl_pbo: i64
   gl_pbo_size: i64
   gl_sync: i64
+  gl_sync_ms: i64
   ready: bool
   paused: bool
   position: f64
@@ -616,6 +617,7 @@ pub def new_player -> MpvPlayer
     gl_pbo: 0
     gl_pbo_size: 0
     gl_sync: 0
+    gl_sync_ms: 0
     ready: false
     paused: false
     position: 0.0
@@ -1159,7 +1161,7 @@ def _gl_reset_async inout p:MpvPlayer tbl:i64 -> ()
   p.gl_pbo = 0
   p.gl_pbo_size = 0
 
-def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i64 -> bool
+def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i64 can_collect:bool -> bool
   fn_gentex = _mget tbl 32
   fn_bindtex = _mget tbl 33
   fn_teximg = _mget tbl 34
@@ -1234,10 +1236,14 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
       if fst != 36053
         return false
     resized = true
-  # Collect a completed async readback into frame_buf.
+  # Collect a completed async readback into frame_buf when the previous frame has been blitted.
+  bench = ((env.get "MATINEE_BENCH_GL") ?? "") == "1"
   mut ready = false
   if p.gl_sync != 0
+    if not can_collect
+      return false
     mut st: i64 = 0
+    tm0 = if bench then os_monotonic_ms () else 0
     unsafe
       st = _s32_gl (ffi.call3 fn_waitsync p.gl_sync 1 0)
     if st == 37146 or st == 37148
@@ -1251,11 +1257,14 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
         _ = ffi.call2 fn_bindbuf 35051 0
         _ = ffi.call1 fn_delsync p.gl_sync
       p.gl_sync = 0
-      if ready
-        if fn_report != 0
-          unsafe
-            _ = ffi.call1 fn_report p.render_ctx
-        return true
+      if bench
+        tm1 = os_monotonic_ms ()
+        eprintln "GL_COLLECT ms=$tm1 wait_since_submit=${tm0 - p.gl_sync_ms}ms map_copy=${tm1 - tm0}ms"
+      if ready and fn_report != 0
+        unsafe
+          _ = ffi.call1 fn_report p.render_ctx
+      ## Fall through (non-blocking) so if mpv already has the next frame due,
+      ## we kick off its GPU render + PBO readback in parallel with Vulkan present!
     else
       return ready
   mut need_draw = false
@@ -1301,7 +1310,9 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
     ffi.write_i32 params 32 MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME
     ffi.write_i64 params 40 block_target
     ffi.write_i32 params 48 MPV_RENDER_PARAM_INVALID
+    tr0 = if bench then os_monotonic_ms () else 0
     rc = ffi.sext_i32 (ffi.call2 fn_rren p.render_ctx params)
+    tr1 = if bench then os_monotonic_ms () else 0
     ffi.free params
     ffi.free block_target
     ffi.free flip
@@ -1318,6 +1329,10 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
     p.gl_sync = ffi.call2 fn_fencesync 37143 0
     if fn_flush != 0
       _ = ffi.call0 fn_flush
+    if bench
+      tr2 = os_monotonic_ms ()
+      p.gl_sync_ms = tr2
+      eprintln "GL_SUBMIT ms=$tr2 mpv_ren=${tr1 - tr0}ms readpx_flush=${tr2 - tr1}ms"
   ready
 
 def _s32_gl v:i64 -> i64
@@ -1327,7 +1342,7 @@ def _s32_gl v:i64 -> i64
   u
 
 ## Render current video frame into RGBA buffer (for BenUI `CustomSurface`) if mpv has a new frame.
-pub def render_frame inout p:MpvPlayer w:i64 h:i64 -> bool
+pub def render_frame inout p:MpvPlayer w:i64 h:i64 can_collect:bool=true -> bool
   if p.render_ctx == 0 or w <= 0 or h <= 0
     return false
   tbl = _mpv_table
@@ -1336,8 +1351,10 @@ pub def render_frame inout p:MpvPlayer w:i64 h:i64 -> bool
   if fn_rren == 0
     return false
   if p.gl_mode
-    if _render_frame_gl p tbl fn_rup fn_rren w h
+    if _render_frame_gl p tbl fn_rup fn_rren w h can_collect
       return true
+    return false
+  if not can_collect
     return false
   mut need_draw = true
   if fn_rup != 0
