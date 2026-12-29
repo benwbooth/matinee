@@ -108,3 +108,60 @@ test "conditional_sql_bind_handles_none_and_some"
   rows1 = (q1.fetch_all pool).unwrap
   assert_eq rows1.length 1
   assert_eq (rows1[0].get_text_by "name") "two"
+
+struct _ProfileStub
+  id: i64
+  name: String
+  kind: String
+  tags: Array[String]
+
+def _default_profile_stub profiles:Array[_ProfileStub] kind:String -> Option[_ProfileStub]
+  _found = (profiles.find (fn (p) = p.kind == kind)).or_else fn ()
+    profiles.find (fn (p) = p.kind == "any")
+  _found.or_else (fn () = profiles.first)
+
+test "option_ref_or_else_owned_fallback_does_not_null_deref"
+  profiles: Array[_ProfileStub] = [
+    _ProfileStub { id: 1, name: "HD-1080p", kind: "movie", tags: ["1080p", "web"] },
+    _ProfileStub { id: 2, name: "Ultra-4K", kind: "movie", tags: ["2160p", "hdr"] },
+  ]
+  ## Fallback path: find returns None (Option[__ref__[_ProfileStub]]), or_else returns Option[_ProfileStub] from .first
+  p_series = _default_profile_stub profiles "series"
+  assert p_series.is_some
+  ps = p_series.unwrap
+  assert_eq ps.id 1
+  assert_eq ps.name "HD-1080p"
+  assert_eq ps.tags.length 2
+  assert_eq ps.tags[0] "1080p"
+
+  ## Some path: find hits, coerces Option[__ref__[_ProfileStub]] -> Option[_ProfileStub] cleanly
+  p_movie = _default_profile_stub profiles "movie"
+  assert p_movie.is_some
+  pm = p_movie.unwrap
+  assert_eq pm.id 1
+  assert_eq pm.name "HD-1080p"
+
+  ## Chained and_then(find).or_else(default_profile) like Catalog.profile
+  pid_none: Option[i64] = None
+  c1 = pid_none.and_then (fn (id) = profiles.find (fn (p) = p.id == id))
+  r1 = c1.or_else (fn () = _default_profile_stub profiles "series")
+  assert r1.is_some
+  assert_eq r1.unwrap.name "HD-1080p"
+
+  pid_hit: Option[i64] = Some 2
+  c2 = pid_hit.and_then (fn (id) = profiles.find (fn (p) = p.id == id))
+  r2 = c2.or_else (fn () = _default_profile_stub profiles "series")
+  assert r2.is_some
+  assert_eq r2.unwrap.id 2
+  assert_eq r2.unwrap.name "Ultra-4K"
+
+  ## find(...).or_else(fn () = arr.last) and find(...).or(arr.last)
+  r3 = (profiles.find (fn (p) = p.id == 999)).or_else (fn () = profiles.last)
+  assert r3.is_some
+  assert_eq r3.unwrap.id 2
+  assert_eq r3.unwrap.name "Ultra-4K"
+
+  r4 = (profiles.find (fn (p) = p.id == 999)).or profiles.last
+  assert r4.is_some
+  assert_eq r4.unwrap.id 2
+  assert_eq r4.unwrap.name "Ultra-4K"
