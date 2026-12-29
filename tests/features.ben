@@ -1,688 +1,1766 @@
-## 100% Pure-BenLang Per-Feature Verification Suite for `matinee-ben` (ZERO Python!)
-## Compile & run:
-##   timeout 20s /home/ben/.local/bin/ben lang emit-cpp /home/ben/src/matinee-ben/tests/features.ben /tmp/feat_matinee-ben.cpp
-##   g++ -std=c++23 -O2 -pthread -I /tmp/benc_selfhost_bootstrap_test /tmp/feat_matinee-ben.cpp -o /home/ben/src/matinee-ben/tests/features
-##   timeout 30s /home/ben/src/matinee-ben/tests/features
+## Self-contained Pure-BenLang end-to-end feature test suite for matinee-desktop.
+## Zero Python, zero emit-cpp/g++ — compiles natively via `ben lang build` (LLVM 21).
+##
+## Exercises CLI flags, headless mode, Home hero + PosterRow vertical scrolling,
+## sidebar navigation (Movies, Shows, Discover, Downloads, Server Settings),
+## PosterCard -> TitleView + StreamsPanel, Search field typing, AppMenu open/Escape,
+## ChromeTitleArea drag, ChromeButtons window close, Fullscreen toggle (Ctrl+Shift+F),
+## Discover 10x20 load speed budget, libmpv player seeking (click/drag/keys),
+## and player window drag vs click-to-pause against an isolated local mock Matinee
+## HTTP server (self-spawned via `--mock-server`).
+##
+## Build & run:
+##   ben lang build /home/ben/src/matinee/tests/features.ben -o /tmp/matinee_features
+##   BEN_NO_CRASH_UI=1 /tmp/matinee_features
 
 import env
 import ffi
 import fs
+import http
+import json
+import net
+import path
 import process
 import string
+import url
 
-struct FeatureTest
-  suite: String
-  name: String
-  description: String
+def REPO_DIR -> String = "/home/ben/src/matinee"
+def TEST_WAV_DURATION -> i64 = 120
+def WAV_DATA_LEN -> i64 = 8000 * 120
+def WAV_TOTAL_LEN -> i64 = 44 + 8000 * 120
 
-struct FeatureResult
-  status: String
-  message: String
+## ── Shared Data Types ────────────────────────────────────────────────────────
+
+struct MockCard
+  id: i64
+  title: String
+  kind: String
+  year: i64
+  rating_tenths: i64
+  position: i64
 
 struct CmdResult
   rc: i64
-  out: String
+  stdout: String
+  stderr: String
 
-struct ByteBuf
-  ptr: i64
-  size: i64
+struct ProbeResult
+  cmd: CmdResult
+  out_dir: String
+  crashes: Array[String]
+  js_errors: Array[String]
 
-struct PpmImage
-  ok: bool
-  w: i64
-  h: i64
-  data_off: i64
-  buf: ByteBuf
-  err: String
+struct TreeNode
+  path: String
+  node: json.Json
 
-struct UiCache
-  rendered: bool
-  ppm_ok: bool
-  dims_msg: String
-  render_err: String
-  non_bg_ok: bool
-  non_bg_msg: String
-  unique_colors: i64
-  diff_ok: bool
-  diff_msg: String
-  diff_pct: String
+struct Point
+  found: bool
+  x: i64
+  y: i64
 
-def proj_dir -> String
-  "/home/ben/src/matinee-ben"
+struct TestRunner
+  passed: i64
+  failed: i64
+  total: i64
+  failures: Array[String]
 
-def orig_dir -> String
-  "/home/ben/src/matinee"
+## ── Low-Level Helpers ────────────────────────────────────────────────────────
 
-def ben_bin -> String
-  "/home/ben/.local/bin/ben"
-
-def progress_db_bin -> String
-  "/home/ben/src/benos/out/progress_db"
-
-def shot_ppm_path -> String
-  "/tmp/matinee_feat_ui.ppm"
-
-def abs_i64 x:i64 -> i64
-  if x < 0
-    return 0 - x
-  x
-
-def fmt_tenths v:i64 -> String
-  whole = v / 10
-  frac = abs_i64 (v % 10)
-  "$whole.$frac"
-
-def sanitize_msg s:String -> String
-  mut r = s.replace "\n" " | " "\r" "" "\"" "'"
-  if r.length > 180
-    r = r[0:180]
-  r
-
-def first_error_line txt:String -> String
-  for line in txt.lines
-    t = line.trim
-    if (t.contains "error:") or (t.contains "error[E")
-      return sanitize_msg t
-  for line in txt.lines
-    t = line.trim
-    if not t.is_empty
-      return sanitize_msg t
-  ""
-
-def run_sh_capture cmd:String -> CmdResult
-  tmp_out = "/tmp/matinee_feat_cmd.out"
-  full = "($cmd) > '$tmp_out' 2>&1; printf '%d' \$?"
-  res = proc_exec "/bin/sh" ["-c", full]
-  mut rc: i64 = 1
-  if res.is_ok
-    rc = string.parse_i64 ((res.value_or "1").trim) 1
-  out = ((fs.read_text tmp_out) ?? "").trim
-  _ = fs.remove_file tmp_out
-  CmdResult { rc: rc, out: out }
-
-def read_file_bytes path:String -> ByteBuf
-  if not (fs.path_exists path)
-    return ByteBuf { ptr: 0, size: 0 }
-  mut ptr: i64 = 0
-  mut total: i64 = 0
+def _libc sym:String -> i64
   unsafe
     h = ffi.dlopen ""
-    fn_open = ffi.dlsym h "open"
-    fn_lseek = ffi.dlsym h "lseek"
-    fn_read = ffi.dlsym h "read"
-    fn_close = ffi.dlsym h "close"
-    if fn_open != 0 and fn_lseek != 0 and fn_read != 0 and fn_close != 0
-      fd_raw = ffi.call2 fn_open (ffi.cstr path) 0
-      fd_u = fd_raw & 4294967295
-      mut fd = fd_u
-      if fd_u >= 2147483648
-        fd = fd_u - 4294967296
-      if fd >= 0
-        sz = ffi.call3 fn_lseek fd 0 2
-        _ = ffi.call3 fn_lseek fd 0 0
-        if sz > 0
-          buf = ffi.alloc sz
-          if buf != 0
-            mut off: i64 = 0
-            while off < sz
-              n = ffi.call3 fn_read fd (buf + off) (sz - off)
-              if n <= 0
-                break
-              off += n
-            ptr = buf
-            total = off
-        _ = ffi.call1 fn_close fd
-  ByteBuf { ptr: ptr, size: total }
+    ffi.dlsym h sym
 
-def free_byte_buf b:ByteBuf -> ()
-  if b.ptr != 0
-    unsafe
-      ffi.free b.ptr
+def _sext32 v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def round_f64 v:f64 -> i64
+  if v >= 0.0
+    return (v + 0.5) as i64
+  (v - 0.5) as i64
+
+def fmt_tenths_f64 v:f64 -> String
+  neg = v < 0.0
+  av = if neg then (0.0 - v) else v
+  t = round_f64 (av * 10.0)
+  whole = t / 10
+  frac = t % 10
+  if neg
+    return "-${whole}.${frac}"
+  "${whole}.${frac}"
+
+def fmt_tenths_i64 t:i64 -> String
+  whole = t / 10
+  frac = t % 10
+  "${whole}.${frac}"
+
+def str_in_array xs:Array[String] needle:String -> bool
+  for x in xs
+    if x == needle
+      return true
+  false
+
+def _tail_str s:String max_len:i64 -> String
+  if s.length <= max_len
+    return s
+  s[(s.length - max_len):]
+
+def _head_str s:String max_len:i64 -> String
+  if s.length <= max_len
+    return s
+  s[0:max_len]
+
+## ── Mock Matinee Catalog & JSON Builders ─────────────────────────────────────
+
+def mock_movies -> Array[MockCard]
+  [
+    MockCard { id: 101, title: "Dune: Part Two", kind: "movie", year: 2024, rating_tenths: 86, position: 1200 },
+    MockCard { id: 102, title: "Arrival", kind: "movie", year: 2016, rating_tenths: 79, position: 0 },
+    MockCard { id: 103, title: "Blade Runner 2049", kind: "movie", year: 2017, rating_tenths: 80, position: 0 },
+    MockCard { id: 104, title: "Interstellar", kind: "movie", year: 2014, rating_tenths: 87, position: 0 },
+    MockCard { id: 105, title: "Ex Machina", kind: "movie", year: 2015, rating_tenths: 77, position: 0 },
+    MockCard { id: 106, title: "The Martian", kind: "movie", year: 2015, rating_tenths: 80, position: 0 }
+  ]
+
+def mock_shows -> Array[MockCard]
+  [
+    MockCard { id: 201, title: "Severance", kind: "series", year: 2022, rating_tenths: 87, position: 0 },
+    MockCard { id: 202, title: "Andor", kind: "series", year: 2022, rating_tenths: 84, position: 0 },
+    MockCard { id: 203, title: "Silo", kind: "series", year: 2023, rating_tenths: 81, position: 0 },
+    MockCard { id: 204, title: "The Expanse", kind: "series", year: 2015, rating_tenths: 85, position: 0 }
+  ]
+
+def card_json c:MockCard -> String
+  cert = if c.kind == "movie" then "PG-13" else "TV-MA"
+  sub = if c.kind == "movie" then "Sci-Fi" else "S01E02"
+  r_str = fmt_tenths_i64 c.rating_tenths
+  tq = json.quote c.title
+  kq = json.quote c.kind
+  "{\"id\":${c.id},\"title\":${tq},\"kind\":${kq},\"year\":${c.year},\"rating\":${r_str},\"certification\":\"${cert}\",\"subtitle\":\"${sub}\",\"poster\":\"/api/img/${c.id}/poster.png\",\"fanart\":\"/api/img/${c.id}/fanart.png\",\"playable\":true,\"position\":${c.position},\"duration\":7200,\"locked\":false,\"on_disk\":true}"
+
+def cards_array_json cards:Array[MockCard] -> String
+  mut parts: Array[String] = []
+  for c in cards
+    parts.push (card_json c)
+  "[${parts.join ","}]"
+
+def build_home_json -> String
+  movies = mock_movies ()
+  shows = mock_shows ()
+  mut first4: Array[MockCard] = []
+  mut i: i64 = 0
+  while i < 4 and i < movies.length
+    first4.push movies[i]
+    i += 1
+  mut rev_movies: Array[MockCard] = []
+  mut j = movies.length - 1
+  while j >= 0
+    rev_movies.push movies[j]
+    j -= 1
+  mut picks: Array[MockCard] = []
+  for c in first4
+    picks.push c
+  if shows.length >= 2
+    picks.push shows[0]
+    picks.push shows[1]
+  mut rows: Array[String] = []
+  rows.push "{\"key\":\"continue\",\"title\":\"Continue Watching\",\"items\":${cards_array_json first4}}"
+  rows.push "{\"key\":\"recent\",\"title\":\"Recently Added Movies\",\"items\":${cards_array_json movies}}"
+  rows.push "{\"key\":\"shows\",\"title\":\"Popular Shows\",\"items\":${cards_array_json shows}}"
+  rows.push "{\"key\":\"scifi\",\"title\":\"Sci-Fi Favorites\",\"items\":${cards_array_json rev_movies}}"
+  rows.push "{\"key\":\"picks\",\"title\":\"Staff Picks\",\"items\":${cards_array_json picks}}"
+  "[${rows.join ","}]"
+
+def build_library_json query_str:String -> String
+  kind = (url.query_get query_str "kind") ?? ""
+  q = ((url.query_get query_str "q") ?? "").trim.to_ascii_lower
+  mut pool: Array[MockCard] = []
+  if kind == "movie"
+    pool = mock_movies ()
+  elif kind == "series"
+    pool = mock_shows ()
+  else
+    for m in mock_movies ()
+      pool.push m
+    for s in mock_shows ()
+      pool.push s
+  mut filtered: Array[MockCard] = []
+  if q.is_empty
+    filtered = pool
+  else
+    for c in pool
+      if c.title.to_ascii_lower.contains q
+        filtered.push c
+  "{\"items\":${cards_array_json filtered},\"total\":${filtered.length}}"
+
+def build_title_json tid:i64 -> String
+  movies = mock_movies ()
+  shows = mock_shows ()
+  mut card = movies[0]
+  mut found = false
+  for m in movies
+    if m.id == tid
+      card = m
+      found = true
+      break
+  if not found
+    for s in shows
+      if s.id == tid
+        card = s
+        break
+  "{\"card\":${card_json card},\"overview\":\"Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators.\",\"genres\":[\"Sci-Fi\",\"Adventure\"],\"runtime\":166,\"played\":false,\"files\":[{\"id\":501,\"present\":true,\"path\":\"/media/movies/Dune.Part.Two.2024.2160p.mkv\",\"size_bytes\":18400000000,\"quality\":\"2160p\"}],\"episodes\":[]}"
+
+def build_discover_json -> String
+  mut rows: Array[String] = []
+  ## Row 0: trending (20 items)
+  mut t_items: Array[String] = []
+  mut i: i64 = 0
+  while i < 20
+    nm = if i == 0 then "Project Hail Mary" else "Trending Title ${i}"
+    kind = if (i % 2) == 0 then "movie" else "series"
+    yr = 2026 - (i % 5)
+    rt = fmt_tenths_i64 (88 - (i % 10))
+    tid = 9901 + i
+    st = if (i % 3) == 0 then "available" else ""
+    ov = if (i % 2) == 0 then "true" else "false"
+    nmq = json.quote nm
+    t_items.push "{\"name\":${nmq},\"title\":${nmq},\"kind\":\"${kind}\",\"year\":${yr},\"rating\":${rt},\"tmdb_id\":${tid},\"poster\":\"/api/img/${tid}/poster.png\",\"overview\":\"A thrilling sci-fi adventure across deep space.\",\"status\":\"${st}\",\"on_video\":${ov}}"
+    i += 1
+  rows.push "{\"key\":\"trending\",\"title\":\"Trending Now\",\"items\":[${t_items.join ","}]}"
+
+  ## Rows 1..9 (9 rows x 20 items = 180 items; total 200 items)
+  mut r: i64 = 1
+  while r < 10
+    mut r_items: Array[String] = []
+    mut k: i64 = 0
+    while k < 20
+      nm = "Discover Title ${r}-${k}"
+      kind = if (k % 2) == 0 then "movie" else "series"
+      tid = 10000 + r * 100 + k
+      nmq = json.quote nm
+      r_items.push "{\"name\":${nmq},\"title\":${nmq},\"kind\":\"${kind}\",\"year\":2024,\"rating\":8.1,\"tmdb_id\":${tid},\"poster\":\"/api/img/${tid}/poster.png\",\"overview\":\"Mock discover overview.\",\"status\":\"\",\"on_video\":false}"
+      k += 1
+    rows.push "{\"key\":\"row_${r}\",\"title\":\"Discover Row ${r}\",\"items\":[${r_items.join ","}]}"
+    r += 1
+  "[${rows.join ","}]"
+
+## ── Mock HTTP Server Binary Fixtures & Wire I/O ──────────────────────────────
+
+def alloc_tiny_png -> (i64, i64)
+  bytes: Array[i64] = [
+    137, 80, 78, 71, 13, 10, 26, 10,
+    0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+    8, 2, 0, 0, 0, 144, 119, 83, 222,
+    0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72, 175, 164, 113,
+    0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+  ]
+  mut ptr: i64 = 0
+  unsafe
+    ptr = ffi.alloc bytes.length
+    mut i: i64 = 0
+    while i < bytes.length
+      ffi.write_u8 ptr i bytes[i]
+      i += 1
+  (ptr, bytes.length)
+
+def _put_u16_le ptr:i64 off:i64 val:i64 -> ()
+  unsafe
+    ffi.write_u8 ptr off (val & 255)
+    ffi.write_u8 ptr (off + 1) ((val >> 8) & 255)
   ()
 
-def is_ws b:i64 -> bool
-  b == 32 or b == 10 or b == 13 or b == 9
-
-def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
-  mut pos = pos_in
+def _put_u32_le ptr:i64 off:i64 val:i64 -> ()
   unsafe
-    while pos < size
-      b = ffi.read_u8 ptr pos
-      if is_ws b
-        pos += 1
-      elif b == 35
-        while pos < size
-          c = ffi.read_u8 ptr pos
-          pos += 1
-          if c == 10
-            break
-      else
+    ffi.write_u8 ptr off (val & 255)
+    ffi.write_u8 ptr (off + 1) ((val >> 8) & 255)
+    ffi.write_u8 ptr (off + 2) ((val >> 16) & 255)
+    ffi.write_u8 ptr (off + 3) ((val >> 24) & 255)
+  ()
+
+def alloc_test_wav -> (i64, i64)
+  total = WAV_TOTAL_LEN
+  data_len = WAV_DATA_LEN
+  mut ptr: i64 = 0
+  unsafe
+    ptr = ffi.alloc total
+    ## "RIFF"
+    ffi.write_u8 ptr 0 82
+    ffi.write_u8 ptr 1 73
+    ffi.write_u8 ptr 2 70
+    ffi.write_u8 ptr 3 70
+    _put_u32_le ptr 4 (36 + data_len)
+    ## "WAVE"
+    ffi.write_u8 ptr 8 87
+    ffi.write_u8 ptr 9 65
+    ffi.write_u8 ptr 10 86
+    ffi.write_u8 ptr 11 69
+    ## "fmt "
+    ffi.write_u8 ptr 12 102
+    ffi.write_u8 ptr 13 109
+    ffi.write_u8 ptr 14 116
+    ffi.write_u8 ptr 15 32
+    _put_u32_le ptr 16 16
+    _put_u16_le ptr 20 1
+    _put_u16_le ptr 22 1
+    _put_u32_le ptr 24 8000
+    _put_u32_le ptr 28 8000
+    _put_u16_le ptr 32 1
+    _put_u16_le ptr 34 8
+    ## "data"
+    ffi.write_u8 ptr 36 100
+    ffi.write_u8 ptr 37 97
+    ffi.write_u8 ptr 38 116
+    ffi.write_u8 ptr 39 97
+    _put_u32_le ptr 40 data_len
+    ## 120s 8kHz 8-bit unsigned silence (0x80 = 128)
+    ffi.memset (ptr + 44) 128 data_len
+  (ptr, total)
+
+def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
+  if fd < 0 or ptr == 0 or len <= 0
+    return ()
+  unsafe
+    fn_write = _libc "write"
+    mut sent: i64 = 0
+    while sent < len
+      w = ffi.call3 fn_write fd (ptr + sent) (len - sent)
+      if w <= 0
         break
-  pos
+      sent += w
+  ()
 
-def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
-  mut pos = skip_ws_and_comments ptr size pos_in
-  mut val: i64 = 0
-  mut digits: i64 = 0
+def fd_write_str fd:i64 s:String -> ()
+  if fd < 0 or s.is_empty
+    return ()
+  n = s.length
   unsafe
-    while pos < size
-      b = ffi.read_u8 ptr pos
-      if b >= 48 and b <= 57
-        val = val * 10 + (b - 48)
-        digits += 1
-        pos += 1
-      else
-        break
-  [val, pos]
-
-def load_ppm path:String -> PpmImage
-  buf = read_file_bytes path
-  if buf.ptr == 0 or buf.size < 12
-    free_byte_buf buf
-    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "missing or empty file: $path" }
-  mut b0: i64 = 0
-  mut b1: i64 = 0
-  unsafe
-    b0 = ffi.read_u8 buf.ptr 0
-    b1 = ffi.read_u8 buf.ptr 1
-  if b0 != 80 or b1 != 54
-    free_byte_buf buf
-    return PpmImage { ok: false, w: 0, h: 0, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "not a P6 binary PPM" }
-  rw = parse_ppm_int buf.ptr buf.size 2
-  w = rw[0]
-  rh = parse_ppm_int buf.ptr buf.size rw[1]
-  h = rh[0]
-  rm = parse_ppm_int buf.ptr buf.size rh[1]
-  maxv = rm[0]
-  mut pos = rm[1]
-  if w <= 0 or h <= 0 or maxv != 255
-    free_byte_buf buf
-    return PpmImage { ok: false, w: w, h: h, data_off: 0, buf: ByteBuf { ptr: 0, size: 0 }, err: "invalid PPM header w=$w h=$h max=$maxv" }
-  if pos < buf.size
-    pos += 1
-  expected = pos + w * h * 3
-  if buf.size < expected
-    sz = buf.size
-    free_byte_buf buf
-    return PpmImage { ok: false, w: w, h: h, data_off: pos, buf: ByteBuf { ptr: 0, size: 0 }, err: "truncated PPM: got $sz bytes, expected $expected" }
-  PpmImage { ok: true, w: w, h: h, data_off: pos, buf: buf, err: "" }
-
-def analyze_ppm_pixels img:PpmImage -> Array[i64]
-  if not img.ok
-    return [0, 0]
-  mut non_bg: i64 = 0
-  total = img.w * img.h
-  mut seen: Array[i64] = []
-  mut i: i64 = 0
-  unsafe
-    base = img.buf.ptr + img.data_off
-    bg_r = ffi.read_u8 base 0
-    bg_g = ffi.read_u8 base 1
-    bg_b = ffi.read_u8 base 2
-    while i < total
-      off = i * 3
-      r = ffi.read_u8 base off
-      g = ffi.read_u8 base (off + 1)
-      b = ffi.read_u8 base (off + 2)
-      if r != bg_r or g != bg_g or b != bg_b
-        non_bg += 1
-      if (i % 97) == 0 and seen.length < 64
-        packed = (r * 65536) + (g * 256) + b
-        mut dup = false
-        for c in seen
-          if c == packed
-            dup = true
-            break
-        if not dup
-          seen.push packed
+    buf = ffi.alloc n
+    mut i: i64 = 0
+    while i < n
+      ffi.write_u8 buf i (str_byte_at s i)
       i += 1
-  [non_bg, seen.length]
+    fd_write_ptr fd buf n
+    ffi.free buf
+  ()
 
-def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
-  if (not img.ok) or (not ref.ok)
-    return [1000, 1000]
-  mut total_samples: i64 = 0
-  mut diff_pixels: i64 = 0
-  mut sum_abs_err: i64 = 0
-  mut y: i64 = 0
+def fd_set_timeouts fd:i64 ms:i64 -> ()
+  if fd < 0
+    return ()
   unsafe
-    b_base = img.buf.ptr + img.data_off
-    r_base = ref.buf.ptr + ref.data_off
-    while y < img.h
-      ry = (y * ref.h) / img.h
-      mut x: i64 = 0
-      while x < img.w
-        rx = (x * ref.w) / img.w
-        boff = (y * img.w + x) * 3
-        roff = (ry * ref.w + rx) * 3
-        br = ffi.read_u8 b_base boff
-        bg = ffi.read_u8 b_base (boff + 1)
-        bb = ffi.read_u8 b_base (boff + 2)
-        rr = ffi.read_u8 r_base roff
-        rg = ffi.read_u8 r_base (roff + 1)
-        rb = ffi.read_u8 r_base (roff + 2)
-        dr = abs_i64 (br - rr)
-        dg = abs_i64 (bg - rg)
-        db = abs_i64 (bb - rb)
-        sum_abs_err += dr + dg + db
-        if dr > 16 or dg > 16 or db > 16
-          diff_pixels += 1
-        total_samples += 1
-        x += 2
-      y += 2
-  if total_samples == 0
-    return [1000, 1000]
-  diff_tenths = (diff_pixels * 1000) / total_samples
-  mean_tenths = (sum_abs_err * 1000) / (total_samples * 3 * 255)
-  [diff_tenths, mean_tenths]
+    fn_setsockopt = _libc "setsockopt"
+    if fn_setsockopt != 0
+      tv = ffi.alloc 16
+      ffi.write_i64 tv 0 (ms / 1000)
+      ffi.write_i64 tv 8 ((ms % 1000) * 1000)
+      ## SOL_SOCKET=1, SO_RCVTIMEO=20, SO_SNDTIMEO=21
+      _ = ffi.call5 fn_setsockopt fd 1 20 tv 16
+      _ = ffi.call5 fn_setsockopt fd 1 21 tv 16
+      ffi.free tv
+  ()
 
-def prepare_ui_cache pdir:String app_bin:String -> UiCache
-  mut c = UiCache
-    rendered: false
-    ppm_ok: false
-    dims_msg: ""
-    render_err: ""
-    non_bg_ok: false
-    non_bg_msg: ""
-    unique_colors: 0
-    diff_ok: false
-    diff_msg: ""
-    diff_pct: ""
-  if not (fs.path_exists app_bin)
-    c.render_err = "out/matinee_ben binary missing"
-    return c
-  shot = shot_ppm_path
-  _ = fs.remove_file shot
-  sr = run_sh_capture "timeout 5s env BENUI_SCREENSHOT='$shot' '$app_bin'"
-  if sr.rc != 0 or (not (fs.path_exists shot))
-    c.render_err = "BENUI_SCREENSHOT failed rc=${sr.rc}: ${first_error_line sr.out}"
-    return c
-  c.rendered = true
-  img = load_ppm shot
-  if not img.ok
-    c.render_err = img.err
-    return c
-  c.ppm_ok = true
-  c.dims_msg = "P6 ${img.w}x${img.h}"
-  px = analyze_ppm_pixels img
-  non_bg = px[0]
-  uniq = px[1]
-  total_px = img.w * img.h
-  pct = fmt_tenths ((non_bg * 1000) / total_px)
-  c.unique_colors = uniq
-  c.non_bg_ok = img.w >= 480 and img.h >= 360 and non_bg > (total_px / 100) and uniq >= 3
-  c.non_bg_msg = "P6 ${img.w}x${img.h}, non_bg=$non_bg/$total_px (${pct}%), sample_colors=$uniq"
+def read_http_request fd:i64 -> String
+  mut parts: Array[String] = []
+  mut raw = ""
+  mut sep_idx: i64 = -1
+  mut sep_len: i64 = 4
+  unsafe
+    fn_read = _libc "read"
+    buf = ffi.alloc 4096
+    while raw.length < 65536
+      n = ffi.call3 fn_read fd buf 4096
+      if n <= 0
+        break
+      mut chunk_parts: Array[String] = []
+      mut i: i64 = 0
+      while i < n
+        chunk_parts.push (str_from_byte (ffi.read_u8 buf i))
+        i += 1
+      parts.push (chunk_parts.join "")
+      raw = parts.join ""
+      sep_idx = str_index_of raw "\r\n\r\n"
+      if sep_idx >= 0
+        sep_len = 4
+        break
+      sep_idx = str_index_of raw "\n\n"
+      if sep_idx >= 0
+        sep_len = 2
+        break
+    ## Drain remaining request body bytes if Content-Length was specified.
+    if sep_idx >= 0
+      req_head = http.parse_request raw[0:(sep_idx + sep_len)]
+      if req_head.content_length > 0
+        have = raw.length - (sep_idx + sep_len)
+        mut rem = req_head.content_length - have
+        while rem > 0
+          want = if rem > 4096 then 4096 else rem
+          n = ffi.call3 fn_read fd buf want
+          if n <= 0
+            break
+          rem -= n
+    ffi.free buf
+  raw
 
-  ref_ppm = "$pdir/tests/ref_qt.ppm"
-  if fs.path_exists ref_ppm
-    ref_img = load_ppm ref_ppm
-    if ref_img.ok
-      d = compute_ppm_diff_tenths img ref_img
-      dp = fmt_tenths d[0]
-      me = fmt_tenths d[1]
-      c.diff_pct = dp
-      c.diff_ok = d[1] <= 100 and d[0] <= 350
-      c.diff_msg = "vs ${ref_img.w}x${ref_img.h} Qt ref_qt.ppm: diff_px=${dp}% (>16 delta, <=35% req), mean_err=${me}% (<=10% MAE req)"
-      free_byte_buf ref_img.buf
-    else
-      c.diff_msg = "invalid ref_qt.ppm: ${ref_img.err}"
-  else
-    c.diff_msg = "missing ref_qt.ppm"
-  free_byte_buf img.buf
-  _ = fs.remove_file shot
-  c
+def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
+  reason = http.http_reason status
+  hdr = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n"
+  fd_write_str fd hdr
+  if not head_only
+    fd_write_str fd body
+  ()
 
-def has_all_keywords txt:String kws:Array[String] -> bool
-  for kw in kws
-    if not (txt.contains kw)
-      return false
-  true
+def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 discover_body:String -> ()
+  fd_set_timeouts fd 5000
+  raw = read_http_request fd
+  if raw.is_empty
+    return ()
+  req = http.parse_request raw
+  method = req.method
+  req_path = req.path
+  qs = req.query
+  head_only = method == "HEAD"
 
-## ── Compile tests ────────────────────────────────────────────────────────────
+  if method == "POST"
+    if req_path == "/api/play"
+      play_json = "{\"url\":\"/api/stream/test.wav\",\"method\":\"direct\",\"hls\":false,\"start\":0,\"resume\":0,\"duration\":${TEST_WAV_DURATION},\"file_id\":501,\"session\":\"test-seek-session\",\"title\":\"Dune: Part Two\",\"subtitle\":\"\",\"subtitles\":[]}"
+      send_json_resp fd 200 play_json false
+      return ()
+    send_json_resp fd 200 "{\"ok\":true}" false
+    return ()
 
-def test_compile_manifest pdir:String app_bin:String -> FeatureResult
-  if (fs.path_exists "$pdir/Build.toml") and (fs.path_exists "$pdir/src/main.ben") and (fs.path_exists app_bin)
-    return FeatureResult { status: "pass", message: "Build.toml, src/main.ben, and out/matinee_ben present" }
-  FeatureResult { status: "fail", message: "missing Build.toml, src/main.ben, or out/matinee_ben" }
+  if method == "DELETE"
+    send_json_resp fd 200 "{\"ok\":true}" false
+    return ()
 
-def test_compile_src_main pdir:String bbin:String -> FeatureResult
-  mods = ["src/cli.ben", "src/core.ben", "src/theme.ben", "src/player.ben", "src/web_ui.ben", "src/server.ben", "src/ui_views.ben", "src/main.ben"]
-  for m in mods
-    chk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check '$m'"
-    chk_ok = chk.rc == 0 and (chk.out.contains "ok:") and (not (chk.out.contains ": error:")) and (not (chk.out.contains "error[E"))
-    if not chk_ok
-      return FeatureResult { status: "fail", message: "ben lang check $m failed: ${first_error_line chk.out}" }
-  emit_cpp = "/tmp/matinee_feat_emit.cpp"
-  _ = fs.remove_file emit_cpp
-  em = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang emit-cpp src/main.ben '$emit_cpp'"
-  em_ok = em.rc == 0 and (fs.path_exists emit_cpp) and (not (em.out.contains ": error:")) and (not (em.out.contains "error[E"))
-  _ = fs.remove_file emit_cpp
-  if em_ok
-    return FeatureResult { status: "pass", message: "all ${mods.length} src/*.ben modules check ok and emit-cpp succeeded" }
-  FeatureResult { status: "fail", message: "ben lang emit-cpp failed: ${first_error_line em.out}" }
+  ## GET / HEAD routes
+  if req_path.starts_with "/api/img/"
+    hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${png_len}\r\nConnection: close\r\n\r\n"
+    fd_write_str fd hdr
+    if not head_only
+      fd_write_ptr fd png_ptr png_len
+    return ()
 
-def test_compile_ported_crates pdir:String bbin:String -> FeatureResult
-  has_core = fs.path_exists "$pdir/ported/crates/core"
-  has_srv = fs.path_exists "$pdir/ported/crates/server"
-  has_web = fs.path_exists "$pdir/ported/crates/web"
-  if not (fs.path_exists "$pdir/ported/crates/desktop/build.ben")
-    return FeatureResult { status: "fail", message: "ported/crates/desktop/build.ben missing" }
-  chk = run_sh_capture "cd '$pdir' && timeout 5s '$bbin' lang check ported/crates/desktop/build.ben"
-  chk_ok = chk.rc == 0 and (chk.out.contains "ok:") and (not (chk.out.contains ": error:")) and (not (chk.out.contains "error[E"))
-  if chk_ok and has_core and has_srv and has_web
-    return FeatureResult { status: "pass", message: "core/server/web/desktop crates ported and check ok" }
-  FeatureResult { status: "fail", message: "core/server/web unported (only desktop/build.ben); desktop/build.ben fails check: ${first_error_line chk.out}" }
+  if req_path == "/api/me"
+    send_json_resp fd 200 "{\"id\":1,\"username\":\"ben\",\"display_name\":\"Ben\",\"role\":\"owner\",\"private\":false}" head_only
+    return ()
 
-## ── CLI tests ────────────────────────────────────────────────────────────────
+  if req_path == "/api/watch/changes"
+    send_json_resp fd 200 "{\"rev\":1}" head_only
+    return ()
 
-def test_cli_headless_smoke app_bin:String -> FeatureResult
-  if not (fs.path_exists app_bin)
-    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
-  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin'"
-  if r.rc == 0 and (r.out.contains "matinee-ben: ready")
-    return FeatureResult { status: "pass", message: "exited 0 with '${first_error_line r.out}'" }
-  FeatureResult { status: "fail", message: "rc=${r.rc}: ${first_error_line r.out}" }
+  if req_path == "/api/library/home"
+    send_json_resp fd 200 (build_home_json ()) head_only
+    return ()
 
-def test_cli_desktop_help_version app_bin:String -> FeatureResult
-  if not (fs.path_exists app_bin)
-    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
-  rh = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --help"
-  rv = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --version"
-  ok_h = rh.rc == 0 and ((rh.out.contains "matinee-desktop") or (rh.out.contains "F1") or (rh.out.contains "Usage"))
-  ok_v = rv.rc == 0 and (rv.out.contains "0.1.0")
-  if ok_h and ok_v
-    return FeatureResult { status: "pass", message: "--help and --version handled cleanly" }
-  FeatureResult { status: "fail", message: "ignores --help/--version (got '${first_error_line rh.out}')" }
+  if req_path == "/api/library"
+    send_json_resp fd 200 (build_library_json qs) head_only
+    return ()
 
-def test_cli_desktop_title_show app_bin:String main_txt:String -> FeatureResult
-  if not (fs.path_exists app_bin)
-    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
-  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' --title 42 --show"
-  has_flags = (main_txt.contains "--title") or (main_txt.contains "MATINEE_OPEN_TITLE")
-  if r.rc == 0 and has_flags
-    return FeatureResult { status: "pass", message: "--title/--show and MATINEE_OPEN_TITLE supported" }
-  FeatureResult { status: "fail", message: "--title ID, --show, --screenshot & single-instance handoff unimplemented in src/main.ben" }
+  if (req_path.starts_with "/api/titles/") and (req_path.ends_with "/about")
+    about_json = "{\"network\":\"\",\"makers\":[{\"name\":\"Denis Villeneuve\",\"role\":\"Director\"}],\"writers\":[\"Denis Villeneuve\",\"Jon Spaihts\"],\"awards\":\"\",\"providers\":[],\"providers_link\":\"\",\"ratings\":[],\"missing_keys\":[],\"cast\":[{\"name\":\"Timothee Chalamet\",\"role\":\"Paul Atreides\",\"image\":\"\"}]}"
+    send_json_resp fd 200 about_json head_only
+    return ()
 
-def test_cli_server_serve_reset_pw app_bin:String main_txt:String -> FeatureResult
-  if not (fs.path_exists app_bin)
-    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
-  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' reset-password"
-  has_cli = (main_txt.contains "reset-password") and (main_txt.contains "MATINEE_LISTEN")
-  if has_cli and r.rc == 2
-    return FeatureResult { status: "pass", message: "serve and reset-password CLI wired" }
-  FeatureResult { status: "fail", message: "matinee-server [serve] and reset-password USER subcommands missing (rc=${r.rc})" }
+  if req_path.starts_with "/api/titles/"
+    slash = str_rfind req_path "/"
+    tid_str = if slash >= 0 then req_path[(slash + 1):] else "101"
+    tid = string.parse_i64 tid_str 101
+    send_json_resp fd 200 (build_title_json tid) head_only
+    return ()
 
-def test_cli_server_indexer_acquire_cleanup app_bin:String main_txt:String -> FeatureResult
-  if not (fs.path_exists app_bin)
-    return FeatureResult { status: "skip", message: "out/matinee_ben missing" }
-  r = run_sh_capture "env -u WAYLAND_DISPLAY timeout 5s '$app_bin' check-definitions /tmp"
-  has_sub = has_all_keywords main_txt ["check-definitions", "indexer-test", "takeover-radarr", "cleanup"]
-  if has_sub and r.rc == 0
-    return FeatureResult { status: "pass", message: "indexer/acquire/cleanup subcommands implemented" }
-  FeatureResult { status: "fail", message: "check-definitions, indexer-test, indexers, acquire takeover-*, cleanup subcommands unimplemented" }
+  if req_path == "/api/sources"
+    src_json = "{\"done\":true,\"hidden\":0,\"errors\":[],\"sources\":[{\"title\":\"Dune.Part.Two.2024.2160p.WEB-DL.HDR.DDP5.1\",\"resolution\":2160,\"hdr\":[\"HDR10\"],\"source\":\"WEB-DL\",\"codec\":\"HEVC\",\"audio\":\"DDP 5.1\",\"size\":18400000000,\"seeders\":142,\"cached\":true,\"indexer\":\"MockIndexer\",\"indexer_id\":1,\"infohash\":\"0000000000000000000000000000000000000001\",\"download\":\"\",\"magnet\":\"magnet:?xt=urn:btih:0000000000000000000000000000000000000001\"},{\"title\":\"Dune.Part.Two.2024.1080p.BluRay.x264\",\"resolution\":1080,\"hdr\":[],\"source\":\"BluRay\",\"codec\":\"H.264\",\"audio\":\"DTS 5.1\",\"size\":9200000000,\"seeders\":88,\"cached\":false,\"indexer\":\"MockIndexer\",\"indexer_id\":1,\"infohash\":\"0000000000000000000000000000000000000002\",\"download\":\"\",\"magnet\":\"magnet:?xt=urn:btih:0000000000000000000000000000000000000002\"}]}"
+    send_json_resp fd 200 src_json head_only
+    return ()
 
-## ── UI / BenUI tests ─────────────────────────────────────────────────────────
+  if (req_path.starts_with "/api/files/") and (req_path.ends_with "/info")
+    info_json = "{\"width\":3840,\"height\":1600,\"video_codec\":\"hevc\",\"pix_fmt\":\"yuv420p10le\",\"hdr\":\"HDR10\",\"audio\":[{\"codec\":\"eac3\",\"channels\":6}],\"size\":18400000000,\"bitrate\":24000000,\"release\":\"Dune.Part.Two.2024.2160p.WEB-DL\"}"
+    send_json_resp fd 200 info_json head_only
+    return ()
 
-def test_ui_benui_render ui:UiCache -> FeatureResult
-  if not ui.rendered or (not ui.ppm_ok)
-    return FeatureResult { status: "fail", message: ui.render_err }
-  if ui.non_bg_ok
-    return FeatureResult { status: "pass", message: ui.non_bg_msg }
-  FeatureResult { status: "fail", message: "blank/degenerate render: ${ui.non_bg_msg}" }
+  if req_path == "/api/discover"
+    ts_ms = os_monotonic_ms ()
+    _ = fs.write_text "${state_dir}/last_discover_ms" "${ts_ms}"
+    send_json_resp fd 200 discover_body head_only
+    return ()
 
-def test_ui_qt_fidelity ui:UiCache -> FeatureResult
-  if not ui.ppm_ok
-    return FeatureResult { status: "skip", message: "no rendered PPM to compare" }
-  if ui.diff_ok
-    return FeatureResult { status: "pass", message: ui.diff_msg }
-  FeatureResult { status: "fail", message: ui.diff_msg }
+  if req_path == "/api/discover/genres"
+    send_json_resp fd 200 "[\"Sci-Fi\",\"Drama\",\"Action\"]" head_only
+    return ()
 
-def check_qml_group pdir:String main_txt:String orig_qmls:Array[String] kws:Array[String] label:String -> FeatureResult
-  mut orig_cnt: i64 = 0
-  for q in orig_qmls
-    if fs.path_exists "${orig_dir}/crates/desktop/qml/$q"
-      orig_cnt += 1
-  if has_all_keywords main_txt kws
-    return FeatureResult { status: "pass", message: "$label wired in src/main.ben" }
-  FeatureResult { status: "fail", message: "$label ($orig_cnt QML components in matinee) missing from src/main.ben 1-card stub" }
+  if req_path == "/api/downloads"
+    send_json_resp fd 200 "{\"items\":[],\"speed_mode\":\"auto\",\"dl_speed\":0,\"up_speed\":0}" head_only
+    return ()
 
-def test_ui_theme_switching pdir:String app_bin:String main_txt:String -> FeatureResult
-  has_theme = (main_txt.contains "hearth_light") and ((main_txt.contains "MATINEE_HEARTH") or (main_txt.contains "--theme"))
-  if has_theme
-    return FeatureResult { status: "pass", message: "light/dark theme & MATINEE_HEARTH supported" }
-  FeatureResult { status: "fail", message: "src/main.ben hardcodes hearth_dark() & RGB colors; ignores MATINEE_HEARTH/--theme light" }
+  if req_path == "/api/downloads/mine"
+    send_json_resp fd 200 "[]" head_only
+    return ()
 
-## ── Web / Server tests ───────────────────────────────────────────────────────
+  if req_path == "/api/health/vpn"
+    send_json_resp fd 200 "{\"ok\":true,\"ip\":\"10.0.0.2\",\"country\":\"US\"}" head_only
+    return ()
 
-def check_web_surface pdir:String main_txt:String kws:Array[String] label:String -> FeatureResult
-  if fs.path_exists "$pdir/ported/crates/web/src/lib.ben"
-    if has_all_keywords main_txt kws
-      return FeatureResult { status: "pass", message: "$label implemented" }
-  FeatureResult { status: "fail", message: "$label missing (no matinee-server HTTP router or crates/web Leptos WASM port)" }
+  if req_path == "/api/settings"
+    settings_json = "[{\"key\":\"library.scan_interval\",\"label\":\"Library Scan Interval\",\"group\":\"Library\",\"kind\":\"number\",\"value\":60},{\"key\":\"downloads.auto_import\",\"label\":\"Automatic Import\",\"group\":\"Downloads\",\"kind\":\"bool\",\"value\":true}]"
+    send_json_resp fd 200 settings_json head_only
+    return ()
 
-## ── Core domain tests ────────────────────────────────────────────────────────
+  if req_path == "/api/stream/test.wav"
+    rng = (http.header_get req.headers "range") ?? ""
+    mut r_start: i64 = 0
+    mut r_end: i64 = wav_len - 1
+    mut status: i64 = 200
+    if rng.starts_with "bytes="
+      mut part = rng[6:]
+      comma = str_index_of part ","
+      if comma >= 0
+        part = part[0:comma]
+      dash = str_index_of part "-"
+      if dash >= 0
+        a_str = part[0:dash].trim
+        b_str = part[(dash + 1):].trim
+        if not a_str.is_empty
+          r_start = string.parse_i64 a_str 0
+        if not b_str.is_empty
+          r_end = string.parse_i64 b_str (wav_len - 1)
+        if r_start < 0
+          r_start = 0
+        if r_end >= wav_len
+          r_end = wav_len - 1
+        if r_end < r_start
+          r_end = r_start
+        status = 206
+    chunk_len = (r_end - r_start) + 1
+    mut hdr = "HTTP/1.1 ${status} ${http.http_reason status}\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
+    if status == 206
+      hdr += "Content-Range: bytes ${r_start}-${r_end}/${wav_len}\r\n"
+    hdr += "Content-Length: ${chunk_len}\r\nConnection: close\r\n\r\n"
+    fd_write_str fd hdr
+    if not head_only
+      fd_write_ptr fd (wav_ptr + r_start) chunk_len
+    return ()
 
-def check_core_surface pdir:String main_txt:String kws:Array[String] label:String -> FeatureResult
-  if (fs.path_exists "$pdir/ported/crates/core/src/lib.ben") and (has_all_keywords main_txt kws)
-    return FeatureResult { status: "pass", message: "$label implemented" }
-  FeatureResult { status: "fail", message: "$label missing (crates/core and crates/server domain modules not ported)" }
+  if req_path == "/api/calendar/feed"
+    send_json_resp fd 200 "{\"url\":\"\"}" head_only
+    return ()
 
-## ── Dispatch & feature list ──────────────────────────────────────────────────
+  send_json_resp fd 200 "{}" head_only
+  ()
 
-def dispatch_feature f:FeatureTest pdir:String bbin:String app_bin:String main_txt:String ui:UiCache -> FeatureResult
-  if f.name == "manifest_and_entry"
-    return test_compile_manifest pdir app_bin
-  if f.name == "src_main_check_and_emit"
-    return test_compile_src_main pdir bbin
-  if f.name == "ported_crate_modules"
-    return test_compile_ported_crates pdir bbin
+def run_mock_server port_file:String state_dir:String -> i64
+  ## Ignore SIGPIPE (13) and SIGCHLD (17) so broken sockets don't crash us and children auto-reap.
+  unsafe
+    fn_signal = _libc "signal"
+    if fn_signal != 0
+      _ = ffi.call2 fn_signal 13 1
+      _ = ffi.call2 fn_signal 17 1
 
-  if f.name == "cli_headless_smoke"
-    return test_cli_headless_smoke app_bin
-  if f.name == "cli_desktop_help_version"
-    return test_cli_desktop_help_version app_bin
-  if f.name == "cli_desktop_title_show"
-    return test_cli_desktop_title_show app_bin main_txt
-  if f.name == "cli_server_serve_reset_pw"
-    return test_cli_server_serve_reset_pw app_bin main_txt
-  if f.name == "cli_server_indexer_acquire_cleanup"
-    return test_cli_server_indexer_acquire_cleanup app_bin main_txt
+  png_pair = alloc_tiny_png ()
+  png_ptr = png_pair.0
+  png_len = png_pair.1
+  wav_pair = alloc_test_wav ()
+  wav_ptr = wav_pair.0
+  wav_len = wav_pair.1
+  discover_body = build_discover_json ()
 
-  if f.name == "tui_surface_na"
-    return FeatureResult { status: "skip", message: "Matinee is a desktop GUI + web PWA + server CLI app; no TUI mode exists" }
+  listener = match net.TcpListener.bind "127.0.0.1:0"
+    Ok(l) -> l
+    Err(e) ->
+      print "mock-server bind error: $e"
+      return 1
 
-  if f.name == "ui_benui_headless_render"
-    return test_ui_benui_render ui
-  if f.name == "ui_qt_visual_fidelity"
-    return test_ui_qt_fidelity ui
-  if f.name == "ui_home_and_library_views"
-    return check_qml_group pdir main_txt ["HomeView.qml", "LibraryView.qml", "TitleView.qml", "PosterRow.qml", "PosterCard.qml", "EpisodeRow.qml"] ["HomeView", "LibraryView", "TitleView", "PosterCard"] "HomeView, LibraryView & TitleView"
-  if f.name == "ui_discover_calendar_history_views"
-    return check_qml_group pdir main_txt ["DiscoverView.qml", "DiscoverCard.qml", "CalendarView.qml", "HistoryView.qml"] ["DiscoverView", "CalendarView", "HistoryView"] "DiscoverView, CalendarView & HistoryView"
-  if f.name == "ui_requests_and_downloads_views"
-    return check_qml_group pdir main_txt ["RequestsView.qml", "DownloadsView.qml", "DownloadsStrip.qml", "SourcesSheet.qml", "StreamsPanel.qml"] ["RequestsView", "DownloadsView", "SourcesSheet"] "RequestsView, DownloadsView & SourcesSheet"
-  if f.name == "ui_mpv_player_and_subtitles"
-    return check_qml_group pdir main_txt ["PlayerView.qml", "SubtitlePanel.qml", "PlayerButton.qml", "KeyGuide.qml"] ["PlayerView", "SubtitlePanel", "mpv"] "PlayerView (libmpv/AutoCrop) & SubtitlePanel"
-  if f.name == "ui_account_settings_and_sheets"
-    return check_qml_group pdir main_txt ["SignInSheet.qml", "SettingsSheet.qml", "ServerSettingsView.qml", "HelpWindow.qml", "Welcome.qml", "Toast.qml", "AppMenu.qml"] ["SignInSheet", "SettingsSheet", "ServerSettingsView", "Incognito"] "Account menu, SignIn/Settings sheets & ServerSettingsView"
-  if f.name == "ui_theme_light_dark_hearth"
-    return test_ui_theme_switching pdir app_bin main_txt
-
-  if f.name == "web_server_healthz_and_spa"
-    return check_web_surface pdir main_txt ["/healthz", "CONTENT_SECURITY_POLICY", "index.html"] "Axum /healthz, CSP/ETag & Leptos WASM SPA"
-  if f.name == "web_auth_setup_profiles_routes"
-    return check_web_surface pdir main_txt ["/api/setup", "/api/login", "/api/profiles", "/api/switch", "PHONE_BAR"] "/api/setup, /api/login, /api/profiles, /api/switch & mobile nav"
-  if f.name == "web_library_discover_stream_routes"
-    return check_web_surface pdir main_txt ["/api/library", "/api/titles", "/api/img", "/api/stream", "/api/subtitles"] "/api/library, /api/discover, /api/stream & /api/subtitles routes"
-  if f.name == "web_admin_system_api_routes"
-    return check_web_surface pdir main_txt ["/api/downloads", "/api/qbit", "/api/indexers", "/torznab/", "/api/backups"] "/api/downloads, /api/qbit, /api/indexers, /torznab & /api/backups"
-
-  if f.name == "core_accounts_roles_and_family"
-    return check_core_surface pdir main_txt ["Role", "valid_pin", "family", "grants"] "Accounts (Owner/Adult/Kid/Guest), PINs & family rule engine"
-  if f.name == "core_catalog_library_and_scan"
-    return check_core_surface pdir main_txt ["library_scan", "tmdb", "tvdb", "jellyfin"] "Unified catalog, drive scanner, artwork cache & Arr/Stremio import"
-  if f.name == "core_quality_decision_engine"
-    return check_core_surface pdir main_txt ["quality", "custom_format", "Any"] "Release parser, quality profiles & TRaSH custom formats"
-  if f.name == "core_indexers_and_debrid_qbit"
-    return check_core_surface pdir main_txt ["Cardigann", "torznab", "premiumize", "qbit"] "Cardigann/Torznab indexers, FlareSolverr, Premiumize & qBittorrent"
-  if f.name == "core_playback_and_autocrop"
-    return check_core_surface pdir main_txt ["cropdetect", "vaapi", "trickplay", "mpv"] "Direct play/VAAPI, libmpv Auto Crop, resume & skip segments"
-  if f.name == "core_subtitles_and_sync"
-    return check_core_surface pdir main_txt ["subtitles", "whisper", "score"] "Subtitle search/scoring, whisper.cpp speech sync & offset save"
-  if f.name == "core_retention_scheduler_health"
-    return check_core_surface pdir main_txt ["retention", "scheduler", "backup", "health"] "Queue hygiene, retention cleanup, scheduler, backups & health checks"
-
-  FeatureResult { status: "fail", message: "unknown feature test: ${f.name}" }
-
-def build_feature_list _unused:i64 -> Array[FeatureTest]
-  [
-    ## Compile (3)
-    FeatureTest { suite: "compile", name: "manifest_and_entry", description: "Build.toml, src/main.ben entrypoint, and prebuilt out/matinee_ben exist" },
-    FeatureTest { suite: "compile", name: "src_main_check_and_emit", description: "ben lang check and emit-cpp succeed on src/main.ben" },
-    FeatureTest { suite: "compile", name: "ported_crate_modules", description: "Ported crates (core, server, web, desktop) exist and pass ben lang check" },
-    ## CLI (5)
-    FeatureTest { suite: "cli", name: "cli_headless_smoke", description: "Headless invocation exits 0 cleanly without Wayland display" },
-    FeatureTest { suite: "cli", name: "cli_desktop_help_version", description: "matinee-desktop --help and --version print usage/version and exit 0" },
-    FeatureTest { suite: "cli", name: "cli_desktop_title_show", description: "matinee-desktop --title ID, --show, --screenshot, and single-instance handoff" },
-    FeatureTest { suite: "cli", name: "cli_server_serve_reset_pw", description: "matinee-server [serve] (MATINEE_LISTEN/DB) and reset-password USER subcommands" },
-    FeatureTest { suite: "cli", name: "cli_server_indexer_acquire_cleanup", description: "matinee-server check-definitions, indexer-test, indexers, acquire takeover-*, cleanup" },
-    ## TUI (1 - n/a)
-    FeatureTest { suite: "tui", name: "tui_surface_na", description: "Verify whether TUI mode exists (desktop GUI + web PWA + server CLI only)" },
-    ## UI / BenUI (8)
-    FeatureTest { suite: "ui", name: "ui_benui_headless_render", description: "BENUI_SCREENSHOT renders valid >=480x360 P6 PPM with multi-color content" },
-    FeatureTest { suite: "ui", name: "ui_qt_visual_fidelity", description: "Compare BenUI render pixel-by-pixel against Qt reference ref_qt.ppm (<=25% diff)" },
-    FeatureTest { suite: "ui", name: "ui_home_and_library_views", description: "HomeView, LibraryView (Movies/Shows/Sports/Search), TitleView, PosterCard, EpisodeRow" },
-    FeatureTest { suite: "ui", name: "ui_discover_calendar_history_views", description: "DiscoverView (TMDB/genres), CalendarView (Day/Week/Month/Agenda) & HistoryView" },
-    FeatureTest { suite: "ui", name: "ui_requests_and_downloads_views", description: "RequestsView, DownloadsView, DownloadsStrip, SourcesSheet & StreamsPanel" },
-    FeatureTest { suite: "ui", name: "ui_mpv_player_and_subtitles", description: "PlayerView (libmpv OpenGL, Auto Crop, trickplay, skip), SubtitlePanel & KeyGuide" },
-    FeatureTest { suite: "ui", name: "ui_account_settings_and_sheets", description: "SignInSheet, SettingsSheet, ServerSettingsView, HelpWindow, Welcome, Incognito & GlobalMenuBar" },
-    FeatureTest { suite: "ui", name: "ui_theme_light_dark_hearth", description: "Light/dark theme switching and MATINEE_HEARTH appearance sync" },
-    ## Web (4)
-    FeatureTest { suite: "web", name: "web_server_healthz_and_spa", description: "Axum HTTP server, /healthz, CSP/ETag headers & embedded Leptos WASM SPA" },
-    FeatureTest { suite: "web", name: "web_auth_setup_profiles_routes", description: "/api/setup, /api/login, /api/profiles, /api/switch, /api/users & mobile bottom bar" },
-    FeatureTest { suite: "web", name: "web_library_discover_stream_routes", description: "/api/library, /api/titles/{id}, /api/img, /api/discover, /api/stream & /api/subtitles" },
-    FeatureTest { suite: "web", name: "web_admin_system_api_routes", description: "/api/downloads, /api/qbit, /api/indexers, /torznab/{id}/api, /api/requests, /api/calendar & /api/backups" },
-    ## Core (7)
-    FeatureTest { suite: "core", name: "core_accounts_roles_and_family", description: "Owner/Adult/Kid/Guest roles, PINs, kid auto-allow/blocklist rules & watch grants" },
-    FeatureTest { suite: "core", name: "core_catalog_library_and_scan", description: "Unified TMDB/TVDB/IMDb/sportarr catalog, drive scanner, artwork cache & Arr/Stremio import" },
-    FeatureTest { suite: "core", name: "core_quality_decision_engine", description: "Release parser, quality profiles (Any), TRaSH custom formats & release-safety rejects" },
-    FeatureTest { suite: "core", name: "core_indexers_and_debrid_qbit", description: "Cardigann YAML + Torznab engine, vpn-proxy, FlareSolverr, Premiumize & qBittorrent" },
-    FeatureTest { suite: "core", name: "core_playback_and_autocrop", description: "Direct play/remux/VAAPI, libmpv Auto Crop, resume points, trickplay & skip segments" },
-    FeatureTest { suite: "core", name: "core_subtitles_and_sync", description: "Subtitle search/scoring (HI/forced), whisper.cpp speech sync & offset persistence" },
-    FeatureTest { suite: "core", name: "core_retention_scheduler_health", description: "Stuck-queue hygiene, retention/emergency cleanup, task scheduler, backups & health checks" }
-  ]
-
-def run_features -> i64
-  pdir = proj_dir
-  bbin = ben_bin
-  pdb = progress_db_bin
-  app_bin = "$pdir/out/matinee_ben"
-  main_txt = (fs.read_text "$pdir/src/main.ben") ?? ""
-  ui = prepare_ui_cache pdir app_bin
-  features = build_feature_list 0
-
-  mut passed: i64 = 0
-  mut failed: i64 = 0
-  mut skipped: i64 = 0
-
-  mut c_pass: i64 = 0
-  mut c_fail: i64 = 0
-  mut cli_pass: i64 = 0
-  mut cli_fail: i64 = 0
-  mut ui_pass: i64 = 0
-  mut ui_fail: i64 = 0
-  mut web_pass: i64 = 0
-  mut web_fail: i64 = 0
-  mut core_pass: i64 = 0
-  mut core_fail: i64 = 0
-
-  print "=== matinee-ben Per-Feature Verification Suite (${features.length} features) ==="
-
-  for f in features
-    res = dispatch_feature f pdir bbin app_bin main_txt ui
-    clean = sanitize_msg res.message
-    mut tag = "SKIP"
-    if res.status == "pass"
-      tag = "PASS"
-      passed += 1
-      if f.suite == "compile"
-        c_pass += 1
-      elif f.suite == "cli"
-        cli_pass += 1
-      elif f.suite == "ui"
-        ui_pass += 1
-      elif f.suite == "web"
-        web_pass += 1
-      elif f.suite == "core"
-        core_pass += 1
-    elif res.status == "fail"
-      tag = "FAIL"
-      failed += 1
-      if f.suite == "compile"
-        c_fail += 1
-      elif f.suite == "cli"
-        cli_fail += 1
-      elif f.suite == "ui"
-        ui_fail += 1
-      elif f.suite == "web"
-        web_fail += 1
-      elif f.suite == "core"
-        core_fail += 1
-    else
-      skipped += 1
-
-    print "[$tag] ${f.suite}/${f.name}: $clean"
-    _ = proc_exec pdb ["add-case", "matinee-ben", f.suite, f.name, res.status, "${f.description}: $clean"]
-
-  mut compile_st = "fail"
-  if c_fail == 0 and c_pass > 0
-    compile_st = "pass"
-  elif c_pass > 0
-    compile_st = "partial"
-
-  mut cli_st = "fail"
-  if cli_fail == 0 and cli_pass > 0
-    cli_st = "pass"
-  elif cli_pass > 0
-    cli_st = "partial"
-
-  mut ui_st = "fail"
-  if ui_fail == 0 and ui_pass > 0
-    ui_st = "pass"
-  elif ui_pass > 0
-    ui_st = "partial"
-
-  mut web_st = "fail"
-  if web_fail == 0 and web_pass > 0
-    web_st = "pass"
-  elif web_pass > 0
-    web_st = "partial"
-
-  notes = "28-feature pure-BenLang suite (compile=${c_pass}/${c_pass + c_fail}, cli=${cli_pass}/${cli_pass + cli_fail}, tui=n/a, ui=${ui_pass}/${ui_pass + ui_fail}, web=${web_pass}/${web_pass + web_fail}, core=${core_pass}/${core_pass + core_fail}). Pure BenLang + BenUI builds cleanly to out/matinee_ben (${ui.dims_msg}, qt_diff=${ui.diff_pct}%)."
-
-  rec_args = [
-    "record", "matinee-ben",
-    "--suite-created", "1",
-    "--compile", compile_st,
-    "--cli", cli_st,
-    "--tui", "n/a",
-    "--ui", ui_st,
-    "--web", web_st,
-    "--passed", "$passed",
-    "--failed", "$failed",
-    "--skipped", "$skipped",
-    "--missing-libs", "",
-    "--notes", notes
-  ]
-  r_rec = proc_exec pdb rec_args
-  if r_rec.is_ok
-    print "Recorded matinee-ben to progress.db: compile=$compile_st cli=$cli_st tui=n/a ui=$ui_st web=$web_st passed=$passed failed=$failed skipped=$skipped"
-  else
-    print "WARNING: progress_db record failed: ${r_rec.error.message}"
-
-  print "=== Feature Summary: total=${features.length} passed=$passed failed=$failed skipped=$skipped ==="
-  if failed > 0
+  port = match listener.local_addr
+    Ok(sa) -> sa.port
+    Err(_) -> 0
+  if port <= 0
+    listener.close
     return 1
+
+  _ = fs.mkdir_p state_dir
+  _ = fs.write_text port_file "${port}"
+
+  unsafe
+    fn_fork = _libc "fork"
+    fn_close = _libc "close"
+    fn_exit = _libc "_exit"
+    while true
+      match listener.accept
+        Ok(stream) ->
+          cfd = stream.as_raw_fd
+          pid = _sext32 (ffi.call0 fn_fork)
+          if pid == 0
+            _ = ffi.call1 fn_close listener.as_raw_fd
+            handle_mock_client cfd state_dir png_ptr png_len wav_ptr wav_len discover_body
+            _ = ffi.call1 fn_close cfd
+            _ = ffi.call1 fn_exit 0
+          else
+            _ = ffi.call1 fn_close cfd
+        Err(_) ->
+          process.sleep_ms 5
   0
 
-exit (run_features)
+## ── Test Harness Utilities ───────────────────────────────────────────────────
+
+def resolve_binary -> String
+  ov = (env.get_env_or "MATINEE_BIN" "").trim
+  if (not ov.is_empty) and (path.new ov).is_file
+    return ov
+  home = env.get_env_or "HOME" "/home/ben"
+  launcher = "${home}/.local/bin/matinee-desktop"
+  if fs.path_exists launcher
+    return launcher
+  out_bin = "${REPO_DIR}/out/matinee"
+  if (path.new out_bin).is_file
+    return out_bin
+  ""
+
+def _is_word_byte b:i64 -> bool
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+def _has_word_token lower:String tok:String -> bool
+  n = lower.length
+  m = tok.length
+  if m == 0 or n < m
+    return false
+  mut pos: i64 = 0
+  while pos + m <= n
+    sub = lower[pos:n]
+    idx = sub.string.index_of tok
+    if idx < 0
+      return false
+    at = pos + idx
+    before_ok = (at == 0) or (not (_is_word_byte (str_byte_at lower (at - 1))))
+    after_pos = at + m
+    after_ok = (after_pos >= n) or (not (_is_word_byte (str_byte_at lower after_pos)))
+    if before_ok and after_ok
+      return true
+    pos = at + 1
+  false
+
+def _has_two_word_token lower:String w1:String w2:String -> bool
+  n = lower.length
+  m1 = w1.length
+  m2 = w2.length
+  if n < m1 + 1 + m2
+    return false
+  mut pos: i64 = 0
+  while pos + m1 < n
+    sub = lower[pos:n]
+    idx = sub.string.index_of w1
+    if idx < 0
+      return false
+    at = pos + idx
+    before_ok = (at == 0) or (not (_is_word_byte (str_byte_at lower (at - 1))))
+    if before_ok
+      mut j = at + m1
+      mut spaces: i64 = 0
+      while j < n and (string.is_space_byte (str_byte_at lower j))
+        spaces += 1
+        j += 1
+      if spaces >= 1 and (j + m2) <= n and lower[j:(j + m2)] == w2
+        end_pos = j + m2
+        after_ok = (end_pos >= n) or (not (_is_word_byte (str_byte_at lower end_pos)))
+        if after_ok
+          return true
+    pos = at + 1
+  false
+
+def line_has_js_error line:String -> bool
+  low = line.string.to_ascii_lower
+  if (_has_word_token low "typeerror") or (_has_word_token low "referenceerror")
+    return true
+  if (_has_word_token low "syntaxerror") or (_has_word_token low "rangeerror")
+    return true
+  if (_has_two_word_token low "uncaught" "error") or (_has_two_word_token low "unhandled" "js")
+    return true
+  false
+
+def extract_js_errors stdout:String stderr:String -> Array[String]
+  mut out: Array[String] = []
+  combined = "${stderr}\n${stdout}"
+  for line in combined.lines
+    if line_has_js_error line
+      t = line.trim
+      out.push (_head_str t 200)
+  out
+
+def list_crash_files crash_dir:String -> Array[String]
+  mut out: Array[String] = []
+  if not (fs.path_exists crash_dir)
+    return out
+  for name in (fs.list_dir crash_dir)
+    if name == "." or name == ".."
+      continue
+    full = "${crash_dir}/${name}"
+    if (path.new full).is_file
+      out.push name
+  out
+
+def build_isolated_cmd binary:String args:Array[String] td:String timeout_sec:i64 script_path:String out_dir:String server_url:String extra_keys:Array[String] extra_vals:Array[String] -> process.Command
+  for sub in ["cfg/matinee-desktop", "data", "cache", "state", "crashes"]
+    _ = fs.mkdir_p "${td}/${sub}"
+  settings_path = "${td}/cfg/matinee-desktop/settings.json"
+  if not (fs.path_exists settings_path)
+    _ = fs.write_text settings_path "{\"welcomed\":true}"
+
+  ## File-backed stdout/stderr redirection avoids 64KB pipe deadlocks.
+  mut cmd = process.Command.new "/bin/sh"
+  _ = cmd.arg "-c"
+  _ = cmd.arg "o=\"\$1\"; e=\"\$2\"; shift 2; exec \"\$@\" >\"\$o\" 2>\"\$e\""
+  _ = cmd.arg "_"
+  _ = cmd.arg "${td}/stdout.log"
+  _ = cmd.arg "${td}/stderr.log"
+  _ = cmd.arg "timeout"
+  _ = cmd.arg "${timeout_sec}"
+  _ = cmd.arg binary
+  _ = cmd.args args
+  for drop_k in ["BENUI_SCREENSHOT", "BENUI_TEST_SCALE", "UIPROBE_SCRIPT", "UIPROBE_OUT", "MATINEE_TEST", "MATINEE_PLAYER_AO"]
+    _ = cmd.env_remove drop_k
+  _ = cmd.env "BEN_NO_CRASH_UI" "1"
+  _ = cmd.env "BEN_UI_PERF" "1"
+  _ = cmd.env "BEN_CRASH_DIR" "${td}/crashes"
+  _ = cmd.env "XDG_CONFIG_HOME" "${td}/cfg"
+  _ = cmd.env "XDG_DATA_HOME" "${td}/data"
+  _ = cmd.env "XDG_CACHE_HOME" "${td}/cache"
+  _ = cmd.env "XDG_STATE_HOME" "${td}/state"
+  _ = cmd.env "DBUS_SESSION_BUS_ADDRESS" ""
+  _ = cmd.env "BENUI_MULTI_INSTANCE" "1"
+  _ = cmd.env "MATINEE_NO_KEYRING" "1"
+  if not server_url.is_empty
+    _ = cmd.env "MATINEE_SERVER" server_url
+    _ = cmd.env "MATINEE_TOKEN" "test-token"
+  if not script_path.is_empty
+    _ = cmd.env "UIPROBE_SCRIPT" script_path
+  if not out_dir.is_empty
+    _ = cmd.env "UIPROBE_OUT" out_dir
+  mut ei: i64 = 0
+  while ei < extra_keys.length and ei < extra_vals.length
+    _ = cmd.env extra_keys[ei] extra_vals[ei]
+    ei += 1
+  _ = cmd.stdin 2
+  cmd
+
+def exec_cmd cmd:process.Command td:String -> CmdResult
+  match cmd.status
+    Ok(st) ->
+      rc_val = (st.code ?? -1) as i64
+      out_s = (fs.read_text "${td}/stdout.log") ?? ""
+      err_s = (fs.read_text "${td}/stderr.log") ?? ""
+      CmdResult { rc: rc_val, stdout: out_s, stderr: err_s }
+    Err(e) ->
+      CmdResult { rc: -1, stdout: "", stderr: e }
+
+def run_cli binary:String args:Array[String] td:String name:String server_url:String timeout_sec:i64 -> (CmdResult, Array[String])
+  cdir = "${td}/${name}"
+  _ = fs.mkdir_p cdir
+  cmd = build_isolated_cmd binary args cdir timeout_sec "" "" server_url [] []
+  r = exec_cmd cmd cdir
+  crashes = list_crash_files "${cdir}/crashes"
+  (r, crashes)
+
+def run_probe binary:String script_lines:Array[String] td:String name:String server_url:String timeout_sec:i64 extra_keys:Array[String] extra_vals:Array[String] -> ProbeResult
+  pdir = "${td}/${name}"
+  _ = fs.mkdir_p pdir
+  spath = "${pdir}/probe.txt"
+  _ = fs.write_text spath "${script_lines.join "\n"}\n"
+  cmd = build_isolated_cmd binary [] pdir timeout_sec spath pdir server_url extra_keys extra_vals
+  r = exec_cmd cmd pdir
+  crashes = list_crash_files "${pdir}/crashes"
+  js_errs = extract_js_errors r.stdout r.stderr
+  ProbeResult
+    cmd: r
+    out_dir: pdir
+    crashes: crashes
+    js_errors: js_errs
+
+def check_clean label:String pr:ProbeResult baseline_js:Array[String] check_js:bool -> String
+  if pr.cmd.rc != 0
+    raw = if not pr.cmd.stderr.trim.is_empty then pr.cmd.stderr else pr.cmd.stdout
+    return "${label}: non-zero exit rc=${pr.cmd.rc}: ${_tail_str raw 300}"
+  if not pr.crashes.is_empty
+    return "${label}: crash files created: ${pr.crashes.join ", "}"
+  if check_js
+    mut new_js: Array[String] = []
+    for e in pr.js_errors
+      if not (str_in_array baseline_js e)
+        new_js.push e
+    if not new_js.is_empty
+      mut sample: Array[String] = []
+      mut i: i64 = 0
+      while i < 3 and i < new_js.length
+        sample.push new_js[i]
+        i += 1
+      return "${label}: new JS errors detected: ${sample.join " | "}"
+  ""
+
+## ── Scene Tree JSON Helpers ──────────────────────────────────────────────────
+
+def load_dump_win file_path:String -> Option[json.Json]
+  if not (path.new file_path).is_file
+    return None
+  raw = (fs.read_text file_path) ?? ""
+  if raw.is_empty
+    return None
+  data = json.parse raw
+  if not data.is_array or data.length == 0
+    return None
+  first = data.at 0
+  if not first.is_object
+    return None
+  Some first
+
+def load_dump_root file_path:String -> Option[json.Json]
+  win = match load_dump_win file_path
+    Some(w) -> w
+    None -> return None
+  root = win.g "root"
+  if not root.is_object
+    return None
+  Some root
+
+def _walk_rec node:json.Json parent_path:String inout out:Array[TreeNode] -> ()
+  if not node.is_object
+    return ()
+  t_raw = node.s "t"
+  t = if t_raw.is_empty then "Item" else t_raw
+  nid = node.s "id"
+  seg = if nid.is_empty then t else "${t}#${nid}"
+  cur = if parent_path.is_empty then seg else "${parent_path}/${seg}"
+  out.push (TreeNode { path: cur, node: node })
+  for child in (node.arr "c")
+    _walk_rec child cur out
+
+def walk_tree root:json.Json parent_path:String = "" -> Array[TreeNode]
+  mut out: Array[TreeNode] = []
+  _walk_rec root parent_path out
+  out
+
+def center_of node:json.Json -> Point
+  cx = round_f64 ((node.f "x") + (node.f "w") * 0.5)
+  cy = round_f64 ((node.f "y") + (node.f "h") * 0.5)
+  Point { found: true, x: cx, y: cy }
+
+def all_texts root:json.Json -> Array[String]
+  mut out: Array[String] = []
+  for tn in walk_tree root
+    txt = (tn.node.s "text").trim
+    if not txt.is_empty
+      out.push txt
+  out
+
+def any_text_contains texts:Array[String] needle:String -> bool
+  for t in texts
+    if t.contains needle
+      return true
+  false
+
+def find_sidebar_item root:json.Json label:String -> Point
+  for tn in walk_tree root
+    if (tn.path.contains "sidebar") and (tn.node.s "text").trim == label
+      return center_of tn.node
+  Point { found: false, x: 0, y: 0 }
+
+def toolbar_title root:json.Json -> String
+  for tn in walk_tree root
+    if (tn.path.contains "toolbar") and (tn.node.s "t") == "GLabel"
+      txt = (tn.node.s "text").trim
+      if not txt.is_empty
+        return txt
+  ""
+
+def parse_clock s:String -> i64
+  parts = s.trim.string.split ":"
+  if parts.length == 2
+    m = string.parse_i64 parts[0].trim 0
+    sec = string.parse_i64 parts[1].trim 0
+    return m * 60 + sec
+  if parts.length == 3
+    h = string.parse_i64 parts[0].trim 0
+    m = string.parse_i64 parts[1].trim 0
+    sec = string.parse_i64 parts[2].trim 0
+    return h * 3600 + m * 60 + sec
+  -1
+
+def elapsed_sec root:json.Json -> (bool, i64)
+  for tn in walk_tree root
+    if tn.path.contains "Row#seekRow/GLabel"
+      txt = (tn.node.s "text").trim
+      if (not txt.is_empty) and (not (txt.starts_with "−")) and (not (txt.starts_with "-"))
+        v = parse_clock txt
+        if v >= 0
+          return (true, v)
+  (false, -1)
+
+def record inout tr:TestRunner name:String ok:bool detail:String -> ()
+  tr.total += 1
+  if ok
+    tr.passed += 1
+    print "  [PASS] ${name}: ${detail}"
+  else
+    tr.failed += 1
+    tr.failures.push "${name}: ${detail}"
+    print "  [FAIL] ${name}: ${detail}"
+  ()
+
+## ── Individual Feature Tests (1..15) ─────────────────────────────────────────
+
+def test_cli_version inout tr:TestRunner binary:String td:String -> ()
+  pair = run_cli binary ["--version"] td "cli_version" "" 15
+  r = pair.0
+  crashes = pair.1
+  if r.rc != 0
+    record tr "cli_version" false "rc=${r.rc}"
+    return ()
+  if not crashes.is_empty
+    record tr "cli_version" false "crash files: ${crashes.join ", "}"
+    return ()
+  if not (r.stdout.contains "matinee-desktop 0.1.0")
+    record tr "cli_version" false "unexpected stdout=${r.stdout.trim}"
+    return ()
+  record tr "cli_version" true r.stdout.trim
+
+def test_cli_help inout tr:TestRunner binary:String td:String -> ()
+  pair = run_cli binary ["--help"] td "cli_help" "" 15
+  r = pair.0
+  crashes = pair.1
+  if r.rc != 0
+    record tr "cli_help" false "rc=${r.rc}"
+    return ()
+  if not crashes.is_empty
+    record tr "cli_help" false "crash files: ${crashes.join ", "}"
+    return ()
+  if (not (r.stdout.contains "matinee-desktop")) or (not (r.stdout.contains "Browse and play your Matinee library"))
+    record tr "cli_help" false "unexpected stdout=${_head_str r.stdout 200}"
+    return ()
+  record tr "cli_help" true "help banner verified"
+
+def test_cli_headless_home inout tr:TestRunner binary:String td:String server_url:String -> ()
+  pair = run_cli binary ["--headless", "--size", "120x36"] td "cli_headless_home" server_url 30
+  r = pair.0
+  crashes = pair.1
+  if r.rc != 0
+    record tr "cli_headless_home" false "rc=${r.rc}"
+    return ()
+  if not crashes.is_empty
+    record tr "cli_headless_home" false "crash files: ${crashes.join ", "}"
+    return ()
+  labels = ["Home", "Discover", "Movies", "Shows", "Sports", "Calendar", "History", "Requests", "Downloads", "Server Settings"]
+  for item in labels
+    if not (r.stdout.contains item)
+      record tr "cli_headless_home" false "missing '${item}' in headless output"
+      return ()
+  record tr "cli_headless_home" true "all 10 navigation labels rendered"
+
+def test_cli_headless_click_movies inout tr:TestRunner binary:String td:String server_url:String -> ()
+  pair = run_cli binary ["--headless", "--size", "120x36", "--click", "8,7"] td "cli_headless_click_movies" server_url 30
+  r = pair.0
+  crashes = pair.1
+  if r.rc != 0
+    record tr "cli_headless_click_movies" false "rc=${r.rc}"
+    return ()
+  if not crashes.is_empty
+    record tr "cli_headless_click_movies" false "crash files: ${crashes.join ", "}"
+    return ()
+  if (not (r.stdout.contains "Movies")) or (not (r.stdout.contains "titles"))
+    record tr "cli_headless_click_movies" false "unexpected output: ${_head_str r.stdout 200}"
+    return ()
+  record tr "cli_headless_click_movies" true "headless click navigated to Movies grid"
+
+def test_home_hero_and_scroll inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  texts = all_texts init_root
+  if not (any_text_contains texts "Dune: Part Two")
+    record tr "home_hero_and_scroll" false "hero title missing"
+    return ()
+  mut poster_rows: i64 = 0
+  mut has_lv = false
+  mut lv_node = json.parse ""
+  for tn in walk_tree init_root
+    if (tn.node.s "t") == "PosterRow"
+      poster_rows += 1
+    if (not has_lv) and (tn.path.contains "HomeView") and (tn.node.s "t") == "ListView"
+      has_lv = true
+      lv_node = tn.node
+  if poster_rows < 2
+    record tr "home_hero_and_scroll" false "expected >=2 PosterRows, found ${poster_rows}"
+    return ()
+  if not has_lv
+    record tr "home_hero_and_scroll" false "HomeView ListView not found"
+    return ()
+  pt = center_of lv_node
+  y0 = lv_node.f "contentY"
+
+  pr = run_probe binary [
+    "wait 600",
+    "paint",
+    "dump before_scroll",
+    "wheel ${pt.x} ${pt.y} -240",
+    "wait 150",
+    "wheel ${pt.x} ${pt.y} -240",
+    "wait 300",
+    "paint",
+    "dump after_scroll",
+    "quit"
+  ] td "pass_home_scroll" server_url 45 [] []
+  err = check_clean "home_scroll" pr baseline_js true
+  if not err.is_empty
+    record tr "home_hero_and_scroll" false err
+    return ()
+  after_root = match load_dump_root "${pr.out_dir}/after_scroll.json"
+    Some(r) -> r
+    None ->
+      record tr "home_hero_and_scroll" false "missing after_scroll.json"
+      return ()
+  mut has_lv_after = false
+  mut y1: f64 = 0.0
+  for tn in walk_tree after_root
+    if (tn.path.contains "HomeView") and (tn.node.s "t") == "ListView"
+      has_lv_after = true
+      y1 = tn.node.f "contentY"
+      break
+  if not has_lv_after
+    record tr "home_hero_and_scroll" false "HomeView ListView missing after scroll"
+    return ()
+  if not (y1 > y0)
+    record tr "home_hero_and_scroll" false "expected ListView contentY to increase (before=${fmt_tenths_f64 y0}, after=${fmt_tenths_f64 y1})"
+    return ()
+  record tr "home_hero_and_scroll" true "hero visible, ${poster_rows} PosterRows, contentY ${fmt_tenths_f64 y0} -> ${fmt_tenths_f64 y1}"
+
+def test_sidebar_navigation inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  labels = ["Movies", "Shows", "Discover", "Downloads", "Server Settings"]
+  expected_titles = ["Movies", "Shows", "Discover", "Downloads", "Server Settings"]
+  expected_texts = ["Dune: Part Two", "Severance", "Trending Now", "Downloads", "Library Scan Interval"]
+  tags = ["movies", "shows", "discover", "downloads", "server_settings"]
+
+  mut lines: Array[String] = ["wait 600", "paint"]
+  mut i: i64 = 0
+  while i < labels.length
+    pt = find_sidebar_item init_root labels[i]
+    if not pt.found
+      record tr "sidebar_navigation" false "sidebar item '${labels[i]}' not found"
+      return ()
+    lines.push "click ${pt.x} ${pt.y}"
+    lines.push "wait 400"
+    lines.push "paint"
+    lines.push "dump nav_${tags[i]}"
+    i += 1
+  lines.push "quit"
+
+  pr = run_probe binary lines td "pass_sidebar_nav" server_url 45 [] []
+  err = check_clean "sidebar_nav" pr baseline_js true
+  if not err.is_empty
+    record tr "sidebar_navigation" false err
+    return ()
+
+  mut verified: Array[String] = []
+  mut j: i64 = 0
+  while j < labels.length
+    root = match load_dump_root "${pr.out_dir}/nav_${tags[j]}.json"
+      Some(r) -> r
+      None ->
+        record tr "sidebar_navigation" false "missing nav_${tags[j]}.json"
+        return ()
+    tb = toolbar_title root
+    if tb != expected_titles[j]
+      record tr "sidebar_navigation" false "${labels[j]}: toolbar title='${tb}', expected '${expected_titles[j]}'"
+      return ()
+    txts = all_texts root
+    if not (any_text_contains txts expected_texts[j])
+      record tr "sidebar_navigation" false "${labels[j]}: expected text '${expected_texts[j]}' not found"
+      return ()
+    verified.push labels[j]
+    j += 1
+  record tr "sidebar_navigation" true "activated all ${verified.length} views: ${verified.join ", "}"
+
+def test_poster_card_to_title_and_streams inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  mpt = find_sidebar_item init_root "Movies"
+  if not mpt.found
+    record tr "poster_card_title_and_streams" false "sidebar item 'Movies' not found"
+    return ()
+  pr1 = run_probe binary [
+    "wait 600",
+    "click ${mpt.x} ${mpt.y}",
+    "wait 400",
+    "paint",
+    "dump movies_view",
+    "quit"
+  ] td "pass_movies_find_card" server_url 45 [] []
+  err1 = check_clean "movies_find_card" pr1 baseline_js true
+  if not err1.is_empty
+    record tr "poster_card_title_and_streams" false err1
+    return ()
+  mroot = match load_dump_root "${pr1.out_dir}/movies_view.json"
+    Some(r) -> r
+    None ->
+      record tr "poster_card_title_and_streams" false "missing movies_view.json"
+      return ()
+  mut card_pt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree mroot
+    if (tn.node.s "t") == "PosterCard" and (tn.node.f "w") > 20.0
+      card_pt = center_of tn.node
+      break
+  if not card_pt.found
+    record tr "poster_card_title_and_streams" false "No visible PosterCard found in Movies view"
+    return ()
+
+  pr2 = run_probe binary [
+    "wait 600",
+    "click ${mpt.x} ${mpt.y}",
+    "wait 400",
+    "click ${card_pt.x} ${card_pt.y}",
+    "wait 500",
+    "paint",
+    "dump title_view",
+    "quit"
+  ] td "pass_title_view" server_url 45 [] []
+  err2 = check_clean "title_view" pr2 baseline_js true
+  if not err2.is_empty
+    record tr "poster_card_title_and_streams" false err2
+    return ()
+  troot = match load_dump_root "${pr2.out_dir}/title_view.json"
+    Some(r) -> r
+    None ->
+      record tr "poster_card_title_and_streams" false "missing title_view.json"
+      return ()
+  mut has_tv = false
+  mut has_sp = false
+  for tn in walk_tree troot
+    t = tn.node.s "t"
+    if t == "TitleView"
+      has_tv = true
+    if t == "StreamsPanel"
+      has_sp = true
+  if not has_tv
+    record tr "poster_card_title_and_streams" false "TitleView did not open after clicking PosterCard"
+    return ()
+  if not has_sp
+    record tr "poster_card_title_and_streams" false "StreamsPanel not visible in TitleView"
+    return ()
+  txts = all_texts troot
+  if (not (any_text_contains txts "Paul Atreides")) and (not (any_text_contains txts "Dune: Part Two"))
+    record tr "poster_card_title_and_streams" false "TitleView details missing"
+    return ()
+  record tr "poster_card_title_and_streams" true "PosterCard opened TitleView with StreamsPanel visible"
+
+def test_search_typing inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  mut spt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree init_root
+    if (tn.path.contains "toolbar") and (tn.node.s "t") == "GField"
+      spt = center_of tn.node
+      break
+  if not spt.found
+    record tr "search_field_typing" false "Toolbar search GField not found"
+    return ()
+
+  pr = run_probe binary [
+    "wait 600",
+    "click ${spt.x} ${spt.y}",
+    "wait 80",
+    "type Dune",
+    "wait 500",
+    "paint",
+    "dump search_after",
+    "key Escape",
+    "wait 150",
+    "paint",
+    "dump search_cleared",
+    "quit"
+  ] td "pass_search" server_url 45 [] []
+  err = check_clean "search_typing" pr baseline_js true
+  if not err.is_empty
+    record tr "search_field_typing" false err
+    return ()
+  sroot = match load_dump_root "${pr.out_dir}/search_after.json"
+    Some(r) -> r
+    None ->
+      record tr "search_field_typing" false "missing search_after.json"
+      return ()
+  tb = toolbar_title sroot
+  if tb != "Search"
+    record tr "search_field_typing" false "expected toolbar title 'Search' after typing, got '${tb}'"
+    return ()
+  mut field_txt = ""
+  mut has_field = false
+  for tn in walk_tree sroot
+    if (tn.path.contains "toolbar") and (tn.node.s "t") == "GField"
+      has_field = true
+      field_txt = tn.node.s "text"
+      break
+  if (not has_field) or (not (field_txt.contains "Dune"))
+    record tr "search_field_typing" false "search text not updated: '${field_txt}'"
+    return ()
+  stxts = all_texts sroot
+  if (not (any_text_contains stxts "1 title")) or (not (any_text_contains stxts "Dune: Part Two"))
+    record tr "search_field_typing" false "search results did not filter to Dune"
+    return ()
+  record tr "search_field_typing" true "typed 'Dune' -> switched to Search view, filtered to 1 title"
+
+def test_app_menu inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  mut bpt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree init_root
+    if (tn.node.s "t").contains "MacMenuButton"
+      bpt = center_of tn.node
+      break
+  if not bpt.found
+    mut best_x: f64 = -1.0
+    for tn in walk_tree init_root
+      if (tn.path.contains "toolbar") and (tn.node.s "t") == "GButton" and (tn.node.f "w") > 8.0
+        nx = tn.node.f "x"
+        if nx > best_x
+          best_x = nx
+          bpt = center_of tn.node
+  if not bpt.found
+    record tr "app_menu_open_and_escape" false "No toolbar GButton found for AppMenu"
+    return ()
+
+  pr = run_probe binary [
+    "wait 600",
+    "click ${bpt.x} ${bpt.y}",
+    "wait 120",
+    "paint",
+    "dump menu_open",
+    "key Escape",
+    "wait 100",
+    "paint",
+    "dump menu_closed",
+    "quit"
+  ] td "pass_app_menu" server_url 45 [] []
+  err = check_clean "app_menu" pr baseline_js true
+  if not err.is_empty
+    record tr "app_menu_open_and_escape" false err
+    return ()
+  mopen = match load_dump_root "${pr.out_dir}/menu_open.json"
+    Some(r) -> r
+    None ->
+      record tr "app_menu_open_and_escape" false "missing menu_open.json"
+      return ()
+  mclosed = match load_dump_root "${pr.out_dir}/menu_closed.json"
+    Some(r) -> r
+    None ->
+      record tr "app_menu_open_and_escape" false "missing menu_closed.json"
+      return ()
+  mut open_cnt: i64 = 0
+  for tn in walk_tree mopen
+    if (tn.node.s "t").contains "MenuItem"
+      open_cnt += 1
+  mut closed_cnt: i64 = 0
+  for tn in walk_tree mclosed
+    if (tn.node.s "t").contains "MenuItem"
+      closed_cnt += 1
+  if open_cnt < 3
+    record tr "app_menu_open_and_escape" false "expected >=3 menu items when open, found ${open_cnt}"
+    return ()
+  if closed_cnt != 0
+    record tr "app_menu_open_and_escape" false "expected menu to close on Escape, still ${closed_cnt} items visible"
+    return ()
+  record tr "app_menu_open_and_escape" true "opened AppMenu (${open_cnt} items), Escape closed cleanly"
+
+def test_titlebar_drag inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  mut tpt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree init_root
+    if (tn.node.s "t").contains "ChromeTitleArea"
+      tpt = center_of tn.node
+      break
+  if not tpt.found
+    record tr "titlebar_drag" false "ChromeTitleArea not found"
+    return ()
+  nx = tpt.x + 60
+  ny = tpt.y + 25
+  pr = run_probe binary [
+    "wait 300",
+    "down ${tpt.x} ${tpt.y}",
+    "wait 30",
+    "move ${nx} ${ny}",
+    "wait 30",
+    "up ${nx} ${ny}",
+    "wait 60",
+    "paint",
+    "quit"
+  ] td "pass_titlebar_drag" server_url 45 [] []
+  err = check_clean "titlebar_drag" pr baseline_js true
+  if not err.is_empty
+    record tr "titlebar_drag" false err
+    return ()
+  record tr "titlebar_drag" true "dragged ChromeTitleArea (${tpt.x},${tpt.y}) -> (${nx},${ny})"
+
+def test_window_close inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  mut has_cb = false
+  mut cb_path = ""
+  mut cb_node = json.parse ""
+  for tn in walk_tree init_root
+    if (tn.node.s "t").contains "ChromeButtons"
+      has_cb = true
+      cb_path = tn.path
+      cb_node = tn.node
+      break
+  if not has_cb
+    record tr "window_close" false "ChromeButtons not found"
+    return ()
+  sub_nodes = walk_tree cb_node cb_path
+  mut best_x: f64 = -1.0
+  mut best_pt = Point { found: false, x: 0, y: 0 }
+  mut idx: i64 = 1
+  while idx < sub_nodes.length
+    sn = sub_nodes[idx].node
+    st = sn.s "t"
+    sw = sn.f "w"
+    sh = sn.f "h"
+    sx = sn.f "x"
+    is_btn = (st.contains "Button") or (st.contains "MouseArea") or (st.contains "Rectangle")
+    if sw >= 6.0 and sh >= 6.0 and is_btn
+      if (sx + sw) > best_x
+        best_x = sx + sw
+        best_pt = center_of sn
+    idx += 1
+  if not best_pt.found
+    record tr "window_close" false "Close button inside ChromeButtons not found"
+    return ()
+  pr = run_probe binary [
+    "wait 300",
+    "click ${best_pt.x} ${best_pt.y}",
+    "wait 120",
+    "quit"
+  ] td "pass_window_close" server_url 45 [] []
+  err = check_clean "window_close" pr baseline_js true
+  if not err.is_empty
+    record tr "window_close" false err
+    return ()
+  record tr "window_close" true "clicked ChromeButtons close at (${best_pt.x},${best_pt.y}), clean exit rc=0"
+
+def test_fullscreen_toggle inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+  pr = run_probe binary [
+    "wait 400",
+    "paint",
+    "dump fs_init",
+    "key F ctrl+shift",
+    "wait 150",
+    "paint",
+    "dump fs_on",
+    "key F ctrl+shift",
+    "wait 150",
+    "paint",
+    "dump fs_off",
+    "quit"
+  ] td "pass_fullscreen" server_url 45 [] []
+  err = check_clean "fullscreen_toggle" pr baseline_js true
+  if not err.is_empty
+    record tr "fullscreen_toggle" false err
+    return ()
+  w_init = match load_dump_win "${pr.out_dir}/fs_init.json"
+    Some(w) -> w
+    None ->
+      record tr "fullscreen_toggle" false "missing fs_init.json"
+      return ()
+  w_on = match load_dump_win "${pr.out_dir}/fs_on.json"
+    Some(w) -> w
+    None ->
+      record tr "fullscreen_toggle" false "missing fs_on.json"
+      return ()
+  w_off = match load_dump_win "${pr.out_dir}/fs_off.json"
+    Some(w) -> w
+    None ->
+      record tr "fullscreen_toggle" false "missing fs_off.json"
+      return ()
+  v_init = w_init.i "visibility"
+  v_on = w_on.i "visibility"
+  v_off = w_off.i "visibility"
+  if v_init != 2
+    record tr "fullscreen_toggle" false "expected initial visibility=2 (Windowed), got ${v_init}"
+    return ()
+  if v_on != 5
+    record tr "fullscreen_toggle" false "expected fullscreen visibility=5 (FullScreen), got ${v_on}"
+    return ()
+  if v_off != 2
+    record tr "fullscreen_toggle" false "expected restored visibility=2 (Windowed), got ${v_off}"
+    return ()
+  record tr "fullscreen_toggle" true "visibility transitioned ${v_init} -> ${v_on} (FullScreen) -> ${v_off} (Windowed)"
+
+def test_discover_load_speed inout tr:TestRunner binary:String td:String server_url:String state_dir:String init_root:json.Json baseline_js:Array[String] -> ()
+  dpt = find_sidebar_item init_root "Discover"
+  if not dpt.found
+    record tr "discover_load_speed" false "sidebar item 'Discover' not found"
+    return ()
+  ts_file = "${state_dir}/last_discover_ms"
+  _ = fs.remove_file ts_file
+
+  pr = run_probe binary [
+    "wait 400",
+    "paint",
+    "click ${dpt.x} ${dpt.y}",
+    "wait 200",
+    "paint",
+    "quit"
+  ] td "pass_discover_speed" server_url 45 [] []
+  done_ms = os_monotonic_ms ()
+  err = check_clean "discover_load_speed" pr baseline_js true
+  if not err.is_empty
+    record tr "discover_load_speed" false err
+    return ()
+  raw_ts = ((fs.read_text ts_file) ?? "").trim
+  discover_ts_ms = string.parse_i64 raw_ts 0
+  if discover_ts_ms <= 0
+    record tr "discover_load_speed" false "/api/discover was never requested"
+    return ()
+  mut discover_ms = (done_ms - discover_ts_ms) - 200
+  if discover_ms < 0
+    discover_ms = 0
+  if discover_ms >= 750
+    record tr "discover_load_speed" false "Discover 10x20 load too slow: ${discover_ms}ms (budget < 750ms)"
+    return ()
+  record tr "discover_load_speed" true "10 rows x 20 items rendered in ${discover_ms}ms (budget < 750ms)"
+
+def test_player_seeking inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals = ["null", "play={\"title_id\":101};wait=999"]
+
+  pr0 = run_probe binary [
+    "wait 3000",
+    "paint",
+    "dump p_init",
+    "quit"
+  ] td "pass_seek_discover" server_url 45 ekeys evals
+  err0 = check_clean "player_seeking_discover" pr0 baseline_js true
+  if not err0.is_empty
+    record tr "player_seeking" false err0
+    return ()
+  p_init = match load_dump_root "${pr0.out_dir}/p_init.json"
+    Some(r) -> r
+    None ->
+      record tr "player_seeking" false "missing p_init.json"
+      return ()
+  mut has_seek = false
+  mut sn = json.parse ""
+  for tn in walk_tree p_init
+    if (tn.path.contains "Row#seekRow") and (tn.node.s "t") == "GSlider"
+      has_seek = true
+      sn = tn.node
+      break
+  if not has_seek
+    record tr "player_seeking" false "GSlider inside PlayerView seekRow not found"
+    return ()
+
+  sx50 = round_f64 ((sn.f "x") + (sn.f "w") * 0.50)
+  sx75 = round_f64 ((sn.f "x") + (sn.f "w") * 0.75)
+  sy = round_f64 ((sn.f "y") + (sn.f "h") * 0.50)
+
+  pr = run_probe binary [
+    "wait 3000",
+    "paint",
+    "dump s0_start",
+    "click ${sx50} ${sy}",
+    "wait 500",
+    "paint",
+    "dump s1_click50",
+    "press ${sx50} ${sy}",
+    "move ${sx75} ${sy}",
+    "paint",
+    "dump s2a_drag_preview",
+    "release ${sx75} ${sy}",
+    "wait 500",
+    "paint",
+    "dump s2b_drag75",
+    "key 2",
+    "wait 500",
+    "paint",
+    "dump s3_key2",
+    "key Right shift",
+    "wait 500",
+    "paint",
+    "dump s4_shift_right",
+    "key Left shift",
+    "wait 500",
+    "paint",
+    "dump s5_shift_left",
+    "key Right",
+    "wait 500",
+    "paint",
+    "dump s6_right",
+    "key l",
+    "wait 500",
+    "paint",
+    "dump s7_key_l",
+    "key Left",
+    "wait 500",
+    "paint",
+    "dump s8_left",
+    "key j",
+    "wait 500",
+    "paint",
+    "dump s9_key_j",
+    "quit"
+  ] td "pass_player_seeking" server_url 60 ekeys evals
+  err = check_clean "player_seeking" pr baseline_js true
+  if not err.is_empty
+    record tr "player_seeking" false err
+    return ()
+
+  keys = [
+    "s0_start", "s1_click50", "s2a_drag_preview", "s2b_drag75",
+    "s3_key2", "s4_shift_right", "s5_shift_left", "s6_right",
+    "s7_key_l", "s8_left", "s9_key_j"
+  ]
+  mut vals: Array[i64] = []
+  for k in keys
+    root = match load_dump_root "${pr.out_dir}/${k}.json"
+      Some(r) -> r
+      None ->
+        record tr "player_seeking" false "missing ${k}.json"
+        return ()
+    ep = elapsed_sec root
+    if not ep.0
+      record tr "player_seeking" false "elapsed GLabel not found in PlayerView seekRow (${k})"
+      return ()
+    vals.push ep.1
+
+  s0 = vals[0]
+  s1 = vals[1]
+  s2a = vals[2]
+  s2b = vals[3]
+  s3 = vals[4]
+  s4 = vals[5]
+  s5 = vals[6]
+  s6 = vals[7]
+  s7 = vals[8]
+  s8 = vals[9]
+  s9 = vals[10]
+  summary = "s0=${s0}s, click50=${s1}s, drag_prev=${s2a}s, drag75=${s2b}s, key2=${s3}s, Shift+R=${s4}s, Shift+L=${s5}s, R=${s6}s, L=${s7}s, Left=${s8}s, J=${s9}s"
+
+  if s1 < 55 or s1 > 65
+    record tr "player_seeking" false "click 50% expected ~60s (${summary})"
+    return ()
+  if s2a < 85 or s2a > 95
+    record tr "player_seeking" false "drag 75% preview expected ~90s (${summary})"
+    return ()
+  if s2b < 85 or s2b > 95
+    record tr "player_seeking" false "drag 75% release expected ~90s (${summary})"
+    return ()
+  if s3 < 20 or s3 > 28
+    record tr "player_seeking" false "key 2 (20%) expected ~24s (${summary})"
+    return ()
+  if (s4 - s3) < 24 or (s4 - s3) > 36
+    record tr "player_seeking" false "Shift+Right expected +30s (${summary})"
+    return ()
+  if (s5 - s4) < -36 or (s5 - s4) > -24
+    record tr "player_seeking" false "Shift+Left expected -30s (${summary})"
+    return ()
+  if (s6 - s5) < 6 or (s6 - s5) > 15
+    record tr "player_seeking" false "Right expected +10s (${summary})"
+    return ()
+  if (s7 - s6) < 6 or (s7 - s6) > 15
+    record tr "player_seeking" false "L expected +10s (${summary})"
+    return ()
+  if (s8 - s7) < -15 or (s8 - s7) > -6
+    record tr "player_seeking" false "Left expected -10s (${summary})"
+    return ()
+  if (s9 - s8) < -15 or (s9 - s8) > -6
+    record tr "player_seeking" false "J expected -10s (${summary})"
+    return ()
+
+  record tr "player_seeking" true "click50=${s1}s, drag75=${s2b}s, key2=${s3}s, Shift+R=${s4}s, Shift+L=${s5}s, R=${s6}s, L=${s7}s, Left=${s8}s, J=${s9}s"
+
+def test_player_window_drag inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals = ["null", "play={\"title_id\":101};wait=999"]
+
+  pr = run_probe binary [
+    "wait 3000",
+    "paint",
+    "dump d0_before_drag",
+    "press 640 300",
+    "wait 30",
+    "move 700 340",
+    "wait 30",
+    "release 700 340",
+    "wait 1800",
+    "paint",
+    "dump d1_after_video_drag",
+    "press 640 40",
+    "wait 30",
+    "move 700 70",
+    "wait 30",
+    "release 700 70",
+    "wait 1800",
+    "paint",
+    "dump d2_after_topbar_drag",
+    "click 640 300",
+    "wait 300",
+    "paint",
+    "dump d3_after_click_pause",
+    "wait 1800",
+    "paint",
+    "dump d4_still_paused",
+    "click 640 300",
+    "wait 1800",
+    "paint",
+    "dump d5_after_click_resume",
+    "quit"
+  ] td "pass_player_window_drag" server_url 60 ekeys evals
+  err = check_clean "player_window_drag" pr baseline_js true
+  if not err.is_empty
+    record tr "player_window_drag" false err
+    return ()
+
+  names = [
+    "d0_before_drag", "d1_after_video_drag", "d2_after_topbar_drag",
+    "d3_after_click_pause", "d4_still_paused", "d5_after_click_resume"
+  ]
+  mut ts: Array[i64] = []
+  for nm in names
+    root = match load_dump_root "${pr.out_dir}/${nm}.json"
+      Some(r) -> r
+      None ->
+        record tr "player_window_drag" false "missing ${nm}.json"
+        return ()
+    ep = elapsed_sec root
+    if not ep.0
+      record tr "player_window_drag" false "elapsed GLabel not found (${nm})"
+      return ()
+    ts.push ep.1
+
+  t0 = ts[0]
+  t1 = ts[1]
+  t2 = ts[2]
+  t3 = ts[3]
+  t4 = ts[4]
+  t5 = ts[5]
+
+  if not (t1 > t0)
+    record tr "player_window_drag" false "video drag paused playback! elapsed stayed ${t0}s -> ${t1}s"
+    return ()
+  if not (t2 > t1)
+    record tr "player_window_drag" false "top bar drag paused playback! elapsed stayed ${t1}s -> ${t2}s"
+    return ()
+  if t4 != t3
+    record tr "player_window_drag" false "normal click on video did NOT pause playback! elapsed moved ${t3}s -> ${t4}s"
+    return ()
+  if not (t5 > t4)
+    record tr "player_window_drag" false "second click on video did NOT resume playback! elapsed stayed ${t4}s -> ${t5}s"
+    return ()
+  record tr "player_window_drag" true "elapsed: start=${t0}s -> video_drag=${t1}s -> topbar_drag=${t2}s -> click_pause=${t3}s..${t4}s -> click_resume=${t5}s"
+
+## ── Main Coordinator ─────────────────────────────────────────────────────────
+
+def run_suite -> i64
+  t_start = os_monotonic_ms ()
+  binary = resolve_binary ()
+  if binary.is_empty
+    print "ERROR: matinee-desktop binary not found in ~/.local/bin/matinee-desktop or out/matinee"
+    return 1
+
+  self_exe = match env.current_exe
+    Ok(p) -> p.str
+    Err(e) ->
+      print "ERROR: env.current_exe failed: $e"
+      return 1
+
+  td = match fs.mkdtemp "matinee_features_"
+    Ok(d) -> d
+    Err(e) ->
+      print "ERROR: fs.mkdtemp failed: $e"
+      return 1
+
+  state_dir = "${td}/mock_state"
+  port_file = "${td}/mock_port"
+  _ = fs.mkdir_p state_dir
+
+  ## Spawn local mock Matinee HTTP server in its own process group.
+  mut srv_cmd = process.Command.new self_exe
+  _ = srv_cmd.arg "--mock-server"
+  _ = srv_cmd.arg port_file
+  _ = srv_cmd.arg state_dir
+  _ = srv_cmd.stdin 2
+  _ = srv_cmd.stdout 2
+  _ = srv_cmd.stderr 2
+  _ = srv_cmd.process_group 0
+
+  mut srv_child = match srv_cmd.spawn
+    Ok(ch) -> ch
+    Err(e) ->
+      print "ERROR: failed to spawn mock server: $e"
+      _ = fs.remove_tree td
+      return 1
+
+  mut port: i64 = 0
+  mut waited: i64 = 0
+  while waited < 5000
+    if fs.path_exists port_file
+      p_txt = ((fs.read_text port_file) ?? "").trim
+      p_val = string.parse_i64 p_txt 0
+      if p_val > 0
+        port = p_val
+        break
+    process.sleep_ms 10
+    waited += 10
+
+  if port <= 0
+    print "ERROR: mock Matinee server did not report a port within 5s"
+    _ = process.kill_pid (0 - srv_child.pid) 9
+    _ = srv_child.kill
+    _ = srv_child.wait
+    _ = fs.remove_tree td
+    return 1
+
+  server_url = "http://127.0.0.1:${port}"
+  print "Running matinee-desktop feature test suite against ${binary}"
+  print "Mock Matinee server: ${server_url}"
+
+  mut tr = TestRunner { passed: 0, failed: 0, total: 0, failures: [] }
+
+  ## 1..4 CLI tests
+  test_cli_version tr binary td
+  test_cli_help tr binary td
+  test_cli_headless_home tr binary td server_url
+  test_cli_headless_click_movies tr binary td server_url
+
+  ## Discover initial layout coordinates once signed in with mock server
+  pr0 = run_probe binary [
+    "wait 600",
+    "paint",
+    "dump home_init",
+    "clickables clickables",
+    "quit"
+  ] td "pass0_discover" server_url 45 [] []
+  err0 = check_clean "discover" pr0 [] false
+  if not err0.is_empty
+    record tr "pass0_discover" false err0
+  else
+    baseline_js = pr0.js_errors
+    match load_dump_root "${pr0.out_dir}/home_init.json"
+      Some(init_root) ->
+        ## 5..15 GUI & Player tests
+        test_home_hero_and_scroll tr binary td server_url init_root baseline_js
+        test_sidebar_navigation tr binary td server_url init_root baseline_js
+        test_poster_card_to_title_and_streams tr binary td server_url init_root baseline_js
+        test_search_typing tr binary td server_url init_root baseline_js
+        test_app_menu tr binary td server_url init_root baseline_js
+        test_titlebar_drag tr binary td server_url init_root baseline_js
+        test_window_close tr binary td server_url init_root baseline_js
+        test_fullscreen_toggle tr binary td server_url baseline_js
+        test_discover_load_speed tr binary td server_url state_dir init_root baseline_js
+        test_player_seeking tr binary td server_url baseline_js
+        test_player_window_drag tr binary td server_url baseline_js
+      None ->
+        record tr "pass0_discover" false "Invalid dump at ${pr0.out_dir}/home_init.json"
+
+  ## Cleanly terminate mock HTTP server process group and remove temp directory.
+  _ = process.kill_pid (0 - srv_child.pid) 9
+  _ = srv_child.kill
+  _ = srv_child.wait
+  _ = fs.remove_tree td
+
+  elapsed_s = ((os_monotonic_ms ()) - t_start) / 1000
+  print "\nElapsed: ${elapsed_s}s"
+  print "Summary: ${tr.passed}/${tr.total} feature tests passed"
+  if tr.passed == tr.total and tr.total > 0
+    return 0
+  1
+
+def main -> ()
+  args = env.args
+  if args.length >= 4 and args[1] == "--mock-server"
+    rc = run_mock_server args[2] args[3]
+    process.exit rc
+  rc = run_suite ()
+  process.exit rc
