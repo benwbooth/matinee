@@ -45,6 +45,8 @@ Item {
     property bool autoCrop: false
     property real lastReport: -1
     property bool ending: false
+    property int reconnectTries: 0
+    property real reconnectAt: 0
     // Where playback really is (kept while mpv is stopping or loading,
     // when its own position reads 0).
     property real position: 0
@@ -108,16 +110,19 @@ Item {
         return { h264: true, hevc: true, av1: true, vp9: true, aac: true, ac3: true, eac3: true, opus: true, flac: true,
                  hdr: true, mkv: true, max_height: h >= 2000 ? 0 : Math.max(1080, h), max_bitrate: 0 }
     }
-    function play(req) {
-        if (info) stop(false)
+    function play(req, isReconnect) {
+        if (!isReconnect) { reconnectTries = 0; reconnectAt = 0 }
+        else { fetching = null; fetchRetry.stop() }
         const key = JSON.stringify(req)
         if (key !== requestKey) fetching = null
         requestKey = key
         request = req
         const n = ++asking
+        countdown.stop()
         upNext.visible = false
         failure = ""
         if (!fetching) starting = true
+        if (info) stop(false)
         startWatch.restart()
         const body = Object.assign({ caps: caps() }, req)
         console.warn("matinee play: asking", JSON.stringify(req))
@@ -146,6 +151,14 @@ Item {
     // No answer at all: say so rather than wait for ever.
     Timer { id: startWatch; interval: 60000; onTriggered: if (pv.starting && !pv.info) { console.warn("matinee play: no answer in 60 s"); pv.fail("Matinee didn't answer in a minute. Try again, or pick another stream.") } }
     Timer { id: fetchRetry; interval: 4000; onTriggered: if (pv.fetching && pv.request) pv.play(pv.request) }
+    // Keep paused playback sessions alive on the server (120 s idle timeout).
+    Timer {
+        id: keepaliveTimer
+        interval: 45000
+        repeat: true
+        running: pv.info !== null && mp.paused && !pv.ending
+        onTriggered: pv.report(false)
+    }
     function start(i) {
         console.warn("matinee play: got", i ? i.method : "nothing", i ? i.url : "", "start", i ? i.start : "", "resume", i ? i.resume : "")
         if (!i || !i.url) { fail("The server's answer had nothing to play."); return }
@@ -159,8 +172,8 @@ Item {
         autoCrop = false
         lastReport = -1
         ending = false
-        position = 0
         const resume = request && request.start !== undefined && request.start !== null ? request.start : (i.resume || 0)
+        position = Math.max(0, resume)
         mp.setProp("http-header-fields", App.m.authHeader())
         mp.setProp("start", i.hls ? "0" : String(Math.max(0, resume)))
         // The person's subtitles from the start, never just the file's default
@@ -217,11 +230,16 @@ Item {
         }, () => {})
     }
     function report(ended) {
-        if (!info || total <= 0 || (position <= 0 && !ended)) return
-        lastReport = position
-        Async.send(App.m, "POST", "/api/progress", { file_id: info.file_id, position: position, duration: total, ended: ended === true, session: info.session }, null, () => {})
+        if (!info) return
+        if (total <= 0 && !info.session) return
+        if (position <= 0 && !ended && !info.session) return
+        const pos = position > 0 ? position : (info.resume > 0 ? info.resume : 0)
+        lastReport = pos
+        Async.send(App.m, "POST", "/api/progress", { file_id: info.file_id, position: pos, duration: total, ended: ended === true, session: info.session }, null, () => {})
     }
     function stop(leave) {
+        countdown.stop()
+        upNext.visible = false
         if (!info && (fetching || starting || failure)) {
             fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop(); request = null; requestKey = ""; asking++
             if (leave !== false) closed()
@@ -237,7 +255,10 @@ Item {
         mp.command(JSON.stringify(["stop"]))
         App.m.inhibitIdle(false)
         info = null
-        if (leave !== false) closed()
+        if (leave !== false) {
+            fetching = null; fetchRetry.stop(); starting = false; failure = ""; startWatch.stop()
+            closed()
+        }
     }
     function setMpv(name, value) { mp.setProp(name, value) }       // tests
     function setSubScale(v) { subPanel.setScale(v) }                // tests
@@ -342,6 +363,24 @@ Item {
         }
         function onEofChanged() {
             if (!mp.eof || !pv.info || pv.ending) return
+            const rem = pv.total > 0 ? (pv.total - pv.position) : 0
+            const premature = pv.total > 120 && rem > 90 && (pv.position / pv.total) < 0.85
+            if (premature) {
+                const at = Math.max(0, pv.position - 2)
+                if (pv.request && pv.reconnectTries < 3) {
+                    pv.reconnectTries = pv.reconnectTries + 1
+                    pv.reconnectAt = at
+                    toast.show("Stream interrupted — reconnecting…")
+                    const nextReq = Object.assign({}, pv.request, { start: at })
+                    pv.play(nextReq, true)
+                } else {
+                    const nextReq = pv.request ? Object.assign({}, pv.request, { start: at }) : null
+                    pv.failure = "Stream interrupted — click Try Again to resume."
+                    pv.stop(false)
+                    pv.request = nextReq
+                }
+                return
+            }
             pv.ending = true
             pv.report(true)
             if (pv.info.next_episode) upNext.start()
@@ -350,6 +389,7 @@ Item {
         function onPositionChanged() {
             if (!pv.info || mp.idle || mp.duration <= 0) return
             pv.position = pv.offset + mp.position
+            if (pv.reconnectTries > 0 && pv.position >= pv.reconnectAt + 15) pv.reconnectTries = 0
             if (pv.pauseOnPicture && mp.position > 0) { pv.pauseOnPicture = false; mp.setProp("pause", "yes"); pv.poke() }
             if (Math.abs(pv.position - pv.lastReport) >= 10) pv.report(false)
         }
@@ -861,6 +901,7 @@ Item {
         else if (isA) cycle("audio")
         else if (isN) playNext()
         else if (k === Qt.Key_Escape) {
+            if (upNext.visible) { countdown.stop(); upNext.visible = false }
             const w = pv.Window.window
             if (w && w.visibility === Window.FullScreen) w.showNormal(); else stop()
         } else done = false

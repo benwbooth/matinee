@@ -42,23 +42,25 @@ ApplicationWindow {
         property string state: ""
     }
     property bool sessionRestored: false
+    property bool restoringSession: false
     property bool quitting: false
     readonly property bool sessionInTests: m.env("MATINEE_TEST_RESTORE") === "1"
     function saveSession() {
-        if ((testing && !sessionInTests) || quitting || !sessionRestored || !m.signedIn) return
+        if ((testing && !sessionInTests) || quitting || !sessionRestored || restoringSession || !m.signedIn) return
         lastSession.state = JSON.stringify({
-            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode, season: titleView.season,
+            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode,
+            season: titleView.season >= 0 ? titleView.season : titleView.restoreSeason,
             search: search.text, playing: player.snapshot()
         })
         lastSession.sync()
     }
     function restoreSession() {
-        if (sessionRestored) return
-        sessionRestored = true
-        if (testing && !sessionInTests) return
+        if (sessionRestored || restoringSession) return
+        if (testing && !sessionInTests) { sessionRestored = true; return }
         let s = null
         try { s = JSON.parse(lastSession.state || "null") } catch (e) {}
-        if (!s) return
+        if (!s) { sessionRestored = true; return }
+        restoringSession = true
         // The search text first: typing it jumps to Search on its own.
         if (s.search) search.text = s.search
         if (s.page) page = s.page
@@ -71,6 +73,8 @@ ApplicationWindow {
             const at = s.playing.position > 0 ? Math.max(0, s.playing.position - 3) : s.playing.request.start
             player.play(at === undefined || at === null ? s.playing.request : Object.assign({}, s.playing.request, { start: at }))
         }
+        restoringSession = false
+        sessionRestored = true
     }
     onPageChanged: saveSession()
     onTitleStackChanged: saveSession()
@@ -78,7 +82,7 @@ ApplicationWindow {
     Connections { target: calendarView; function onModeChanged() { win.saveSession() } }
     Connections { target: titleView; function onSeasonChanged() { win.saveSession() } }
     Connections { target: player; function onActiveChanged() { win.saveSession() } }
-    Timer { interval: 10000; repeat: true; running: player.active && (!win.testing || win.sessionInTests); onTriggered: win.saveSession() }
+    Timer { interval: 5000; repeat: true; running: player.active && (!win.testing || win.sessionInTests); onTriggered: win.saveSession() }
     Connections {
         target: win
         function onWidthChanged() { windowPlace.note() }
@@ -138,7 +142,10 @@ ApplicationWindow {
     function reload() {
         if (page === "home") homeView.reload()
         else libraryView.reload()
-        if (openTitle) titleView.load()
+        if (openTitle) {
+            if (titleView.detail && titleView.titleId === openTitle) titleView.refresh()
+            else titleView.load()
+        }
     }
 
     Binding { target: Theme; property: "mode"; value: win.settings.appearance || "auto" }
@@ -585,7 +592,10 @@ ApplicationWindow {
             if (win.visibility === Window.FullScreen) win.showNormal()
             // What was watched moved on: show it.
             if (win.page === "home") homeView.reload()
-            if (win.openTitle) titleView.load()
+            if (win.openTitle) {
+                if (titleView.detail && titleView.titleId === win.openTitle) titleView.refresh()
+                else titleView.load()
+            }
         }
     }
 

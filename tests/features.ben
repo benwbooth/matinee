@@ -212,6 +212,15 @@ def build_title_json tid:i64 -> String
       if s.id == tid
         card = s
         break
+  if tid == 204
+    eps = [
+      "{\"id\":2101,\"season\":1,\"number\":1,\"name\":\"Dulcinea\",\"overview\":\"A disappearance in the Belt.\",\"air_date\":\"2015-12-14\",\"runtime\":46,\"played\":true,\"position\":0,\"file\":{\"id\":611,\"present\":true,\"path\":\"/media/shows/The.Expanse/S01E01.mkv\"}}",
+      "{\"id\":2204,\"season\":2,\"number\":4,\"name\":\"Godspeed\",\"overview\":\"Miller and the Rocinante crew move on Eros.\",\"air_date\":\"2017-02-15\",\"runtime\":43,\"played\":true,\"position\":0,\"file\":{\"id\":624,\"present\":true,\"path\":\"/media/shows/The.Expanse/S02E04.mkv\"}}",
+      "{\"id\":2205,\"season\":2,\"number\":5,\"name\":\"Home\",\"overview\":\"Eros accelerates toward Earth.\",\"air_date\":\"2017-02-22\",\"runtime\":44,\"played\":true,\"position\":0,\"file\":{\"id\":625,\"present\":true,\"path\":\"/media/shows/The.Expanse/S02E05.mkv\"}}",
+      "{\"id\":2301,\"season\":3,\"number\":1,\"name\":\"Fight or Flight\",\"overview\":\"War breaks out across the solar system.\",\"air_date\":\"2018-04-11\",\"runtime\":43,\"played\":true,\"position\":0,\"file\":{\"id\":631,\"present\":true,\"path\":\"/media/shows/The.Expanse/S03E01.mkv\"}}",
+      "{\"id\":2401,\"season\":4,\"number\":1,\"name\":\"New Terra\",\"overview\":\"The Rocinante lands on Ilus beyond the Ring.\",\"air_date\":\"2019-12-13\",\"runtime\":45,\"played\":false,\"position\":0,\"file\":{\"id\":641,\"present\":true,\"path\":\"/media/shows/The.Expanse/S04E01.mkv\"}}"
+    ]
+    return "{\"card\":${card_json card},\"overview\":\"Hundreds of years in the future, humanity has colonized the solar system.\",\"genres\":[\"Sci-Fi\",\"Drama\"],\"runtime\":45,\"played\":false,\"files\":[],\"episodes\":[${eps.join ","}]}"
   "{\"card\":${card_json card},\"overview\":\"Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators.\",\"genres\":[\"Sci-Fi\",\"Adventure\"],\"runtime\":166,\"played\":false,\"files\":[{\"id\":501,\"present\":true,\"path\":\"/media/movies/Dune.Part.Two.2024.2160p.mkv\",\"size_bytes\":18400000000,\"quality\":\"2160p\"}],\"episodes\":[]}"
 
 def build_discover_json -> String
@@ -281,9 +290,9 @@ def _put_u32_le ptr:i64 off:i64 val:i64 -> ()
     ffi.write_u8 ptr (off + 3) ((val >> 24) & 255)
   ()
 
-def alloc_test_wav -> (i64, i64)
-  total = WAV_TOTAL_LEN
-  data_len = WAV_DATA_LEN
+def alloc_wav_seconds secs:i64 -> (i64, i64)
+  data_len = 8000 * secs
+  total = 44 + data_len
   mut ptr: i64 = 0
   unsafe
     ptr = ffi.alloc total
@@ -316,9 +325,12 @@ def alloc_test_wav -> (i64, i64)
     ffi.write_u8 ptr 38 116
     ffi.write_u8 ptr 39 97
     _put_u32_le ptr 40 data_len
-    ## 120s 8kHz 8-bit unsigned silence (0x80 = 128)
+    ## secs of 8kHz 8-bit unsigned silence (0x80 = 128)
     ffi.memset (ptr + 44) 128 data_len
   (ptr, total)
+
+def alloc_test_wav -> (i64, i64)
+  alloc_wav_seconds TEST_WAV_DURATION
 
 def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
   if fd < 0 or ptr == 0 or len <= 0
@@ -389,7 +401,7 @@ def read_http_request fd:i64 -> String
       if sep_idx >= 0
         sep_len = 2
         break
-    ## Drain remaining request body bytes if Content-Length was specified.
+    ## Read remaining request body bytes if Content-Length was specified.
     if sep_idx >= 0
       req_head = http.parse_request raw[0:(sep_idx + sep_len)]
       if req_head.content_length > 0
@@ -400,9 +412,69 @@ def read_http_request fd:i64 -> String
           n = ffi.call3 fn_read fd buf want
           if n <= 0
             break
+          mut bparts: Array[String] = []
+          mut bi: i64 = 0
+          while bi < n
+            bparts.push (str_from_byte (ffi.read_u8 buf bi))
+            bi += 1
+          parts.push (bparts.join "")
           rem -= n
+        raw = parts.join ""
     ffi.free buf
   raw
+
+def extract_http_body raw:String -> String
+  sep4 = str_index_of raw "\r\n\r\n"
+  if sep4 >= 0
+    return raw[(sep4 + 4):]
+  sep2 = str_index_of raw "\n\n"
+  if sep2 >= 0
+    return raw[(sep2 + 2):]
+  ""
+
+def append_log_line path_str:String line:String -> i64
+  prev = (fs.read_text path_str) ?? ""
+  next = "${prev}${line}\n"
+  _ = fs.write_text path_str next
+  mut count: i64 = 0
+  for ln in next.lines
+    if not ln.trim.is_empty
+      count += 1
+  count
+
+def serve_wav_response fd:i64 rng:String head_only:bool wav_ptr:i64 wav_len:i64 -> ()
+  mut r_start: i64 = 0
+  mut r_end: i64 = wav_len - 1
+  mut status: i64 = 200
+  if rng.starts_with "bytes="
+    mut part = rng[6:]
+    comma = str_index_of part ","
+    if comma >= 0
+      part = part[0:comma]
+    dash = str_index_of part "-"
+    if dash >= 0
+      a_str = part[0:dash].trim
+      b_str = part[(dash + 1):].trim
+      if not a_str.is_empty
+        r_start = string.parse_i64 a_str 0
+      if not b_str.is_empty
+        r_end = string.parse_i64 b_str (wav_len - 1)
+      if r_start < 0
+        r_start = 0
+      if r_end >= wav_len
+        r_end = wav_len - 1
+      if r_end < r_start
+        r_end = r_start
+      status = 206
+  chunk_len = (r_end - r_start) + 1
+  mut hdr = "HTTP/1.1 ${status} ${http.http_reason status}\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
+  if status == 206
+    hdr += "Content-Range: bytes ${r_start}-${r_end}/${wav_len}\r\n"
+  hdr += "Content-Length: ${chunk_len}\r\nConnection: close\r\n\r\n"
+  fd_write_str fd hdr
+  if not head_only
+    fd_write_ptr fd (wav_ptr + r_start) chunk_len
+  ()
 
 def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
   reason = http.http_reason status
@@ -412,12 +484,13 @@ def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
     fd_write_str fd body
   ()
 
-def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 discover_body:String -> ()
+def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 short_wav_ptr:i64 short_wav_len:i64 discover_body:String -> ()
   fd_set_timeouts fd 5000
   raw = read_http_request fd
   if raw.is_empty
     return ()
   req = http.parse_request raw
+  body = extract_http_body raw
   method = req.method
   req_path = req.path
   qs = req.query
@@ -425,8 +498,26 @@ def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i
 
   if method == "POST"
     if req_path == "/api/play"
+      if (body.contains "\"episode_id\":2204") or (body.contains "\"episode_id\": 2204")
+        attempt = append_log_line "${state_dir}/play_2204.log" body
+        if attempt == 1
+          play_json = "{\"url\":\"/api/stream/short1s.wav\",\"method\":\"direct\",\"hls\":true,\"start\":600,\"resume\":600,\"duration\":2400,\"file_id\":624,\"title_id\":204,\"next_episode\":2205,\"session\":\"s2e4-attempt-1\",\"title\":\"The Expanse\",\"subtitle\":\"S02E04 · Godspeed\",\"subtitles\":[]}"
+          send_json_resp fd 200 play_json false
+        else
+          play_json = "{\"url\":\"/api/stream/test.wav\",\"method\":\"direct\",\"hls\":true,\"start\":599,\"resume\":599,\"duration\":2400,\"file_id\":624,\"title_id\":204,\"next_episode\":2205,\"session\":\"s2e4-attempt-${attempt}\",\"title\":\"The Expanse\",\"subtitle\":\"S02E04 · Godspeed\",\"subtitles\":[]}"
+          send_json_resp fd 200 play_json false
+        return ()
+      if (body.contains "\"episode_id\":2205") or (body.contains "\"episode_id\": 2205")
+        attempt = append_log_line "${state_dir}/play_2205.log" body
+        play_json = "{\"url\":\"/api/stream/short1s.wav\",\"method\":\"direct\",\"hls\":true,\"start\":600,\"resume\":600,\"duration\":2400,\"file_id\":625,\"title_id\":204,\"next_episode\":2206,\"session\":\"s2e5-attempt-${attempt}\",\"title\":\"The Expanse\",\"subtitle\":\"S02E05 · Home\",\"subtitles\":[]}"
+        send_json_resp fd 200 play_json false
+        return ()
       play_json = "{\"url\":\"/api/stream/test.wav\",\"method\":\"direct\",\"hls\":false,\"start\":0,\"resume\":0,\"duration\":${TEST_WAV_DURATION},\"file_id\":501,\"session\":\"test-seek-session\",\"title\":\"Dune: Part Two\",\"subtitle\":\"\",\"subtitles\":[]}"
       send_json_resp fd 200 play_json false
+      return ()
+    if req_path == "/api/progress"
+      _ = append_log_line "${state_dir}/progress.log" body
+      send_json_resp fd 204 "" false
       return ()
     send_json_resp fd 200 "{\"ok\":true}" false
     return ()
@@ -510,37 +601,12 @@ def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i
 
   if req_path == "/api/stream/test.wav"
     rng = (http.header_get req.headers "range") ?? ""
-    mut r_start: i64 = 0
-    mut r_end: i64 = wav_len - 1
-    mut status: i64 = 200
-    if rng.starts_with "bytes="
-      mut part = rng[6:]
-      comma = str_index_of part ","
-      if comma >= 0
-        part = part[0:comma]
-      dash = str_index_of part "-"
-      if dash >= 0
-        a_str = part[0:dash].trim
-        b_str = part[(dash + 1):].trim
-        if not a_str.is_empty
-          r_start = string.parse_i64 a_str 0
-        if not b_str.is_empty
-          r_end = string.parse_i64 b_str (wav_len - 1)
-        if r_start < 0
-          r_start = 0
-        if r_end >= wav_len
-          r_end = wav_len - 1
-        if r_end < r_start
-          r_end = r_start
-        status = 206
-    chunk_len = (r_end - r_start) + 1
-    mut hdr = "HTTP/1.1 ${status} ${http.http_reason status}\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
-    if status == 206
-      hdr += "Content-Range: bytes ${r_start}-${r_end}/${wav_len}\r\n"
-    hdr += "Content-Length: ${chunk_len}\r\nConnection: close\r\n\r\n"
-    fd_write_str fd hdr
-    if not head_only
-      fd_write_ptr fd (wav_ptr + r_start) chunk_len
+    serve_wav_response fd rng head_only wav_ptr wav_len
+    return ()
+
+  if req_path == "/api/stream/short1s.wav"
+    rng = (http.header_get req.headers "range") ?? ""
+    serve_wav_response fd rng head_only short_wav_ptr short_wav_len
     return ()
 
   if req_path == "/api/calendar/feed"
@@ -564,6 +630,9 @@ def run_mock_server port_file:String state_dir:String -> i64
   wav_pair = alloc_test_wav ()
   wav_ptr = wav_pair.0
   wav_len = wav_pair.1
+  short_wav_pair = alloc_wav_seconds 1
+  short_wav_ptr = short_wav_pair.0
+  short_wav_len = short_wav_pair.1
   discover_body = build_discover_json ()
 
   listener = match net.TcpListener.bind "127.0.0.1:0"
@@ -593,7 +662,7 @@ def run_mock_server port_file:String state_dir:String -> i64
           pid = _sext32 (ffi.call0 fn_fork)
           if pid == 0
             _ = ffi.call1 fn_close listener.as_raw_fd
-            handle_mock_client cfd state_dir png_ptr png_len wav_ptr wav_len discover_body
+            handle_mock_client cfd state_dir png_ptr png_len wav_ptr wav_len short_wav_ptr short_wav_len discover_body
             _ = ffi.call1 fn_close cfd
             _ = ffi.call1 fn_exit 0
           else
@@ -1640,6 +1709,276 @@ def test_player_window_drag inout tr:TestRunner binary:String td:String server_u
     return ()
   record tr "player_window_drag" true "elapsed: start=${t0}s -> video_drag=${t1}s -> topbar_drag=${t2}s -> click_pause=${t3}s..${t4}s -> click_resume=${t5}s"
 
+def test_title_season_preserved_on_player_close inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals = ["null", "title=204;wait=999"]
+
+  ## Pass 1: open 4-season show (The Expanse, id=204), scroll down to Season combo, verify default Season 4.
+  pr0 = run_probe binary [
+    "wait 1500",
+    "wheel 450 500 -600",
+    "wait 250",
+    "wheel 450 500 -600",
+    "wait 250",
+    "paint",
+    "dump s4_init",
+    "quit"
+  ] td "pass_season_discover" server_url 45 ekeys evals
+  err0 = check_clean "season_discover" pr0 baseline_js true
+  if not err0.is_empty
+    record tr "title_season_preserved_on_player_close" false err0
+    return ()
+  r0 = match load_dump_root "${pr0.out_dir}/s4_init.json"
+    Some(r) -> r
+    None ->
+      record tr "title_season_preserved_on_player_close" false "missing s4_init.json"
+      return ()
+  t0 = all_texts r0
+  if (not (any_text_contains t0 "Season 4")) or (not (any_text_contains t0 "New Terra"))
+    record tr "title_season_preserved_on_player_close" false "expected default Season 4 / New Terra on 4-season show"
+    return ()
+  mut combo_pt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree r0
+    if (tn.path.contains "TitleView") and (tn.node.s "t") == "GCombo" and (tn.node.f "w") > 20.0
+      combo_pt = center_of tn.node
+      break
+  if not combo_pt.found
+    record tr "title_season_preserved_on_player_close" false "Season GCombo not found in TitleView"
+    return ()
+
+  ## Pass 2: open GCombo popup and locate "Season 2" item.
+  pr1 = run_probe binary [
+    "wait 1500",
+    "wheel 450 500 -600",
+    "wait 250",
+    "wheel 450 500 -600",
+    "wait 250",
+    "click ${combo_pt.x} ${combo_pt.y}",
+    "wait 200",
+    "paint",
+    "dump combo_open",
+    "quit"
+  ] td "pass_season_combo" server_url 45 ekeys evals
+  err1 = check_clean "season_combo" pr1 baseline_js true
+  if not err1.is_empty
+    record tr "title_season_preserved_on_player_close" false err1
+    return ()
+  r1 = match load_dump_root "${pr1.out_dir}/combo_open.json"
+    Some(r) -> r
+    None ->
+      record tr "title_season_preserved_on_player_close" false "missing combo_open.json"
+      return ()
+  mut s2_pt = Point { found: false, x: 0, y: 0 }
+  for tn in walk_tree r1
+    if (tn.path.contains "MacComboPopup") and (tn.node.s "text").trim == "Season 2"
+      s2_pt = center_of tn.node
+      break
+  if not s2_pt.found
+    for tn in walk_tree r1
+      if (tn.node.s "text").trim == "Season 2" and (tn.node.f "w") > 10.0
+        s2_pt = center_of tn.node
+        break
+  if not s2_pt.found
+    record tr "title_season_preserved_on_player_close" false "'Season 2' popup item not found"
+    return ()
+
+  ## Pass 3: pick Season 2, locate S2E4 ("Godspeed") Play button.
+  pr2 = run_probe binary [
+    "wait 1500",
+    "wheel 450 500 -600",
+    "wait 250",
+    "wheel 450 500 -600",
+    "wait 250",
+    "click ${combo_pt.x} ${combo_pt.y}",
+    "wait 200",
+    "click ${s2_pt.x} ${s2_pt.y}",
+    "wait 300",
+    "paint",
+    "dump s2_selected",
+    "quit"
+  ] td "pass_season_pick2" server_url 45 ekeys evals
+  err2 = check_clean "season_pick2" pr2 baseline_js true
+  if not err2.is_empty
+    record tr "title_season_preserved_on_player_close" false err2
+    return ()
+  r2 = match load_dump_root "${pr2.out_dir}/s2_selected.json"
+    Some(r) -> r
+    None ->
+      record tr "title_season_preserved_on_player_close" false "missing s2_selected.json"
+      return ()
+  t2 = all_texts r2
+  if (not (any_text_contains t2 "Season 2")) or (not (any_text_contains t2 "Godspeed"))
+    record tr "title_season_preserved_on_player_close" false "Season 2 / Godspeed not shown after picking Season 2"
+    return ()
+  mut play_pt = Point { found: false, x: 0, y: 0 }
+  mut best_play_x: f64 = 99999.0
+  for tn in walk_tree r2
+    if (tn.path.contains "EpisodeRow") and (tn.path.contains "Row#side/Item") and (tn.node.s "t") == "GButton" and (tn.node.f "w") > 8.0 and (tn.node.f "h") > 8.0
+      nx = tn.node.f "x"
+      if nx < best_play_x
+        best_play_x = nx
+        play_pt = center_of tn.node
+  if not play_pt.found
+    record tr "title_season_preserved_on_player_close" false "EpisodeRow Play button not found in Season 2"
+    return ()
+
+  ## Pass 4: pick Season 2, click S2E4 Play button, verify player opens, press Escape to close, verify Season 2 stays selected!
+  pr3 = run_probe binary [
+    "wait 1500",
+    "wheel 450 500 -600",
+    "wait 250",
+    "wheel 450 500 -600",
+    "wait 250",
+    "click ${combo_pt.x} ${combo_pt.y}",
+    "wait 200",
+    "click ${s2_pt.x} ${s2_pt.y}",
+    "wait 300",
+    "click ${play_pt.x} ${play_pt.y}",
+    "wait 1500",
+    "paint",
+    "dump s2_playing",
+    "key Escape",
+    "wait 800",
+    "paint",
+    "dump s2_after_close",
+    "quit"
+  ] td "pass_season_play_close" server_url 45 ekeys evals
+  err3 = check_clean "season_play_close" pr3 baseline_js true
+  if not err3.is_empty
+    record tr "title_season_preserved_on_player_close" false err3
+    return ()
+  r_play = match load_dump_root "${pr3.out_dir}/s2_playing.json"
+    Some(r) -> r
+    None ->
+      record tr "title_season_preserved_on_player_close" false "missing s2_playing.json"
+      return ()
+  ep_play = elapsed_sec r_play
+  if not ep_play.0
+    record tr "title_season_preserved_on_player_close" false "PlayerView did not open after clicking S2E4 Play button"
+    return ()
+  r_after = match load_dump_root "${pr3.out_dir}/s2_after_close.json"
+    Some(r) -> r
+    None ->
+      record tr "title_season_preserved_on_player_close" false "missing s2_after_close.json"
+      return ()
+  ep_after = elapsed_sec r_after
+  if ep_after.0
+    record tr "title_season_preserved_on_player_close" false "PlayerView did not close on Escape"
+    return ()
+  mut combo_txt_after = ""
+  mut ep_texts_after: Array[String] = []
+  for tn in walk_tree r_after
+    if (tn.path.contains "TitleView") and (tn.path.contains "GCombo") and (tn.node.s "t") == "GLabel"
+      txt = (tn.node.s "text").trim
+      if txt.starts_with "Season "
+        combo_txt_after = txt
+    if (tn.path.contains "EpisodeRow") and (tn.node.s "t") == "GLabel"
+      txt = (tn.node.s "text").trim
+      if not txt.is_empty
+        ep_texts_after.push txt
+  if combo_txt_after != "Season 2"
+    record tr "title_season_preserved_on_player_close" false "REGRESSION: TitleView GCombo text='${combo_txt_after}' (expected 'Season 2'), episode texts=${ep_texts_after.join ", "}"
+    return ()
+  if any_text_contains ep_texts_after "New Terra"
+    record tr "title_season_preserved_on_player_close" false "REGRESSION: closing player reset EpisodeRow list back to Season 4 (New Terra)!"
+    return ()
+  if not (any_text_contains ep_texts_after "Godspeed")
+    record tr "title_season_preserved_on_player_close" false "expected Season 2 episode 'Godspeed' in EpisodeRow list after closing player, got: ${ep_texts_after.join ", "}"
+    return ()
+  record tr "title_season_preserved_on_player_close" true "4-season show defaulted to Season 4 -> picked Season 2 -> played S2E4 -> closed player -> GCombo='${combo_txt_after}', EpisodeRow kept 'Godspeed' (not Season 4 'New Terra')"
+
+def test_premature_eof_reconnects_no_upnext inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
+  play_log = "${state_dir}/play_2204.log"
+  prog_log = "${state_dir}/progress.log"
+  _ = fs.remove_file play_log
+  _ = fs.remove_file prog_log
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals = ["null", "play={\"episode_id\":2204,\"title_id\":204};wait=999"]
+
+  pr = run_probe binary [
+    "wait 4500",
+    "paint",
+    "dump after_premature_eof",
+    "quit"
+  ] td "pass_premature_eof" server_url 45 ekeys evals
+  err = check_clean "premature_eof" pr baseline_js true
+  if not err.is_empty
+    record tr "premature_eof_reconnects_no_upnext" false err
+    return ()
+  root = match load_dump_root "${pr.out_dir}/after_premature_eof.json"
+    Some(r) -> r
+    None ->
+      record tr "premature_eof_reconnects_no_upnext" false "missing after_premature_eof.json"
+      return ()
+  txts = all_texts root
+  if any_text_contains txts "Up next in"
+    record tr "premature_eof_reconnects_no_upnext" false "REGRESSION: Up Next countdown triggered on premature EOF at 25%!"
+    return ()
+  ep = elapsed_sec root
+  if (not ep.0) or ep.1 < 595
+    record tr "premature_eof_reconnects_no_upnext" false "PlayerView did not stay active/resumed after reconnect (found=${ep.0}, elapsed=${ep.1}s)"
+    return ()
+  raw_plays = (fs.read_text play_log) ?? ""
+  mut play_lines: Array[String] = []
+  for ln in raw_plays.lines
+    if not ln.trim.is_empty
+      play_lines.push ln.trim
+  if play_lines.length < 2
+    record tr "premature_eof_reconnects_no_upnext" false "expected >=2 /api/play requests (initial + reconnect), got ${play_lines.length}"
+    return ()
+  if not (play_lines[1].contains "\"start\":")
+    record tr "premature_eof_reconnects_no_upnext" false "reconnect /api/play missing start offset: ${play_lines[1]}"
+    return ()
+  raw_prog = (fs.read_text prog_log) ?? ""
+  if (raw_prog.contains "\"ended\":true") or (raw_prog.contains "\"ended\": true")
+    record tr "premature_eof_reconnects_no_upnext" false "REGRESSION: /api/progress reported ended:true on premature EOF!"
+    return ()
+  record tr "premature_eof_reconnects_no_upnext" true "premature EOF at 25% triggered auto-reconnect (${play_lines.length} /api/play calls, elapsed=${ep.1}s, zero ended:true, no Up Next)"
+
+def test_premature_eof_retries_exhausted inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
+  play_log = "${state_dir}/play_2205.log"
+  prog_log = "${state_dir}/progress.log"
+  _ = fs.remove_file play_log
+  _ = fs.remove_file prog_log
+  ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
+  evals = ["null", "play={\"episode_id\":2205,\"title_id\":204};wait=999"]
+
+  pr = run_probe binary [
+    "wait 9000",
+    "paint",
+    "dump after_exhausted",
+    "quit"
+  ] td "pass_premature_exhausted" server_url 45 ekeys evals
+  err = check_clean "premature_exhausted" pr baseline_js true
+  if not err.is_empty
+    record tr "premature_eof_retries_exhausted" false err
+    return ()
+  root = match load_dump_root "${pr.out_dir}/after_exhausted.json"
+    Some(r) -> r
+    None ->
+      record tr "premature_eof_retries_exhausted" false "missing after_exhausted.json"
+      return ()
+  txts = all_texts root
+  if any_text_contains txts "Up next in"
+    record tr "premature_eof_retries_exhausted" false "REGRESSION: Up Next triggered after reconnect retries exhausted!"
+    return ()
+  if (not (any_text_contains txts "Stream interrupted")) or (not (any_text_contains txts "Try Again"))
+    record tr "premature_eof_retries_exhausted" false "expected retry screen ('Stream interrupted' + 'Try Again') after 3 failed reconnects"
+    return ()
+  raw_plays = (fs.read_text play_log) ?? ""
+  mut play_lines: Array[String] = []
+  for ln in raw_plays.lines
+    if not ln.trim.is_empty
+      play_lines.push ln.trim
+  if play_lines.length != 4
+    record tr "premature_eof_retries_exhausted" false "expected 4 /api/play calls (1 initial + 3 retries), got ${play_lines.length}"
+    return ()
+  raw_prog = (fs.read_text prog_log) ?? ""
+  if (raw_prog.contains "\"ended\":true") or (raw_prog.contains "\"ended\": true")
+    record tr "premature_eof_retries_exhausted" false "REGRESSION: /api/progress reported ended:true when retries exhausted!"
+    return ()
+  record tr "premature_eof_retries_exhausted" true "4 /api/play calls (1 initial + 3 retries) -> stayed on Try Again screen, zero ended:true, no Up Next"
+
 ## ── Main Coordinator ─────────────────────────────────────────────────────────
 
 def run_suite -> i64
@@ -1741,6 +2080,9 @@ def run_suite -> i64
         test_discover_load_speed tr binary td server_url state_dir init_root baseline_js
         test_player_seeking tr binary td server_url baseline_js
         test_player_window_drag tr binary td server_url baseline_js
+        test_title_season_preserved_on_player_close tr binary td server_url baseline_js
+        test_premature_eof_reconnects_no_upnext tr binary td server_url state_dir baseline_js
+        test_premature_eof_retries_exhausted tr binary td server_url state_dir baseline_js
       None ->
         record tr "pass0_discover" false "Invalid dump at ${pr0.out_dir}/home_init.json"
 
