@@ -455,6 +455,10 @@ def m_inhibit_idle r:ui_js.HostReq -> ui_js.Val
   if on == G_IDLE_WANT
     return ui_js.Val.Undef
   G_IDLE_WANT = on
+  if ui.ui_window_set_idle_inhibit on
+    if (not on) and (not G_IDLE_TX.is_empty)
+      _ = G_IDLE_TX[0].send "0"
+    return ui_js.Val.Undef
   tx = _ensure_idle_worker ()
   _ = tx.send (if on then "1" else "0")
   ui_js.Val.Undef
@@ -782,9 +786,11 @@ pub def is_playing -> bool
   false
 
 pub def shutdown -> ()
-  if G_IDLE_WANT and (not G_IDLE_TX.is_empty)
+  if G_IDLE_WANT
     G_IDLE_WANT = false
-    _ = G_IDLE_TX[0].send "quit"
+    _ = ui.ui_window_set_idle_inhibit false
+    if not G_IDLE_TX.is_empty
+      _ = G_IDLE_TX[0].send "quit"
   mut pi: i64 = 0
   while pi < P_PLAYERS.length
     if P_PLAYERS[pi].ready
