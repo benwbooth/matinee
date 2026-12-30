@@ -1,0 +1,362 @@
+## Auto-ported from queue.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import path
+import sync
+import datetime
+import sqlite
+import log
+import sqlx
+import axum
+import catalog
+import importer
+import app_sync
+import debrid
+import events
+import matinee_core
+import library
+import retention
+import subtitles
+from importer import Problem
+from app_sync import Grab
+from auth import Owner
+from app_error import AppResult
+from indexers.engine import Release
+from indexers import release
+from axum import AxumPath
+from axum import State
+from axum import StatusCode
+from axum import delete
+from axum import get
+from axum import Json
+from axum import Router
+from datetime import DateTime
+from datetime import TimeDelta
+from datetime import Utc
+from matinee_core import BlocklistEntry
+from matinee_core import QueueItem
+from sqlx import Row
+from events import EventInput
+
+pub def routes -> Router[AppState]
+  ((Router.new.route "/api/acquire/queue" (get list)).route "/api/acquire/blocklist" (get list_blocklist)).route "/api/acquire/blocklist/{id}" (delete unblock)
+
+const STALLED_GRACE: TimeDelta = TimeDelta.minutes 10
+## Premiumize queues a release it doesn't have before fetching it.
+const PREMIUMIZE_STALLED_GRACE: TimeDelta = TimeDelta.minutes 30
+const IMPORT_GRACE: TimeDelta = TimeDelta.minutes 15
+const TBA_WAIT: TimeDelta = TimeDelta.hours 6
+## Records a grab in the queue.
+pub def track state:AppState decision_id:i64 title_id:i64 episode_ids:Array[i64] release_title:String indexer_id:i64 quality:String g:Grab -> ()
+  mut now = datetime.Utc.now.to_rfc3339
+  _opt0 = Ok (episode_ids.to_json)
+  (((((((((((sqlx.query "INSERT INTO acquire_downloads (decision_id, title_id, episode_ids, release_title, indexer_id, quality, route, hash, state, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'downloading', ?, ?)").bind decision_id).bind title_id).bind (_opt0 ?? "[]")).bind release_title).bind indexer_id).bind quality).bind g.route).bind g.hash).bind now).bind now).execute state.db
+
+## Something is already downloading for these episodes (or this movie).
+pub def busy state:AppState title_id:i64 episode_ids:Array[i64] -> bool
+  mut rows: Array[String] = (((sqlx.query_scalar "SELECT episode_ids FROM acquire_downloads WHERE title_id = ? AND state IN ('downloading', 'importing')").bind title_id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))) ?? []
+  rows.any fn (j:String)
+    mut eps: Array[i64] = (json.try_parse j) ?? []
+    (eps.is_empty or episode_ids.is_empty) or (eps.any (fn (e) = episode_ids.contains e))
+
+## Was this release blocklisted for the title (by hash or by name)?
+pub def blocklisted state:AppState title_id:i64 r:Release -> bool
+  mut norm = release.normalize r.title
+  (((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM release_blocklist WHERE (title_id = ? OR title_id IS NULL) AND (norm = ? OR (hash IS NOT NULL AND hash = ?)))").bind title_id).bind norm).bind r.infohash).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0))) ?? false
+
+struct Row_
+  id: i64
+  title_id: i64
+  episode_ids: Array[i64]
+  release_title: String
+  indexer_id: Option[i64]
+  route: String
+  hash: Option[String]
+  stalled_since: Option[datetime.DateTime]
+  failed_since: Option[datetime.DateTime]
+  added_at: datetime.DateTime
+
+def time v:Option[String] -> Option[datetime.DateTime]
+  (v.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = t.to_utc)
+
+def set state:AppState id:i64 sql:String binds:Array[json.Json] -> ()
+  mut q = sqlx.query sql
+  for b in binds
+    _mv5 = do
+      _ms1 = b
+      mut _mf2 = false
+      mut _mres3 = None
+      if not _mf2
+        if (_ms1.is_null)
+          _mf2 = true
+          mut _opt4: Option[String] = None
+          _mres3 = Some (q.bind _opt4)
+      if not _mf2
+        if (_ms1.as_str.is_some)
+          mut s = (_ms1.as_str.unwrap)
+          _mf2 = true
+          _mres3 = Some (q.bind s)
+      if not _mf2
+        if (_ms1.as_f64.is_some)
+          mut n = (_ms1.as_f64.unwrap)
+          _mf2 = true
+          _mres3 = Some (q.bind (n.as_f64 ?? 0.0))
+      if not _mf2
+        if (_ms1.as_bool.is_some)
+          mut b = (_ms1.as_bool.unwrap)
+          _mf2 = true
+          _mres3 = Some (q.bind b)
+      if not _mf2
+        mut other = _ms1
+        _mf2 = true
+        _mres3 = Some (q.bind "$other")
+      _mres3.unwrap
+    q = _mv5
+  (q.bind id).execute state.db
+
+## Blocklists the release, removes the download, and searches again for
+## what it was for (straight away).
+pub def give_up state:AppState id:i64 reason:String -> Result[(), String]
+  mut r = (((sqlx.query "SELECT * FROM acquire_downloads WHERE id = ?").bind id).fetch_one state.db)?
+  mut (title_id, eps, release_title, hash, route) = (r.get_int_by "title_id", r.get_text_by "episode_ids", r.get_text_by "release_title", r.get_opt_text_by "hash", r.get_text_by "route")
+  mut now = datetime.Utc.now.to_rfc3339
+  ((((((((((sqlx.query "INSERT INTO release_blocklist (title_id, episode_ids, release_title, norm, hash, indexer_id, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind title_id).bind eps).bind release_title).bind (release.normalize release_title)).bind hash).bind (r.get_opt_int_by "indexer_id")).bind reason).bind now).execute state.db)?
+  (((((sqlx.query "UPDATE acquire_downloads SET state = 'failed', message = ?, updated_at = ? WHERE id = ?").bind reason).bind now).bind id).execute state.db)?
+  if let Some(_ifb6) = hash
+    mut h = _ifb6
+    if route == "qbittorrent"
+      state.qbit.post_form state "torrents/delete" [("hashes", h), ("deleteFiles", "true")]
+    else
+      mut key = debrid.key state
+      _ifl7 = ((sqlx.query_scalar "SELECT transfer_id FROM debrid_downloads WHERE hash = ? ORDER BY id DESC LIMIT 1").bind h).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0))
+      if ((_ifl7.is_ok) and ((_ifl7.unwrap).is_some))
+        mut transfer = ((_ifl7.unwrap).unwrap)
+        if let Some(_ifb8) = transfer.filter (fn (_) = not key.is_empty)
+          mut t = _ifb8
+          state.debrid.api.delete_transfer key t
+        (((sqlx.query "UPDATE debrid_downloads SET state = 'failed', error = ? WHERE hash = ? AND state != 'completed'").bind reason).bind h).execute state.db
+  state.events.emit (EventInput.new "acquire.blocklisted" matinee_core.Level.Warning "acquire" "Gave up on $release_title: $reason; looking for another")
+  ep_ids_cap: Array[i64] = (json.try_parse eps) ?? []
+  state_cap = state
+  title_id_cap = title_id
+  _sp11 = fn ()
+    if let Ok(_ifb9) = catalog.load state_cap
+      mut cat = _ifb9
+      if let Err(_ifb10) = app_sync.search_one state_cap cat title_id_cap ep_ids_cap
+        mut e = _ifb10
+        log.warn "re-search after giving up failed: $e"
+        ()
+      else
+        ()
+    else
+      ()
+  spawn _sp11
+  Ok ()
+
+## Where a finished download is, and whether it's finished.
+enum Status
+  Downloading(progress: f64, stalled: bool)
+  Done(path: String)
+  Failed(String)
+  Gone
+
+def status state:AppState row:Row_ -> Status
+  _le12 = row.hash
+  if _le12.is_none
+    return Status.Failed "no info hash to follow"
+  mut hash = (_le12.unwrap)
+  if row.route == "premiumize"
+    mut r = (((sqlx.query "SELECT state, cloud_progress, done_bytes, total_bytes, dest, error FROM debrid_downloads WHERE hash = ? ORDER BY id DESC LIMIT 1").bind hash).fetch_optional state.db).ok.flatten
+    _le13 = r
+    if _le13.is_none
+      return Status.Gone
+    mut r = (_le13.unwrap)
+    mut st: String = r.get_text_by "state"
+    _mv15 = do
+      match st
+        "completed" -> Status.Done (r.get_text_by "dest")
+        "failed" ->
+          _opt14 = r.get_opt_text_by "error"
+          Status.Failed (_opt14 ?? "Premiumize failed")
+        "downloading" ->
+          mut (d, t) = (r.get_int_by "done_bytes", r.get_int_by "total_bytes")
+          Status.Downloading (0.5 + (0.5 * (if (t > 0) == true then (((trunc_i64 d) as f64) / ((trunc_i64 t) as f64)) else 0.0))) false
+        _ ->
+          mut p: f64 = r.get_float_by "cloud_progress"
+          Status.Downloading (0.5 * p) (p <= 0.0)
+    return _mv15
+  _le16 = state.qbit.get_json state "torrents/info" (Some "hashes=$hash")
+  if _le16.is_err
+    return Status.Downloading 0.0 false
+  mut v = (_le16.unwrap)
+  _le17 = v.as_array.and_then (fn (a:Array[json.Json]) = a.first)
+  if _le17.is_none
+    return Status.Gone
+  mut t = (_le17.unwrap)
+  mut st = ((t.get_opt "state").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut progress = ((t.get_opt "progress").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0
+  if (progress >= 1.0) and (not (st.contains "checking"))
+    mut path = ((t.get_opt "content_path").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    return Status.Done (library.app_import.map_path state path)
+  match st
+    "error" ->
+      Status.Failed "qBittorrent reported an error"
+    "missingFiles" ->
+      Status.Failed "missingFiles"
+    "stalledDL" ->
+      Status.Downloading progress true
+    "metaDL" ->
+      Status.Downloading progress true
+    _ ->
+      Status.Downloading progress false
+
+## The queue check, every minute.
+pub def tick state:AppState -> Result[String, String]
+  mut rows = ((sqlx.query "SELECT * FROM acquire_downloads WHERE state IN ('downloading', 'importing') ORDER BY id").fetch_all state.db)?
+  if rows.is_empty
+    return Ok "Nothing downloading"
+  mut now = datetime.Utc.now
+  mut cat: Option[catalog.Catalog] = None
+  mut (imported, gave_up) = (0, 0)
+  for r in rows
+    mut row = Row_ { id: r.get_int_by "id", title_id: r.get_int_by "title_id", episode_ids: (json.try_parse (r.get_text_by "episode_ids")) ?? [], release_title: r.get_text_by "release_title", indexer_id: r.get_opt_int_by "indexer_id", route: r.get_text_by "route", hash: r.get_opt_text_by "hash", stalled_since: time (r.get_opt_text_by "stalled_since"), failed_since: time (r.get_opt_text_by "failed_since"), added_at: (time (r.get_opt_text_by "added_at")) ?? now }
+    row.indexer_id
+    mut stamp = now.to_rfc3339
+    _m18 = status state row
+    match _m18
+      Status.Downloading(progress, stalled) ->
+        mut progress = progress
+        mut stalled = stalled
+        if (stalled and true)
+          mut since = row.stalled_since ?? now
+          if row.stalled_since.is_none
+            set state row.id "UPDATE acquire_downloads SET progress = ?, stalled_since = ?, message = 'Stalled: no one is sending it', updated_at = ? WHERE id = ?" [progress, stamp, stamp]
+          elif (now.signed_duration_since since) >= (if (row.route == "premiumize") == true then PREMIUMIZE_STALLED_GRACE else STALLED_GRACE)
+            (give_up state row.id (if (row.route == "premiumize") == true then "Premiumize fetched nothing for 30 minutes" else "Stalled for 10 minutes"))?
+            gave_up += 1
+        else
+          set state row.id "UPDATE acquire_downloads SET progress = ?, stalled_since = NULL, message = NULL, updated_at = ? WHERE id = ?" [progress, stamp]
+      Status.Gone ->
+        if (now.signed_duration_since row.added_at) > (TimeDelta.minutes 5)
+          (give_up state row.id "The download disappeared from the download client")?
+          gave_up += 1
+      Status.Failed(why) ->
+        mut why = why
+        if why == "missingFiles"
+          set state row.id "UPDATE acquire_downloads SET message = 'qBittorrent can''t find its files (drive unmounted?); waiting', updated_at = ? WHERE id = ?" [stamp]
+        else
+          (give_up state row.id why)?
+          gave_up += 1
+      Status.Done(path) ->
+        mut path = path
+        if cat.is_none
+          cat = Some ((catalog.load state)?)
+        mut c = cat.unwrap
+        _call22 = (row.episode_ids.filter_map (fn (e) = c.episodes.get e)).any fn (e)
+          mut _sc21 = (e.name.trim.is_empty or (e.name.trim.eq_ignore_ascii_case "TBA"))
+          if _sc21
+            _call20 = e.air_date.is_some_and fn (d)
+              _ts19 = (now.sub_duration (TimeDelta.days 2)).format "%Y-%m-%d"
+              d >= "$_ts19"
+            _sc21 = _call20
+          _sc21
+        mut tba = _call22
+        if tba and ((now.signed_duration_since row.added_at) < TBA_WAIT)
+          set state row.id "UPDATE acquire_downloads SET state = 'importing', progress = 1, path = ?, message = 'Waiting for the episode''s title', updated_at = ? WHERE id = ?" [path, stamp]
+          continue
+        _m23 = importer.plan state c row.title_id row.episode_ids row.release_title (Path path)
+        mut _mf24 = false
+        if not _mf24
+          if (_m23.is_ok)
+            mut plans = (_m23.unwrap)
+            _mf24 = true
+            _m25 = importer.apply state plans row.release_title
+            match _m25
+              Ok(n) ->
+                mut n = n
+                if let Some(_ifb26) = row.hash
+                  mut hash = _ifb26
+                  mut dests: Array[String] = plans.map (fn (p) = p.dest)
+                  mut kind = ((c.titles.get row.title_id).map (fn (t) = t.kind)) ?? "series"
+                  _mv27 = do
+                    match kind
+                      "movie" -> "matinee-movies"
+                      "sports" -> "matinee-sports"
+                      _ -> "matinee-tv"
+                  mut category = _mv27
+                  if let Err(_ifb28) = retention.link_import state dests hash row.route category path row.release_title
+                    mut e = _ifb28
+                    log.warn "couldn't record where ${row.release_title} came from: $e"
+                plans_cap = plans
+                _sp29 = fn ()
+                  subtitles.files.after_import state (plans_cap.map (fn (p) = p.dest))
+                spawn _sp29
+                _fmt30 = if (n == 1) == true then "" else "s"
+                set state row.id "UPDATE acquire_downloads SET state = 'imported', progress = 1, path = ?, message = ?, imported_at = ?, updated_at = ? WHERE id = ?" [path, "Imported $n file$_fmt30", stamp, stamp]
+                imported += 1
+                mut title = ((c.titles.get row.title_id).map (fn (t) = t.title)) ?? ""
+                state.events.emit (EventInput.new "acquire.imported" matinee_core.Level.Info "acquire" "Imported $title: ${row.release_title}")
+                cat = None
+              Err(e) ->
+                mut e = e
+                mut first = row.failed_since ?? now
+                if (now.signed_duration_since first) >= IMPORT_GRACE
+                  (give_up state row.id "Couldn't import: $e")?
+                  gave_up += 1
+                else
+                  set state row.id "UPDATE acquire_downloads SET state = 'importing', failed_since = COALESCE(failed_since, ?), message = ?, updated_at = ? WHERE id = ?" [stamp, "$e", stamp]
+        if not _mf24
+          match _m23
+            Err(_vp31) ->
+              match _vp31
+                Problem.DeadMount(p) ->
+                  _mf24 = true
+                  set state row.id "UPDATE acquire_downloads SET state = 'importing', message = ?, updated_at = ? WHERE id = ?" [(Problem.DeadMount p).text, stamp]
+                _ -> ()
+            _ -> ()
+        if not _mf24
+          match _m23
+            Err(p) ->
+              if (p.immediate)
+                _mf24 = true
+                (give_up state row.id p.text)?
+                gave_up += 1
+            _ -> ()
+        if not _mf24
+          match _m23
+            Err(p) ->
+              _mf24 = true
+              mut first = row.failed_since ?? now
+              if (now.signed_duration_since first) >= IMPORT_GRACE
+                (give_up state row.id p.text)?
+                gave_up += 1
+              else
+                set state row.id "UPDATE acquire_downloads SET state = 'importing', progress = 1, path = ?, failed_since = COALESCE(failed_since, ?), message = ?, updated_at = ? WHERE id = ?" [path, stamp, p.text, stamp]
+            _ -> ()
+  Ok "$imported imported, $gave_up replaced"
+
+def list _arg0:State[AppState] _unused1:Owner -> AppResult[Json[Array[QueueItem]]]
+  mut state = _arg0.inner
+  mut rows = ((sqlx.query "SELECT d.*, t.title, t.poster FROM acquire_downloads d JOIN titles t ON t.id = d.title_id ORDER BY d.state IN ('downloading', 'importing') DESC, d.id DESC LIMIT 300").fetch_all state.db)?
+  mut out: Array[QueueItem] = []
+  for r in rows
+    mut eps: Array[i64] = (json.try_parse (r.get_text_by "episode_ids")) ?? []
+    mut nums: Array[(i64, i64)] = []
+    for e in eps
+      if let Some(_ifb32) = (((sqlx.query_as "SELECT season, number FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+        mut n = _ifb32
+        nums.push n
+    nums.sort
+    out.push (QueueItem { id: r.get_int_by "id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", what: what_of nums, release_title: r.get_text_by "release_title", quality: r.get_text_by "quality", route: r.get_text_by "route", state: r.get_text_by "state", progress: r.get_float_by "progress", message: r.get_opt_text_by "message", added_at: r.get_text_by "added_at", updated_at: r.get_text_by "updated_at" })
+  Ok (Json out)
+
+def list_blocklist _arg0:State[AppState] _unused1:Owner -> AppResult[Json[Array[BlocklistEntry]]]
+  mut state = _arg0.inner
+  mut rows = ((sqlx.query "SELECT b.*, t.title FROM release_blocklist b LEFT JOIN titles t ON t.id = b.title_id ORDER BY b.id DESC LIMIT 500").fetch_all state.db)?
+  Ok (Json (rows.map (fn (r) = BlocklistEntry { id: r.get_int_by "id", title: (r.get_opt_text_by "title") ?? "", release_title: r.get_text_by "release_title", reason: r.get_text_by "reason", at: r.get_text_by "at" })))
+
+def unblock _arg0:State[AppState] _unused1:Owner _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (((sqlx.query "DELETE FROM release_blocklist WHERE id = ?").bind id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+

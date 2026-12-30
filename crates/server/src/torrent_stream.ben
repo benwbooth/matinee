@@ -1,0 +1,654 @@
+## Auto-ported from torrent_stream.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import sync
+import log
+import axum
+import url
+import premiumize
+import auth
+import library
+import reqwest
+import indexers
+import crypto
+from axum import Body
+from axum import HeaderMap
+from axum import StatusCode
+from axum import Response
+from matinee_core import SourceRef
+from fs import SeekFrom
+from url import FormUrlEncoded, form_urlencoded
+from url import ParsedUrl
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def skip b:Array[u8] i:i64 -> Option[i64]
+  _mv67 = do
+    _ms63 = (b.get i)?
+    mut _mf64 = false
+    mut _mres65: Option[Option[i64]] = None
+    if not _mf64
+      if (_ms63 == 105)
+        _mf64 = true
+        _mres65 = Some (Some ((i + ((b[i:].position (fn (c) = c == 101))?)) + 1))
+    if not _mf64
+      if (_ms63 == 108)
+        _mf64 = true
+        mut j = i + 1
+        while ((b.get j)?) != 101
+          j = (skip b j)?
+        _mres65 = Some (Some (j + 1))
+    if not _mf64
+      if (_ms63 == 100)
+        _mf64 = true
+        mut j = i + 1
+        while ((b.get j)?) != 101
+          j = (skip b j)?
+        _mres65 = Some (Some (j + 1))
+    if not _mf64
+      if ((_ms63 >= 48) and (_ms63 <= 57))
+        _mf64 = true
+        mut colon = i + ((b[i:].position (fn (c) = c == 58))?)
+        _prs66 = ((Ok b[i:colon]).ok?).parse[i64]
+        mut len: i64 = (if (_prs66.is_some) == true then Ok (_prs66.unwrap) else Err "parse error").ok?
+        _mres65 = Some (Some ((colon + 1) + len))
+    if not _mf64
+      _mf64 = true
+      _mres65 = Some (None)
+    _mres65.unwrap
+  _mv67
+
+
+## qBittorrent category for torrents Matinee streams. Removed with their files
+## once nothing has played them for `qbit.stream_keep_minutes` (`sweep`).
+pub const CATEGORY: String = "Matinee streams"
+## When each streamed torrent was last read (by hash).
+def last_used -> Mutex[Dict[String, i64]]
+  mut M: Option[Mutex[Dict[String, i64]]] = None
+  M ?? (Mutex.new (Dict {}))
+
+## A stream read from this torrent just now.
+pub def note_use hash:String -> ()
+  last_used.with_lock (fn (_mg0) = _mg0.insert hash.to_lower (os_monotonic_ms ()))
+
+## Removes streamed torrents (and their files) nothing has played for a
+## while, so streaming never fills the drive. Torrents in any other category
+## (chosen for downloading) are never touched. One unknown since this server
+## started counts from the start, so a restart never removes one in use.
+pub def sweep state:AppState -> Result[String, String]
+  if (state.settings.text "qbit.url").trim.is_empty
+    return Ok "qBittorrent isn't set up"
+  mut STARTED: Option[i64] = None
+  mut started = STARTED.get_or_init (os_monotonic_ms ())
+  _mx1 = state.settings.number "qbit.stream_keep_minutes"
+  _mx2 = 5
+  mut keep = ((trunc_u64 (if (_mx1 > _mx2) == true then _mx1 else _mx2)) * 60) * 1000
+  mut enc: String = form_urlencoded.byte_serialize CATEGORY.bytes
+  mut list = (state.qbit.get_json state "torrents/info" (Some "category=$enc"))?
+  mut playing: Set[String] = Set {}
+  for _h in state.sessions.torrent_hashes
+    playing.insert _h
+  mut gone: Array[String] = []
+  for t in list.as_array.flatten
+    mut hash = (((t.get_opt "hash").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "").to_lower
+    if (hash.is_empty or (((t.get_opt "category").and_then (fn (_jv:json.Json) = _jv.as_str)) != (Some CATEGORY))) or (playing.contains hash)
+      continue
+    mut since = (last_used.with_lock (fn (_mg3) = _mg3.get hash)) ?? started
+    if ((os_monotonic_ms ()) - since) < keep
+      continue
+    (state.qbit.post_form state "torrents/delete" [("hashes", hash), ("deleteFiles", "true")])?
+    last_used.with_lock (fn (_mg4) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (_mg4.remove _rk)) (_mg4.get _rk)) hash)
+    gone.push (((t.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? hash)
+  _mv6 = do
+    _m5 = gone.length
+    match _m5
+      0 -> "nothing to remove"
+      1 -> "removed ${gone[0]}"
+      _ ->
+        mut n = _m5
+        "removed $n streamed torrents"
+  Ok _mv6
+
+const VIDEO_EXT: Array[String] = ["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"]
+## The file being streamed and where its bytes sit in the torrent.
+pub struct TorrentFile
+  hash: String
+  index: i64
+  name: String
+  path: Path
+  size: u64
+  ## Byte offset of this file within the whole torrent.
+  offset: u64
+  piece_size: u64
+  pieces: Mutex[(Option[i64], Array[u8])]
+
+impl TorrentFile
+  ## qBittorrent's piece states (0 missing, 1 downloading, 2 done), at most a second old.
+  def pieces self state:AppState -> Result[Array[u8], String]
+    _mtx7 = self.pieces
+    mut p = _mtx7.raw_lock
+    mut _held8 = true
+    defer
+      if _held8
+        _mtx7.raw_store p
+        _mtx7.unlock
+    if p.0.is_some_and (fn (t) = ((os_monotonic_ms ()) - t) < 900)
+      return Ok p.1
+    mut v = (state.qbit.get_json state "torrents/pieceStates" (Some "hash=${self.hash}"))?
+    _call9 = v.as_array.map fn (a:Array[json.Json])
+      a.map (fn (x:json.Json) = trunc_u8 (x.as_u64 ?? 0))
+    mut states: Array[u8] = _call9 ?? []
+    self.pieces.set (Some (os_monotonic_ms ()), states)
+    Ok states
+
+  ## Whether bytes [from, to) of the file are on disk.
+  def have self state:AppState r_from:u64 to:u64 -> Result[bool, String]
+    if to <= r_from
+      return Ok true
+    mut first = trunc_i64 ((self.offset + r_from) / self.piece_size)
+    mut last = trunc_i64 (((self.offset + to) - 1) / self.piece_size)
+    mut p = (self.pieces state)?
+    Ok ((p.length > last) and (p[first:(last + 1)].all (fn (s) = s == 2)))
+
+  ## How much of the file is on disk, as a fraction.
+  pub def progress self state:AppState -> f64
+    _le10 = self.pieces state
+    if _le10.is_err
+      return 0.0
+    mut p = (_le10.unwrap)
+    mut first = trunc_i64 (self.offset / self.piece_size)
+    _mx11 = self.size
+    _mx12 = 1
+    mut last = trunc_i64 (((self.offset + (if (_mx11 > _mx12) == true then _mx11 else _mx12)) - 1) / self.piece_size)
+    _ss13 = p.length
+    _ss14 = 1
+    _mn15 = if (_ss13 > _ss14) == true then (_ss13 - _ss14) else 0
+    mut range = (p.get first..=(if (last < _mn15) == true then last else _mn15)) ?? []
+    if range.is_empty
+      0.0
+    else
+      ((trunc_i64 (range.filter (fn (s) = s == 2)).length) as f64) / ((trunc_i64 range.length) as f64)
+
+
+def s v:json.Json k:String -> String
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+## Adds (or reuses) the torrent, waits for its file list, and picks the file to play.
+pub def start state:AppState src:SourceRef episode:Option[(i64, i64)] -> Result[TorrentFile, String]
+  _ctx16 = (src.magnet.or_else (fn () = src.download))
+  mut link = (if (_ctx16.is_ok) == true then Ok (_ctx16.unwrap) else Err "that release has no link")?
+  mut (link, file) = if (link.starts_with "magnet:") == true then (link, None) else ((fetch_torrent state link)?)
+  mut hash = (src.infohash.or_else (fn () = premiumize.magnet_hash link)).or_else (fn () = file.and_then info_hash)
+  mut tag = "matinee-${auth.new_token[:10].to_lower}"
+  _mv17 = do
+    match hash
+      Some(h) ->
+        mut h = h
+        ((state.qbit.get_json state "torrents/info" (Some "hashes=$h"))?).as_array.is_some_and (fn (a:Array[json.Json]) = not a.is_empty)
+      None -> false
+  mut exists = _mv17
+  if not exists
+    mut fields = [("category", CATEGORY), ("tags", tag), ("sequentialDownload", "true"), ("firstLastPiecePrio", "true")]
+    match file
+      Some(bytes) ->
+        mut bytes = bytes
+        _ctx18 = (add_torrent_file state bytes fields)
+        (if (_ctx18.is_ok) == true then Ok (_ctx18.unwrap) else Err "qBittorrent wouldn't take the .torrent")?
+      None ->
+        mut form = [("urls", link)]
+        form.extend fields
+        _ctx19 = (state.qbit.post_form state "torrents/add" form)
+        (if (_ctx19.is_ok) == true then Ok (_ctx19.unwrap) else Err "qBittorrent wouldn't take it")?
+  mut deadline = (os_monotonic_ms ()) + (90 * 1000)
+  mut _lres20 = None
+  while true
+    _mv21 = do
+      match hash
+        Some(h) ->
+          mut h = h
+          "hashes=$h"
+        None -> "tag=$tag"
+    mut q = _mv21
+    mut list = (state.qbit.get_json state "torrents/info" (Some q))?
+    if let Some(_ifb22) = list.as_array.and_then (fn (a:Array[json.Json]) = a.first)
+      mut t = _ifb22
+      hash.get_or_insert_with (fn () = s t "hash")
+      mut has_meta = (((t.get_opt "has_metadata").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false) or ((((t.get_opt "total_size").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0) > 0)
+      if (has_meta and true)
+        _lres20 = Some (t)
+        break
+    if (os_monotonic_ms ()) > deadline
+      return (Err "no peers sent the torrent's file list in 90 seconds; try another release")
+    sync.sleep_ms 700
+  mut info = _lres20.unwrap
+  mut hash = hash ?? (s info "hash")
+  if not (((info.get_opt "seq_dl").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)
+    (state.qbit.post_form state "torrents/toggleSequentialDownload" [("hashes", hash)])?
+  if not (((info.get_opt "f_l_piece_prio").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)
+    (state.qbit.post_form state "torrents/toggleFirstLastPiecePrio" [("hashes", hash)])?
+  state.qbit.post_form state "torrents/start" [("hashes", hash)]
+  state.qbit.post_form state "torrents/setForceStart" [("hashes", hash), ("value", "true")]
+  mut files = (state.qbit.get_json state "torrents/files" (Some "hash=$hash"))?
+  mut files = files.as_array ?? []
+  _tmp26 = fn (f:json.Json)
+    _ca23 = do
+      mut f: json.Json = f
+      s f "name"
+    mut _sc25 = ((_ca23.rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower))
+    if _sc25
+      _ca24 = do
+        mut f: json.Json = f
+        s f "name"
+      _sc25 = (not (_ca24.to_lower.contains "sample"))
+    _sc25
+  _tmp27 = fn (f:json.Json)
+    ((f.get_opt "size").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0
+  mut size_of = _tmp27
+  _mv52 = do
+    _ms28 = episode
+    mut _mf29 = false
+    mut _mres30: Option[json.Json] = None
+    if not _mf29
+      if (_ms28.is_some)
+        mut season = ((_ms28.unwrap)).0
+        mut number = ((_ms28.unwrap)).1
+        _mf29 = true
+        _call35 = files.filter fn (f:json.Json)
+          _ca34 = do
+            mut f: json.Json = f
+            _ca31 = do
+              mut f: json.Json = f
+              s f "name"
+            mut _sc33 = ((_ca31.rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower))
+            if _sc33
+              _ca32 = do
+                mut f: json.Json = f
+                s f "name"
+              _sc33 = (not (_ca32.to_lower.contains "sample"))
+            _sc33
+          _ca34
+        _call37 = _call35.find fn (f:json.Json)
+          _ca36 = do
+            mut f: json.Json = f
+            s f "name"
+          (library.scan.episode_number ((_ca36.rsplit "/").next ?? "")) == (Some (season, number))
+        _call43 = _call37.or_else fn ()
+          _call42 = files.filter fn (f:json.Json)
+            _ca41 = do
+              mut f: json.Json = f
+              _ca38 = do
+                mut f: json.Json = f
+                s f "name"
+              mut _sc40 = ((_ca38.rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower))
+              if _sc40
+                _ca39 = do
+                  mut f: json.Json = f
+                  s f "name"
+                _sc40 = (not (_ca39.to_lower.contains "sample"))
+              _sc40
+            _ca41
+          mut v: Array[json.Json] = _call42
+          if v.length == 1
+            v.first
+          else
+            None
+        _mres30 = Some ((if (_call43.is_some) == true then Ok (_call43.unwrap) else Err "S${_ben_fmt_dec (season as i64) 2}E${_ben_fmt_dec (number as i64) 2} isn't in that release")?)
+    if not _mf29
+      if (_ms28.is_none)
+        _mf29 = true
+        _call48 = files.filter fn (f:json.Json)
+          _ca47 = do
+            mut f: json.Json = f
+            _ca44 = do
+              mut f: json.Json = f
+              s f "name"
+            mut _sc46 = ((_ca44.rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower))
+            if _sc46
+              _ca45 = do
+                mut f: json.Json = f
+                s f "name"
+              _sc46 = (not (_ca45.to_lower.contains "sample"))
+            _sc46
+          _ca47
+        _tmp50 = fn (f)
+          _ca49 = do
+            mut f: json.Json = f
+            ((f.get_opt "size").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0
+          _ca49
+        _call51 = _call48.max_by_key fn (f)
+          _ca49 = do
+            mut f: json.Json = f
+            ((f.get_opt "size").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0
+          _ca49
+        _mres30 = Some ((if (_call51.is_some) == true then Ok (_call51.unwrap) else Err "no video in that release")?)
+    _mres30.unwrap
+  mut pick = _mv52
+  mut index = trunc_i64 (((pick.get_opt "index").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0)
+  if not exists
+    _call53 = files.filter_map fn (f:json.Json)
+      (f.get_opt "index").and_then (fn (_jv:json.Json) = _jv.as_u64)
+    mut others: Array[String] = (_call53.filter (fn (i) = (trunc_i64 i) != index)).map (fn (i) = "$i")
+    if not others.is_empty
+      (state.qbit.post_form state "torrents/filePrio" [("hash", hash), ("id", others.join "|"), ("priority", "0")])?
+    (state.qbit.post_form state "torrents/filePrio" [("hash", hash), ("id", "$index"), ("priority", "7")])?
+  mut props = (state.qbit.get_json state "torrents/properties" (Some "hash=$hash"))?
+  _ctx54 = (((props.get_opt "piece_size").and_then (fn (_jv:json.Json) = _jv.as_u64)).filter (fn (p) = p > 0))
+  mut piece_size = (if (_ctx54.is_some) == true then Ok (_ctx54.unwrap) else Err "qBittorrent didn't say the piece size")?
+  _call55 = files.filter fn (f:json.Json)
+    ((f.get_opt "index").and_then (fn (_jv:json.Json) = _jv.as_u64)).is_some_and (fn (i) = (trunc_i64 i) < index)
+  mut offset: u64 = (_call55.map size_of).sum
+  mut save = s props "save_path"
+  _ca56 = do
+    mut f: json.Json = pick
+    s f "name"
+  _fmt57 = _ben_trim_end_matches save "/"
+  mut qb_path = "$_fmt57/$_ca56"
+  mut path = Path (library.app_import.map_path state qb_path)
+  _ca58 = do
+    mut f: json.Json = pick
+    s f "name"
+  log.info "streaming torrent $hash file $index ($_ca58) from ${path.display}"
+  note_use hash
+  _ca59 = do
+    mut f: json.Json = pick
+    s f "name"
+  _ca60 = do
+    mut f: json.Json = pick
+    ((f.get_opt "size").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0
+  Ok (TorrentFile { hash: hash, index: index, name: _ca59, path: path, size: _ca60, offset: offset, piece_size: piece_size, pieces: Mutex.new (None, []) })
+
+## Downloads a .torrent through the VPN proxy. Returns a magnet instead when the site redirects to one.
+def fetch_torrent state:AppState url:String -> Result[(String, Option[Array[u8]]), String]
+  mut http = ((((reqwest.Client.builder.proxy ((reqwest.all (state.settings.text "vpn.proxy_url"))?)).user_agent indexers.USER_AGENT).redirect 0).timeout (30 * 1000)).build?
+  mut url = url
+  for _ in 0..6
+    mut res = ((http.get url).send.map_err (fn (e) = "can't fetch the .torrent (${e.without_url})"))?
+    if res.status.is_redirection
+      _ctx61 = ((res.headers.get "location").and_then (fn (l) = l.to_str.ok))
+      mut to = (if (_ctx61.is_ok) == true then Ok (_ctx61.unwrap) else Err "redirect without a target")?
+      if to.starts_with "magnet:"
+        return Ok (to, None)
+      url = "${(((ParsedUrl.parse url)?).try_join to)?}"
+      continue
+    if not res.status.is_success
+      return (Err "the site answered HTTP ${res.status.as_u16} for the .torrent")
+    mut bytes = (res.bytes?).to_vec
+    if not (bytes.starts_with [100])
+      return (Err "that link didn't give a .torrent file")
+    return Ok (url, Some bytes)
+  return (Err "too many redirects fetching the .torrent")
+
+pub def add_torrent_file state:AppState torrent:Array[u8] fields:Array[(String, String)] -> Result[(), String]
+  mut boundary = "----matinee${auth.new_token[:16]}"
+  mut body: Array[u8] = []
+  for _for62 in fields
+    mut k = _for62.0
+    mut v = _for62.1
+    body.extend "--$boundary\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n".bytes
+  body.extend "--$boundary\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"stream.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n".bytes
+  body.extend torrent
+  body.extend "\r\n--$boundary--\r\n".bytes
+  (((state.qbit.call state "POST" "torrents/add" None (Some (body, "multipart/form-data; boundary=$boundary")))?).ok "torrents/add")?
+  Ok ()
+
+## The info hash of a .torrent: SHA-1 of its bencoded `info` dictionary.
+pub def info_hash torrent:Array[u8] -> Option[String]
+  if torrent.first != (Some 100)
+    return None
+  mut i = 1
+  while ((torrent.get i)?) != 101
+    mut key_end = (skip torrent i)?
+    mut key = torrent[i:key_end]
+    mut value_end = (skip torrent key_end)?
+    if (key.ends_with [58, 105, 110, 102, 111]) and (key.starts_with [52])
+      return Some (crypto.hex_encode (crypto.sha1_bytes torrent[key_end:value_end]))
+    i = value_end
+  None
+
+## Status for the player while a torrent starts.
+pub def status state:AppState hash:String -> Result[json.Json, String]
+  mut list = (state.qbit.get_json state "torrents/info" (Some "hashes=$hash"))?
+  mut t = (list.as_array.and_then (fn (a:Array[json.Json]) = a.first)) ?? json.null_val
+  if t.is_null
+    return Ok (Dict { "found": false })
+  Ok (Dict { "found": true, "state": s t "state", "metadata": ((t.get_opt "has_metadata").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false, "peers": (((t.get_opt "num_seeds").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0) + (((t.get_opt "num_leechs").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0), "seeds": ((t.get_opt "num_seeds").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0, "speed": ((t.get_opt "dlspeed").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0, "progress": ((t.get_opt "progress").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0 })
+
+pub def content_type name:String -> String
+  _mv71 = do
+    _ms68 = (name.rsplit ".").next.map (fn (x) = x.to_lower)
+    mut _mf69 = false
+    mut _mres70: Option[String] = None
+    if not _mf69
+      if ((_ms68.is_some) and (((_ms68.unwrap) == "mp4") or ((_ms68.unwrap) == "m4v")))
+        _mf69 = true
+        _mres70 = Some ("video/mp4")
+    if not _mf69
+      if ((_ms68.is_some) and ((_ms68.unwrap) == "webm"))
+        _mf69 = true
+        _mres70 = Some ("video/webm")
+    if not _mf69
+      if ((_ms68.is_some) and ((_ms68.unwrap) == "mkv"))
+        _mf69 = true
+        _mres70 = Some ("video/x-matroska")
+    if not _mf69
+      if ((_ms68.is_some) and ((_ms68.unwrap) == "avi"))
+        _mf69 = true
+        _mres70 = Some ("video/x-msvideo")
+    if not _mf69
+      if ((_ms68.is_some) and (((_ms68.unwrap) == "ts") or ((_ms68.unwrap) == "m2ts")))
+        _mf69 = true
+        _mres70 = Some ("video/mp2t")
+    if not _mf69
+      if ((_ms68.is_some) and ((_ms68.unwrap) == "mov"))
+        _mf69 = true
+        _mres70 = Some ("video/quicktime")
+    if not _mf69
+      _mf69 = true
+      _mres70 = Some ("application/octet-stream")
+    _mres70.unwrap
+  _mv71
+
+## "bytes=a-b" / "bytes=a-" / "bytes=-n" → [start, end] inclusive.
+pub def parse_range h:String size:u64 -> Option[(u64, u64)]
+  _sp72 = h
+  _pfx73 = "bytes="
+  mut r = ((((if (_sp72.starts_with _pfx73) == true then Some _sp72[_pfx73.length:] else None)?).split ",").next?).trim
+  _so74 = r
+  _dlm75 = "-"
+  _soi76 = str_index_of _so74 _dlm75
+  mut (a, b) = (if _soi76 >= 0 then Some (_so74[0:_soi76], _so74[(_soi76 + _dlm75.length):]) else None)?
+  _mv86 = do
+    _ms77 = (a.trim, b.trim)
+    mut _mf78 = false
+    mut _mres79: Option[(u64, u64)] = None
+    if not _mf78
+      if ((_ms77.0 == ""))
+        mut n = _ms77.1
+        _mf78 = true
+        _prs80 = n.parse[u64]
+        mut n: u64 = (if (_prs80.is_some) == true then Ok (_prs80.unwrap) else Err "parse error").ok?
+        _mres79 = Some ((if (size > n) == true then (size - n) else 0, size - 1))
+    if not _mf78
+      if ((_ms77.1 == ""))
+        mut a = _ms77.0
+        _mf78 = true
+        _prs81 = a.parse[i64]
+        _mres79 = Some (((if (_prs81.is_some) == true then Ok (_prs81.unwrap) else Err "parse error").ok?, size - 1))
+    if not _mf78
+      mut a = _ms77.0
+      mut b = _ms77.1
+      _mf78 = true
+      _prs82 = a.parse[i64]
+      _prs83 = b.parse[u64]
+      _mn84 = (if (_prs83.is_some) == true then Ok (_prs83.unwrap) else Err "parse error").ok?
+      _mn85 = size - 1
+      _mres79 = Some (((if (_prs82.is_some) == true then Ok (_prs82.unwrap) else Err "parse error").ok?, if (_mn84 < _mn85) == true then _mn84 else _mn85))
+    _mres79.unwrap
+  mut (start, r_end) = _mv86
+  _tv87 = if (((start <= r_end) and (r_end < size))) == true then Some (start, r_end) else None
+  _tv87
+
+const CHUNK: u64 = 256 * 1024
+## Serves the file with byte ranges; each chunk waits (up to two minutes) for its pieces.
+pub def serve state:AppState file:TorrentFile headers:HeaderMap touch:fn () -> () -> Response
+  mut size = file.size
+  mut range = ((headers.get "range").and_then (fn (v) = v.to_str.ok)).and_then (fn (h) = parse_range h size)
+  _mv92 = do
+    _ms88 = range
+    mut _mf89 = false
+    mut _mres90 = None
+    if not _mf89
+      if (_ms88.is_some)
+        mut a = ((_ms88.unwrap)).0
+        mut b = ((_ms88.unwrap)).1
+        _mf89 = true
+        _mres90 = Some ((a, b, StatusCode.PARTIAL_CONTENT))
+    if not _mf89
+      if (_ms88.is_none)
+        _mf89 = true
+        _ss91 = 1
+        _mres90 = Some ((0, if (size > _ss91) == true then (size - _ss91) else 0, StatusCode.OK))
+    _mres90.unwrap
+  mut (start, r_end, status) = _mv92
+  mut touch = touch
+  mut f2 = file
+  mut _opt93: Option[File] = None
+  _call105 = axum.stream_unfold (start, _opt93) fn (_cp0)
+    mut pos = _cp0.0
+    mut handle = _cp0.1
+    mut (state, file, touch) = (state, f2, touch)
+    if pos > r_end
+      return None
+    _mn94 = (r_end + 1) - pos
+    mut len = if (CHUNK < _mn94) == true then CHUNK else _mn94
+    mut deadline = (os_monotonic_ms ()) + (120 * 1000)
+    mut waited = os_monotonic_ms ()
+    while true
+      _m95 = file.have state pos (pos + len)
+      mut _mf96 = false
+      if not _mf96
+        if ((_m95.is_ok) and ((_m95.unwrap) == true))
+          _mf96 = true
+          if ((os_monotonic_ms ()) - waited) > (3 * 1000)
+            log.info "torrent ${file.hash[:8]}: waited ${_ben_fmt_float (((trunc_i64 ((os_monotonic_ms ()) - waited)) as f64) / 1000.0) 0} s for bytes $pos.. of ${file.size}"
+          break
+      if not _mf96
+        if ((_m95.is_ok) and ((_m95.unwrap) == false))
+          if ((os_monotonic_ms ()) < deadline)
+            _mf96 = true
+            touch
+            sync.sleep_ms 400
+      if not _mf96
+        if ((_m95.is_ok) and ((_m95.unwrap) == false))
+          _mf96 = true
+          return Some (Err "the torrent stopped coming in", (r_end + 1, None))
+      if not _mf96
+        match _m95
+          Err(e) ->
+            _mf96 = true
+            return Some (Err "$e", (r_end + 1, None))
+          _ -> ()
+    _mv99 = do
+      match handle
+        Some(h) ->
+          mut h = h
+          h
+        None ->
+          _mv98 = do
+            _m97 = fs.open file.path
+            match _m97
+              Ok(h) ->
+                mut h = h
+                h
+              Err(e) ->
+                mut e = e
+                return Some (Err e, (r_end + 1, None))
+          _mv98
+    mut fh = _mv99
+    mut buf = [0; trunc_i64 len]
+    _blk100 = do
+      (fh.seek (SeekFrom.Start pos))?
+      (fh.read_exact buf)?
+      Ok ()
+    mut res = _blk100
+    touch
+    match res
+      Ok(_) ->
+        chunk_ok: Result[Array[u8], String] = Ok (axum.r_from buf)
+        Some (chunk_ok, (pos + len, Some fh))
+      Err(e) ->
+        chunk_err: Result[Array[u8], String] = Err "$e"
+        Some (chunk_err, (r_end + 1, None))
+  mut stream = _call105
+  mut r = (((Response.builder.status status).r_header "content-type" (content_type file.name)).r_header "accept-ranges" "bytes").r_header "content-length" ((r_end + 1) - start)
+  if status == StatusCode.PARTIAL_CONTENT
+    r = r.r_header "content-range" "bytes $start-$r_end/$size"
+  (r.body (Body.from_stream stream)) ?? Response.default_val
+
+@test
+def test_torrent_info_hash -> ()
+  mut t = [100, 56, 58, 97, 110, 110, 111, 117, 110, 99, 101, 51, 58, 117, 114, 108, 52, 58, 105, 110, 102, 111, 100, 52, 58, 110, 97, 109, 101, 49, 58, 97, 101, 52, 58, 115, 112, 97, 109, 105, 49, 101, 101]
+  _blk106 = do
+    crypto.hex_encode (crypto.sha1_bytes [100, 52, 58, 110, 97, 109, 101, 49, 58, 97, 101])
+  mut want = _blk106
+  assert_eq (info_hash t) (Some want)
+  assert_eq (info_hash [110, 111, 116, 32, 97, 32, 116, 111, 114, 114, 101, 110, 116]) None
+
+test "torrent_info_hash"
+  test_torrent_info_hash
+
+@test
+def test_ranges -> ()
+  assert_eq (parse_range "bytes=0-99" 1000) (Some (0, 99))
+  assert_eq (parse_range "bytes=900-" 1000) (Some (900, 999))
+  assert_eq (parse_range "bytes=-100" 1000) (Some (900, 999))
+  assert_eq (parse_range "bytes=0-5000" 1000) (Some (0, 999))
+  assert_eq (parse_range "bytes=1000-" 1000) None
+
+test "ranges"
+  test_ranges
+

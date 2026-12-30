@@ -1,0 +1,291 @@
+## Auto-ported from remote_cache.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import sync
+import log
+import axum
+import torrent_stream
+from axum import Body
+from axum import Bytes
+from axum import HeaderMap
+from axum import StatusCode
+from axum import Response
+
+const BLOCK: u64 = 1 << 20
+## Blocks fetched in one upstream request (and kept ahead of the reader).
+const RUN: u64 = 8
+## Blocks kept per file (oldest go first).
+const KEEP: i64 = 96
+## Files kept at once.
+const FILES: i64 = 3
+struct Inner
+  blocks: Dict[u64, Bytes]
+  order: Array[u64]
+  inflight: Set[u64]
+  ## Blocks whose fetch failed (cleared when retried).
+  failed: Set[u64]
+
+pub struct RemoteFile
+  url: String
+  http: Client
+  size: u64
+  inner: Mutex[Inner]
+  notify: Notify
+
+static mut FILES_OPEN: Mutex[Array[RemoteFile]] = Mutex.new ([])
+## The cached file for `url` (its size asked of the CDN the first time).
+pub def open url:String http:Client -> Result[RemoteFile, String]
+  if let Some(_ifb0) = FILES_OPEN.get.find (fn (f:RemoteFile) = f.url == url)
+    mut f = _ifb0
+    return Ok f
+  mut res = (((http.get url).r_header "range" "bytes=0-${BLOCK - 1}").send?).error_for_status?
+  _mv7 = do
+    _call2 = (((res.headers.get "content-range").and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then fn (v)
+      _prs1 = v.parse[u64]
+      (if (_prs1.is_some) == true then Ok (_prs1.unwrap) else Err "parse error").ok
+    _ms3 = _call2
+    mut _mf4 = false
+    mut _mres5 = None
+    if not _mf4
+      if (_ms3.is_some)
+        mut n = (_ms3.unwrap)
+        _mf4 = true
+        _mres5 = Some (n)
+    if not _mf4
+      if (_ms3.is_none)
+        if (res.status == StatusCode.OK)
+          _mf4 = true
+          _opt6 = res.content_length
+          _mres5 = Some ((if (_opt6.is_some) == true then Ok (_opt6.unwrap) else Err "the CDN gave no size")?)
+    if not _mf4
+      if (_ms3.is_none)
+        _mf4 = true
+        return (Err "the CDN gave no size")
+    _mres5.unwrap
+  mut size = _mv7
+  mut ranged = res.status == StatusCode.PARTIAL_CONTENT
+  mut first = if (ranged) == true then (Some (res.bytes?)) else None
+  mut f = RemoteFile { url: url, http: http, size: size, inner: Mutex.new (Inner { blocks: Dict {}, order: [], inflight: Set {}, failed: Set {} }), notify: sync.Notify.new }
+  if let Some(_ifb8) = first
+    mut b = _ifb8
+    f.store 0 b
+  _mtx9 = FILES_OPEN
+  mut open = _mtx9.raw_lock
+  mut _held10 = true
+  defer
+    if _held10
+      _mtx9.raw_store open
+      _mtx9.unlock
+  if let Some(_ifb11) = open.find (fn (o:RemoteFile) = o.url == url)
+    mut other = _ifb11
+    return Ok other
+  open.push_back f
+  while open.length > FILES
+    open.pop_front
+  Ok f
+
+impl RemoteFile
+  def blocks self -> u64
+    self.size.div_ceil BLOCK
+
+  def store self n:u64 b:Bytes -> ()
+    _mtx12 = self.inner
+    mut i = _mtx12.raw_lock
+    mut _held13 = true
+    defer
+      if _held13
+        _mtx12.raw_store i
+        _mtx12.unlock
+    i.inflight.remove n
+    if (i.blocks.insert n b).is_none
+      i.order.push_back n
+    while i.order.length > KEEP
+      if let Some(_ifb14) = i.order.pop_front
+        mut old = _ifb14
+        _ = i.blocks.remove old
+    if _held13
+      _mtx12.raw_store i
+      _mtx12.unlock
+      _held13 = false
+    self.notify.notify_waiters
+
+  ## Starts fetching blocks from `n` on (up to RUN of them, stopping at one
+  ## already here or on its way) in one upstream request.
+  def fetch_from self n:u64 -> ()
+    self.fetch_run n RUN
+
+  ## The same, up to `run` blocks.
+  def fetch_run self n:u64 run:u64 -> ()
+    mut last = self.blocks
+    _blk17 = do
+      _mtx15 = self.inner
+      mut i = _mtx15.raw_lock
+      mut _held16 = true
+      defer
+        if _held16
+          _mtx15.raw_store i
+          _mtx15.unlock
+      mut k = n
+      while (((k < last) and (k < (n + run))) and (not (i.blocks.contains_key k))) and (not (i.inflight.contains k))
+        i.inflight.insert k
+        i.failed.remove k
+        k += 1
+      (n, k)
+    r_from = _blk17.0
+    to = _blk17.1
+    if r_from == to
+      return ()
+    me = self
+    _sp28 = fn ()
+      _mn18 = to * BLOCK
+      _mn19 = me.size
+      mut (a, b) = (r_from * BLOCK, (if (_mn18 < _mn19) == true then _mn18 else _mn19) - 1)
+      _blk24 = do
+        mut r = (((me.http.get me.url).r_header "range" "bytes=$a-$b").send?).error_for_status?
+        if (r.status != StatusCode.PARTIAL_CONTENT) and (a > 0)
+          return (Err "the CDN ignored the byte range")
+        mut body = r.bytes_stream
+        mut (k, buf) = (r_from, [])
+        while let Some(chunk) = ((Ok body.next).map_err (fn (_) = "the CDN stalled"))?
+          mut chunk = (chunk?)[:]
+          while (not chunk.is_empty) and (k < to)
+            _mn20 = me.size - (k * BLOCK)
+            mut want = (trunc_i64 (if (BLOCK < _mn20) == true then BLOCK else _mn20)) - buf.length
+            _mn21 = chunk.length
+            mut take = if (want < _mn21) == true then want else _mn21
+            buf.extend_from_slice chunk[:take]
+            chunk = chunk[take:]
+            _mn22 = me.size - (k * BLOCK)
+            if (trunc_u64 buf.length) == (if (BLOCK < _mn22) == true then BLOCK else _mn22)
+              _mrp23 = buf
+              buf = []
+              me.store k (Bytes.r_from _mrp23)
+              k += 1
+        Ok ()
+      mut res = _blk24
+      _mtx25 = me.inner
+      mut i = _mtx25.raw_lock
+      mut _held26 = true
+      defer
+        if _held26
+          _mtx25.raw_store i
+          _mtx25.unlock
+      for k in r_from..to
+        if i.inflight.remove k
+          i.failed.insert k
+      if _held26
+        _mtx25.raw_store i
+        _mtx25.unlock
+        _held26 = false
+      if let Err(_ifb27) = res
+        mut e = _ifb27
+        log.warn "debrid read-ahead at block $r_from: $e"
+      me.notify.notify_waiters
+      ()
+    spawn _sp28
+
+  ## Block `n`, fetched if need be; the next few start coming too.
+  def block self n:u64 -> Result[Bytes, String]
+    mut deadline = (os_monotonic_ms ()) + (60 * 1000)
+    mut retried = false
+    while true
+      _mtx29 = self.inner
+      mut i = _mtx29.raw_lock
+      mut _held30 = true
+      defer
+        if _held30
+          _mtx29.raw_store i
+          _mtx29.unlock
+      if let Some(_ifb31) = i.blocks.get n
+        mut b = _ifb31
+        mut b = b
+        if _held30
+          _mtx29.raw_store i
+          _mtx29.unlock
+          _held30 = false
+        for k in (n + 1)..((n + 1) + RUN)
+          if (k < self.blocks) and (not (self.has k))
+            self.fetch_from k
+            break
+        return Ok b
+      mut failed = i.failed.contains n
+      mut coming = i.inflight.contains n
+      if _held30
+        _mtx29.raw_store i
+        _mtx29.unlock
+        _held30 = false
+      if failed and retried
+        return Err "couldn't read the file from Premiumize"
+      if not coming
+        retried = (retried | failed)
+        self.fetch_run n 1
+        if ((n + 1) < self.blocks) and (not (self.has (n + 1)))
+          self.fetch_from (n + 1)
+      rem = deadline - (os_monotonic_ms ())
+      if rem <= 0
+        return Err "Premiumize took too long"
+      wait_ms = if rem < 250 then rem else 250
+      _ = self.notify.notified_timeout wait_ms
+    Err "Premiumize took too long"
+
+  def has self n:u64 -> bool
+    _mtx32 = self.inner
+    mut i = _mtx32.raw_lock
+    mut _held33 = true
+    defer
+      if _held33
+        _mtx32.raw_store i
+        _mtx32.unlock
+    (i.blocks.contains_key n) or (i.inflight.contains n)
+
+  ## The bytes the request's Range asks for (all of them without one).
+  pub def serve self headers:HeaderMap content_type:String touch:fn () -> () -> Response
+    mut size = self.size
+    mut range = ((headers.get "range").and_then (fn (v) = v.to_str.ok)).and_then (fn (h) = torrent_stream.parse_range h size)
+    _mv38 = do
+      _ms34 = range
+      mut _mf35 = false
+      mut _mres36 = None
+      if not _mf35
+        if (_ms34.is_some)
+          mut a = ((_ms34.unwrap)).0
+          mut b = ((_ms34.unwrap)).1
+          _mf35 = true
+          _mres36 = Some ((a, b, StatusCode.PARTIAL_CONTENT))
+      if not _mf35
+        if (_ms34.is_none)
+          _mf35 = true
+          _ss37 = 1
+          _mres36 = Some ((0, if (size > _ss37) == true then (size - _ss37) else 0, StatusCode.OK))
+      _mres36.unwrap
+    mut (start, r_end, status) = _mv38
+    mut touch = touch
+    _call41 = axum.stream_unfold start fn (pos)
+      mut (me, touch) = (self, touch)
+      if (pos > r_end) or (size == 0)
+        return None
+      mut n = pos / BLOCK
+      mut res = me.block n
+      touch
+      match res
+        Ok(b) ->
+          mut b = b
+          mut off = trunc_i64 (pos - (n * BLOCK))
+          _mn39 = trunc_i64 ((r_end + 1) - (n * BLOCK))
+          _mn40 = b.length
+          mut stop = if (_mn39 < _mn40) == true then _mn39 else _mn40
+          if off >= stop
+            err_short: Result[Array[u8], String] = Err "short block from Premiumize"
+            return Some (err_short, r_end + 1)
+          ok_chunk: Result[Array[u8], String] = Ok b.data[off:stop]
+          return Some (ok_chunk, (n * BLOCK) + (trunc_u64 stop))
+        Err(e) ->
+          mut e = e
+          err_val: Result[Array[u8], String] = Err e
+          return Some (err_val, r_end + 1)
+      None
+    mut stream = _call41
+    mut r = (((Response.builder.status status).r_header "content-type" content_type).r_header "accept-ranges" "bytes").r_header "content-length" ((r_end + 1) - start)
+    if status == StatusCode.PARTIAL_CONTENT
+      r = r.r_header "content-range" "bytes $start-$r_end/$size"
+    (r.body (Body.from_stream stream)) ?? Response.default_val
+
+

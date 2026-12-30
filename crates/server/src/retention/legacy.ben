@@ -136,7 +136,10 @@ def sportarr_history state:AppState db:SqlitePool rdt:Dict[String, Link] -> Resu
 ## Titles carrying the app's "keep" tag, as Matinee title ids.
 def keep_tagged state:AppState db:SqlitePool app:String table:String -> Result[Array[i64], String]
   mut tags: Array[(i64, String)] = ((sqlx.query_as "SELECT Id, Label FROM Tags").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
-  mut keep: Set[i64] = (tags.filter (fn (_cp0) = _cp0.1.eq_ignore_ascii_case "keep")).map (fn (_cp0) = _cp0.0)
+  mut keep: Set[i64] = Set {}
+  for _t in tags
+    if _t.1.eq_ignore_ascii_case "keep"
+      keep.insert _t.0
   if keep.is_empty
     return Ok []
   mut rows: Array[(i64, Option[String])] = ((sqlx.query_as "SELECT Id, Tags FROM $table").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_opt_text 1)))?
@@ -174,8 +177,14 @@ pub def r_import state:AppState -> Result[String, String]
     apps.push app
   if apps.is_empty
     return Ok "No old app databases under ${dir.display}"
-  mut present: Set[String] = ((sqlx.query_scalar "SELECT path FROM media_files WHERE present = 1").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
-  mut ours: Set[String] = ((sqlx.query_scalar "SELECT DISTINCT path FROM file_downloads WHERE source = 'matinee'").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut present_rows: Array[String] = ((sqlx.query_scalar "SELECT path FROM media_files WHERE present = 1").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut present: Set[String] = Set {}
+  for _p in present_rows
+    present.insert _p
+  mut ours_rows: Array[String] = ((sqlx.query_scalar "SELECT DISTINCT path FROM file_downloads WHERE source = 'matinee'").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut ours: Set[String] = Set {}
+  for _p in ours_rows
+    ours.insert _p
   mut now = datetime.Utc.now.to_rfc3339
   mut tx = state.db.begin?
   mut n = 0

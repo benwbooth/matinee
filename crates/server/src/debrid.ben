@@ -218,7 +218,10 @@ def tick state:AppState -> Result[(), String]
       if (_ms17.is_ok)
         mut list = (_ms17.unwrap)
         _mf18 = true
-        _mres19 = Some (list.map (fn (t) = (t.id, t)))
+        mut _tm: Dict[String, Transfer] = Dict {}
+        for t in list
+          _tm.insert t.id t
+        _mres19 = Some _tm
     if not _mf18
       match _ms17
         Err(_vp20) ->
@@ -433,7 +436,7 @@ pub def forget state:AppState key:String id:i64 -> ()
 ## Incognito: removes the cloud transfers an Incognito stream started for
 ## this release, from Premiumize and from Matinee's own list, leaving no trace.
 pub def forget_private state:AppState key:String link:String hash:String -> ()
-  mut rows: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND (src = ? OR (? <> '' AND lower(hash) = ?))").bind link).bind hash).bind hash).fetch_all state.db) ?? []
+  mut rows: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND (src = ? OR (? <> '' AND lower(hash) = ?))").bind link).bind hash).bind hash).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))) ?? []
   for _for60 in rows
     mut id = _for60
     drop_private state key id
@@ -470,7 +473,7 @@ pub def sweep_streams state:AppState -> String
   mut now = datetime.Utc.now
   mut stuck = (now.sub_duration (datetime.Duration.minutes 30)).to_rfc3339
   mut old = (now.sub_duration (datetime.Duration.hours 24)).to_rfc3339
-  mut ids: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE category = ? AND ((state = 'cloud' AND cloud_progress <= 0 AND created_at < ?) OR created_at < ?)").bind torrent_stream.CATEGORY).bind stuck).bind old).fetch_all state.db) ?? []
+  mut ids: Array[i64] = (((((sqlx.query_as "SELECT id FROM debrid_downloads WHERE category = ? AND ((state = 'cloud' AND cloud_progress <= 0 AND created_at < ?) OR created_at < ?)").bind torrent_stream.CATEGORY).bind stuck).bind old).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))) ?? []
   for _for66 in ids
     mut id = _for66
     drop_row state key id false
@@ -485,7 +488,7 @@ pub def sweep_private state:AppState -> String
   if key.is_empty
     return ""
   mut cutoff = (datetime.Utc.now.sub_duration (datetime.Duration.hours 24)).to_rfc3339
-  mut ids: Array[i64] = (((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND created_at < ?").bind cutoff).fetch_all state.db) ?? []
+  mut ids: Array[i64] = (((sqlx.query_as "SELECT id FROM debrid_downloads WHERE private = 1 AND created_at < ?").bind cutoff).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))) ?? []
   for _for67 in ids
     mut id = _for67
     drop_private state key id

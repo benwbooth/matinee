@@ -1,0 +1,420 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import path
+import sqlite
+import sqlx
+import axum
+import regex
+import api
+import files
+import score
+import app_sync
+import text
+import whisper
+import matinee_core
+import reqwest
+import indexers
+import url
+import stream
+import error
+import encoding
+from auth import User
+from app_error import bad
+from app_error import AppError
+from app_error import AppResult
+from axum import AxumPath
+from axum import Query
+from axum import State
+from axum import Response
+from axum import get
+from axum import Json
+from axum import Router
+from sqlx import Row
+from url import FormUrlEncoded, form_urlencoded
+
+def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## Online subtitles: found for whatever is playing (a file on the drive, a
+## debrid link or a torrent still downloading), so streams have subtitles
+## right away. Provider: OpenSubtitles through the endpoint Stremio's
+## built-in subtitles use (no account; matches by file hash and release).
+pub const OS_BASE: String = "https://opensubtitles-v3.strem.io"
+## Downloads we've offered, by id (only these can be fetched: no open proxy).
+static mut OFFERED: Mutex[Dict[String, String]] = Mutex.new (Dict {})
+## Subtitle sites, directly: only torrent traffic goes through the VPN.
+pub def http _state:AppState -> Result[Client, String]
+  Ok (((reqwest.Client.builder.user_agent indexers.USER_AGENT).timeout (20 * 1000)).build?)
+
+## The OpenSubtitles hash: size plus the 64-bit little-endian sums of the first and last 64 KB.
+pub def os_hash size:u64 head:Array[u8] tail:Array[u8] -> String
+  mut h = size
+  for chunk in [head, tail]
+    for w in chunk.chunks_exact 8
+      h = h + (u64.from_le_bytes w.try_into.unwrap)
+  "${_ben_fmt_hex (h as i64) 16 false}"
+
+const BLOCK: u64 = 65536
+## Hash and size of a local file.
+pub def hash_local path:String -> Result[(String, u64), String]
+  mut f = (fs.open path)?
+  mut size = (f.metadata?).length
+  mut head = [0; trunc_i64 (if (BLOCK < size) == true then BLOCK else size)]
+  (f.read_exact head)?
+  mut tail = [0; trunc_i64 (if (BLOCK < size) == true then BLOCK else size)]
+  (f.seek (SeekFrom.Start (if (size > BLOCK) == true then (size - BLOCK) else 0)))?
+  (f.read_exact tail)?
+  Ok (os_hash size head tail, size)
+
+## Hash and size over HTTP with two range reads (debrid link, or our torrent feed).
+def hash_url url:String -> Result[(String, u64), String]
+  mut c = (reqwest.Client.builder.timeout (90 * 1000)).build?
+  mut first = ((c.get url).r_header "range" "bytes=0-${BLOCK - 1}").send?
+  _call1 = (((first.headers.get "content-range").and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then fn (v)
+    _prs0 = v.parse[u64]
+    (if (_prs0.is_some) == true then Ok (_prs0.unwrap) else Err "parse error").ok
+  mut size: u64 = (if (_call1.is_some) == true then Ok (_call1.unwrap) else Err "the stream didn't say its size")?
+  mut head = first.bytes?
+  mut tail = (((c.get url).r_header "range" "bytes=${if (size > BLOCK) == true then (size - BLOCK) else 0}-${size - 1}").send?).bytes?
+  Ok (os_hash size head tail, size)
+
+## ISO 639-2/B codes OpenSubtitles uses → readable names.
+pub def language_name code:String -> String
+  match code
+    "eng" ->
+      "English"
+    "spa" ->
+      "Spanish"
+    "spn" ->
+      "Spanish"
+    "fre" ->
+      "French"
+    "ger" ->
+      "German"
+    "ita" ->
+      "Italian"
+    "por" ->
+      "Portuguese"
+    "pob" ->
+      "Portuguese"
+    "dut" ->
+      "Dutch"
+    "swe" ->
+      "Swedish"
+    "dan" ->
+      "Danish"
+    "nor" ->
+      "Norwegian"
+    "fin" ->
+      "Finnish"
+    "pol" ->
+      "Polish"
+    "rus" ->
+      "Russian"
+    "jpn" ->
+      "Japanese"
+    "kor" ->
+      "Korean"
+    "chi" ->
+      "Chinese"
+    "zho" ->
+      "Chinese"
+    "ara" ->
+      "Arabic"
+    "heb" ->
+      "Hebrew"
+    "hin" ->
+      "Hindi"
+    "tur" ->
+      "Turkish"
+    "gre" ->
+      "Greek"
+    "ell" ->
+      "Greek"
+    _ ->
+      mut other = code
+      other
+
+@derive(FromJson)
+struct SearchQuery
+  ## A stream session (debrid or torrent, or a transcode of a drive file).
+  session: Option[String]
+  ## A file on the drive (direct play has no session).
+  file_id: Option[i64]
+
+## Subtitles for what's playing, best first, in the household's languages.
+def search _arg0:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
+  mut state = _arg0.inner
+  _ifl2 = user.role
+  if ((_ifl2 == Role.Kid) or (_ifl2 == Role.Guest))
+    return Err AppError.Forbidden
+  _ifv9 = do
+    if let Some(_ifb3) = q.session.and_then (fn (id) = state.sessions.get id)
+      mut s = _ifb3
+      _call4 = (s.torrent.map (fn (t) = t.name)).or_else fn ()
+        s.remote.map (fn (u) = (((u.split "?").next ?? u).rsplit "/").next ?? "")
+      mut name = _call4 ?? ""
+      _mv6 = do
+        _m5 = s.remote
+        match _m5
+          Some(url) ->
+            mut url = url
+            (hash_url url).ok
+          None -> None
+      mut hashed = _mv6
+      (s.title_id, s.episode_id, hashed, name)
+    elif let Some(_ifb7) = q.file_id
+      mut f = _ifb7
+      _opt8 = (((sqlx.query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind f).fetch_optional state.db)?
+      mut r = (if (_opt8.is_some) == true then Ok (_opt8.unwrap) else Err AppError.NotFound)?
+      mut path: String = r.get_text_by "path"
+      (r.get_opt_int_by "title_id", r.get_opt_int_by "episode_id", (hash_local path).ok, (path.rsplit "/").next ?? "")
+    else
+      return Err (bad "Say what's playing.")
+      ()
+  mut (title_id, episode_id, hashed, filename) = _ifv9
+  _mv13 = do
+    _ms10 = (title_id, episode_id)
+    mut _mf11 = false
+    mut _mres12 = None
+    if not _mf11
+      if ((_ms10.0.is_some))
+        mut t = (_ms10.0.unwrap)
+        _mf11 = true
+        _mres12 = Some (Some t)
+    if not _mf11
+      if ((_ms10.0.is_none) and (_ms10.1.is_some))
+        mut e = (_ms10.1.unwrap)
+        _mf11 = true
+        _mres12 = Some ((((sqlx.query_scalar "SELECT title_id FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+    if not _mf11
+      _mf11 = true
+      _mres12 = Some (None)
+    _mres12.unwrap
+  mut title_id = _mv13
+  _le14 = title_id
+  if _le14.is_none
+    return Ok (Json [])
+  mut title_id = (_le14.unwrap)
+  _le15 = (((sqlx.query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb'").bind title_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  if _le15.is_none
+    return Ok (Json [])
+  mut imdb = (_le15.unwrap)
+  _mv16 = do
+    match episode_id
+      Some(e) ->
+        mut e = e
+        mut (s, n) = (((sqlx.query_as "SELECT season, number FROM episodes WHERE id = ?").bind e).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+        ("series", "$imdb:$s:$n")
+      None -> ("movie", imdb)
+  mut (kind, id) = _mv16
+  mut extra: Array[String] = []
+  _ifl17 = hashed
+  if (_ifl17.is_some)
+    mut h = ((_ifl17.unwrap)).0
+    mut size = ((_ifl17.unwrap)).1
+    extra.push "videoHash=$h"
+    extra.push "videoSize=$size"
+  if not filename.is_empty
+    _fmt18 = (form_urlencoded.byte_serialize filename.bytes).string.join ""
+    extra.push "filename=$_fmt18"
+  _ifv21 = do
+    if extra.is_empty
+      "$OS_BASE/subtitles/$kind/$id.json"
+    else
+      _fmt20 = extra.join "&"
+      "$OS_BASE/subtitles/$kind/$id/$_fmt20.json"
+  mut url = _ifv21
+  mut reply: json.Json = ((((((http state)?).get url).send.map_err (fn (e) = bad "Can't reach OpenSubtitles (${e.without_url})"))?).json.map_err (fn (e) = bad "OpenSubtitles answered oddly: $e"))?
+  mut langs: Array[String] = state.settings.list "subtitles.languages"
+  mut mine = stream.wanted_subtitles state user.id
+  if ((not langs.is_empty) and (not mine.is_empty)) and (not (langs.contains mine))
+    langs.push mine
+  mut release = indexers.release.parse filename
+  mut found: Array[(i64, MediaTrack)] = []
+  _mtx22 = OFFERED
+  mut offered = _mtx22.raw_lock
+  mut _held23 = true
+  defer
+    if _held23
+      _mtx22.raw_store offered
+      _mtx22.unlock
+  for _for24 in ((reply.get_opt "subtitles").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.enumerate
+    mut n = _for24.0
+    mut s = _for24.1
+    _tmp25 = fn (k:String)
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    _ca26 = do
+      mut k: String = "id"
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    _ca27 = do
+      mut k: String = "url"
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    _ca28 = do
+      mut k: String = "lang"
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    mut (id, link, lang) = (_ca26, _ca27, _ca28)
+    if (id.is_empty or (not (link.starts_with "https://"))) or ((not langs.is_empty) and (not (langs.contains lang)))
+      continue
+    _ca29 = do
+      mut k: String = "movieReleaseName"
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    mut name = _ca29
+    mut p = indexers.release.parse name
+    mut score = -(trunc_i64 n)
+    _ca30 = do
+      mut k: String = "m"
+      ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    if _ca30 == "h"
+      score += 10000
+    if (not release.group.is_empty) and (p.group.eq_ignore_ascii_case release.group)
+      score += 1000
+    if (not release.source.is_empty) and (p.source == release.source)
+      score += 200
+    if (release.resolution > 0) and (p.resolution == release.resolution)
+      score += 100
+    mut hearing = (name.to_lower.contains "sdh") or (name.to_lower.contains ".hi.")
+    offered.insert "os-$id" link
+    _fmt31 = if (name.is_empty) == true then "OpenSubtitles" else name
+    _fmt32 = if (hearing) == true then " · SDH" else ""
+    found.push (score, MediaTrack { index: 0, language: lang, title: "${language_name lang} · $_fmt31$_fmt32", codec: if (score >= 10000) == true then "exact match" else "online", channels: None, default: false, forced: false, url: Some "/api/subtitles/online/os-$id", image: false })
+  if _held23
+    _mtx22.raw_store offered
+    _mtx22.unlock
+    _held23 = false
+  found.sort_by_key (fn (_cp0) = -_cp0.0)
+  mut per_lang: Dict[String, i64] = Dict {}
+  _call33 = found.filter fn (_cp0)
+    mut t = _cp0.1
+    mut n = (per_lang.entry t.language).or_default
+    n += 1
+    n <= 6
+  _call34 = _call33.enumerate.map fn (_cp0)
+    mut i = _cp0.0
+    mut t = (_cp0.1).1
+    t.index = 1000 + i
+    t
+  mut out: Array[MediaTrack] = _call34
+  Ok (Json out)
+
+@derive(FromJson, Default)
+struct OffsetQuery
+  @serde(default)
+  offset: f64
+
+impl OffsetQuery
+  pub def default -> OffsetQuery
+    OffsetQuery
+      offset: 0.0
+  pub def default_val -> OffsetQuery = OffsetQuery.default
+
+def cache_path state:AppState id:String -> Path
+  ((state.config.data_dir.join "subtitles").join "online").join "$id.vtt"
+
+## SRT → WebVTT (timestamps use a dot; numbering lines are harmless).
+pub def srt_to_vtt srt:String -> String
+  mut body = (_ben_trim_start_matches srt "\u{feff}").replace "\r\n" "\n"
+  mut re = (regex.Regex.new r"(\d{2}:\d{2}:\d{2}),(\d{3})").unwrap
+  _fmt35 = re.replace_all body "\$1.\$2"
+  "WEBVTT\n\n$_fmt35"
+
+## An online subtitle as WebVTT (downloaded once, then cached).
+def online _arg0:State[AppState] user:User _arg2:axum.AxumPath[String] q:Query[OffsetQuery] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  _ifl36 = user.role
+  if ((_ifl36 == Role.Kid) or (_ifl36 == Role.Guest))
+    return Err AppError.Forbidden
+  mut id = _ben_trim_end_matches id ".vtt"
+  _call38 = (_ben_utf8_chars id).all fn (c:String)
+    _asc37 = c
+    ((((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 48) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 57)) or (((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 65) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 90)) or (((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 97) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 122))) or (c == "-")
+  if not _call38
+    return Err AppError.NotFound
+  mut cache = cache_path state id
+  if (fs.metadata cache).is_err
+    _opt40 = OFFERED.with_lock (fn (_mg39) = _mg39.get id)
+    mut link = (if (_opt40.is_some) == true then Ok (_opt40.unwrap) else Err AppError.NotFound)?
+    mut bytes = ((((((http state)?).get link).send.map_err (fn (e) = bad "Can't download the subtitle (${e.without_url})"))?).bytes.map_err (fn (_e) = error.anyhow "$_e"))?
+    _mv42 = do
+      _m41 = Ok bytes
+      match _m41
+        Ok(t) ->
+          mut t = t
+          t
+        Err(_) -> (encoding.WINDOWS_1252.decode bytes).0
+    mut text = _mv42
+    mut vtt = if ((_ben_trim_start_matches text "\u{feff}").starts_with "WEBVTT") == true then text else (srt_to_vtt text)
+    (fs.mkdir_p (Some (cache.parent)).unwrap)?
+    mut tmp = cache.with_extension "part"
+    (fs.write tmp vtt)?
+    (fs.rename tmp cache)?
+  mut body = (fs.read_to_string cache)?
+  mut body = if (q.offset > 0.0) == true then (stream.shift_vtt body q.offset) else body
+  Ok (axum.response_text "" 200)
+
+pub def routes -> Router[AppState]
+  ((Router.new.route "/api/subtitles/search" (get search)).route "/api/subtitles/online/{id}" (get online)).merge api.routes
+
+@test
+def test_hash_and_vtt -> ()
+  assert_eq (os_hash 100 [0; 8] [0; 8]) "0000000000000064"
+  _leb43 = 1
+  _leb44 = 2
+  assert_eq (os_hash 0 [trunc_u8 (_leb43 & 255), trunc_u8 ((_leb43 >> 8) & 255), trunc_u8 ((_leb43 >> 16) & 255), trunc_u8 ((_leb43 >> 24) & 255)] [trunc_u8 (_leb44 & 255), trunc_u8 ((_leb44 >> 8) & 255), trunc_u8 ((_leb44 >> 16) & 255), trunc_u8 ((_leb44 >> 24) & 255)]) "0000000000000003"
+  mut v = srt_to_vtt "1\r\n00:00:01,500 --> 00:00:03,000\r\nHello\r\n"
+  assert (v.starts_with "WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000\nHello")
+
+test "hash_and_vtt"
+  test_hash_and_vtt
+

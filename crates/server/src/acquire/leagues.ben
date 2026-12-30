@@ -1,0 +1,393 @@
+## Auto-ported from leagues.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import env
+import datetime
+import sqlite
+import sqlx
+import movies
+import sports
+import reqwest
+import library
+import indexers
+import matinee_core
+import events
+from library.app_import import Arr
+from datetime import NaiveDate
+from datetime import Utc
+from events import EventInput
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def base state:AppState -> String
+  _ben_trim_end_matches (state.settings.text "metadata.sports_url") "/"
+
+def get state:AppState path:String -> Result[json.Json, String]
+  mut http = ((reqwest.Client.builder.timeout (30 * 1000)).user_agent ("Matinee/" + (env.get "CARGO_PKG_VERSION" ?? "0.1.0"))).build?
+  mut res = ((http.get "${base state}/api/v2/json/$path").send.map_err (fn (e) = "can't reach the sports service (${e.without_url})"))?
+  Ok ((res.error_for_status?).json?)
+
+## A league's events in one season (TheSportsDB v2 shape).
+pub def season_events state:AppState league:String season:i64 -> Result[Array[json.Json], String]
+  mut v = (get state "schedule/league/$league/$season")?
+  Ok (((v.pointer "/data/schedule").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? [])
+
+## ESPN's scoreboard path for a league, where it has one.
+def espn_path league_name:String -> Option[String]
+  _m0 = league_name.trim.to_lower
+  match _m0
+    "ufc" ->
+      Some "mma/ufc"
+    _ ->
+      None
+
+## A league's events in one season from ESPN, in sportarr.net's shape
+## (ids "espn-…", names without ESPN's colon and full stops).
+pub def espn_season state:AppState path:String season:i64 -> Result[Array[json.Json], String]
+  mut base = _ben_trim_end_matches (state.settings.text "metadata.espn_url") "/"
+  if not (not base.is_empty)
+    return (Err "ESPN is turned off")
+  mut http = ((reqwest.Client.builder.timeout (30 * 1000)).user_agent ("Matinee/" + (env.get "CARGO_PKG_VERSION" ?? "0.1.0"))).build?
+  mut v: json.Json = ((((http.get "$base/apis/site/v2/sports/$path/scoreboard?dates=$season&limit=300").send.map_err (fn (e) = "can't reach ESPN (${e.without_url})"))?).error_for_status?).json?
+  _call1 = ((v.get_opt "events").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map fn (e:json.Json)
+    mut id = ((e.get_opt "id")?).as_str?
+    mut when = ((e.get_opt "date")?).as_str?
+    mut name = ((((e.get_opt "name")?).as_str?).replace ": " " ").replace " vs. " " vs "
+    Some (Dict { "idEvent": "espn-$id", "strEvent": name, "dateEvent": (when.get 0..10)?, "strTimestamp": when, "strSeason": "$season" })
+  Ok _call1
+
+def day s:Option[String] -> Option[NaiveDate]
+  (datetime.NaiveDate.parse_from_str (((s?).get 0..10)?) "%Y-%m-%d").ok
+
+def near a:Option[NaiveDate] b:Option[NaiveDate] -> bool
+  _ms2 = (a, b)
+  mut _mr3 = false
+  if ((_ms2.0.is_some) and (_ms2.1.is_some))
+    mut a = (_ms2.0.unwrap)
+    mut b = (_ms2.1.unwrap)
+    _abs4 = (a - b).num_days
+    if (if (_abs4 < 0) == true then -_abs4 else _abs4) <= 1
+      _mr3 = true
+  _mr3
+
+## Sportarr's event-type names ("PPV,FightNight") for Matinee's.
+def type_name t:String -> String
+  match t
+    "ppv" ->
+      "PPV"
+    "fightnight" ->
+      "FightNight"
+    "dwcs" ->
+      "ContenderSeries"
+    _ ->
+      "Other"
+
+@derive(Default, Debug, Eq)
+pub struct LeagueSync
+  added: i64
+  updated: i64
+
+impl LeagueSync
+  pub def default -> LeagueSync
+    LeagueSync
+      added: 0
+      updated: 0
+  pub def default_val -> LeagueSync = LeagueSync.default
+
+## Brings a league's events for these seasons in line with sportarr.net:
+## renamed or moved events are updated (by event id), new ones added.
+## Events are never removed here (Sportarr keeps them too).
+pub def sync_events state:AppState title_id:i64 events:Array[json.Json] -> Result[LeagueSync, String]
+  mut (monitored, parts, types) = (((sqlx.query_as "SELECT monitored, monitored_parts, event_types FROM titles WHERE id = ?").bind title_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0, _row.get_opt_text 1, _row.get_opt_text 2)))?
+  mut follows: Array[String] = (((types ?? "").split ",").map (fn (s) = s.trim.to_lower)).filter (fn (s) = not s.is_empty)
+  _ts5 = datetime.Utc.now.format "%Y-%m-%d"
+  mut today = "$_ts5"
+  mut existing_rows: Array[(String, i64)] = (((sqlx.query_as "SELECT event_id, id FROM episodes WHERE title_id = ? AND event_id IS NOT NULL").bind title_id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1)))?
+  mut existing: Dict[String, i64] = Dict {}
+  for _er in existing_rows
+    existing.insert _er.0 _er.1
+  _tmp6 = fn (e:json.Json, k:String)
+    (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+  mut s = _tmp6
+  mut days: Array[(i64, String, Option[NaiveDate])] = ((((sqlx.query_as "SELECT id, event_id, air_date FROM episodes WHERE title_id = ?").bind title_id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_opt_text 1, _row.get_opt_text 2)))?).map (fn (_cp0) = (_cp0.0, _cp0.1 ?? "", day _cp0.2))
+  mut fresh: Array[json.Json] = []
+  mut out = LeagueSync.default_val
+  for e in events
+    _ca7 = do
+      mut e: json.Json = e
+      mut k: String = "idEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _le8 = _ca7
+    if _le8.is_none
+      continue
+    mut id = (_le8.unwrap)
+    _ca9 = do
+      mut e: json.Json = e
+      mut k: String = "dateEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    mut when = day _ca9
+    _call12 = (existing.get id).or_else fn ()
+      _tmp10 = fn ()
+        (days.find (fn (_cp0) = (_cp0.1.starts_with "espn-") and (near _cp0.2 when))).map (fn (r:(i64, String, Option[NaiveDate])) = r.0)
+      _tv11 = (if ((not (id.starts_with "espn-"))) == true then Some ((days.find (fn (_cp0) = (_cp0.1.starts_with "espn-") and (near _cp0.2 when))).map (fn (r:(i64, String, Option[NaiveDate])) = r.0)) else None).flatten
+      _tv11
+    _le13 = _call12
+    if _le13.is_none
+      if (id.starts_with "espn-") and (days.any (fn (_cp0) = near _cp0.2 when))
+        continue
+      days.push (0, id, when)
+      fresh.push e
+      continue
+    mut row = (_le13.unwrap)
+    if not (id.starts_with "espn-")
+      _prs14 = (_ben_trim_start_matches id "ev-").parse[i64]
+      (((((sqlx.query "UPDATE episodes SET event_id = ?, source_id = ? WHERE id = ? AND event_id LIKE 'espn-%'").bind id).bind ((if (_prs14.is_some) == true then Ok (_prs14.unwrap) else Err "parse error") ?? (-row))).bind row).execute state.db)?
+      if let Some(_ifb15) = days.find (fn (r:(i64, String, Option[NaiveDate])) = r.0 == row)
+        mut d = _ifb15
+        d.1 = id
+    elif (existing.get id).is_none
+      continue
+    _ca16 = do
+      mut e: json.Json = e
+      mut k: String = "strEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    mut title = _ca16 ?? ""
+    _ca17 = do
+      mut e: json.Json = e
+      mut k: String = "dateEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _ca18 = do
+      mut e: json.Json = e
+      mut k: String = "strTimestamp"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _ca19 = do
+      mut e: json.Json = e
+      mut k: String = "strDescriptionEN"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    ((((((((sqlx.query "UPDATE episodes SET name = ?, air_date = COALESCE(?, air_date), air_date_utc = COALESCE(?, air_date_utc), overview = COALESCE(?, overview), event_type = ? WHERE id = ?").bind title).bind _ca17).bind _ca18).bind _ca19).bind (sports.event_type title)).bind row).execute state.db)?
+    out.updated += 1
+  fresh.sort_by_key fn (e)
+    _ca20 = do
+      mut e: json.Json = e
+      mut k: String = "strTimestamp"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _ca21 = do
+      mut e: json.Json = e
+      mut k: String = "dateEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    (_ca20.or_else (fn () = _ca21)) ?? ""
+  for e in fresh
+    _ca22 = do
+      mut e: json.Json = e
+      mut k: String = "idEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    mut id = _ca22 ?? ""
+    _ca23 = do
+      mut e: json.Json = e
+      mut k: String = "strEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    mut title = _ca23 ?? ""
+    _ca24 = do
+      mut e: json.Json = e
+      mut k: String = "dateEvent"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    mut date = _ca24
+    _ca25 = do
+      mut e: json.Json = e
+      mut k: String = "strSeason"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _call27 = _ca25.and_then fn (x)
+      (x.get 0..4).and_then fn (y)
+        _prs26 = y.parse[i64]
+        (if (_prs26.is_some) == true then Ok (_prs26.unwrap) else Err "parse error").ok
+    _call29 = _call27.or_else fn ()
+      date.and_then fn (d)
+        _prs28 = ((d.get 0..4)?).parse[i64]
+        (if (_prs28.is_some) == true then Ok (_prs28.unwrap) else Err "parse error").ok
+    mut season: i64 = _call29 ?? (trunc_i64 datetime.Utc.now.year)
+    mut number: i64 = ((((sqlx.query_scalar "SELECT COALESCE(MAX(number), 0) + 1 FROM episodes WHERE title_id = ? AND season = ?").bind title_id).bind season).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    mut kind = sports.event_type title
+    mut watch = (monitored and (follows.any (fn (f:String) = f == (type_name kind).to_lower))) and (date.is_none_or (fn (d) = d >= today))
+    _prs30 = (_ben_trim_start_matches id "ev-").parse[i64]
+    _opt31 = if (_prs30.is_some) == true then Ok (_prs30.unwrap) else Err "parse error"
+    mut source_id: i64 = _opt31 ?? (-((2000000000 + (season * 1000)) + number))
+    _ifv34 = do
+      if id.starts_with "espn-"
+        _prs33 = (_ben_trim_start_matches id "espn-").parse[i64]
+        -(((if (_prs33.is_some) == true then Ok (_prs33.unwrap) else Err "parse error") ?? 0) + 3000000000)
+      else
+        source_id
+    mut source_id = _ifv34
+    _ca35 = do
+      mut e: json.Json = e
+      mut k: String = "strDescriptionEN"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    _ca36 = do
+      mut e: json.Json = e
+      mut k: String = "strTimestamp"
+      (((e.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")).filter (fn (x) = not x.is_empty)
+    ((((((((((((((sqlx.query "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, event_id, event_type, monitored_parts)\n             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?) ON CONFLICT (title_id, source_id) DO NOTHING").bind title_id).bind season).bind number).bind title).bind (_ca35 ?? "")).bind date).bind _ca36).bind watch).bind source_id).bind id).bind kind).bind parts).execute state.db)?
+    out.added += 1
+  Ok out
+
+## Last season, this one and next, for one league.
+pub def refresh_one state:AppState title_id:i64 league:String -> Result[LeagueSync, String]
+  mut year = trunc_i64 datetime.Utc.now.year
+  mut name: String = (((sqlx.query_scalar "SELECT title FROM titles WHERE id = ?").bind title_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut espn = espn_path name
+  mut total = LeagueSync.default_val
+  for season in [year - 1, year, year + 1]
+    mut main = season_events state league season
+    _mv37 = do
+      match espn
+        Some(p) ->
+          mut p = p
+          (espn_season state p season).ok
+        None -> None
+    mut second = _mv37
+    _mv43 = do
+      _ms38 = (main, second)
+      mut _mf39 = false
+      mut _mres40: Option[Array[json.Json]] = None
+      if not _mf39
+        if ((_ms38.0.is_ok) and (_ms38.1.is_some))
+          mut m = (_ms38.0.unwrap)
+          mut extra = (_ms38.1.unwrap)
+          _mf39 = true
+          _call42 = extra.filter fn (x:json.Json)
+            _call41 = m.any fn (e:json.Json)
+              near (day ((e.get_opt "dateEvent").and_then (fn (_jv:json.Json) = _jv.as_str))) (day ((x.get_opt "dateEvent").and_then (fn (_jv:json.Json) = _jv.as_str)))
+            not _call41
+          mut extra: Array[json.Json] = _call42
+          _mres40 = Some (m.chain extra)
+      if not _mf39
+        if ((_ms38.0.is_ok) and (_ms38.1.is_none))
+          mut m = (_ms38.0.unwrap)
+          _mf39 = true
+          _mres40 = Some (m)
+      if not _mf39
+        match _ms38.0
+          Err(_) ->
+            if (_ms38.1.is_some)
+              mut extra = (_ms38.1.unwrap)
+              _mf39 = true
+              _mres40 = Some (extra)
+          _ -> ()
+      if not _mf39
+        match _ms38.0
+          Err(e) ->
+            if (_ms38.1.is_none)
+              _mf39 = true
+              return Err e
+          _ -> ()
+      _mres40.unwrap
+    mut events: Array[json.Json] = _mv43
+    mut s = (sync_events state title_id events)?
+    total.added += s.added
+    total.updated += s.updated
+  ((((sqlx.query "UPDATE titles SET updated_at = ? WHERE id = ?").bind datetime.Utc.now.to_rfc3339).bind title_id).execute state.db)?
+  Ok total
+
+## Every league Matinee looks after (part of the twice-daily refresh).
+pub def refresh state:AppState -> Result[String, String]
+  mut rows: Array[(i64, String)] = ((sqlx.query_as "SELECT t.id, x.value FROM titles t JOIN external_ids x ON x.title_id = t.id AND x.kind = 'sportarrnet' WHERE t.kind = 'sports' AND t.source = 'matinee'").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
+  mut (ok, added, failed) = (0, 0, 0)
+  for _for44 in rows
+    mut id = _for44.0
+    mut league = _for44.1
+    _m45 = refresh_one state id league
+    match _m45
+      Ok(s) ->
+        mut s = s
+        ok += 1
+        added += s.added
+      Err(_) ->
+        failed += 1
+  _fmt46 = if (failed > 0) == true then ", $failed failed" else ""
+  Ok "$ok leagues refreshed, $added new events$_fmt46"
+
+## Takes over from Sportarr: its leagues become Matinee's own (events keyed
+## by sportarr.net's event id), its blocklist and history come across, and
+## Matinee starts downloading sports itself. Refuses while Sportarr still has
+## something downloading.
+pub def takeover_sportarr state:AppState -> Result[String, String]
+  _opt47 = (Arr.new state "sportarr")?
+  mut arr = (if (_opt47.is_some) == true then Ok (_opt47.unwrap) else Err "Sportarr isn't set up in Matinee (or was already taken over)")?
+  mut queue = (arr.get "queue?pageSize=100")?
+  mut waiting = ((queue.get_opt "totalRecords").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+  if waiting > 0
+    return (Err "Sportarr still has $waiting in its queue; try again once it's empty")
+  (library.app_import.run state).ok
+  mut (_, history) = (movies.take_extras state arr "sportarr")?
+  mut leagues = (arr.get_raw "api/leagues")?
+  mut titles: Array[(i64, i64)] = ((sqlx.query_as "SELECT id, source_id FROM titles WHERE source = 'sportarr'").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+  mut blocked = 0
+  mut bl = (arr.get_raw "api/blocklist?pageSize=1000") ?? json.null_val
+  for r in ((bl.get_opt "blocklist").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+    _le48 = (r.get_opt "title").and_then (fn (_jv:json.Json) = _jv.as_str)
+    if _le48.is_none
+      continue
+    mut title = (_le48.unwrap)
+    _mv50 = do
+      _m49 = (r.get_opt "eventId").and_then (fn (_jv:json.Json) = _jv.as_i64)
+      match _m49
+        Some(e) ->
+          mut e = e
+          (((sqlx.query_as "SELECT x.id, x.title_id FROM episodes x JOIN titles t ON t.id = x.title_id WHERE t.source = 'sportarr' AND x.source_id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+        None -> None
+    mut ep: Option[(i64, i64)] = _mv50
+    _fmt51 = (((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (m:String) = ": $m")) ?? ""
+    ((((((((sqlx.query "INSERT INTO release_blocklist (title_id, episode_ids, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?, ?)").bind (ep.map (fn (e:(i64, i64)) = e.1))).bind (ep.map (fn (e:(i64, i64)) = "${[e.0]}"))).bind title).bind (indexers.release.normalize title)).bind "From Sportarr's blocklist$_fmt51").bind (((r.get_opt "blockedAt").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).execute state.db)?
+    blocked += 1
+  mut converted = []
+  for _for52 in titles
+    mut id = _for52.0
+    mut lid = _for52.1
+    _call53 = leagues.as_array.flatten.find fn (l:json.Json)
+      ((l.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_i64)) == (Some lid)
+    mut l = _call53
+    _le54 = (l.and_then (fn (l:json.Json) = l.get_opt "externalId")).and_then (fn (_jv:json.Json) = _jv.as_str)
+    if _le54.is_none
+      continue
+    mut ext = (_le54.unwrap)
+    ((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'sportarrnet', ?)").bind id).bind ext).execute state.db)?
+    (((sqlx.query "UPDATE episodes SET source_id = -source_id WHERE title_id = ? AND source_id > 0").bind id).execute state.db)?
+    _prs55 = (_ben_trim_start_matches ext "lg-").parse[i64]
+    mut new_id: i64 = (if (_prs55.is_some) == true then Ok (_prs55.unwrap) else Err "parse error") ?? (-id)
+    ((((sqlx.query "UPDATE titles SET source = 'matinee', source_id = ? WHERE id = ?").bind new_id).bind id).execute state.db)?
+    converted.push (id, ext)
+  mut set = matinee_core.SettingsUpdate.new
+  set.insert "acquire.sports_mode" "matinee"
+  set.insert "library.sportarr_url" ""
+  ((state.settings.update state.db set None).map_err (fn (e) = e))?
+  mut added = 0
+  mut problems: Array[String] = []
+  for _for56 in converted
+    mut id = _for56.0
+    mut ext = _for56.1
+    _m57 = refresh_one state id ext
+    match _m57
+      Ok(s) ->
+        mut s = s
+        added += s.added
+      Err(e) ->
+        mut e = e
+        problems.push "$ext: $e"
+  state.events.emit (EventInput.new "acquire.takeover" matinee_core.Level.Info "acquire" "Matinee took over sports from Sportarr: ${converted.length} leagues, $blocked blocklisted releases, $history history entries")
+  mut msg = "Took over ${converted.length} leagues ($added new events from sportarr.net), $blocked blocklisted releases and $history history entries from Sportarr. Matinee now downloads sports itself; Sportarr can be switched off."
+  if not problems.is_empty
+    _fmt58 = problems.join "; "
+    msg += " Couldn't refresh yet (the twice-daily refresh tries again): $_fmt58"
+  Ok msg
+

@@ -1,0 +1,216 @@
+## Auto-ported from issues.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import sqlite
+import sqlx
+import axum
+import notify
+import matinee_core
+import family
+from auth import User
+from app_error import bad
+from app_error import AppError
+from app_error import AppResult
+from events import EventInput
+from notify import Payload
+from axum import AxumPath
+from axum import Query
+from axum import State
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from sqlx import Row
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+pub def routes -> Router[AppState]
+  ((((Router.new.route "/api/issues" ((get list).post create)).route "/api/issues/{id}" (get one_issue)).route "/api/issues/{id}/comments" (post comment)).route "/api/issues/{id}/resolve" (post resolve)).route "/api/issues/{id}/reopen" (post reopen)
+
+pub def manages state:AppState user:User -> AppResult[bool]
+  _mv1 = do
+    _m0 = user.role
+    match _m0
+      Role.Owner -> true
+      Role.Adult -> ((((sqlx.query_scalar "SELECT can_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false
+      _ -> false
+  Ok _mv1
+
+const SELECT: String = "SELECT i.*, t.title, t.poster, u.display_name AS created_by_name, e.season AS ep_season, e.number AS ep_number, e.name AS ep_name\n    FROM issues i JOIN titles t ON t.id = i.title_id JOIN users u ON u.id = i.created_by LEFT JOIN episodes e ON e.id = i.episode_id"
+def load state:AppState id:i64 -> AppResult[Issue]
+  _opt2 = (((sqlx.query "$SELECT WHERE i.id = ?").bind id).fetch_optional state.db)?
+  mut r = (if (_opt2.is_some) == true then Ok (_opt2.unwrap) else Err AppError.NotFound)?
+  mut issue = dto r
+  issue.comments = ((((sqlx.query "SELECT c.*, u.display_name FROM issue_comments c JOIN users u ON u.id = c.user_id WHERE c.issue_id = ? ORDER BY c.id").bind id).fetch_all state.db)?).map (fn (c) = IssueComment { id: c.get_int_by "id", user_name: c.get_text_by "display_name", body: c.get_text_by "body", created_at: c.get_text_by "created_at" })
+  Ok issue
+
+def dto r:SqliteRow -> Issue
+  _call5 = (r.get_opt_int_by "ep_season").map fn (s)
+    _fmt3 = _ben_fmt_dec (((r.get_opt_int_by "ep_number") ?? 0) as i64) 2
+    _fmt4 = (r.get_opt_text_by "ep_name") ?? ""
+    "S${_ben_fmt_dec (s as i64) 2}E$_fmt3 · $_fmt4"
+  Issue { id: r.get_int_by "id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", episode_id: r.get_opt_int_by "episode_id", episode: _call5, season: r.get_opt_int_by "season", kind: r.get_text_by "kind", status: r.get_text_by "status", created_by: r.get_int_by "created_by", created_by_name: r.get_text_by "created_by_name", created_at: r.get_text_by "created_at", updated_at: r.get_text_by "updated_at", comments: [] }
+
+def kind_label k:String -> String
+  match k
+    "video" ->
+      "Picture"
+    "audio" ->
+      "Sound"
+    "subtitles" ->
+      "Subtitles"
+    _ ->
+      "Something else"
+
+@derive(FromJson)
+struct ListQuery
+  @serde(default)
+  status: String
+
+def list _arg0:State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[Issue]]]
+  mut state = _arg0.inner
+  mut all = (manages state user)?
+  mut filter = [if (all) == true then "1 = 1" else "i.created_by = ${user.id}"]
+  _m6 = q.status
+  match _m6
+    "open" ->
+      filter.push "i.status = 'open'"
+    "resolved" ->
+      filter.push "i.status = 'resolved'"
+    _ ->
+      ()
+  _fmt7 = filter.join " AND "
+  mut rows = ((sqlx.query "$SELECT WHERE $_fmt7 ORDER BY i.status = 'open' DESC, i.updated_at DESC LIMIT 300").fetch_all state.db)?
+  Ok (Json (rows.map dto))
+
+def one_issue _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut issue = (load state id)?
+  if (issue.created_by != user.id) and (not ((manages state user)?))
+    return Err AppError.NotFound
+  Ok (Json issue)
+
+def tell state:AppState users:Array[i64] event:String title:String body:String id:i64 -> ()
+  mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
+  mut _su8 = Payload.default
+  _su8.title = title
+  _su8.body = body
+  _su8.url = "$base/#issues"
+  _su8.tag = Some "issue-$id"
+  notify.send state users event _su8
+
+def managers state:AppState except:i64 -> AppResult[Array[i64]]
+  Ok ((((sqlx.query_scalar "SELECT u.id FROM users u LEFT JOIN user_rules r ON r.user_id = u.id\n         WHERE u.disabled = 0 AND u.id != ? AND (u.role = 'owner' OR (u.role = 'adult' AND COALESCE(r.can_approve, 0) = 1))").bind except).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+
+def create _arg0:State[AppState] user:User _arg2:Json[NewIssue] -> AppResult[Json[Issue]]
+  mut state = _arg0.inner
+  mut n = _arg2.inner
+  mut viewer = (family.viewer state user)?
+  _ms9 = n.kind
+  if not ((_ms9 == "video") or (_ms9 == "audio") or (_ms9 == "subtitles") or (_ms9 == "other"))
+    return Err (bad "Pick what's wrong: picture, sound, subtitles or something else.")
+  mut desc: String = (_ben_arr_take_str (_ben_utf8_chars n.description.trim) (2000 as i64)).string.join ""
+  if desc.is_empty
+    return Err (bad "Say a little about what's wrong.")
+  if let Some(_ifb10) = viewer.filter
+    mut f = _ifb10
+    mut ok: bool = (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind n.title_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
+    if not ok
+      return Err AppError.NotFound
+  mut now = family.now_text
+  mut id: i64 = (((((((((sqlx.query_scalar "INSERT INTO issues (title_id, episode_id, season, kind, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id").bind n.title_id).bind n.episode_id).bind n.season).bind n.kind).bind user.id).bind now).bind now).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  ((((((sqlx.query "INSERT INTO issue_comments (issue_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").bind id).bind user.id).bind desc).bind now).execute state.db)?
+  mut issue = (load state id)?
+  state.events.emit ((EventInput.new "issue.created" Level.Warning "issues" "${issue.created_by_name} reported a problem with ${issue.title}: ${kind_label issue.kind}").by user.id)
+  mut to = (managers state user.id)?
+  tell state to "issue_created" "${issue.title}: ${kind_label issue.kind} problem" "${issue.created_by_name} says: $desc" id
+  Ok (Json issue)
+
+@derive(FromJson)
+struct Body
+  body: String
+
+def comment _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Body] -> AppResult[Json[Issue]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut b = _arg3.inner
+  mut issue = (load state id)?
+  mut manager = (manages state user)?
+  if (issue.created_by != user.id) and (not manager)
+    return Err AppError.NotFound
+  mut text: String = (_ben_arr_take_str (_ben_utf8_chars b.body.trim) (2000 as i64)).string.join ""
+  if text.is_empty
+    return Err (bad "Write something first.")
+  mut now = family.now_text
+  ((((((sqlx.query "INSERT INTO issue_comments (issue_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").bind id).bind user.id).bind text).bind now).execute state.db)?
+  ((((sqlx.query "UPDATE issues SET updated_at = ? WHERE id = ?").bind now).bind id).execute state.db)?
+  mut who: String = (((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind user.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut to = if (manager) == true then [issue.created_by] else ((managers state user.id)?)
+  to.retain (fn (u) = u != user.id)
+  tell state to "issue_comment" "${issue.title}: reply from $who" text id
+  Ok (Json ((load state id)?))
+
+def set_status state:AppState user:User id:i64 status:String -> AppResult[Issue]
+  mut issue = (load state id)?
+  mut manager = (manages state user)?
+  if not (manager or ((status == "open") and (issue.created_by == user.id)))
+    return Err AppError.Forbidden
+  (((((((sqlx.query "UPDATE issues SET status = ?, updated_at = ?, resolved_by = CASE WHEN ? = 'resolved' THEN ? ELSE NULL END WHERE id = ?").bind status).bind family.now_text).bind status).bind user.id).bind id).execute state.db)?
+  if (status == "resolved") and (issue.created_by != user.id)
+    tell state [issue.created_by] "issue_resolved" "${issue.title}: fixed" "The ${(kind_label issue.kind).to_lower} problem you reported has been sorted out." id
+  load state id
+
+def resolve _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  Ok (Json ((set_status state user id "resolved")?))
+
+def reopen _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  Ok (Json ((set_status state user id "open")?))
+

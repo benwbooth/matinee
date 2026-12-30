@@ -400,7 +400,9 @@ pub def plan inp:Inputs rules:Rules -> (Array[CleanupFile], Array[CleanupItem], 
       mut (policy, reason) = if (league and (not watched)) == true then ("league", "${f.delete_after_days} days after the event") else ("retention", "Watched and old enough; its download has seeded enough")
       queue.push (item f watched policy reason)
     files.push (CleanupFile { file_id: f.id, title_id: f.title_id, kind: f.kind, title: f.title, label: f.label, path: f.path, size: f.size, watched: watched, last_played: last, added_at: f.added_at, eligible: eligible, reasons: reasons, emergency_rank: None })
-  mut going: Set[i64] = queue.map (fn (q:CleanupItem) = q.file_id)
+  mut going: Set[i64] = Set {}
+  for q in queue
+    going.insert q.file_id
   _call19 = (files.enumerate.filter (fn (_cp0) = not (going.contains _cp0.1.file_id))).filter_map fn (_cp0)
     mut i = _cp0.0
     mut c = _cp0.1
@@ -539,10 +541,11 @@ def torrents state:AppState -> Result[Option[Dict[String, Torrent]], String]
   mut v = (state.qbit.get_json state "torrents/info" None)?
   _opt38 = v.as_array
   mut list = (if (_opt38.is_some) == true then Ok (_opt38.unwrap) else Err "qBittorrent sent no torrent list")?
-  _call39 = list.map fn (t:json.Json)
+  mut out: Dict[String, Torrent] = Dict {}
+  for t in list
     mut hash = (((t.get_opt "hash").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "").to_lower
-    (hash, Torrent { hash: hash, category: ((t.get_opt "category").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ratio: ((t.get_opt "ratio").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0, added_on: ((t.get_opt "added_on").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0, content_path: ((t.get_opt "content_path").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "" })
-  Ok (Some _call39)
+    out.insert hash (Torrent { hash: hash, category: ((t.get_opt "category").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ratio: ((t.get_opt "ratio").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0, added_on: ((t.get_opt "added_on").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0, content_path: ((t.get_opt "content_path").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "" })
+  Ok (Some out)
 
 pub def gather state:AppState -> Result[Inputs, String]
   mut inp = Inputs { now: datetime.Utc.now, files: (load_files state)?, watched: Dict {}, playing_paths: Set {}, playing_titles: Set {}, playing_episodes: Set {}, links: Dict {}, torrents: None, debrid: Dict {}, watcher: "" }
@@ -562,7 +565,9 @@ pub def gather state:AppState -> Result[Inputs, String]
       None ->
         inp.playing_titles.extend t
   mut folders: Array[(i64, Option[String])] = ((sqlx.query_as "SELECT id, path FROM titles WHERE path IS NOT NULL").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_opt_text 1)))?
-  mut known: Set[String] = inp.files.map (fn (f:FileInfo) = f.path)
+  mut known: Set[String] = Set {}
+  for f in inp.files
+    known.insert f.path
   for p in inp.playing_paths.filter (fn (p) = not (known.contains p))
     for _for42 in folders
       mut id = _for42.0
@@ -577,7 +582,7 @@ pub def gather state:AppState -> Result[Inputs, String]
         inp.playing_titles.insert id
   mut links = ((sqlx.query "SELECT path, hash, client, category, content_path, added_at FROM file_downloads").fetch_all state.db)?
   for r in links
-    (inp.links.entry (r.get_by_name "path")).or_default.push (legacy.Link { hash: r.get_by_name "hash", client: r.get_by_name "client", category: r.get_by_name "category", content_path: r.get_by_name "content_path", added_at: r.get_by_name "added_at", release: "" })
+    (inp.links.entry (r.get_text_by "path")).or_default.push (legacy.Link { hash: r.get_text_by "hash", client: r.get_text_by "client", category: r.get_text_by "category", content_path: r.get_opt_text_by "content_path", added_at: r.get_opt_text_by "added_at", release: "" })
   inp.torrents = (torrents state)?
   mut debrid = ((sqlx.query "SELECT id, hash, category, dest, created_at FROM debrid_downloads WHERE hash IS NOT NULL").fetch_all state.db)?
   for r in debrid
@@ -872,7 +877,9 @@ def run_inner state:AppState -> Result[String, String]
         _mx78 = 0
         trunc_u64 (if (_mx77 > _mx78) == true then _mx77 else _mx78)
       return Ok "Practice run: ${report.queue.length} would go (${health.human_bytes _call79.sum})"
-    mut by_id: Dict[i64, FileInfo] = inp.files.map (fn (f:FileInfo) = (f.id, f))
+    mut by_id: Dict[i64, FileInfo] = Dict {}
+    for f in inp.files
+      by_id.insert f.id f
     for it in queue
       _le80 = by_id.get it.file_id
       if _le80.is_none
@@ -937,8 +944,8 @@ pub def latest state:AppState -> Result[Option[CleanupReport], String]
 def status _arg0:State[AppState] _unused1:Owner -> AppResult[Json[CleanupStatus]]
   mut state = _arg0.inner
   mut report = (latest state)?
-  mut recycle = (((sqlx.query "SELECT b.id, b.path, b.size, b.title_id, COALESCE(t.title, '') AS title, b.reason, b.deleted_at, b.purge_at FROM recycle_bin b LEFT JOIN titles t ON t.id = b.title_id ORDER BY b.id DESC LIMIT 500").fetch_all state.db)?).map (fn (r) = RecycledFile { id: r.get_by_name "id", path: r.get_by_name "path", size: r.get_by_name "size", title_id: r.get_by_name "title_id", title: r.get_by_name "title", reason: r.get_by_name "reason", deleted_at: r.get_by_name "deleted_at", purge_at: r.get_by_name "purge_at" })
-  mut actions = (((sqlx.query "SELECT at, kind, message FROM events WHERE kind LIKE 'cleanup.%' ORDER BY id DESC LIMIT 100").fetch_all state.db)?).map (fn (r) = CleanupAction { at: r.get_by_name "at", kind: r.get_by_name "kind", message: r.get_by_name "message" })
+  mut recycle = (((sqlx.query "SELECT b.id, b.path, b.size, b.title_id, COALESCE(t.title, '') AS title, b.reason, b.deleted_at, b.purge_at FROM recycle_bin b LEFT JOIN titles t ON t.id = b.title_id ORDER BY b.id DESC LIMIT 500").fetch_all state.db)?).map (fn (r) = RecycledFile { id: r.get_int_by "id", path: r.get_text_by "path", size: r.get_int_by "size", title_id: r.get_opt_int_by "title_id", title: r.get_text_by "title", reason: r.get_text_by "reason", deleted_at: r.get_text_by "deleted_at", purge_at: r.get_text_by "purge_at" })
+  mut actions = (((sqlx.query "SELECT at, kind, message FROM events WHERE kind LIKE 'cleanup.%' ORDER BY id DESC LIMIT 100").fetch_all state.db)?).map (fn (r) = CleanupAction { at: r.get_text_by "at", kind: r.get_text_by "kind", message: r.get_text_by "message" })
   Ok (Json (CleanupStatus { report: report, running: RUNNING.load 0, recycle: recycle, actions: actions }))
 
 def run_now _arg0:State[AppState] _unused1:Owner -> AppResult[Json[String]]

@@ -1,0 +1,691 @@
+## Auto-ported from import.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import path
+import datetime
+import sqlite
+import sqlx
+import reqwest
+import indexers
+import acquire
+import library
+from datetime import Utc
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+def find dir:Path inout out:Array[Path] depth:i64 -> ()
+  if depth > 6
+    return ()
+  for e in (fs.read_dir dir).flatten.flatten
+    mut p = e.path
+    if p.is_dir
+      if not (p.contains "WebInspector")
+        find p out (depth + 1)
+    elif p.ends_with "LocalStorage/localstorage.sqlite3"
+      out.push p
+
+
+def s v:json.Json k:String -> String
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+def opt v:json.Json k:String -> Option[String]
+  (((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (x:String) = not x.is_empty)).map (fn (_s) = "$_s")
+
+def int v:json.Json k:String -> i64
+  _call0 = (v.get_opt k).and_then fn (x:json.Json)
+    x.as_i64.or_else fn ()
+      x.as_f64.map (fn (f:f64) = (trunc_i32 f) as i64)
+  _call0 ?? 0
+
+## The API key from an *arr config.xml.
+pub def arr_key path:String -> Result[String, String]
+  _ctx1 = (fs.read_text path)
+  mut xml = (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "reading $path")?
+  _ctx2 = (xml.find "<ApiKey>")
+  mut start = ((if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "no ApiKey in config.xml")?) + 8
+  _ctx3 = (xml[start:].find "</ApiKey>")
+  mut r_end = (if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "no ApiKey in config.xml")?
+  Ok xml[start:start + r_end].trim
+
+## Turn an app's path into Matinee's ("/data/Media/TV/x" → "/mnt/stuff/Media/TV/x").
+pub def map_path state:AppState path:String -> String
+  for line in state.settings.list "library.path_map"
+    _so4 = line
+    _dlm5 = "=>"
+    _soi6 = str_index_of _so4 _dlm5
+    _ifl7 = if _soi6 >= 0 then Some (_so4[0:_soi6], _so4[(_soi6 + _dlm5.length):]) else None
+    if (_ifl7.is_some)
+      mut r_from = ((_ifl7.unwrap)).0
+      mut to = ((_ifl7.unwrap)).1
+      mut (r_from, to) = (_ben_trim_end_matches r_from.trim "/", _ben_trim_end_matches to.trim "/")
+      if (path == r_from) or (path.starts_with "$r_from/")
+        return "$to${path[r_from.length:]}"
+  path
+
+pub struct Arr
+  http: Client
+  base: String
+  key: String
+
+impl Arr
+  pub def new state:AppState name:String -> Result[Option[Arr], String]
+    mut base = state.settings.text "library.${name}_url"
+    mut config = state.settings.text "library.${name}_config"
+    if base.is_empty or config.is_empty
+      return Ok None
+    Ok (Some (Arr { http: (reqwest.Client.builder.timeout (60 * 1000)).build?, base: _ben_trim_end_matches base "/", key: (arr_key config)? }))
+
+  pub def post self path:String body:json.Json -> Result[json.Json, String]
+    self.send "POST" path body
+
+  pub def put self path:String body:json.Json -> Result[json.Json, String]
+    self.send "PUT" path body
+
+  pub def delete self path:String -> Result[json.Json, String]
+    self.send "DELETE" path json.null_val
+
+  def send self method:Method path:String body:json.Json -> Result[json.Json, String]
+    mut res = ((((self.http.request method "${self.base}/api/v3/$path").r_header "X-Api-Key" self.key).json body).send.map_err (fn (e) = "can't reach ${self.base} (${e.without_url})"))?
+    mut status = res.status
+    if not status.is_success
+      mut text = res.text ?? ""
+      _fmt8 = (_ben_arr_take_str (_ben_utf8_chars text) (300 as i64)).string.join ""
+      return (Err "${self.base} answered HTTP ${status.as_u16} for $path: $_fmt8")
+    Ok (res.json ?? json.null_val)
+
+  ## An app's own API outside /api/v3 (Sportarr's native "api/leagues").
+  pub def get_raw self path:String -> Result[json.Json, String]
+    _fmt9 = _ben_trim_start_matches path "/"
+    mut res = (((self.http.get "${self.base}/$_fmt9").r_header "X-Api-Key" self.key).send.map_err (fn (e) = "can't reach ${self.base} (${e.without_url})"))?
+    if not res.status.is_success
+      return (Err "${self.base} answered HTTP ${res.status.as_u16} for $path")
+    Ok (res.json?)
+
+  pub def get self path:String -> Result[json.Json, String]
+    mut res = (((self.http.get "${self.base}/api/v3/$path").r_header "X-Api-Key" self.key).send.map_err (fn (e) = "can't reach ${self.base} (${e.without_url})"))?
+    mut status = res.status
+    if not status.is_success
+      return (Err "${self.base} answered HTTP ${status.as_u16} for $path")
+    Ok (res.json?)
+
+
+def image v:json.Json kind:String -> Option[String]
+  ((((v.get_opt "images")?).as_array?).find (fn (i:json.Json) = (s i "coverType") == kind)).and_then fn (i:json.Json)
+    (opt i "remoteUrl").or_else (fn () = opt i "url")
+
+@derive(Default, Debug)
+pub struct Report
+  titles: i64
+  episodes: i64
+  files: i64
+  removed: i64
+  people: i64
+  collections: i64
+  watch: i64
+  problems: Array[String]
+
+impl Report
+  pub def default -> Report
+    Report
+      titles: 0
+      episodes: 0
+      files: 0
+      removed: 0
+      people: 0
+      collections: 0
+      watch: 0
+      problems: []
+  pub def default_val -> Report = Report.default
+
+impl Report
+  pub def summary self -> String
+    mut text = "${self.titles} titles, ${self.episodes} episodes, ${self.files} files, ${self.people} people, ${self.collections} collections, ${self.watch} watch records"
+    if self.removed > 0
+      text += "; removed ${self.removed}"
+    if not self.problems.is_empty
+      _fmt10 = self.problems.join "; "
+      text += "; problems: $_fmt10"
+    text
+
+
+## The app's alternate titles (for matching release names).
+def save_aliases state:AppState id:i64 v:json.Json -> Result[(), String]
+  _le11 = (v.get_opt "alternateTitles").and_then (fn (_jv:json.Json) = _jv.as_array)
+  if _le11.is_none
+    return Ok ()
+  mut list = (_le11.unwrap)
+  for a in list
+    mut name = s a "title"
+    mut norm = indexers.release.normalize name
+    if norm.is_empty
+      continue
+    mut season = (((a.get_opt "sceneSeasonNumber").or_else (fn () = (a.get_opt "seasonNumber"))).and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (n) = n >= 0)
+    ((((((sqlx.query "INSERT OR IGNORE INTO title_aliases (title_id, name, norm, season) VALUES (?, ?, ?, ?)").bind id).bind name).bind norm).bind season).execute state.db)?
+  Ok ()
+
+## Insert or update a title; returns its id.
+def upsert_title state:AppState source:String source_id:i64 kind:String v:json.Json extra:Dict[String, Option[String]] -> Result[i64, String]
+  mut now = datetime.Utc.now.to_rfc3339
+  mut title = s v "title"
+  _opt12 = opt v "sortTitle"
+  mut sort = _opt12 ?? title.to_lower
+  _ts13 = (v.get_opt "genres") ?? []
+  mut genres = "$_ts13"
+  _call15 = (v.get_opt "ratings").and_then fn (r:json.Json)
+    _call14 = (r.get_opt "value").or_else fn ()
+      (r.get_opt "tmdb").and_then (fn (t:json.Json) = t.get_opt "value")
+    _call14.or_else fn ()
+      (r.get_opt "imdb").and_then (fn (t:json.Json) = t.get_opt "value")
+  mut rating = _call15.and_then (fn (_jv:json.Json) = _jv.as_f64)
+  _ca16 = do
+    mut k: String = "path"
+    (extra.get k).flatten
+  _opt17 = opt v "added"
+  mut id: i64 = ((((((((((((((((((((((((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, original_title, year, overview, status, certification, runtime, genres, studio, rating,\n            first_aired, last_aired, release_digital, release_physical, in_cinemas, path, monitored, poster, fanart, banner, logo, trailer,\n            added_at, updated_at, source, source_id)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (source, source_id) DO UPDATE SET kind = excluded.kind, title = excluded.title, sort_title = excluded.sort_title,\n            original_title = excluded.original_title, year = excluded.year, overview = excluded.overview, status = excluded.status,\n            certification = excluded.certification, runtime = excluded.runtime, genres = excluded.genres, studio = excluded.studio,\n            rating = excluded.rating, first_aired = excluded.first_aired, last_aired = excluded.last_aired,\n            release_digital = excluded.release_digital, release_physical = excluded.release_physical, in_cinemas = excluded.in_cinemas,\n            path = excluded.path, monitored = excluded.monitored, poster = excluded.poster, fanart = excluded.fanart,\n            banner = excluded.banner, logo = excluded.logo, trailer = excluded.trailer, updated_at = excluded.updated_at\n         RETURNING id").bind kind).bind title).bind sort).bind (opt v "originalTitle")).bind (((v.get_opt "year").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (y) = y > 0))).bind (s v "overview")).bind (s v "status")).bind (s v "certification")).bind (int v "runtime")).bind genres).bind (((opt v "studio").or_else (fn () = opt v "network")) ?? "")).bind rating).bind (opt v "firstAired")).bind (opt v "lastAired")).bind (opt v "digitalRelease")).bind (opt v "physicalRelease")).bind (opt v "inCinemas")).bind _ca16).bind (((v.get_opt "monitored").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)).bind (image v "poster")).bind (image v "fanart")).bind (image v "banner")).bind (image v "clearlogo")).bind (opt v "youTubeTrailerId")).bind (_opt17 ?? now)).bind now).bind source).bind source_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  for _for18 in [("tmdb", "tmdbId"), ("tvdb", "tvdbId"), ("imdb", "imdbId"), ("tvmaze", "tvMazeId")]
+    mut kind = _for18.0
+    mut key = _for18.1
+    _mv22 = do
+      _ms19 = v.get_opt key
+      mut _mf20 = false
+      mut _mres21: Option[String] = None
+      if not _mf20
+        if ((_ms19.is_some) and ((_ms19.unwrap).as_f64.is_some))
+          mut n = ((_ms19.unwrap).as_f64.unwrap)
+          if ((n.as_i64 ?? 0) > 0)
+            _mf20 = true
+            _mres21 = Some ("$n")
+      if not _mf20
+        if ((_ms19.is_some) and ((_ms19.unwrap).as_str.is_some))
+          mut x = ((_ms19.unwrap).as_str.unwrap)
+          if (not x.is_empty)
+            _mf20 = true
+            _mres21 = Some (x)
+      if not _mf20
+        _mf20 = true
+        continue
+      _mres21.unwrap
+    mut value = _mv22
+    (((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, ?, ?)").bind id).bind kind).bind value).execute state.db)?
+  if source == "sportarr"
+    ((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'sportarr', ?)").bind id).bind "$source_id").execute state.db)?
+  Ok id
+
+def upsert_file state:AppState title:i64 episode:Option[i64] f:json.Json inout seen:Set[String] -> Result[(), String]
+  mut path = map_path state (s f "path")
+  if path.is_empty
+    return Ok ()
+  mut mi = (f.get_opt "mediaInfo") ?? json.null_val
+  mut quality = (((f.get_opt "quality").and_then (fn (q:json.Json) = q.get_opt "quality")).map (fn (q:json.Json) = s q "name")) ?? ""
+  mut hdr = ([s mi "videoDynamicRangeType", s mi "videoDynamicRange"].find (fn (x) = not x.is_empty)) ?? ""
+  mut present = (fs.metadata path).is_ok
+  _opt23 = opt f "dateAdded"
+  ((((((((((((((((((sqlx.query "INSERT INTO media_files (title_id, episode_id, path, size, quality, resolution, video_codec, audio_codec, audio_channels, hdr,\n            languages, subtitles, duration, release_group, added_at, present)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size,\n            quality = excluded.quality, resolution = excluded.resolution, video_codec = excluded.video_codec,\n            audio_codec = excluded.audio_codec, audio_channels = excluded.audio_channels, hdr = excluded.hdr,\n            languages = excluded.languages, subtitles = excluded.subtitles, duration = excluded.duration,\n            release_group = excluded.release_group, present = excluded.present").bind title).bind episode).bind path).bind (int f "size")).bind quality).bind (s mi "resolution")).bind (s mi "videoCodec")).bind (s mi "audioCodec")).bind ((mi.get_opt "audioChannels").and_then (fn (_jv:json.Json) = _jv.as_f64))).bind hdr).bind (s mi "audioLanguages")).bind (s mi "subtitles")).bind (s mi "runTime")).bind (s f "releaseGroup")).bind (_opt23 ?? datetime.Utc.now.to_rfc3339)).bind present).execute state.db)?
+  seen.insert path
+  Ok ()
+
+## Sonarr or Sportarr (same API).
+def import_series_app state:AppState app:String kind:String inout report:Report -> Result[(), String]
+  _le24 = (Arr.new state app)?
+  if _le24.is_none
+    return Ok ()
+  mut arr = (_le24.unwrap)
+  mut series = (arr.get "series")?
+  mut list = series.as_array ?? []
+  mut ids = []
+  for sr in list
+    mut sid = int sr "id"
+    mut path = (opt sr "path").map (fn (p:String) = map_path state p)
+    mut id = (upsert_title state app sid kind sr (Dict { "path": path }))?
+    ((((sqlx.query "UPDATE titles SET series_type = ? WHERE id = ?").bind (s sr "seriesType")).bind id).execute state.db)?
+    (save_aliases state id sr)?
+    ids.push id
+    report.titles += 1
+    mut episodes = (arr.get "episode?seriesId=$sid")?
+    mut ep_ids: Dict[i64, Array[i64]] = Dict {}
+    for e in episodes.as_array.flatten
+      mut eid: i64 = (((((((((((((sqlx.query_scalar "INSERT INTO episodes (title_id, season, number, name, overview, air_date, air_date_utc, runtime, monitored, source_id, absolute)\n                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT (title_id, source_id) DO UPDATE SET season = excluded.season, number = excluded.number, name = excluded.name,\n                    overview = excluded.overview, air_date = excluded.air_date, air_date_utc = excluded.air_date_utc,\n                    runtime = excluded.runtime, monitored = excluded.monitored, absolute = excluded.absolute\n                 RETURNING id").bind id).bind (int e "seasonNumber")).bind (int e "episodeNumber")).bind (s e "title")).bind (s e "overview")).bind (opt e "airDate")).bind (opt e "airDateUtc")).bind (int e "runtime")).bind (((e.get_opt "monitored").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)).bind (int e "id")).bind (((e.get_opt "absoluteEpisodeNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (n) = n > 0))).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      report.episodes += 1
+      if let Some(_ifb25) = ((e.get_opt "episodeFileId").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (f) = f > 0)
+        mut file = _ifb25
+        (ep_ids.entry file).or_default.push eid
+    mut keep: Array[i64] = episodes.as_array.flatten.map (fn (e:json.Json) = int e "id")
+    mut existing: Array[(i64, i64)] = (((sqlx.query_as "SELECT id, source_id FROM episodes WHERE title_id = ?").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+    for _for26 in existing
+      mut eid = _for26.0
+      mut src = _for26.1
+      if not (keep.contains src)
+        (((sqlx.query "DELETE FROM episodes WHERE id = ?").bind eid).execute state.db)?
+    mut has_files = ((((sr.get_opt "statistics").and_then (fn (st:json.Json) = st.get_opt "episodeFileCount")).and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 1) > 0
+    if (has_files and true)
+      mut seen = Set {}
+      if let Ok(_ifb27) = arr.get "episodefile?seriesId=$sid"
+        mut files = _ifb27
+        (((sqlx.query "UPDATE episodes SET file_path = NULL WHERE title_id = ?").bind id).execute state.db)?
+        for f in files.as_array.flatten
+          mut eids = (ep_ids.get (int f "id")) ?? []
+          (upsert_file state id eids.first f seen)?
+          mut path = map_path state (s f "path")
+          for eid in eids
+            ((((sqlx.query "UPDATE episodes SET file_path = ? WHERE id = ?").bind path).bind eid).execute state.db)?
+          report.files += 1
+  report.removed += (remove_missing state app ids)?
+  Ok ()
+
+def import_radarr state:AppState inout report:Report -> Result[(), String]
+  _le28 = (Arr.new state "radarr")?
+  if _le28.is_none
+    return Ok ()
+  mut arr = (_le28.unwrap)
+  mut movies = (arr.get "movie")?
+  mut ids = []
+  for m in movies.as_array.flatten
+    mut path = (opt m "path").map (fn (p:String) = map_path state p)
+    mut id = (upsert_title state "radarr" (int m "id") "movie" m (Dict { "path": path }))?
+    (save_aliases state id m)?
+    _opt29 = opt m "minimumAvailability"
+    ((((sqlx.query "UPDATE titles SET min_availability = ? WHERE id = ?").bind (_opt29 ?? "released")).bind id).execute state.db)?
+    ids.push id
+    report.titles += 1
+    if let Some(_ifb30) = m.get_opt "movieFile"
+      mut f = _ifb30
+      mut seen = Set {}
+      (upsert_file state id None f seen)?
+      report.files += 1
+  report.removed += (remove_missing state "radarr" ids)?
+  Ok ()
+
+## Drop titles the app no longer has (their files stay on disk; only the catalog entry goes).
+def remove_missing state:AppState source:String keep:Array[i64] -> Result[i64, String]
+  if keep.is_empty
+    return Ok 0
+  mut all: Array[i64] = (((sqlx.query_scalar "SELECT id FROM titles WHERE source = ?").bind source).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut n = 0
+  for id in all
+    if not (keep.contains id)
+      (((sqlx.query "DELETE FROM titles WHERE id = ?").bind id).execute state.db)?
+      n += 1
+  Ok n
+
+## Jellyfin: cast, collections and everyone's watch state.
+pub struct Jellyfin
+  http: Client
+  base: String
+  token: String
+
+impl Jellyfin
+  pub def sign_in state:AppState -> Result[Option[Jellyfin], String]
+    mut TOKEN: Mutex[Option[(String, String, String)]] = Mutex.new None
+    mut base = _ben_trim_end_matches (state.settings.text "library.jellyfin_url") "/"
+    mut user = state.settings.text "library.jellyfin_username"
+    if base.is_empty or user.is_empty
+      return Ok None
+    mut http = (reqwest.Client.builder.timeout (60 * 1000)).build?
+    mut cached = TOKEN.get
+    _ifl31 = cached
+    if (_ifl31.is_some)
+      mut b = ((_ifl31.unwrap)).0
+      mut u = ((_ifl31.unwrap)).1
+      mut token = ((_ifl31.unwrap)).2
+      if b == base
+        if u == user
+          mut ok = ((http.get "$base/Users/Me").r_header "X-Emby-Token" token).send.is_ok_and (fn (r) = r.status.is_success)
+          if (ok and true)
+            return Ok (Some (Jellyfin { http: http, base: base, token: token }))
+    mut res = ((((http.post "$base/Users/AuthenticateByName").r_header "X-Emby-Authorization" "MediaBrowser Client=\"Matinee\", Device=\"Matinee server\", DeviceId=\"matinee-server\", Version=\"0.1\"").json (Dict { "Username": user, "Pw": state.settings.text "library.jellyfin_password" })).send.map_err (fn (e) = "can't reach Jellyfin (${e.without_url})"))?
+    if not res.status.is_success
+      return (Err "Jellyfin refused the sign-in (HTTP ${res.status.as_u16})")
+    mut v: json.Json = res.json?
+    mut token = s v "AccessToken"
+    TOKEN.set (Some (base, user, token))
+    Ok (Some (Jellyfin { http: http, base: base, token: token }))
+
+  pub def get self path:String -> Result[json.Json, String]
+    mut res = ((self.http.get "${self.base}/$path").r_header "X-Emby-Token" self.token).send?
+    if not res.status.is_success
+      return (Err "Jellyfin answered HTTP ${res.status.as_u16} for $path")
+    Ok (res.json?)
+
+
+## Matinee title ids by external id ("tmdb:123", "tvdb:456", "imdb:tt...").
+def id_index state:AppState -> Result[Dict[String, i64], String]
+  mut rows: Array[(String, String, i64)] = ((sqlx.query_as "SELECT kind, value, title_id FROM external_ids").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1, _row.get_int 2)))?
+  mut out: Dict[String, i64] = Dict {}
+  for _r in rows
+    out.insert "${_r.0}:${_r.1}" _r.2
+  Ok out
+
+def match_item index:Dict[String, i64] item:json.Json -> Option[i64]
+  mut ids = (item.get_opt "ProviderIds")?
+  for _for32 in [("Tmdb", "tmdb"), ("Tvdb", "tvdb"), ("Imdb", "imdb")]
+    mut key = _for32.0
+    mut kind = _for32.1
+    if let Some(_ifb33) = ((ids.get_opt key).and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (v:String) = not v.is_empty)
+      mut v = _ifb33
+      if let Some(_ifb34) = index.get "$kind:$v"
+        mut id = _ifb34
+        return Some id
+  None
+
+def import_jellyfin state:AppState inout report:Report -> Result[(), String]
+  _le35 = (Jellyfin.sign_in state)?
+  if _le35.is_none
+    return Ok ()
+  mut jf = (_le35.unwrap)
+  mut index = (id_index state)?
+  mut items = (jf.get "Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds,People")?
+  mut jf_series: Dict[String, i64] = Dict {}
+  for item in ((items.get_opt "Items").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+    _le36 = match_item index item
+    if _le36.is_none
+      continue
+    mut title = (_le36.unwrap)
+    if (s item "Type") == "Series"
+      jf_series.insert (s item "Id") title
+    (((sqlx.query "DELETE FROM credits WHERE title_id = ?").bind title).execute state.db)?
+    for _for37 in (((item.get_opt "People").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.take 40).enumerate
+      mut ord = _for37.0
+      mut p = _for37.1
+      _fmt38 = s p "Id"
+      mut key = "jellyfin:$_fmt38"
+      _call40 = ((p.get_opt "PrimaryImageTag").and_then (fn (_jv:json.Json) = _jv.as_str)).map fn (_)
+        _fmt39 = s p "Id"
+        "jf:Items/$_fmt39/Images/Primary"
+      mut image = _call40
+      mut pid: i64 = (((((sqlx.query_scalar "INSERT INTO people (name, image, source_key) VALUES (?, ?, ?)\n                 ON CONFLICT (source_key) DO UPDATE SET name = excluded.name, image = excluded.image RETURNING id").bind (s p "Name")).bind image).bind key).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      _mv42 = do
+        _m41 = s p "Type"
+        match _m41
+          "Actor" -> "actor"
+          "GuestStar" -> "actor"
+          "Director" -> "director"
+          "Writer" -> "writer"
+          "Producer" -> "producer"
+          _ -> "crew"
+      mut role = _mv42
+      (((((((sqlx.query "INSERT OR IGNORE INTO credits (title_id, person_id, role, character, ord) VALUES (?, ?, ?, ?, ?)").bind title).bind pid).bind role).bind (s p "Role")).bind (trunc_i64 ord)).execute state.db)?
+      report.people += 1
+  mut sets = (jf.get "Items?Recursive=true&IncludeItemTypes=BoxSet&Fields=Overview")?
+  for set in ((sets.get_opt "Items").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+    _fmt43 = s set "Id"
+    _fmt44 = s set "Id"
+    mut cid: i64 = ((((((sqlx.query_scalar "INSERT INTO collections (name, overview, poster, source_key) VALUES (?, ?, ?, ?)\n             ON CONFLICT (source_key) DO UPDATE SET name = excluded.name, overview = excluded.overview, poster = excluded.poster RETURNING id").bind (s set "Name")).bind (s set "Overview")).bind "jf:Items/$_fmt43/Images/Primary").bind "jellyfin:$_fmt44").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    (((sqlx.query "DELETE FROM collection_titles WHERE collection_id = ?").bind cid).execute state.db)?
+    _fmt45 = s set "Id"
+    mut children = (jf.get "Items?ParentId=$_fmt45&Fields=ProviderIds")?
+    for c in ((children.get_opt "Items").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+      if let Some(_ifb46) = match_item index c
+        mut t = _ifb46
+        ((((sqlx.query "INSERT OR IGNORE INTO collection_titles (collection_id, title_id) VALUES (?, ?)").bind cid).bind t).execute state.db)?
+    report.collections += 1
+  mut users: Array[(i64, String, String)] = ((sqlx.query_as "SELECT id, username, display_name FROM users").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2)))?
+  mut jf_users = (jf.get "Users")?
+  for ju in jf_users.as_array.flatten
+    mut name = (s ju "Name").to_lower
+    _le47 = users.find (fn (_cp0) = (_cp0.1 == name) or (_cp0.2.to_lower == name))
+    if _le47.is_none
+      continue
+    mut uid = ((_le47.unwrap)).0
+    mut jid = s ju "Id"
+    mut watched = (jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds&EnableUserData=true&Filters=IsPlayed")?
+    mut resumable = (jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds&EnableUserData=true&Filters=IsResumable")?
+    mut favorites = (jf.get "Users/$jid/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableUserData=true&Filters=IsFavorite")?
+    _call48 = [watched, resumable, favorites].flat_map fn (v)
+      ((v.get_opt "Items").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+    for item in _call48
+      mut ud = (item.get_opt "UserData") ?? json.null_val
+      mut played = ((ud.get_opt "Played").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+      mut position = (((ud.get_opt "PlaybackPositionTicks").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0) / 10000000
+      mut count = int ud "PlayCount"
+      mut last = opt ud "LastPlayedDate"
+      mut fav = ((ud.get_opt "IsFavorite").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+      _ifv52 = do
+        if (s item "Type") == "Episode"
+          _le49 = jf_series.get (s item "SeriesId")
+          if _le49.is_none
+            continue
+          mut series = (_le49.unwrap)
+          mut ep: Option[i64] = (((((sqlx.query_scalar "SELECT id FROM episodes WHERE title_id = ? AND season = ? AND number = ?").bind series).bind (int item "ParentIndexNumber")).bind (int item "IndexNumber")).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+          _le50 = ep
+          if _le50.is_none
+            continue
+          mut ep = (_le50.unwrap)
+          (None, Some ep)
+        else
+          _le51 = match_item index item
+          if _le51.is_none
+            continue
+          mut t = (_le51.unwrap)
+          (Some t, None)
+      mut (title_id, episode_id) = _ifv52
+      mut conflict = if (title_id.is_some) == true then "(user_id, title_id) WHERE title_id IS NOT NULL" else "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+      ((((((((((sqlx.query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played, favorite) VALUES (?, ?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT $conflict DO UPDATE SET played = excluded.played, position = excluded.position, play_count = excluded.play_count,\n                    last_played = excluded.last_played, favorite = excluded.favorite").bind uid).bind title_id).bind episode_id).bind played).bind position).bind count).bind last).bind fav).execute state.db)?
+      report.watch += 1
+  Ok ()
+
+## The newest Stremio library entries (it keeps `library` plus `library_recent`).
+def read_stremio storage:String -> Result[Array[json.Json], String]
+  mut dbs = []
+  find (Path storage) dbs 0
+  mut merged: Dict[(String, String), json.Json] = Dict {}
+  for db in dbs
+    mut conn = (read_stores db)?
+    for raw in conn
+      mut v: json.Json = (json.try_parse raw) ?? json.null_val
+      mut items = (v.get_opt "items") ?? json.null_val
+      _mv56 = do
+        _ms53 = items
+        mut _mf54 = false
+        mut _mres55: Option[Array[json.Json]] = None
+        if not _mf54
+          if (_ms53.as_object.is_some)
+            mut m = (_ms53.as_object.unwrap)
+            _mf54 = true
+            _mres55 = Some (m.into_values)
+        if not _mf54
+          if (_ms53.as_array.is_some)
+            mut a = (_ms53.as_array.unwrap)
+            _mf54 = true
+            _mres55 = Some (a)
+        if not _mf54
+          _mf54 = true
+          _mres55 = Some ([])
+        _mres55.unwrap
+      mut list: Array[json.Json] = _mv56
+      for item in list
+        mut key = (s item "type", (s item "_id").to_lower)
+        mut newer = (merged.get key).is_none_or (fn (old:json.Json) = (s item "_mtime") >= (s old "_mtime"))
+        if (newer and true)
+          merged.insert key item
+  _call58 = merged.into_values.filter fn (v)
+    _ms57 = s v "type"
+    (_ms57 == "movie") or (_ms57 == "series")
+  _call59 = _call58.filter fn (v)
+    (not (((v.get_opt "removed").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)) and (not (((v.get_opt "temp").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false))
+  Ok _call59
+
+## The two library stores from Stremio's local storage (values are UTF-16 text).
+def read_stores db:Path -> Result[Array[String], String]
+  mut conn = (((sqlx.SqliteConnectOptions.new.filename db).read_only true).immutable true).connect?
+  mut rows: Array[Array[u8]] = ((sqlx.query_as "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key IN ('library', 'library_recent')").fetch_all_as conn (fn (_row:sqlite.Row) = Ok (_row.get_bytes 0)))?
+  _call60 = rows.map fn (_cp0)
+    mut b = _cp0
+    if ((b.length % 2) == 0) and ((b.get 1) == (Some 0))
+      mut units: Array[u16] = (b.chunks 2).map (fn (c) = u16.from_le_bytes [c[0], c[1]])
+      units
+    else
+      b
+  Ok _call60
+
+def import_stremio state:AppState inout report:Report -> Result[(), String]
+  mut storage = state.settings.text "library.stremio_storage"
+  if storage.is_empty or (not (Path storage).is_dir)
+    return Ok ()
+  mut items = (read_stremio storage)?
+  mut wanted = state.settings.text "library.stremio_user"
+  mut uid: Option[i64] = if (wanted.is_empty) == true then (((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?) else ((((sqlx.query_scalar "SELECT id FROM users WHERE username = ?").bind wanted.to_lower).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
+  mut index = (id_index state)?
+  mut keep = []
+  for item in items
+    mut imdb = s item "_id"
+    _sp61 = imdb
+    _pfx62 = "tt"
+    _call65 = (if (_sp61.starts_with _pfx62) == true then Some _sp61[_pfx62.length:] else None).filter fn (d)
+      _call64 = (_ben_utf8_chars d).all fn (c:String)
+        _asc63 = c
+        ((if (_asc63.is_empty) == true then -1 else (str_byte_at _asc63 0)) >= 48) and ((if (_asc63.is_empty) == true then -1 else (str_byte_at _asc63 0)) <= 57)
+      _call64 and (not d.is_empty)
+    _le66 = _call65
+    if _le66.is_none
+      continue
+    mut digits = (_le66.unwrap)
+    mut kind = if ((s item "type") == "movie") == true then "movie" else "series"
+    _mv71 = do
+      _ms67 = index.get "imdb:$imdb"
+      mut _mf68 = false
+      mut _mres69: Option[i64] = None
+      if not _mf68
+        if (_ms67.is_some)
+          mut id = (_ms67.unwrap)
+          _mf68 = true
+          _mres69 = Some (id)
+      if not _mf68
+        if (_ms67.is_none)
+          if ((s item "name").trim.is_empty)
+            _mf68 = true
+            continue
+      if not _mf68
+        if (_ms67.is_none)
+          _mf68 = true
+          _prs70 = digits.parse[i64]
+          mut source_id: i64 = (((if (_prs70.is_some) == true then Ok (_prs70.unwrap) else Err "parse error")?) * 10) + (if (kind == "movie") == true then 1 else 2)
+          mut v = Dict { "title": s item "name", "imdbId": imdb, "images": [Dict { "coverType": "poster", "remoteUrl": s item "poster" }] }
+          mut id = (upsert_title state "stremio" source_id kind v (Dict {}))?
+          keep.push id
+          report.titles += 1
+          _mres69 = Some (id)
+      _mres69.unwrap
+    mut title_id = _mv71
+    _le72 = uid
+    if _le72.is_none
+      continue
+    mut uid = (_le72.unwrap)
+    mut st = (item.get_opt "state") ?? json.null_val
+    mut last = opt st "lastWatched"
+    mut offset = (int st "timeOffset") / 1000
+    mut played = ((int st "flaggedWatched") > 0) or (((int st "timesWatched") > 0) and (offset == 0))
+    ((((sqlx.query "INSERT INTO watch_state (user_id, title_id, favorite) VALUES (?, ?, 1)\n             ON CONFLICT (user_id, title_id) WHERE title_id IS NOT NULL DO UPDATE SET favorite = 1").bind uid).bind title_id).execute state.db)?
+    _ifv81 = do
+      if kind == "movie"
+        Some (Some title_id, None)
+      else
+        mut video = s st "video_id"
+        mut parts: Array[String] = video.split ":"
+        _mv80 = do
+          _call74 = (parts.get 1).and_then fn (x:String)
+            _prs73 = x.parse[i64]
+            (if (_prs73.is_some) == true then Ok (_prs73.unwrap) else Err "parse error").ok
+          _call76 = (parts.get 2).and_then fn (x:String)
+            _prs75 = x.parse[i64]
+            (if (_prs75.is_some) == true then Ok (_prs75.unwrap) else Err "parse error").ok
+          _ms77 = (_call74, _call76)
+          mut _mf78 = false
+          mut _mres79: Option[Result[(), String]] = None
+          if not _mf78
+            if ((_ms77.0.is_some) and (_ms77.1.is_some))
+              mut season = (_ms77.0.unwrap)
+              mut number = (_ms77.1.unwrap)
+              _mf78 = true
+              _mres79 = Some (((((((sqlx.query_scalar "SELECT id FROM episodes WHERE title_id = ? AND season = ? AND number = ?").bind title_id).bind season).bind number).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?).map (fn (e) = (None, Some e)))
+          if not _mf78
+            _mf78 = true
+            _mres79 = Some (None)
+          _mres79.unwrap
+        _mv80
+    mut target: Option[(Option[i64], Option[i64])] = _ifv81
+    _ifl82 = (target, last)
+    if ((_ifl82.0.is_some) and (_ifl82.1.is_some))
+      mut t = ((_ifl82.0.unwrap)).0
+      mut e = ((_ifl82.0.unwrap)).1
+      mut last = (_ifl82.1.unwrap)
+      if (offset == 0) and (not played)
+        continue
+      mut conflict = if (t.is_some) == true then "(user_id, title_id) WHERE title_id IS NOT NULL" else "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+      (((((((((sqlx.query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, ?, ?, ?, ?)\n                 ON CONFLICT $conflict DO UPDATE SET played = excluded.played, position = excluded.position,\n                    play_count = MAX(watch_state.play_count, excluded.play_count), last_played = excluded.last_played\n                 WHERE watch_state.last_played IS NULL OR watch_state.last_played < excluded.last_played").bind uid).bind t).bind e).bind played).bind (if (played) == true then 0 else offset)).bind (int st "timesWatched")).bind last).execute state.db)?
+      report.watch += 1
+  report.removed += (remove_missing state "stremio" keep)?
+  Ok ()
+
+## The scheduled task.
+pub def run state:AppState -> Result[String, String]
+  mut report = Report.default_val
+  for _for83 in [("sonarr", "series"), ("sportarr", "sports")]
+    mut app = _for83.0
+    mut kind = _for83.1
+    if let Err(_ifb84) = import_series_app state app kind report
+      mut e = _ifb84
+      report.problems.push "$app: $e"
+  if let Err(_ifb85) = acquire.sports.enrich_from_sportarr state
+    mut e = _ifb85
+    report.problems.push "sportarr events: $e"
+  if let Err(_ifb86) = import_radarr state report
+    mut e = _ifb86
+    report.problems.push "radarr: $e"
+  if let Err(_ifb87) = import_jellyfin state report
+    mut e = _ifb87
+    report.problems.push "jellyfin: $e"
+  _m88 = library.jellyfin_db.r_import state
+  match _m88
+    Ok(n) ->
+      mut n = n
+      report.watch += n
+    Err(e) ->
+      mut e = e
+      report.problems.push "jellyfin database: $e"
+  if let Err(_ifb89) = import_stremio state report
+    mut e = _ifb89
+    report.problems.push "stremio: $e"
+  mut summary = report.summary
+  if (report.titles == 0) and (not report.problems.is_empty)
+    return (Err "$summary")
+  Ok summary
+

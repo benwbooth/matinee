@@ -640,7 +640,10 @@ pub def search state:AppState v:Video langs:Array[String] all:bool -> Result[Arr
   if offers.is_empty and (not errors.is_empty)
     _fmt78 = errors.join "; "
     return (Err "$_fmt78")
-  mut blocked: Set[(String, String)] = ((sqlx.query_as "SELECT provider, provider_id FROM subtitle_blacklist").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+  mut blocked_rows: Array[(String, String)] = ((sqlx.query_as "SELECT provider, provider_id FROM subtitle_blacklist").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+  mut blocked: Set[(String, String)] = Set {}
+  for _br in blocked_rows
+    blocked.insert _br
   mut profile = Profile.r_from state
   mut parsed = v.parsed
   mut episode = v.episode.is_some
@@ -853,7 +856,10 @@ pub def run state:AppState -> Result[String, String]
   _mx103 = state.settings.number "subtitles.searches_per_pass"
   _mx104 = 1
   mut budget = if (_mx103 > _mx104) == true then _mx103 else _mx104
-  mut searched: Dict[(i64, String, bool), (i64, String)] = (((sqlx.query_as "SELECT media_file_id, language, forced, attempts, last_at FROM subtitle_searches").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_int 3, _row.get_text 4)))?).map (fn (_cp0) = ((_cp0.0, _cp0.1, _cp0.2), (_cp0.3, _cp0.4)))
+  mut searched_rows: Array[(i64, String, bool, i64, String)] = ((sqlx.query_as "SELECT media_file_id, language, forced, attempts, last_at FROM subtitle_searches").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_int 3, _row.get_text 4)))?
+  mut searched: Dict[(i64, String, bool), (i64, String)] = Dict {}
+  for _sr in searched_rows
+    searched.insert (_sr.0, _sr.1, _sr.2) (_sr.3, _sr.4)
   mut now = datetime.Utc.now
   mut (missing_total, saved, looked) = (0, 0, 0)
   mut wanted: Array[matinee_core.SubtitleWanted] = []

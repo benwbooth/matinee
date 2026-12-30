@@ -1,0 +1,134 @@
+## Auto-ported from lists.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import sqlite
+import sqlx
+import axum
+import matinee_core
+import family
+import events
+from auth import Owner
+from auth import User
+from app_error import bad
+from app_error import AppError
+from app_error import AppResult
+from axum import AxumPath
+from axum import State
+from axum import StatusCode
+from axum import delete
+from axum import get
+from axum import Json
+from axum import Router
+from sqlx import Row
+from events import EventInput
+
+pub def routes -> Router[AppState]
+  ((((Router.new.route "/api/watchlist" ((get list_watch).post add_watch)).route "/api/watchlist/{id}" (delete remove_watch)).route "/api/watchlist/title/{title_id}" (delete remove_watch_title)).route "/api/blocklist" ((get list_block).post add_block)).route "/api/blocklist/{id}" (delete remove_block)
+
+def entry r:SqliteRow -> ListEntry
+  ListEntry { id: r.get_int_by "id", kind: r.get_text_by "kind", title_id: r.get_opt_int_by "title_id", tmdb_id: r.get_opt_int_by "tmdb_id", tvdb_id: r.get_opt_int_by "tvdb_id", imdb_id: r.get_opt_text_by "imdb_id", name: r.get_text_by "name", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", reason: (r.get_opt_text_by "reason") ?? "", added_by: r.get_opt_text_by "added_by_name", added_at: r.get_text_by "added_at" }
+
+## Fills in name/year/poster/ids from the catalog when it's a library title.
+def complete state:AppState e_in:ListEntry -> AppResult[ListEntry]
+  mut e = e_in
+  if let Some(_ifb0) = e.title_id
+    mut t = _ifb0
+    _opt1 = (((sqlx.query "SELECT kind, title, year, poster FROM titles WHERE id = ?").bind t).fetch_optional state.db)?
+    mut r = (if (_opt1.is_some) == true then Ok (_opt1.unwrap) else Err AppError.NotFound)?
+    e.kind = if ((r.get_text_by "kind") == "movie") == true then "movie" else "series"
+    e.name = r.get_text_by "title"
+    e.year = r.get_opt_int_by "year"
+    e.poster = e.poster.or_else (fn () = (r.get_opt_text_by "poster"))
+    for _for2 in (((sqlx.query_as "SELECT kind, value FROM external_ids WHERE title_id = ?").bind t).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+      mut k = _for2.0
+      mut v = _for2.1
+      match k
+        "tmdb" ->
+          _prs3 = v.parse[i64]
+          e.tmdb_id = e.tmdb_id.or_else (fn () = (if (_prs3.is_some) == true then Ok (_prs3.unwrap) else Err "parse error").ok)
+        "tvdb" ->
+          _prs4 = v.parse[i64]
+          e.tvdb_id = e.tvdb_id.or_else (fn () = (if (_prs4.is_some) == true then Ok (_prs4.unwrap) else Err "parse error").ok)
+        "imdb" ->
+          e.imdb_id = e.imdb_id.or_else (fn () = (Some v))
+        _ ->
+          ()
+  else
+    for _for5 in [("tmdb", e.tmdb_id.map (fn (x) = "$x")), ("imdb", e.imdb_id), ("tvdb", e.tvdb_id.map (fn (x) = "$x"))]
+      mut k = _for5.0
+      mut v = _for5.1
+      _ifl6 = (e.title_id, v)
+      if ((_ifl6.0.is_none) and (_ifl6.1.is_some))
+        mut v = (_ifl6.1.unwrap)
+        e.title_id = ((((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ? LIMIT 1").bind k).bind v).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  _ms7 = e.kind
+  if (not ((_ms7 == "movie") or (_ms7 == "series"))) or e.name.trim.is_empty
+    return Err (bad "Say which title.")
+  Ok e
+
+## Someone's watchlist as Discover items (for the row and the page).
+pub def watchlist_items state:AppState uid:i64 -> AppResult[Array[DiscoverItem]]
+  mut rows = (((sqlx.query "SELECT w.kind, w.name, w.tmdb_id, w.tvdb_id, w.imdb_id, w.title_id,\n                COALESCE(w.year, t.year, (SELECT r.year FROM requests r WHERE r.tmdb_id = w.tmdb_id AND r.year IS NOT NULL LIMIT 1)) AS year,\n                COALESCE(w.poster, t.poster, (SELECT r.poster FROM requests r WHERE r.tmdb_id = w.tmdb_id AND r.poster IS NOT NULL LIMIT 1)) AS poster\n         FROM watchlist w LEFT JOIN titles t ON t.id = w.title_id WHERE w.user_id = ? ORDER BY w.added_at DESC").bind uid).fetch_all state.db)?
+  _call9 = rows.map fn (r)
+    mut _su8 = DiscoverItem.default
+    _su8.kind = r.get_text_by "kind"
+    _su8.name = r.get_text_by "name"
+    _su8.year = r.get_opt_int_by "year"
+    _su8.poster = r.get_opt_text_by "poster"
+    _su8.tmdb_id = r.get_opt_int_by "tmdb_id"
+    _su8.tvdb_id = r.get_opt_int_by "tvdb_id"
+    _su8.imdb_id = r.get_opt_text_by "imdb_id"
+    _su8.title_id = r.get_opt_int_by "title_id"
+    _su8
+  Ok _call9
+
+def list_watch _arg0:State[AppState] user:User -> AppResult[Json[Array[ListEntry]]]
+  mut state = _arg0.inner
+  mut rows = (((sqlx.query "SELECT * FROM watchlist WHERE user_id = ? ORDER BY added_at DESC").bind user.id).fetch_all state.db)?
+  Ok (Json (rows.map entry))
+
+def add_watch _arg0:State[AppState] user:User _arg2:Json[ListEntry] -> AppResult[Json[ListEntry]]
+  mut state = _arg0.inner
+  mut e = _arg2.inner
+  (family.viewer state user)?
+  mut e = (complete state e)?
+  mut id: i64 = ((((((((((((sqlx.query_scalar "INSERT INTO watchlist (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT DO UPDATE SET added_at = added_at RETURNING id").bind user.id).bind e.title_id).bind e.kind).bind e.tmdb_id).bind e.tvdb_id).bind e.imdb_id).bind e.name.trim).bind e.year).bind e.poster).bind family.now_text).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut r = (((sqlx.query "SELECT * FROM watchlist WHERE id = ?").bind id).fetch_one state.db)?
+  Ok (Json (entry r))
+
+def remove_watch _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  ((((sqlx.query "DELETE FROM watchlist WHERE id = ? AND user_id = ?").bind id).bind user.id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+
+def remove_watch_title _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut title_id = _arg2.inner
+  ((((sqlx.query "DELETE FROM watchlist WHERE title_id = ? AND user_id = ?").bind title_id).bind user.id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+
+def list_block _arg0:State[AppState] _unused1:Owner -> AppResult[Json[Array[ListEntry]]]
+  mut state = _arg0.inner
+  mut rows = ((sqlx.query "SELECT b.*, u.display_name AS added_by_name FROM blocklist b LEFT JOIN users u ON u.id = b.added_by ORDER BY b.added_at DESC").fetch_all state.db)?
+  Ok (Json (rows.map entry))
+
+def add_block _arg0:State[AppState] _arg1:Owner _arg2:Json[ListEntry] -> AppResult[Json[ListEntry]]
+  mut state = _arg0.inner
+  mut owner = _arg1._0
+  mut e = _arg2.inner
+  mut e = (complete state e)?
+  mut id: i64 = (((((((((((((sqlx.query_scalar "INSERT INTO blocklist (kind, title_id, tmdb_id, tvdb_id, imdb_id, name, year, poster, reason, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind e.kind).bind e.title_id).bind e.tmdb_id).bind e.tvdb_id).bind e.imdb_id).bind e.name.trim).bind e.year).bind e.poster).bind e.reason.trim).bind owner.id).bind family.now_text).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  (((((((sqlx.query "UPDATE requests SET status = 'denied', reason = 'Blocked', decided_by = ?, decided_at = ? WHERE status = 'pending'\n         AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (imdb_id IS NOT NULL AND imdb_id = ?))").bind owner.id).bind family.now_text).bind e.title_id).bind e.tmdb_id).bind e.imdb_id).execute state.db)?
+  state.events.emit ((EventInput.new "blocklist.added" Level.Info "requests" "Blocked ${e.name}").by owner.id)
+  mut r = (((sqlx.query "SELECT b.*, u.display_name AS added_by_name FROM blocklist b LEFT JOIN users u ON u.id = b.added_by WHERE b.id = ?").bind id).fetch_one state.db)?
+  Ok (Json (entry r))
+
+def remove_block _arg0:State[AppState] _unused1:Owner _arg2:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (((sqlx.query "DELETE FROM blocklist WHERE id = ?").bind id).execute state.db)?
+  Ok StatusCode.NO_CONTENT
+
+## Is this blocked? (title, or TMDB/IMDb id)
+pub def is_blocked state:AppState title_id:Option[i64] tmdb:Option[i64] imdb:Option[String] -> AppResult[bool]
+  Ok ((((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM blocklist b WHERE (b.title_id IS NOT NULL AND b.title_id = ?) OR (b.tmdb_id IS NOT NULL AND b.tmdb_id = ?) OR (b.imdb_id IS NOT NULL AND b.imdb_id = ?))").bind title_id).bind tmdb).bind imdb).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?)
+

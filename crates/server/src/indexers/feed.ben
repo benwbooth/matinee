@@ -1,0 +1,663 @@
+## Auto-ported from feed.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import datetime
+import sqlx
+import axum
+import base64ct
+import crypto
+import url
+import premiumize
+import engine
+import torrent_stream
+import debrid
+from definition import newznab_id
+from definition import Definition
+from engine import Query
+from mod import feed_base
+from mod import feed_key
+from mod import load_any
+from mod import mark_cached
+from mod import search_with
+from mod import to_source
+from axum import AxumPath
+from axum import Query as Q
+from axum import State
+from axum import HeaderMap
+from axum import StatusCode
+from axum import Response
+from axum import get
+from axum import Router
+from base64ct import Base64UrlUnpadded
+from matinee_core import Source
+from matinee_core import SourceRef
+from sqlx import Row
+from url import FormUrlEncoded, form_urlencoded
+
+def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def routes -> Router[AppState]
+  (Router.new.route "/torznab/{id}/api" (get api)).route "/torznab/{id}/dl" (get download)
+
+@derive(FromJson, Default)
+@serde(default)
+struct Params
+  t: String
+  apikey: String
+  q: String
+  season: String
+  ep: String
+  imdbid: String
+  tvdbid: String
+  tmdbid: String
+  cat: String
+  limit: Option[i64]
+  offset: Option[i64]
+
+impl Params
+  pub def default -> Params
+    Params
+      t: ""
+      apikey: ""
+      q: ""
+      season: ""
+      ep: ""
+      imdbid: ""
+      tvdbid: ""
+      tmdbid: ""
+      cat: ""
+      limit: None
+      offset: None
+  pub def default_val -> Params = Params.default
+
+def xml_escape s:String -> String
+  ((((s.replace "&" "&amp;").replace "<" "&lt;").replace ">" "&gt;").replace "\"" "&quot;").replace "'" "&apos;"
+
+def xml status:StatusCode body:String -> Response
+  axum.response_text "" status.code
+
+def error code:u32 text:String -> Response
+  xml StatusCode.OK "<?xml version=\"1.0\" encoding=\"UTF-8\"?><error code=\"$code\" description=\"${xml_escape text}\"/>"
+
+def key_ok state:AppState given:String headers:HeaderMap -> bool
+  mut want = feed_key state
+  mut header_key = ((headers.get "x-api-key").and_then (fn (v) = v.to_str.ok)) ?? ""
+  ((not given.is_empty) and (given == want)) or ((not header_key.is_empty) and (header_key == want))
+
+## Which app is asking, from its User-Agent.
+def source_of headers:HeaderMap -> String
+  mut ua = (((headers.get "user-agent").and_then (fn (v) = v.to_str.ok)) ?? "").to_lower
+  if ua.contains "sonarr"
+    "sonarr"
+  elif ua.contains "radarr"
+    "radarr"
+  elif ua.contains "sportarr"
+    "sportarr"
+  else
+    "torznab"
+
+## Standard Newznab category names.
+const CATEGORY_NAMES: Array[(u32, String)] = [(1000, "Console"), (2000, "Movies"), (2010, "Movies/Foreign"), (2020, "Movies/Other"), (2030, "Movies/SD"), (2040, "Movies/HD"), (2045, "Movies/UHD"), (2050, "Movies/BluRay"), (2060, "Movies/3D"), (2070, "Movies/DVD"), (2080, "Movies/WEB-DL"), (2090, "Movies/x265"), (3000, "Audio"), (4000, "PC"), (5000, "TV"), (5010, "TV/WEB-DL"), (5020, "TV/Foreign"), (5030, "TV/SD"), (5040, "TV/HD"), (5045, "TV/UHD"), (5050, "TV/Other"), (5060, "TV/Sport"), (5070, "TV/Anime"), (5080, "TV/Documentary"), (5090, "TV/x265"), (6000, "XXX"), (7000, "Books"), (8000, "Other")]
+def category_name id:u32 -> String
+  ((CATEGORY_NAMES.find (fn (_cp0) = _cp0.0 == id)).map (fn (_cp0) = _cp0.1)) ?? "Other"
+
+## The Newznab categories (top level and children) a definition maps to.
+def categories r_def:Option[Definition] -> Array[u32]
+  _mv0 = do
+    match r_def
+      Some(d) ->
+        mut d = d
+        (d.category_map.filter_map (fn (_cp0) = newznab_id _cp0.1)).flat_map (fn (c) = [(c / 1000) * 1000, c])
+      None -> [2000, 5000]
+  mut out: Array[u32] = _mv0
+  out.sort
+  out.dedup
+  out
+
+def caps name:String r_def:Option[Definition] -> String
+  _tmp3 = fn (mode:String, always:Array[String]) -> String
+    mut p: Array[String] = always.map (fn (s:String) = s)
+    if let Some(_ifb1) = r_def
+      mut d = _ifb1
+      for x in (d.caps.modes.get mode).flatten
+        _ifl2 = x
+        if ((_ifl2 == "q") or (_ifl2 == "season") or (_ifl2 == "ep") or (_ifl2 == "imdbid") or (_ifl2 == "tvdbid") or (_ifl2 == "tmdbid"))
+          if not (p.contains x)
+            p.push x
+    p.join ","
+  mut cats = categories r_def
+  mut cat_xml = ""
+  for top in cats.filter (fn (c:u32) = (c % 1000) == 0)
+    cat_xml += "<category id=\"$top\" name=\"${category_name top}\">"
+    for sub in cats.filter (fn (c:u32) = ((c % 1000) != 0) and (((c / 1000) * 1000) == top))
+      cat_xml += "<subcat id=\"$sub\" name=\"${category_name sub}\"/>"
+    cat_xml += "</category>"
+  _tmp4 = fn (c:u32)
+    cats.any (fn (x:u32) = ((x / 1000) * 1000) == c)
+  _ca5 = do
+    mut c: u32 = 5000
+    cats.any (fn (x:u32) = ((x / 1000) * 1000) == c)
+  _ca8 = do
+    mut mode: String = "tv-search"
+    mut always: Array[String] = ["q", "season", "ep"]
+    mut p: Array[String] = always.map (fn (s:String) = s)
+    if let Some(_ifb6) = r_def
+      mut d = _ifb6
+      for x in (d.caps.modes.get mode).flatten
+        _ifl7 = x
+        if ((_ifl7 == "q") or (_ifl7 == "season") or (_ifl7 == "ep") or (_ifl7 == "imdbid") or (_ifl7 == "tvdbid") or (_ifl7 == "tmdbid"))
+          if not (p.contains x)
+            p.push x
+    p.join ","
+  _ca9 = do
+    mut c: u32 = 2000
+    cats.any (fn (x:u32) = ((x / 1000) * 1000) == c)
+  _ca12 = do
+    mut mode: String = "movie-search"
+    mut always: Array[String] = ["q"]
+    mut p: Array[String] = always.map (fn (s:String) = s)
+    if let Some(_ifb10) = r_def
+      mut d = _ifb10
+      for x in (d.caps.modes.get mode).flatten
+        _ifl11 = x
+        if ((_ifl11 == "q") or (_ifl11 == "season") or (_ifl11 == "ep") or (_ifl11 == "imdbid") or (_ifl11 == "tvdbid") or (_ifl11 == "tmdbid"))
+          if not (p.contains x)
+            p.push x
+    p.join ","
+  _fmt13 = if (_ca5 or r_def.is_none) == true then "yes" else "no"
+  _fmt14 = if (_ca9 or r_def.is_none) == true then "yes" else "no"
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"Matinee: ${xml_escape name}\"/>\n  <limits default=\"100\" max=\"100\"/>\n  <searching>\n    <search available=\"yes\" supportedParams=\"q\"/>\n    <tv-search available=\"$_fmt13\" supportedParams=\"$_ca8\"/>\n    <movie-search available=\"$_fmt14\" supportedParams=\"$_ca12\"/>\n    <music-search available=\"no\" supportedParams=\"q\"/>\n    <audio-search available=\"no\" supportedParams=\"q\"/>\n    <book-search available=\"no\" supportedParams=\"q\"/>\n  </searching>\n  <categories>$cat_xml</categories>\n</caps>"
+
+## A title from the catalog for an id, when the site can't search by ids.
+def title_for state:AppState kind:String value:String -> Option[(String, Option[i64])]
+  mut r = (((((sqlx.query "SELECT t.title, t.year FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = ? AND x.value = ? LIMIT 1").bind kind).bind value).fetch_optional state.db).ok?)?
+  Some (search_words (r.get_text_by "title"), r.get_opt_int_by "year")
+
+@derive(Json, FromJson)
+struct Link
+  i: i64
+  t: String
+  @serde(default, skip_serializing_if = "Option::is_none")
+  m: Option[String]
+  @serde(default, skip_serializing_if = "Option::is_none")
+  d: Option[String]
+  @serde(default, skip_serializing_if = "Option::is_none")
+  h: Option[String]
+
+## HMAC-SHA256 (so only links Matinee made are fetched through the VPN).
+def hmac key:Array[u8] msg:Array[u8] -> String
+  mut k = [0; 64]
+  if key.length > 64
+    k[:32].copy_from_slice (crypto.sha256_bytes key)
+  else
+    k[:key.length].copy_from_slice key
+  mut inner: Array[u8] = (k.map (fn (b) = b ^ 0x36)).chain msg
+  mut inner = crypto.sha256_bytes inner
+  mut outer: Array[u8] = (k.map (fn (b) = b ^ 0x5c)).chain inner
+  ((crypto.sha256_bytes outer).take 16).map (fn (b) = "${_ben_fmt_hex (b as i64) 2 false}")
+
+def dl_url state:AppState s:Source -> String
+  mut link = Link { i: s.indexer_id, t: s.title, m: s.magnet, d: s.download.or_else (fn () = s.details), h: s.infohash }
+  mut payload = Base64UrlUnpadded.encode_string ((Ok (link.to_json)) ?? "").bytes
+  mut key = feed_key state
+  mut sig = hmac key.bytes payload.bytes
+  mut file: String = form_urlencoded.byte_serialize s.title.bytes
+  "${feed_base state}/torznab/${s.indexer_id}/dl?apikey=$key&link=$payload&sig=$sig&file=$file"
+
+@derive(FromJson, Default)
+@serde(default)
+struct DlParams
+  apikey: String
+  link: String
+  sig: String
+
+impl DlParams
+  pub def default -> DlParams
+    DlParams
+      apikey: ""
+      link: ""
+      sig: ""
+  pub def default_val -> DlParams = DlParams.default
+
+def download _arg0:State[AppState] _arg1:axum.AxumPath[i64] headers:HeaderMap p:Q[DlParams] -> Response
+  mut state = _arg0.inner
+  mut id = _arg1.inner
+  if not (key_ok state p.apikey headers)
+    return axum.response_text "wrong API key" StatusCode.UNAUTHORIZED.code
+  mut key = feed_key state
+  if (hmac key.bytes p.link.bytes) != p.sig
+    return axum.response_text "that link wasn't made by Matinee" StatusCode.FORBIDDEN.code
+  _call15 = (Base64UrlUnpadded.decode_vec p.link).ok.and_then fn (b:Array[u8])
+    ((json.try_parse b).map (fn (_jv:json.Json) -> Link = _jv)).ok
+  _le16 = _call15.filter (fn (l) = l.i == id)
+  if _le16.is_none
+    return axum.response_text "bad link" StatusCode.BAD_REQUEST.code
+  mut link = (_le16.unwrap)
+  mut src = SourceRef { title: link.t, magnet: link.m, download: link.d, infohash: link.h, indexer_id: link.i }
+  _mv20 = do
+    _ms17 = fetch_release state src (source_of headers)
+    mut _mf18 = false
+    mut _mres19: Option[Response] = None
+    if not _mf18
+      if ((_ms17.is_ok) and ((((_ms17.unwrap)).0.is_some) and (((_ms17.unwrap)).1.is_none)))
+        mut m = (((_ms17.unwrap)).0.unwrap)
+        _mf18 = true
+        _mres19 = Some (axum.response_text "" StatusCode.FOUND.code)
+    if not _mf18
+      if ((_ms17.is_ok) and ((((_ms17.unwrap)).1.is_some)))
+        mut bytes = (((_ms17.unwrap)).1.unwrap)
+        _mf18 = true
+        mut name: String = ((_ben_utf8_chars link.t).map (fn (c:String) = if (c.is_alphanumeric or (" .-_[]()".contains c)) == true then c else "_")).string.join ""
+        _mres19 = Some (axum.response_text "" StatusCode.OK.code)
+    if not _mf18
+      if ((_ms17.is_ok) and ((((_ms17.unwrap)).0.is_none) and (((_ms17.unwrap)).1.is_none)))
+        _mf18 = true
+        _mres19 = Some (axum.response_text "that release has no link" StatusCode.NOT_FOUND.code)
+    if not _mf18
+      match _ms17
+        Err(e) ->
+          _mf18 = true
+          _mres19 = Some (axum.response_text "$e" StatusCode.BAD_GATEWAY.code)
+        _ -> ()
+    _mres19.unwrap
+  _mv20
+
+## Info hashes found by reading detail pages or .torrent files, by link.
+static mut HASHES: Mutex[Dict[String, Option[String]]] = Mutex.new (Dict {})
+## Finds hashes for releases that only have a details page or a .torrent link
+## (a bounded wait; whatever isn't done in time stays unmarked).
+def fill_hashes state:AppState inout list:Array[Source] -> ()
+  mut jobs = []
+  for _for21 in list.enumerate
+    mut i = _for21.0
+    mut s = _for21.1
+    if s.infohash.is_some
+      continue
+    mut key = (s.download.or_else (fn () = s.details)) ?? ""
+    if key.is_empty
+      continue
+    if let Some(_ifb23) = HASHES.with_lock (fn (_mg22) = _mg22.get key)
+      mut known = _ifb23
+      s.infohash = known
+      continue
+    if jobs.length >= 15
+      continue
+    state_cap = state
+    src_cap = SourceRef { title: s.title, magnet: s.magnet, download: s.download, infohash: None, indexer_id: s.indexer_id }
+    _sp26 = fn ()
+      mut r = (resolve_source state_cap src_cap).ok?
+      if let Some(_ifb24) = r.infohash.or_else (fn () = r.magnet.and_then premiumize.magnet_hash)
+        mut h = _ifb24
+        return Some h
+      mut link = r.download?
+      mut http = (http_no_redirect state_cap).ok?
+      _m25 = (engine.grab http None link).ok?
+      match _m25
+        engine.Grabbed.Magnet(m) ->
+          mut m = m
+          premiumize.magnet_hash m
+        engine.Grabbed.Torrent(b) ->
+          mut b = b
+          torrent_stream.info_hash b
+    jobs.push (i, key, spawn _sp26)
+  mut deadline = (os_monotonic_ms ()) + (12 * 1000)
+  for _for27 in jobs
+    mut i = _for27.0
+    mut key = _for27.1
+    mut job = _for27.2
+    _m28 = Ok job
+    mut _mf29 = false
+    if not _mf29
+      if ((_m28.is_ok) and ((_m28.unwrap).is_ok))
+        mut h = ((_m28.unwrap).unwrap)
+        _mf29 = true
+        HASHES.with_lock (fn (_mg30) = _mg30.insert key h)
+        list[i].infohash = h
+    if not _mf29
+      _mf29 = true
+      ()
+  _mtx31 = HASHES
+  mut m = _mtx31.raw_lock
+  mut _held32 = true
+  defer
+    if _held32
+      _mtx31.raw_store m
+      _mtx31.unlock
+  if m.length > 20000
+    m.clear
+
+def pub_date date:Option[String] -> String
+  _call33 = date.and_then fn (d:String)
+    ((datetime.DateTime.parse_from_rfc3339 d).ok.map (fn (t) = t.to_rfc2822)).or_else fn ()
+      (datetime.DateTime.parse_from_rfc2822 d).ok.map (fn (t) = t.to_rfc2822)
+  _call33 ?? datetime.Utc.now.to_rfc2822
+
+def api _arg0:State[AppState] _arg1:axum.AxumPath[i64] headers:HeaderMap p:Q[Params] -> Response
+  mut state = _arg0.inner
+  mut id = _arg1.inner
+  mut p = p.0
+  if not (key_ok state p.apikey headers)
+    return error 100 "Invalid API Key"
+  _le34 = ((sqlx.query "SELECT * FROM indexers WHERE id = ?").bind id).fetch_optional state.db
+  if not (((_le34.is_ok) and ((_le34.unwrap).is_some)))
+    return error 201 "No such indexer"
+  mut row = ((_le34.unwrap).unwrap)
+  mut name: String = row.get_text_by "name"
+  mut ix = load_any state row
+  mut r_def = ix.and_then (fn (i) = i.r_def)
+  mut t = p.t.to_lower
+  if t == "caps"
+    return xml StatusCode.OK (caps name r_def)
+  _mv35 = do
+    match t
+      "search" -> "search"
+      "tvsearch" -> "tv-search"
+      "tv-search" -> "tv-search"
+      "movie" -> "movie-search"
+      "movie-search" -> "movie-search"
+      _ -> return error 202 "No such function"
+  mut mode = _mv35
+  if not (row.get_bool_by "enabled")
+    return error 900 "This indexer is switched off in Matinee"
+  _tmp37 = fn (s:String)
+    _prs36 = s.trim.parse[i64]
+    (if (_prs36.is_some) == true then Ok (_prs36.unwrap) else Err "parse error").ok
+  _call40 = ((Some p.imdbid.trim).filter (fn (s:String) = not s.is_empty)).map fn (i:String)
+    if i.starts_with "tt"
+      i
+    else
+      _fmt39 = _ben_fmt_pad "$i" 7 "0" 1
+      "tt$_fmt39"
+  mut imdb = _call40
+  _ca42 = do
+    mut s: String = p.tvdbid
+    _prs41 = s.trim.parse[i64]
+    (if (_prs41.is_some) == true then Ok (_prs41.unwrap) else Err "parse error").ok
+  _ca44 = do
+    mut s: String = p.tmdbid
+    _prs43 = s.trim.parse[i64]
+    (if (_prs43.is_some) == true then Ok (_prs43.unwrap) else Err "parse error").ok
+  mut (tvdb, tmdb) = (_ca42, _ca44)
+  _call46 = (p.cat.split ",").filter_map fn (c)
+    _prs45 = c.trim.parse[i64]
+    (if (_prs45.is_some) == true then Ok (_prs45.unwrap) else Err "parse error").ok
+  mut cats: Array[u32] = _call46
+  mut keywords = p.q.trim
+  mut year = None
+  if keywords.is_empty and ((imdb.is_some or tvdb.is_some) or tmdb.is_some)
+    _tmp47 = fn (param:String)
+      r_def.is_some_and (fn (d) = d.supports mode param)
+    mut _sc49 = imdb.is_some
+    if _sc49
+      _ca48 = do
+        mut param: String = "imdbid"
+        r_def.is_some_and (fn (d) = d.supports mode param)
+      _sc49 = _ca48
+    mut _sc52 = _sc49
+    if not _sc52
+      mut _sc51 = tvdb.is_some
+      if _sc51
+        _ca50 = do
+          mut param: String = "tvdbid"
+          r_def.is_some_and (fn (d) = d.supports mode param)
+        _sc51 = _ca50
+      _sc52 = _sc51
+    mut _sc55 = _sc52
+    if not _sc55
+      mut _sc54 = tmdb.is_some
+      if _sc54
+        _ca53 = do
+          mut param: String = "tmdbid"
+          r_def.is_some_and (fn (d) = d.supports mode param)
+        _sc54 = _ca53
+      _sc55 = _sc54
+    mut usable = _sc55
+    if not usable
+      _mv59 = do
+        _ms56 = (imdb, tvdb, tmdb)
+        mut _mf57 = false
+        mut _mres58: Option[Option[(String, Option[i64])]] = None
+        if not _mf57
+          if ((_ms56.1.is_some))
+            mut t = (_ms56.1.unwrap)
+            if ((title_for state "tvdb" t).is_some)
+              _mf57 = true
+              _mres58 = Some (title_for state "tvdb" t)
+        if not _mf57
+          if ((_ms56.0.is_some))
+            mut i = (_ms56.0.unwrap)
+            if ((title_for state "imdb" i).is_some)
+              _mf57 = true
+              _mres58 = Some (title_for state "imdb" i)
+        if not _mf57
+          if ((_ms56.2.is_some))
+            mut t = (_ms56.2.unwrap)
+            _mf57 = true
+            _mres58 = Some (title_for state "tmdb" t)
+        if not _mf57
+          _mf57 = true
+          _mres58 = Some (None)
+        _mres58.unwrap
+      mut found = _mv59
+      mut _mf60 = false
+      if not _mf60
+        if (found.is_some)
+          mut words = ((found.unwrap)).0
+          mut y = ((found.unwrap)).1
+          _mf60 = true
+          keywords = words
+          year = y.filter (fn (_) = mode == "movie-search")
+          if let Some(_ifb61) = year
+            mut y = _ifb61
+            keywords = "$keywords $y"
+      if not _mf60
+        if (found.is_none)
+          _mf60 = true
+          return xml StatusCode.OK (results state name id [] row)
+  mut rss = ((keywords.is_empty and imdb.is_none) and tvdb.is_none) and tmdb.is_none
+  _ca63 = do
+    mut s: String = p.season
+    _prs62 = s.trim.parse[i64]
+    (if (_prs62.is_some) == true then Ok (_prs62.unwrap) else Err "parse error").ok
+  _ca65 = do
+    mut s: String = p.ep
+    _prs64 = s.trim.parse[i64]
+    (if (_prs64.is_some) == true then Ok (_prs64.unwrap) else Err "parse error").ok
+  mut query = Query { keywords: keywords, mode: mode, season: _ca63, episode: _ca65, imdb: imdb, tvdb: tvdb, tmdb: tmdb, year: year, categories: cats }
+  mut only = [id]
+  mut opts = SearchOpts { purpose: if (rss) == true then Purpose.Rss else Purpose.Automatic, source: source_of headers, only: Some only }
+  mut (found, errors, _) = search_with state [query] opts
+  if found.is_empty
+    _ifl66 = errors.first
+    if (_ifl66.is_some)
+      mut e = ((_ifl66.unwrap)).1
+      return error 900 e
+  mut list: Array[Source] = found.map to_source
+  if not cats.is_empty
+    _tmp67 = fn (c:u32)
+      cats.any (fn (w:u32) = if ((w % 1000) == 0) == true then (((c / 1000) * 1000) == w) else (c == w))
+    list.retain fn (s)
+      mut _sc70 = s.categories.is_empty
+      if not _sc70
+        _call69 = s.categories.any fn (c)
+          _ca68 = do
+            mut c: u32 = c
+            cats.any (fn (w:u32) = if ((w % 1000) == 0) == true then (((c / 1000) * 1000) == w) else (c == w))
+          _ca68
+        _sc70 = _call69
+      _sc70
+    for _s in list
+      mut s = _s
+      if s.categories.is_empty
+        s.categories = [cats[0]]
+  list.sort_by fn (a, b)
+    _ord71 = if (b.date < a.date) == true then -1 else (if (b.date > a.date) == true then 1 else 0)
+    if (_ord71 != 0) == true then _ord71 else (if (b.seeders < a.seeders) == true then -1 else (if (b.seeders > a.seeders) == true then 1 else 0))
+  mut offset = p.offset ?? 0
+  _cl72 = p.limit ?? 100
+  mut limit = if (_cl72 < 1) == true then 1 else (if (_cl72 > 100) == true then 100 else _cl72)
+  mut page: Array[Source] = (list.skip offset).take limit
+  if not (debrid.key state).is_empty
+    fill_hashes state page
+    mark_cached state page
+  xml StatusCode.OK (results state name id page row)
+
+def results state:AppState name:String id:i64 list:Array[Source] row:SqliteRow -> String
+  mut ratio: Option[f64] = row.get_opt_float_by "seed_ratio"
+  mut seed_time: Option[i64] = row.get_opt_int_by "seed_time"
+  _opt73 = (state.indexers.get (row.get_text_by "definition")).map (fn (d) = d.kind)
+  mut kind = _opt73 ?? "public"
+  mut items = ""
+  for s in list
+    mut dl = xml_escape (dl_url state s)
+    mut attrs = ""
+    _tmp74 = fn (n:String, v:String)
+      attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+    for c in s.categories
+      _ca75 = do
+        mut n: String = "category"
+        mut v: String = "$c"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca75
+    _ca76 = do
+      mut n: String = "size"
+      mut v: String = "${s.size}"
+      attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+    _ca76
+    if let Some(_ifb77) = s.seeders
+      mut se = _ifb77
+      _ca78 = do
+        mut n: String = "seeders"
+        mut v: String = "$se"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca78
+      _ca79 = do
+        mut n: String = "peers"
+        mut v: String = "${se + (s.leechers ?? 0)}"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca79
+    if let Some(_ifb80) = s.infohash
+      mut h = _ifb80
+      _ca81 = do
+        mut n: String = "infohash"
+        mut v: String = h
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca81
+    if let Some(_ifb82) = s.magnet
+      mut m = _ifb82
+      _ca83 = do
+        mut n: String = "magneturl"
+        mut v: String = m
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca83
+    _ca84 = do
+      mut n: String = "downloadvolumefactor"
+      mut v: String = "1"
+      attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+    _ca84
+    _ca85 = do
+      mut n: String = "uploadvolumefactor"
+      mut v: String = "1"
+      attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+    _ca85
+    if let Some(_ifb86) = ratio
+      mut r = _ifb86
+      _ca87 = do
+        mut n: String = "minimumratio"
+        mut v: String = "$r"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca87
+    if let Some(_ifb88) = seed_time
+      mut t = _ifb88
+      _ca89 = do
+        mut n: String = "minimumseedtime"
+        mut v: String = "${t * 60}"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca89
+    if s.cached
+      _ca90 = do
+        mut n: String = "tag"
+        mut v: String = "internal"
+        attrs += "<torznab:attr name=\"$n\" value=\"${xml_escape v}\"/>"
+      _ca90
+    _opt91 = (s.infohash.or_else (fn () = s.details)).or_else (fn () = s.download)
+    mut guid = _opt91 ?? s.title
+    _fmt92 = (s.details.map (fn (d) = "<comments>${xml_escape d}</comments>")) ?? ""
+    _fmt93 = (s.categories.first.map (fn (c) = "<category>$c</category>")) ?? ""
+    items += "<item><title>${xml_escape s.title}</title><guid isPermaLink=\"false\">${xml_escape guid}</guid><type>${xml_escape kind}</type>$_fmt92<pubDate>${pub_date s.date}</pubDate><size>${s.size}</size><link>$dl</link>$_fmt93<enclosure url=\"$dl\" length=\"${s.size}\" type=\"application/x-bittorrent\"/>$attrs</item>"
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><atom:link href=\"${feed_base state}/torznab/$id/api\" rel=\"self\" type=\"application/rss+xml\"/><title>Matinee: ${xml_escape name}</title><description>Matinee's feed for ${xml_escape name}</description>$items</channel></rss>"
+
+@test
+def test_hmac_matches_rfc4231 -> ()
+  assert_eq (hmac [74, 101, 102, 101] [119, 104, 97, 116, 32, 100, 111, 32, 121, 97, 32, 119, 97, 110, 116, 32, 102, 111, 114, 32, 110, 111, 116, 104, 105, 110, 103, 63]) "5bdcc146bf60754e6a042426089575c7"
+
+test "hmac_matches_rfc4231"
+  test_hmac_matches_rfc4231
+

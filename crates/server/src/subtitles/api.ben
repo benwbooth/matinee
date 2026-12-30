@@ -106,15 +106,15 @@ def describe state:AppState v:Video profile:files.Profile -> AppResult[FileSubti
   mut (_, missing) = (files.state_of state v profile)?
   _call4 = ((((sqlx.query "SELECT id, path, language, hi, forced, provider, score, synced, manual FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced").bind v.file_id).fetch_all state.db)?).map fn (r)
     mut _su3 = SubtitleHave.default
-    _su3.id = Some (r.get_by_name "id")
-    _su3.language = r.get_by_name "language"
-    _su3.hi = r.get_by_name "hi"
-    _su3.forced = r.get_by_name "forced"
-    _su3.provider = r.get_by_name "provider"
-    _su3.score = r.get_by_name "score"
-    _su3.synced = r.get_by_name "synced"
-    _su3.manual = r.get_by_name "manual"
-    _su3.path = r.get_by_name "path"
+    _su3.id = Some (r.get_int_by "id")
+    _su3.language = r.get_text_by "language"
+    _su3.hi = r.get_bool_by "hi"
+    _su3.forced = r.get_bool_by "forced"
+    _su3.provider = r.get_text_by "provider"
+    _su3.score = r.get_opt_int_by "score"
+    _su3.synced = r.get_bool_by "synced"
+    _su3.manual = r.get_bool_by "manual"
+    _su3.path = r.get_text_by "path"
     _su3
   mut have: Array[SubtitleHave] = _call4
   if let Ok(_ifb5) = stream.probe state v.file_id v.path
@@ -259,7 +259,7 @@ def extract _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[
 def saved state:AppState id:i64 -> AppResult[(String, i64)]
   _opt23 = (((sqlx.query "SELECT path, media_file_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db)?
   mut r = (if (_opt23.is_some) == true then Ok (_opt23.unwrap) else Err AppError.NotFound)?
-  Ok (r.get_by_name "path", r.get_by_name "media_file_id")
+  Ok (r.get_text_by "path", r.get_int_by "media_file_id")
 
 @derive(FromJson, Default)
 @serde(default)
@@ -438,7 +438,7 @@ def blacklist _arg0:State[AppState] user:User -> AppResult[Json[Array[SubtitleBl
   mut state = _arg0.inner
   (grown_up user)?
   mut rows = ((sqlx.query "SELECT b.id, b.provider, b.provider_id, b.language, b.reason, b.at, COALESCE(t.title, '') AS title\n         FROM subtitle_blacklist b LEFT JOIN media_files f ON f.id = b.media_file_id LEFT JOIN titles t ON t.id = f.title_id ORDER BY b.id DESC").fetch_all state.db)?
-  Ok (Json (rows.map (fn (r) = SubtitleBlacklisted { id: r.get_by_name "id", provider: r.get_by_name "provider", provider_id: r.get_by_name "provider_id", language: r.get_by_name "language", reason: r.get_by_name "reason", at: r.get_by_name "at", title: r.get_by_name "title" })))
+  Ok (Json (rows.map (fn (r) = SubtitleBlacklisted { id: r.get_int_by "id", provider: r.get_text_by "provider", provider_id: r.get_text_by "provider_id", language: r.get_text_by "language", reason: r.get_text_by "reason", at: r.get_text_by "at", title: r.get_text_by "title" })))
 
 def unblacklist _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[()]]
   mut state = _arg0.inner

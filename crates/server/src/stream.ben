@@ -1,0 +1,2370 @@
+## Auto-ported from stream.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import fs
+import env
+import path
+import libc
+import sync
+import datetime
+import sqlite
+import process
+import log
+import sqlx
+import axum
+import tower_http
+import matinee_core
+import tower
+import error
+import mkv
+import torrent_stream
+import family
+import auth
+import subtitles
+import indexers
+import debrid
+import library
+import premiumize
+import downloads
+import reqwest
+import remote_cache
+from auth import User
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from axum import Body
+from axum import AxumPath
+from axum import Request
+from axum import State
+from axum import StatusCode
+from axum import Response
+from axum import delete
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from datetime import Utc
+from sqlx import Row
+from mkv import RangeReader
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def ffmpeg -> String
+  _opt0 = env.var "MATINEE_FFMPEG"
+  _opt0 ?? "ffmpeg"
+
+def ffprobe -> String
+  _opt1 = env.var "MATINEE_FFPROBE"
+  _opt1 ?? "ffprobe"
+
+@derive(Debug)
+pub struct Probe
+  duration: f64
+  format: String
+  bitrate: u64
+  video_codec: String
+  video_tag: String
+  pix_fmt: String
+  width: u32
+  height: u32
+  hdr: bool
+  ## Dolby Vision with no HDR10/SDR picture underneath (profile 5,
+  ## compatibility id 0): shown as it is, it comes out purple and green.
+  ## Only libplacebo's Dolby Vision reshaping gets the colours right, so
+  ## it's always converted (the GPU chain).
+  dovi_only: bool
+  audio: Array[(i64, json.Json)]
+  subs: Array[(i64, json.Json)]
+
+pub def sv v:json.Json k:String -> String
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+pub def tag v:json.Json k:String -> String
+  (((v.get_opt "tags").and_then (fn (t:json.Json) = t.get_opt k)).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+pub def disposition v:json.Json k:String -> bool
+  ((((v.get_opt "disposition").and_then (fn (d:json.Json) = d.get_opt k)).and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0) == 1
+
+pub def parse_probe v:json.Json -> Probe
+  mut streams: Array[json.Json] = ((v.get_opt "streams").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+  mut video = (streams.find (fn (s:json.Json) = ((sv s "codec_type") == "video") and (not (disposition s "attached_pic")))) ?? json.null_val
+  mut audio: Array[(i64, json.Json)] = (streams.filter (fn (s:json.Json) = (sv s "codec_type") == "audio")).enumerate
+  mut subs: Array[(i64, json.Json)] = (streams.filter (fn (s:json.Json) = (sv s "codec_type") == "subtitle")).enumerate
+  mut format = (v.get_opt "format") ?? json.null_val
+  mut transfer = sv video "color_transfer"
+  _prs2 = (sv format "duration").parse[f64]
+  _prs3 = (sv format "bit_rate").parse[u64]
+  _call4 = ((video.get_opt "side_data_list").and_then (fn (_jv:json.Json) = _jv.as_array)).is_some_and fn (l:Array[json.Json])
+    l.any fn (d:json.Json)
+      ((sv d "side_data_type") == "DOVI configuration record") and (((d.get_opt "dv_bl_signal_compatibility_id").and_then (fn (_jv:json.Json) = _jv.as_i64)) == (Some 0))
+  Probe { duration: (if (_prs2.is_some) == true then Ok (_prs2.unwrap) else Err "parse error") ?? 0.0, format: sv format "format_name", bitrate: (if (_prs3.is_some) == true then Ok (_prs3.unwrap) else Err "parse error") ?? 0, video_codec: sv video "codec_name", video_tag: sv video "codec_tag_string", pix_fmt: sv video "pix_fmt", width: trunc_u32 (((video.get_opt "width").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0), height: trunc_u32 (((video.get_opt "height").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 0), hdr: (transfer == "smpte2084") or (transfer == "arib-std-b67"), dovi_only: _call4, audio: audio, subs: subs }
+
+pub def probe state:AppState file_id:i64 path:String -> AppResult[Probe]
+  mut cached: Option[String] = (((sqlx.query_scalar "SELECT probe FROM media_files WHERE id = ?").bind file_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  if let Some(_ifb5) = cached.and_then (fn (c:String) = (json.try_parse c).ok)
+    mut json = _ifb5
+    return Ok (parse_probe json)
+  mut out = (((process.Command.new ffprobe).args ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]).output.map_err (fn (e) = "can't run ffprobe: $e"))?
+  if not out.status.success
+    return Err (bad "Can't read the video: ${out.stderr.trim}")
+  mut json: json.Json = ((json.try_parse out.stdout).map_err (fn (_e) = error.anyhow "$_e"))?
+  mut p = parse_probe json
+  (((((sqlx.query "UPDATE media_files SET probe = ?, duration_secs = ? WHERE id = ?").bind "$json").bind p.duration).bind file_id).execute state.db)?
+  Ok p
+
+pub def video_ok c:ClientCaps p:Probe -> Option[String]
+  mut ten_bit = (p.pix_fmt.contains "10") or (p.pix_fmt.contains "12")
+  mut bad_chroma = (not c.mkv) and (((p.pix_fmt.contains "422") or (p.pix_fmt.contains "444")) or (p.pix_fmt.contains "12"))
+  mut _sc8 = (not bad_chroma)
+  if _sc8
+    _mv7 = do
+      _m6 = p.video_codec
+      match _m6
+        "h264" -> c.h264 and (not ten_bit)
+        "hevc" -> c.hevc
+        "av1" -> c.av1
+        "vp9" -> c.vp9
+        _ -> false
+    _sc8 = _mv7
+  mut codec_ok = _sc8
+  if not codec_ok
+    _ifv9 = do
+      if (bad_chroma and true)
+        " (${p.pix_fmt})"
+      elif (ten_bit and true)
+        " 10-bit"
+      else
+        ""
+    mut extra = _ifv9
+    return Some "this device can't decode ${p.video_codec.to_upper}$extra"
+  if p.dovi_only
+    return Some "it's Dolby Vision with no HDR10 picture underneath (profile 5); converting its colours"
+  if p.hdr and (not c.hdr)
+    return Some "it's HDR and this screen isn't; tone mapping"
+  if (c.max_height > 0) and (p.height > (c.max_height + 64))
+    return Some "${p.height}p is more than this screen needs"
+  if (c.max_bitrate > 0) and (p.bitrate > c.max_bitrate)
+    return Some "the file's bitrate is more than the connection allows"
+  None
+
+pub def audio_ok c:ClientCaps codec:String channels:u32 -> bool
+  _mv10 = do
+    match codec
+      "aac" -> true
+      "mp3" -> true
+      "ac3" -> c.ac3
+      "eac3" -> c.eac3
+      "opus" -> c.opus
+      "vorbis" -> c.opus
+      "flac" -> c.flac
+      _ -> false
+  mut codec_ok = _mv10
+  codec_ok and (channels <= 8)
+
+pub def container_ok c:ClientCaps format:String -> bool
+  (((format.contains "mp4") or (format.contains "mov")) or ((format.contains "matroska") and c.mkv)) or ((format.contains "webm") and (c.vp9 or c.av1))
+
+pub def is_image_sub codec:String -> bool
+  (codec == "hdmv_pgs_subtitle") or (codec == "dvd_subtitle") or (codec == "dvb_subtitle") or (codec == "xsub")
+
+pub struct Session
+  id: String
+  user: i64
+  dir: Path
+  child: Mutex[Option[process.Child]]
+  last_access: Mutex[i64]
+  ## A debrid link being streamed (instead of a file on the drive).
+  remote: Option[String]
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  ## A torrent being streamed while qBittorrent downloads it.
+  torrent: Option[TorrentFile]
+  ## Secret for ffmpeg's own reads of the torrent (it can't sign in).
+  feed: Option[String]
+  ## Played privately: its progress isn't recorded.
+  private: bool
+  ## A whole-film HLS playlist (ffmpeg restarted where the player asks).
+  vod: Option[Vod]
+  ## A debrid (or torrent) stream: its folder is in memory, played pieces
+  ## are deleted as they go, and ffmpeg waits when it gets far ahead.
+  ram: bool
+  ## The last segment the player asked for (RAM sessions).
+  played: sync.AtomicUsize
+  ## ffmpeg is stopped (SIGSTOP) for being far enough ahead.
+  paused: sync.AtomicBool
+  ## Its subtitles' folder (in memory, named by a random id), shared by the
+  ## sessions of the same link; gone with the last of them.
+  subs_dir: Option[Path]
+
+## Where a session's pieces go: debrid (and torrent) streams in memory
+## only, named by the session's random id; files on the drive on the disk.
+def session_dir state:AppState id:String remote:bool -> Path
+  if (remote and true)
+    state.config.ram_dir.join id
+  else
+    (state.config.data_dir.join "transcode").join id
+
+## Pieces kept behind the one playing (a short step back needs no restart).
+const RAM_BEHIND: i64 = 3
+## How far ahead ffmpeg may get before it waits, and where it goes on.
+const RAM_AHEAD_STOP: i64 = 30
+const RAM_AHEAD_GO: i64 = 15
+impl Session
+  ## A RAM session's segment was asked for: older ones go (memory only
+  ## holds what's about to play), and ffmpeg goes on if it was waiting.
+  def ram_played self n:i64 -> ()
+    self.played.store n Relaxed
+    if let Ok(_ifb11) = fs.read_dir self.dir
+      mut entries = _ifb11
+      for e in entries.flatten
+        mut name = e.file_name
+        mut name = name
+        _sp12 = name
+        _pfx13 = "seg"
+        _call16 = (if (_sp12.starts_with _pfx13) == true then Some _sp12[_pfx13.length:] else None).and_then fn (x)
+          _ss14 = x
+          _sfx15 = ".m4s"
+          if (_ss14.ends_with _sfx15) == true then Some _ss14[0:(_ss14.length - _sfx15.length)] else None
+        _call18 = _call16.and_then fn (x)
+          _prs17 = x.parse[i64]
+          (if (_prs17.is_some) == true then Ok (_prs17.unwrap) else Err "parse error").ok
+        _ifl19 = _call18
+        mut _ifm20 = false
+        if not _ifm20
+          if (_ifl19.is_some)
+            mut k = (_ifl19.unwrap)
+            if (((k + RAM_BEHIND) < n) or (self.vod.is_some and (k > (n + (RAM_AHEAD_STOP * 3)))))
+              _ifm20 = true
+              fs.remove_file e.path
+    self.ram_pace
+
+  ## Stops ffmpeg (SIGSTOP) when it's far ahead of the player, lets it go
+  ## on (SIGCONT) once the player catches up: memory holds a few minutes.
+  def ram_pace self -> ()
+    mut played = self.played.load Relaxed
+    _call28 = (fs.read_dir self.dir).map fn (d)
+      _call27 = d.flatten.filter_map fn (e)
+        _sp21 = e.file_name
+        _pfx22 = "seg"
+        _call25 = (if (_sp21.starts_with _pfx22) == true then Some _sp21[_pfx22.length:] else None).and_then fn (x)
+          _ss23 = x
+          _sfx24 = ".m4s"
+          if (_ss23.ends_with _sfx24) == true then Some _ss23[0:(_ss23.length - _sfx24.length)] else None
+        _call25.and_then fn (x)
+          _prs26 = x.parse[i64]
+          (if (_prs26.is_some) == true then Ok (_prs26.unwrap) else Err "parse error").ok
+      _call27.max ?? 0
+    mut newest = _call28 ?? 0
+    mut ahead = if (newest > played) == true then (newest - played) else 0
+    mut pid = self.child.get.and_then (fn (c:process.Child) = c.id)
+    _le29 = pid
+    if _le29.is_none
+      return ()
+    mut pid = (_le29.unwrap)
+    if (ahead > RAM_AHEAD_STOP) and (not (self.paused.swap true Relaxed))
+      libc.kill (trunc_i32 pid) libc.SIGSTOP
+    elif (ahead < RAM_AHEAD_GO) and (self.paused.swap false Relaxed)
+      libc.kill (trunc_i32 pid) libc.SIGCONT
+
+
+## A VOD session: the segments, known up front (the file's keyframes for a
+## remux, every 4 s for a transcode), and what's needed to start ffmpeg at
+## any one of them. Times stay the video's own (-copyts).
+pub struct Vod
+  ## Segment starts, then the end (segments + 1 entries).
+  bounds: Array[f64]
+  probe: Probe
+  path: String
+  audio: i64
+  mode: String
+  req: PlayRequest
+  ## The encoder attempt that worked (GPU, VAAPI, CPU), kept for restarts.
+  attempt: sync.AtomicUsize
+  ## The segment the running ffmpeg started at.
+  r_from: Mutex[i64]
+  restarting: Mutex[()]
+  ## Every ffmpeg run so far: (first segment, when it started).
+  runs: Mutex[Array[(i64, i64)]]
+  ## Each track's timescale (from init.mp4), for fixing segment times.
+  scales: Option[Array[u32]]
+  ## Text subtitles, offered in the master playlist (AVKit's own menu).
+  subs: Option[Array[VodSub]]
+  ## For the master playlist: bits per second and picture size.
+  bandwidth: u64
+  size: (u32, u32)
+
+## A text subtitle as an HLS rendition: its name, language and WebVTT.
+pub struct VodSub
+  name: String
+  language: String
+  default: bool
+  forced: bool
+  url: String
+
+## A VOD transcode's bits per second (as ffmpeg_args picks), for the master playlist.
+def vod_bitrate p:Probe req:PlayRequest -> u64
+  mut h = (vod_size p req).1
+  _ifv30 = do
+    if h >= 2000
+      20000000
+    elif h >= 1000
+      8000000
+    elif h >= 700
+      4000000
+    else
+      2000000
+  mut b: u64 = _ifv30 as u64
+  _ifv34 = do
+    if req.caps.max_bitrate > 0
+      _mn32 = (req.caps.max_bitrate * 9) / 10
+      _tv33 = if (b < _mn32) == true then b else _mn32
+      _tv33
+    else
+      b
+  _ifv34 + 200000
+
+## A VOD transcode's picture size (as ffmpeg_args scales it).
+def vod_size p:Probe req:PlayRequest -> (u32, u32)
+  _ifv49 = do
+    if req.caps.max_height > 0
+      _mn41 = req.caps.max_height
+      _mn42 = p.height
+      _mx43 = if (_mn41 < _mn42) == true then _mn41 else _mn42
+      _mx44 = 360
+      _tv45 = if (_mx43 > _mx44) == true then _mx43 else _mx44
+      _tv45
+    else
+      _mn46 = p.height
+      _mn47 = 2160
+      _tv48 = if (_mn46 < _mn47) == true then _mn46 else _mn47
+      _tv48
+  mut h = _ifv49
+  mut w = if (p.height > 0) == true then ((trunc_u32 (((trunc_u64 p.width) * (trunc_u64 h)) / (trunc_u64 p.height))) & ~1) else 0
+  (w, h)
+
+## The CODECS attribute for a master playlist, from an init segment's
+## sample entries ("avc1.640028,mp4a.40.2"; HEVC as hvc1.1.6.L150.90).
+## AVPlayer stalls on a master playlist without it.
+def mp4_codecs init:Array[u8] -> Option[String]
+  _tmp50 = fn (tag:Array[u8])
+    (init.windows 4).position (fn (w) = w == tag)
+  mut out: Array[String] = []
+  _ca51 = do
+    mut tag: Array[u8] = [97, 118, 99, 67]
+    (init.windows 4).position (fn (w) = w == tag)
+  _ifl52 = _ca51
+  if (_ifl52.is_some)
+    mut i = (_ifl52.unwrap)
+    mut b = (init.get (i + 4)..(i + 8))?
+    out.push "avc1.${_ben_fmt_hex (b[1] as i64) 2 true}${_ben_fmt_hex (b[2] as i64) 2 true}${_ben_fmt_hex (b[3] as i64) 2 true}"
+  else
+    _ca53 = do
+      mut tag: Array[u8] = [104, 118, 99, 67]
+      (init.windows 4).position (fn (w) = w == tag)
+    _ifl54 = _ca53
+    if (_ifl54.is_some)
+      mut i = (_ifl54.unwrap)
+      mut b = (init.get (i + 4)..(i + 17))?
+      mut space = ["", "A", "B", "C"][trunc_i64 (b[1] >> 6)]
+      mut tier = if ((b[1] & 0x20) != 0) == true then "H" else "L"
+      mut profile = b[1] & 0x1F
+      mut compat = (u32.from_be_bytes [b[2], b[3], b[4], b[5]]).reverse_bits
+      mut cons: Array[u8] = b[6:12].to_vec
+      while cons.last == (Some 0)
+        cons.pop_opt
+      _ca55 = do
+        mut tag: Array[u8] = [104, 101, 118, 49]
+        (init.windows 4).position (fn (w) = w == tag)
+      mut _sc57 = _ca55.is_some
+      if _sc57
+        _ca56 = do
+          mut tag: Array[u8] = [104, 118, 99, 49]
+          (init.windows 4).position (fn (w) = w == tag)
+        _sc57 = _ca56.is_none
+      mut tag = if (_sc57) == true then "hev1" else "hvc1"
+      mut s = "$tag.$space$profile.${_ben_fmt_hex (compat as i64) 0 true}.$tier${b[12]}"
+      for c in cons
+        s += ".${_ben_fmt_hex (c as i64) 0 true}"
+      out.push s
+  _ca58 = do
+    mut tag: Array[u8] = [109, 112, 52, 97]
+    (init.windows 4).position (fn (w) = w == tag)
+  if _ca58.is_some
+    out.push "mp4a.40.2"
+  else
+    _ca59 = do
+      mut tag: Array[u8] = [101, 99, 45, 51]
+      (init.windows 4).position (fn (w) = w == tag)
+    if _ca59.is_some
+      out.push "ec-3"
+    else
+      _ca60 = do
+        mut tag: Array[u8] = [97, 99, 45, 51]
+        (init.windows 4).position (fn (w) = w == tag)
+      if _ca60.is_some
+        out.push "ac-3"
+  _tv61 = if ((not out.is_empty)) == true then Some (out.join ",") else None
+  _tv61
+
+## RFC 5646 language tags for HLS (ffmpeg's are ISO 639-2: "eng").
+def bcp47 lang:String -> String
+  mut l = lang.to_lower
+  _mv62 = do
+    match l
+      "eng" -> "en"
+      "spa" -> "es"
+      "fre" -> "fr"
+      "fra" -> "fr"
+      "ger" -> "de"
+      "deu" -> "de"
+      "ita" -> "it"
+      "por" -> "pt"
+      "jpn" -> "ja"
+      "kor" -> "ko"
+      "chi" -> "zh"
+      "zho" -> "zh"
+      "dut" -> "nl"
+      "nld" -> "nl"
+      "rus" -> "ru"
+      "swe" -> "sv"
+      "nor" -> "no"
+      "nob" -> "no"
+      "dan" -> "da"
+      "fin" -> "fi"
+      "pol" -> "pl"
+      "tur" -> "tr"
+      "ara" -> "ar"
+      "heb" -> "he"
+      "hin" -> "hi"
+      "gre" -> "el"
+      "ell" -> "el"
+      "cze" -> "cs"
+      "ces" -> "cs"
+      "hun" -> "hu"
+      "tha" -> "th"
+      "vie" -> "vi"
+      "ind" -> "id"
+      "ukr" -> "uk"
+      "rum" -> "ro"
+      "ron" -> "ro"
+      _ -> ""
+  mut two = _mv62
+  if two.is_empty
+    if l.is_empty or (l == "und")
+      "und"
+    else
+      l
+  else
+    two
+
+## The MP4 boxes in `b[start..end]`: (type, box start, box end).
+def mp4_boxes b:Array[u8] start:i64 r_end:i64 -> Array[(Array[u8], i64, i64)]
+  mut out = []
+  mut i = start
+  while (i + 8) <= r_end
+    mut size = trunc_i64 (u32.from_be_bytes [b[i], b[i + 1], b[i + 2], b[i + 3]])
+    mut kind = [b[i + 4], b[i + 5], b[i + 6], b[i + 7]]
+    mut size = if (size == 0) == true then (r_end - i) else size
+    if (size < 8) or ((i + size) > r_end)
+      break
+    out.push (kind, i, i + size)
+    i += size
+  out
+
+## The tracks' timescales in an init segment (mdhd, track order).
+def mp4_timescales init:Array[u8] -> Array[u32]
+  mut out = []
+  for _for63 in mp4_boxes init 0 init.length
+    mut k = _for63.0
+    mut s = _for63.1
+    mut e = _for63.2
+    if (k != [109, 111, 111, 118])
+      continue
+    for _for64 in mp4_boxes init (s + 8) e
+      mut k = _for64.0
+      mut s = _for64.1
+      mut e = _for64.2
+      if (k != [116, 114, 97, 107])
+        continue
+      for _for65 in mp4_boxes init (s + 8) e
+        mut k = _for65.0
+        mut s = _for65.1
+        mut e = _for65.2
+        if (k != [109, 100, 105, 97])
+          continue
+        for _for66 in mp4_boxes init (s + 8) e
+          mut k = _for66.0
+          mut s = _for66.1
+          if (k == [109, 100, 104, 100])
+            mut off = (s + 12) + (if (init[s + 8] == 1) == true then 16 else 8)
+            if (off + 4) <= init.length
+              out.push (u32.from_be_bytes [init[off], init[off + 1], init[off + 2], init[off + 3]])
+  out
+
+## Moves a segment onto the film's clock: ffmpeg starts every run's
+## fragments at 0, so each track's decode time (tfdt) gets `base` seconds
+## added (the time of the segment its run started at).
+def mp4_shift inout seg:Array[u8] base:f64 scales:Array[u32] -> ()
+  mut len = seg.length
+  for _for67 in mp4_boxes seg 0 len
+    mut k = _for67.0
+    mut s = _for67.1
+    mut e = _for67.2
+    if (k != [109, 111, 111, 102])
+      continue
+    for _for68 in mp4_boxes seg (s + 8) e
+      mut k = _for68.0
+      mut s = _for68.1
+      mut e = _for68.2
+      if (k != [116, 114, 97, 102])
+        continue
+      mut kids = mp4_boxes seg (s + 8) e
+      _call69 = kids.find fn (_cp0)
+        mut k = _cp0.0
+        (k == [116, 102, 104, 100])
+      mut track = _call69.map (fn (_cp0) = u32.from_be_bytes [seg[_cp0.1 + 12], seg[_cp0.1 + 13], seg[_cp0.1 + 14], seg[_cp0.1 + 15]])
+      _call71 = track.and_then fn (t)
+        _ss70 = 1
+        scales.get (trunc_i64 (if (t > _ss70) == true then (t - _ss70) else 0))
+      _le72 = _call71
+      if _le72.is_none
+        continue
+      mut scale = (_le72.unwrap)
+      mut add = trunc_u64 (trunc_i32 (math_round (base * ((trunc_i64 scale) as f64))))
+      _call73 = kids.find fn (_cp0)
+        mut k = _cp0.0
+        (k == [116, 102, 100, 116])
+      _ifl74 = _call73
+      if (_ifl74.is_some)
+        mut s = ((_ifl74.unwrap)).1
+        mut s = s
+        if seg[s + 8] == 1
+          mut v = (u64.from_be_bytes seg[s + 12:s + 20].try_into.unwrap) + add
+          seg[s + 12:s + 20].copy_from_slice v.to_be_bytes
+        else
+          mut v = (trunc_u64 (u32.from_be_bytes seg[s + 12:s + 16].try_into.unwrap)) + add
+          if let Ok(_ifb75) = u32.try_from v
+            mut v = _ifb75
+            seg[s + 12:s + 16].copy_from_slice v.to_be_bytes
+
+## Seconds per segment of a VOD transcode (keyframes forced on this grid).
+const VOD_SEGMENT: f64 = 4.0
+def seg_name n:i64 -> String
+  "seg${_ben_fmt_dec (n as i64) 5}.m4s"
+
+impl Vod
+  ## The playlist: every segment of the film, then the end.
+  def playlist self -> String
+    _call78 = (self.bounds.windows 2).map fn (w)
+      _mx76 = w[1] - w[0]
+      _mx77 = 0.001
+      if (_mx76 > _mx77) == true then _mx76 else _mx77
+    mut durs: Array[f64] = _call78
+    mut target = trunc_u64 (trunc_i32 (math_ceil (durs.fold 1.0 f64.max)))
+    mut s = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:$target\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+    for _for79 in durs.enumerate
+      mut i = _for79.0
+      mut d = _for79.1
+      s += "#EXTINF:${_ben_fmt_float d 6},\n${seg_name i}\n"
+    s += "#EXT-X-ENDLIST\n"
+    s
+
+  ## Where ffmpeg seeks to start at segment `n`. A remux copies from the
+  ## keyframe at or before the seek, but asked for exactly a keyframe's
+  ## time the demuxer lands one earlier: aim mid-way into the segment. A
+  ## transcode seeks exactly (it decodes from there).
+  def seek_for self n:i64 -> f64
+    if self.mode == "remux"
+      (self.bounds[n] + self.bounds[n + 1]) / 2.0
+    else
+      self.bounds[n]
+
+  ## A served segment on the film's clock (see `mp4_shift`): its run is
+  ## the latest one that started at or before it and before it was written.
+  def fix_segment self dir:Path n:i64 inout bytes:Array[u8] -> ()
+    _tmp80 = fn ()
+      ((fs.read_bytes (dir.join "init.mp4")).map (fn (b:Array[u8]) = mp4_timescales b)) ?? []
+    mut scales = self.scales ?? (((fs.read_bytes (dir.join "init.mp4")).map (fn (b:Array[u8]) = mp4_timescales b)) ?? [])
+    mut written = ((fs.metadata (dir.join (seg_name n))).and_then (fn (m) = m.modified)).ok
+    _call81 = self.runs.get.rev.find fn (_cp0)
+      mut r_from = _cp0.0
+      mut started = _cp0.1
+      (r_from <= n) and (written.is_none_or (fn (w) = started <= w))
+    mut run = _call81.map (fn (r) = r.0)
+    if let Some(_ifb82) = run
+      mut r_from = _ifb82
+      mp4_shift bytes self.bounds[r_from] scales
+
+  ## The master playlist: the video (the whole-film playlist) and every
+  ## text subtitle, so AVKit's own subtitle menu offers them.
+  def master self dir:Path -> String
+    mut s = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    mut subs = (self.subs.map (fn (_v) = _v)) ?? []
+    mut names = Set {}
+    for _for83 in subs.enumerate
+      mut k = _for83.0
+      mut sub = _for83.1
+      mut name = sub.name.replace "\"" "'"
+      if not (names.insert name)
+        name = "$name (${k + 1})"
+        names.insert name
+      _fmt84 = if (sub.forced) == true then "YES" else "NO"
+      s += "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"$name\",LANGUAGE=\"${bcp47 sub.language}\",DEFAULT=NO,AUTOSELECT=NO,FORCED=$_fmt84,URI=\"sub$k.m3u8\"\n"
+    mut (w, h) = self.size
+    mut res = if ((w > 0) and (h > 0)) == true then ",RESOLUTION=${w}x$h" else ""
+    mut group = if (subs.is_empty) == true then "" else ",SUBTITLES=\"subs\""
+    mut codecs = (((fs.read_bytes (dir.join "init.mp4")).ok.and_then (fn (b:Array[u8]) = mp4_codecs b)).map (fn (c:String) = ",CODECS=\"$c\"")) ?? ""
+    _mx85 = self.bandwidth
+    _mx86 = 500000
+    s += "#EXT-X-STREAM-INF:BANDWIDTH=${if (_mx85 > _mx86) == true then _mx85 else _mx86}$codecs$res$group\nindex.m3u8\n"
+    s
+
+  ## A subtitle rendition: the whole film's WebVTT as one segment.
+  def sub_playlist self k:i64 -> Option[String]
+    mut sub = ((self.subs?).get k)?
+    mut dur = self.bounds.last ?? 0.0
+    mut sep = if (sub.url.contains "?") == true then "&" else "?"
+    Some "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${trunc_u64 (trunc_i32 (math_ceil dur))}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:${_ben_fmt_float dur 3},\n${sub.url}${sep}hls=true\n#EXT-X-ENDLIST\n"
+
+  ## The segment a time falls in.
+  def segment_at self t:f64 -> i64
+    _ss87 = self.bounds.length
+    _ss88 = 1
+    mut n = if (_ss87 > _ss88) == true then (_ss87 - _ss88) else 0
+    _ss89 = self.bounds[:n].partition_point (fn (b) = b <= (t + 0.0005))
+    _ss90 = 1
+    _tv91 = if (_ss89 > _ss90) == true then (_ss89 - _ss90) else 0
+    _tv91
+
+
+## The segments for a VOD stream of `path`, if it can have one.
+def vod_bounds path:String mode:String duration:f64 -> Option[Array[f64]]
+  if duration <= 0.0
+    return None
+  _mv95 = do
+    _ms92 = mode
+    mut _mf93 = false
+    mut _mres94: Option[Array[f64]] = None
+    if not _mf93
+      if (_ms92 == "transcode")
+        _mf93 = true
+        _mres94 = Some ((0..((trunc_i32 (math_ceil (duration / VOD_SEGMENT))) as i64)).map (fn (i) = ((trunc_i64 i) as f64) * VOD_SEGMENT))
+    if not _mf93
+      if (_ms92 == "remux")
+        if (not (path.starts_with "http"))
+          _mf93 = true
+          p = Path path
+          _mres94 = Some (((Ok ((spawn (fn () = mkv.keyframes p)).join)).ok?)?)
+    if not _mf93
+      if (_ms92 == "remux")
+        _mf93 = true
+        url = path
+        rt = sync.RuntimeHandle.current
+        http = STREAM_HTTP
+        mut found = Ok ((spawn (fn () = mkv.keyframes_in (RangeReader.new url http rt))).join)
+        _mres94 = Some ((((Ok found).ok?).ok?)?)
+    if not _mf93
+      _mf93 = true
+      return None
+    _mres94.unwrap
+  mut b: Array[f64] = _mv95
+  b.retain (fn (t) = t < (duration - 0.05))
+  if (b.first != (Some 0.0)) and (b.first.is_some_and (fn (f:f64) = f > 0.0))
+    b.insert 0 0.0
+  b.push duration
+  _tv96 = if ((b.length >= 2)) == true then Some b else None
+  _tv96
+
+## ffmpeg's arguments for one run of a VOD session, from segment `seg` at `t`.
+def vod_args inout a:Array[String] seg:i64 t:f64 mode:String -> ()
+  mut out = a.pop_opt ?? ""
+  a.insert 4 "-copyts"
+  if mode == "remux"
+    a.insert 4 "-noaccurate_seek"
+  _tmp98 = fn (a_in:Array[String], k:String, v:String)
+    mut a = a_in
+    if let Some(_ifb97) = a.position (fn (x) = x == k)
+      mut i = _ifb97
+      a[i + 1] = v
+      ()
+    else
+      ()
+  _ca100 = do
+    mut a: Array[String] = a
+    mut k: String = "-hls_time"
+    mut v: String = "0.1"
+    if let Some(_ifb99) = a.position (fn (x) = x == k)
+      mut i = _ifb99
+      a[i + 1] = v
+      ()
+    else
+      ()
+  _ca100
+  if mode == "transcode"
+    mut gop = if (a.any (fn (x:String) = x == "hevc_vulkan")) == true then "1000" else "100000"
+    _ca102 = do
+      mut a: Array[String] = a
+      mut k: String = "-g"
+      mut v: String = gop
+      if let Some(_ifb101) = a.position (fn (x) = x == k)
+        mut i = _ifb101
+        a[i + 1] = v
+        ()
+      else
+        ()
+    _ca102
+    _ca104 = do
+      mut a: Array[String] = a
+      mut k: String = "-keyint_min"
+      mut v: String = gop
+      if let Some(_ifb103) = a.position (fn (x) = x == k)
+        mut i = _ifb103
+        a[i + 1] = v
+        ()
+      else
+        ()
+    _ca104
+    t
+    a.extend ["-force_key_frames", "expr:gte(t,n_forced*$VOD_SEGMENT)", "-sc_threshold", "0"]
+  a.extend ["-hls_segment_options", "use_editlist=0"]
+  a.extend ["-start_number", "$seg", out]
+
+impl Session
+  ## Segment `n` is there and made by the running ffmpeg (one left by an
+  ## earlier run is on a slightly different clock: never mixed in).
+  def vod_ready self v:Vod n:i64 -> bool
+    _le106 = v.runs.with_lock (fn (_mg105) = _mg105.last)
+    if _le106.is_none
+      return false
+    mut r_from = ((_le106.unwrap)).0
+    mut started = ((_le106.unwrap)).1
+    (n >= r_from) and (((fs.metadata (self.dir.join (seg_name n))).and_then (fn (m) = m.modified)).is_ok_and (fn (w) = w >= started))
+
+  ## Makes sure ffmpeg is making segment `n`: when it's behind where the
+  ## running ffmpeg started, or well past where it got, start it again there.
+  def vod_ensure self v:Vod n:i64 -> AppResult[()]
+    if self.vod_ready v n
+      return Ok ()
+    _tmp108 = fn (s:Session)
+      s.child.get.is_some_and fn (c:process.Child)
+        _ms107 = c.try_wait
+        (_ms107.is_ok) and ((_ms107.unwrap).is_none)
+    mut r_from = v.r_from.get
+    mut near = (n >= r_from) and ((n == r_from) or ((1..=4).any (fn (k) = (n >= k) and (self.vod_ready v (n - k)))))
+    mut _sc111 = near
+    if _sc111
+      _ca110 = do
+        mut s: Session = self
+        s.child.get.is_some_and fn (c:process.Child)
+          _ms109 = c.try_wait
+          (_ms109.is_ok) and ((_ms109.unwrap).is_none)
+      _sc111 = _ca110
+    if (_sc111 and true)
+      return Ok ()
+    mut _g = v.restarting.get
+    mut _sc115 = (self.vod_ready v n)
+    if not _sc115
+      mut _sc114 = (v.r_from.get == n)
+      if _sc114
+        _ca113 = do
+          mut s: Session = self
+          s.child.get.is_some_and fn (c:process.Child)
+            _ms112 = c.try_wait
+            (_ms112.is_ok) and ((_ms112.unwrap).is_none)
+        _sc114 = _ca113
+      _sc115 = _sc114
+    if (_sc115 and true)
+      return Ok ()
+    _ifl117 = self.child.with_lock (fn (_mg116) = _mg116.take)
+    if (_ifl117.is_some)
+      mut c = (_ifl117.unwrap)
+      c.start_kill
+    if self.ram
+      if let Ok(_ifb118) = fs.read_dir self.dir
+        mut entries = _ifb118
+        for e in entries.flatten
+          mut name = e.file_name
+          if name.starts_with "seg"
+            fs.remove_file e.path
+      self.played.store n 0
+    mut first = v.attempt.load 0
+    v.runs.with_lock (fn (_mg119) = _mg119.push (n, datetime.now_utc.timestamp_millis))
+    mut (child, _, attempt) = (start_ffmpeg_with v.probe v.path (v.seek_for n) v.audio v.mode self.dir v.req (Some (VodStart { seg: n, fresh: false, first_attempt: first })))?
+    v.attempt.store attempt 0
+    self.child.set (Some child)
+    self.paused.store false 0
+    v.r_from.set n
+    Ok ()
+
+
+impl Session
+  pub def touch self -> ()
+    self.last_access.set (os_monotonic_ms ())
+    if let Some(_ifb120) = self.torrent
+      mut t = _ifb120
+      torrent_stream.note_use t.hash
+
+
+@derive(Default)
+pub struct Sessions
+  map: Mutex[Dict[String, Session]]
+
+impl Sessions
+  pub def default -> Sessions
+    Sessions
+      map: Mutex.new (Dict {})
+  pub def default_val -> Sessions = Sessions.default
+
+impl Sessions
+  ## What's playing now: (title, episode) of every session.
+  pub def playing self -> Array[(Option[i64], Option[i64])]
+    (self.map.with_lock (fn (_mg121) = _mg121.values)).map (fn (s) = (s.title_id, s.episode_id))
+
+  ## The torrents being streamed now (their hashes).
+  pub def torrent_hashes self -> Array[String]
+    _call123 = (self.map.with_lock (fn (_mg122) = _mg122.values)).filter_map fn (s)
+      s.torrent.map (fn (t) = t.hash.to_lower)
+    _call123
+
+  pub def get self id:String -> Option[Session]
+    self.map.with_lock (fn (_mg124) = _mg124.get id)
+
+  def by_feed self secret:String -> Option[Session]
+    (self.map.with_lock (fn (_mg125) = _mg125.values)).find (fn (s) = s.feed == (Some secret))
+
+  def insert self s:Session -> ()
+    self.map.with_lock (fn (_mg126) = _mg126.insert s.id s)
+
+  pub def stop self id:String -> ()
+    mut removed = self.map.with_lock (fn (_mg127) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (_mg127.remove _rk)) (_mg127.get _rk)) id)
+    if let Some(_ifb128) = removed
+      mut s = _ifb128
+      _ifl130 = s.child.with_lock (fn (_mg129) = _mg129.take)
+      if (_ifl130.is_some)
+        mut c = (_ifl130.unwrap)
+        c.start_kill
+      fs.remove_dir_all s.dir
+      _ifl131 = s.subs_dir
+      mut _ifm132 = false
+      if not _ifm132
+        if (_ifl131.is_some)
+          mut d = (_ifl131.unwrap)
+          if (not ((self.map.with_lock (fn (_mg133) = _mg133.values)).any (fn (o) = o.subs_dir == (Some d))))
+            _ifm132 = true
+            fs.remove_dir_all d
+            forget_subs_dir d
+
+  ## Stop sessions nobody asked anything of for two minutes.
+  ## Keeps RAM sessions' ffmpeg paced (it may get ahead between requests).
+  pub def start_pacer self -> ()
+    me = self
+    _sp135 = fn ()
+      while true
+        sync.sleep_ms 500
+        mut ram: Array[Session] = (me.map.with_lock (fn (_mg134) = _mg134.values)).filter (fn (s) = s.ram)
+        for s in ram
+          s.ram_pace
+      ()
+    spawn _sp135
+
+  pub def start_reaper self -> ()
+    self.start_pacer
+    me = self
+    _sp139 = fn ()
+      while true
+        sync.sleep_ms (30 * 1000)
+        _call138 = (me.map.with_lock (fn (_mg136) = _mg136.values)).filter fn (s)
+          (s.last_access.with_lock (fn (_mg137) = _mg137.elapsed)) > (120 * 1000)
+        mut idle: Array[String] = _call138.map (fn (s) = s.id)
+        for id in idle
+          me.stop id
+      ()
+    spawn _sp139
+
+
+pub def routes -> Router[AppState]
+  ((((((((((Router.new.route "/api/play" (post play)).route "/api/play/{session}" (delete stop)).route "/api/stream/file/{id}" (get direct)).route "/api/stream/file/{id}/sub/{n}" (get subtitle)).route "/api/stream/remote/{session}" (get remote_file)).route "/api/stream/feed/{secret}" (get feed_file)).route "/api/stream/torrent/{hash}/status" (get torrent_status)).route "/api/stream/remote/{session}/sub/{n}" (get remote_subtitle)).route "/api/hls/{session}/{name}" (get hls_file)).route "/api/progress" (post progress)).route "/api/files/{id}/info" (get file_info)
+
+## What a file on the drive really is (ffprobe, remembered): picture,
+## codecs, HDR kind, size, bitrate, sound, and the release it came as.
+def file_info _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[json.Json]]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (grown_up user)?
+  _opt140 = (((sqlx.query "SELECT path, size, quality FROM media_files WHERE id = ? AND present = 1").bind id).fetch_optional state.db)?
+  mut row = (if (_opt140.is_some) == true then Ok (_opt140.unwrap) else Err AppError.NotFound)?
+  mut (path, size, quality) = (row.get_text_by "path", row.get_int_by "size", row.get_text_by "quality")
+  mut p = (probe state id path)?
+  mut release: Option[String] = (((sqlx.query_scalar "SELECT release FROM file_downloads WHERE path = ? AND release IS NOT NULL AND release != '' ORDER BY at DESC LIMIT 1").bind path).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  mut release = release.map (fn (n:String) = ((n.rsplit "    -    ").next ?? n).trim)
+  mut raw: Option[String] = (((sqlx.query_scalar "SELECT probe FROM media_files WHERE id = ?").bind id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+  _call141 = (raw.and_then (fn (r:String) = (json.try_parse r).ok)).and_then fn (v)
+    (v.get_opt "streams").and_then (fn (_jv:json.Json) = _jv.as_array)
+  _call142 = _call141.and_then fn (st:Array[json.Json])
+    st.find (fn (s:json.Json) = (sv s "codec_type") == "video")
+  _call143 = _call142.and_then fn (v:json.Json)
+    (v.get_opt "side_data_list").and_then (fn (_jv:json.Json) = _jv.as_array)
+  _call144 = _call143.and_then fn (l:Array[json.Json])
+    (l.find (fn (d:json.Json) = (sv d "side_data_type") == "DOVI configuration record")).and_then fn (d:json.Json)
+      (d.get_opt "dv_profile").and_then (fn (_jv:json.Json) = _jv.as_i64)
+  mut dv_profile = _call144
+  _mv148 = do
+    _ms145 = (dv_profile, p.hdr, p.dovi_only)
+    mut _mf146 = false
+    mut _mres147: Option[String] = None
+    if not _mf146
+      if ((_ms145.0.is_some) and (_ms145.2 == true))
+        mut n = (_ms145.0.unwrap)
+        _mf146 = true
+        _mres147 = Some ("Dolby Vision (profile $n, no HDR10)")
+    if not _mf146
+      if ((_ms145.0.is_some) and (_ms145.1 == true))
+        mut n = (_ms145.0.unwrap)
+        _mf146 = true
+        _mres147 = Some ("Dolby Vision (profile $n) + HDR10")
+    if not _mf146
+      if ((_ms145.0.is_some) and (_ms145.1 == false))
+        mut n = (_ms145.0.unwrap)
+        _mf146 = true
+        _mres147 = Some ("Dolby Vision (profile $n)")
+    if not _mf146
+      if ((_ms145.0.is_none) and (_ms145.1 == true))
+        _mf146 = true
+        _mres147 = Some ("HDR")
+    if not _mf146
+      _mf146 = true
+      _mres147 = Some ("SDR")
+    _mres147.unwrap
+  mut hdr = _mv148
+  _ifv149 = do
+    if p.bitrate > 0
+      p.bitrate
+    elif p.duration > 0.0
+      trunc_u64 (trunc_i32 ((((trunc_i64 size) as f64) * 8.0) / p.duration))
+    else
+      0
+  mut bitrate = _ifv149
+  _call150 = p.audio.map fn (_cp0)
+    mut a = _cp0.1
+    Dict { "codec": sv a "codec_name", "channels": (a.get_opt "channels").and_then (fn (_jv:json.Json) = _jv.as_u64), "language": tag a "language", "title": tag a "title" }
+  mut audio: Array[json.Json] = _call150
+  Ok (Json (Dict { "width": p.width, "height": p.height, "video_codec": p.video_codec, "pix_fmt": p.pix_fmt, "hdr": hdr, "size": size, "bitrate": bitrate, "duration": p.duration, "container": p.format, "audio": audio, "quality": quality, "release": release }))
+
+## A file on the drive this person may play (kids: by their family rules).
+def file_allowed state:AppState user:User file_id:i64 -> AppResult[()]
+  _ms151 = user.role
+  if not ((_ms151 == Role.Kid) or (_ms151 == Role.Guest))
+    return Ok ()
+  _opt152 = (((sqlx.query "SELECT title_id, episode_id FROM media_files WHERE id = ?").bind file_id).fetch_optional state.db)?
+  mut r = (if (_opt152.is_some) == true then Ok (_opt152.unwrap) else Err AppError.NotFound)?
+  family.check_play state user (r.get_opt_int_by "title_id") (r.get_opt_int_by "episode_id")
+
+def grown_up user:User -> AppResult[()]
+  _ifl153 = user.role
+  if ((_ifl153 == Role.Kid) or (_ifl153 == Role.Guest))
+    Err AppError.Forbidden
+  else
+    Ok ()
+
+## The file to play: a file, an episode's file or a movie's.
+def resolve state:AppState req:PlayRequest -> AppResult[(i64, String, Option[i64], Option[i64])]
+  _ifv157 = do
+    if let Some(_ifb154) = req.file_id
+      mut f = _ifb154
+      (((sqlx.query "SELECT id, path, title_id, episode_id FROM media_files WHERE id = ? AND present = 1").bind f).fetch_optional state.db)?
+    elif let Some(_ifb155) = req.episode_id
+      mut e = _ifb155
+      (((sqlx.query "SELECT id, path, title_id, episode_id FROM media_files WHERE episode_id = ? AND present = 1 ORDER BY size DESC LIMIT 1").bind e).fetch_optional state.db)?
+    elif let Some(_ifb156) = req.title_id
+      mut t = _ifb156
+      (((sqlx.query "SELECT id, path, title_id, episode_id FROM media_files WHERE title_id = ? AND episode_id IS NULL AND present = 1 ORDER BY size DESC LIMIT 1").bind t).fetch_optional state.db)?
+    else
+      None
+  mut row = _ifv157
+  mut row = (if (row.is_some) == true then Ok (row.unwrap) else Err (bad "Nothing on the drive to play for that."))?
+  Ok (row.get_int_by "id", row.get_text_by "path", row.get_opt_int_by "title_id", row.get_opt_int_by "episode_id")
+
+pub def ffmpeg_args p:Probe path:String start:f64 audio:i64 mode:String out:Path req:PlayRequest attempt:i64 -> Array[String]
+  mut a: Array[String] = ["-hide_banner", "-loglevel", "error", "-nostdin"]
+  _ifv172 = do
+    if req.caps.max_height > 0
+      _mn164 = req.caps.max_height
+      _mn165 = p.height
+      _mx166 = if (_mn164 < _mn165) == true then _mn164 else _mn165
+      _mx167 = 360
+      _tv168 = if (_mx166 > _mx167) == true then _mx166 else _mx167
+      _tv168
+    else
+      _mn169 = p.height
+      _mn170 = 2160
+      _tv171 = if (_mn169 < _mn170) == true then _mn169 else _mn170
+      _tv171
+  mut height = _ifv172
+  mut vk = ((mode == "transcode") and (attempt == 0)) and req.burn_subtitle.is_none
+  mut va = (((((mode == "transcode") and (attempt == 1)) and req.burn_subtitle.is_none) and (not p.hdr)) and (not p.dovi_only)) and (not req.crop)
+  if (vk and true)
+    a.extend (["-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"].map (fn (_s) = "$_s"))
+  elif (va and true)
+    a.extend (["-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi", "-hwaccel_device", "va"].map (fn (_s) = "$_s"))
+  if start > 0.0
+    a.extend ["-ss", "${_ben_fmt_float start 3}"]
+  if path.starts_with "http"
+    mut wait = if (path.contains "/api/stream/feed/") == true then "300000000" else "20000000"
+    a.extend (["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10", "-rw_timeout", wait].map (fn (_s) = "$_s"))
+  a.extend ["-i", path]
+  a.extend ["-map", "0:v:0", "-map", "0:a:$audio?"]
+  if mode == "remux"
+    a.extend (["-c:v", "copy"].map (fn (_s) = "$_s"))
+    if p.video_codec == "hevc"
+      a.extend (["-tag:v", "hvc1"].map (fn (_s) = "$_s"))
+  else
+    mut dv_hdr10 = ((vk and p.dovi_only) and req.caps.hdr) and req.caps.hevc
+    mut out_w = if (p.height > 0) == true then (((trunc_u64 p.width) * (trunc_u64 height)) / (trunc_u64 p.height)) else 0
+    _mx173 = trunc_u64 height
+    _mx174 = (out_w * 9) / 16
+    mut tier = if (_mx173 > _mx174) == true then _mx173 else _mx174
+    _mv178 = do
+      _ms175 = tier
+      mut _mf176 = false
+      mut _mres177: Option[u64] = None
+      if not _mf176
+        mut t = _ms175
+        if (t >= 2000)
+          _mf176 = true
+          _mres177 = Some (if (dv_hdr10) == true then 40000000 else 20000000)
+      if not _mf176
+        mut t = _ms175
+        if (t >= 1000)
+          _mf176 = true
+          _mres177 = Some (if (dv_hdr10) == true then 15000000 else 8000000)
+      if not _mf176
+        mut t = _ms175
+        if (t >= 700)
+          _mf176 = true
+          _mres177 = Some (4000000)
+      if not _mf176
+        _mf176 = true
+        _mres177 = Some (2000000)
+      _mres177.unwrap
+    mut bitrate: u64 = _mv178
+    _ifv182 = do
+      if req.caps.max_bitrate > 0
+        _mn180 = (req.caps.max_bitrate * 9) / 10
+        _tv181 = if (bitrate < _mn180) == true then bitrate else _mn180
+        _tv181
+      else
+        bitrate
+    mut bitrate = _ifv182
+    mut tonemap = if (p.hdr or p.dovi_only) == true then ":tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709" else ""
+    if (dv_hdr10 and true)
+      a.extend ["-vf", "libplacebo=w=-2:h=$height:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:format=p010", "-c:v", "hevc_vulkan", "-tag:v", "hvc1"]
+      a.extend (["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"].map (fn (_s) = "$_s"))
+    elif (vk and true)
+      a.extend ["-vf", "libplacebo=w=-2:h=$height$tonemap:format=nv12", "-c:v", "h264_vulkan"]
+    elif (va and true)
+      a.extend ["-vf", "scale_vaapi=w=-2:h=$height:format=nv12", "-c:v", "h264_vaapi"]
+    else
+      mut chain = "scale=-2:$height"
+      if p.hdr and (not req.caps.hdr)
+        chain += ",tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p"
+      else
+        chain += ",format=yuv420p"
+      _m183 = req.burn_subtitle
+      match _m183
+        Some(s) ->
+          mut s = s
+          a.extend ["-filter_complex", "[0:v:0][0:s:$s]overlay,$chain[v]"]
+          if let Some(_ifb184) = a.position (fn (x) = x == "0:v:0")
+            mut pos = _ifb184
+            a[pos] = "[v]"
+        None ->
+          a.extend ["-vf", chain]
+      a.extend (["-c:v", "libx264", "-preset", "veryfast"].map (fn (_s) = "$_s"))
+    a.extend ["-b:v", "$bitrate", "-maxrate", "${(bitrate * 3) / 2}", "-bufsize", "${bitrate * 2}"]
+    a.extend (["-g", "48", "-keyint_min", "48"].map (fn (_s) = "$_s"))
+  mut codec = ((p.audio.get audio).map (fn (_cp0) = sv _cp0.1 "codec_name")) ?? ""
+  if mode == "remux"
+    _ifl185 = codec
+    if ((_ifl185 == "aac") or (_ifl185 == "mp3"))
+      a.extend (["-c:a", "copy"].map (fn (_s) = "$_s"))
+    else
+      a.extend (["-c:a", "aac", "-ac", "2", "-b:a", "192k"].map (fn (_s) = "$_s"))
+  else
+    a.extend (["-c:a", "aac", "-ac", "2", "-b:a", "192k"].map (fn (_s) = "$_s"))
+  a.extend (["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4", "-hls_flags", "independent_segments+temp_file", "-hls_fmp4_init_filename", "init.mp4"].map (fn (_s) = "$_s"))
+  a.extend ["-hls_segment_filename", out.join "seg%05d.m4s", out.join "index.m3u8"]
+  a
+
+## Where a VOD session's ffmpeg starts: segment `seg`; `fresh` empties the
+## folder first (a restart keeps the segments already made).
+struct VodStart
+  seg: i64
+  fresh: bool
+  first_attempt: i64
+
+## Start ffmpeg, GPU first, falling back; returns once the playlist exists.
+def start_ffmpeg p:Probe path:String start:f64 audio:i64 mode:String dir:Path req:PlayRequest -> AppResult[(process.Child, String)]
+  (start_ffmpeg_with p path start audio mode dir req None).map (fn (_cp0) = (_cp0.0, _cp0.1))
+
+## Start ffmpeg (for a VOD session: at a segment, ready once that segment
+## exists); returns the encoder attempt that worked too.
+def start_ffmpeg_with p:Probe path:String start:f64 audio:i64 mode:String dir:Path req:PlayRequest vod:Option[VodStart] -> AppResult[(process.Child, String, i64)]
+  mut attempts = if (mode == "remux") == true then 1 else 3
+  mut last_err = ""
+  _call188 = vod.map fn (v:VodStart)
+    _mn186 = v.first_attempt
+    _mn187 = attempts - 1
+    if (_mn186 < _mn187) == true then _mn186 else _mn187
+  for attempt in (_call188 ?? 0)..attempts
+    if vod.is_none_or (fn (v:VodStart) = v.fresh)
+      fs.remove_dir_all dir
+    (fs.mkdir_p dir)?
+    mut args = ffmpeg_args p path start audio mode dir req attempt
+    if let Some(_ifb189) = vod
+      mut v = _ifb189
+      vod_args args v.seg start mode
+    mut child = (((((((process.Command.new ffmpeg).args args).stdin 2).stdout 2).stderr 1).kill_on_drop true).spawn.map_err (fn (e) = "can't run ffmpeg: $e"))?
+    _mv190 = do
+      match vod
+        Some(v) ->
+          mut v = v
+          dir.join (seg_name v.seg)
+        None -> dir.join "index.m3u8"
+    mut playlist = _mv190
+    mut torrent = path.contains "/api/stream/feed/"
+    mut deadline = (os_monotonic_ms ()) + ((if (torrent) == true then 240 else 30) * 1000)
+    while true
+      if (fs.metadata playlist).is_ok
+        _mv194 = do
+          _ms191 = (mode, attempt)
+          mut _mf192 = false
+          mut _mres193: Option[String] = None
+          if not _mf192
+            if ((_ms191.0 == "remux"))
+              _mf192 = true
+              _mres193 = Some ("remux")
+          if not _mf192
+            if ((_ms191.1 == 0))
+              _mf192 = true
+              _mres193 = Some ("GPU, Vulkan")
+          if not _mf192
+            if ((_ms191.1 == 1))
+              _mf192 = true
+              _mres193 = Some ("GPU, VAAPI")
+          if not _mf192
+            _mf192 = true
+            _mres193 = Some ("CPU")
+          _mres193.unwrap
+        mut how = _mv194
+        return Ok (child, how, attempt)
+      _ifl195 = child.try_wait
+      if ((_ifl195.is_ok) and ((_ifl195.unwrap).is_some))
+        mut err = ""
+        _ifl196 = child.stderr.take
+        if (_ifl196.is_some)
+          mut e = (_ifl196.unwrap)
+          e.read_to_string err
+        last_err = ((str_lines err).rev.take 3).join " / "
+        log.warn "ffmpeg attempt $attempt for $path failed: $last_err"
+        break
+      if (os_monotonic_ms ()) > deadline
+        child.start_kill
+        if (torrent and true)
+          return Err (bad "The torrent is coming in too slowly to play. Try another release (more seeders), or Download it.")
+        last_err = "ffmpeg took too long to start"
+        break
+      sync.sleep_ms 150
+  Err (bad "Couldn't start the video: $last_err")
+
+def play _arg0:State[AppState] user:User _arg2:Json[PlayRequest] -> AppResult[Json[PlayInfo]]
+  mut state = _arg0.inner
+  mut req = _arg2.inner
+  Ok (Json ((start state user req)?))
+
+## Decides how to play something for a device and starts the stream (shared
+## with the Jellyfin API).
+pub def start state:AppState user:User req:PlayRequest -> AppResult[PlayInfo]
+  if req.source.is_some
+    (grown_up user)?
+  mut remote = req.source.is_some
+  mut private = req.private and (User.may_go_private user.role)
+  mut session_id = auth.new_token[:20]
+  mut feed = auth.new_token
+  _mv198 = do
+    _m197 = req.source
+    match _m197
+      Some(src) ->
+        mut src = src
+        (resolve_remote state req src feed user.id private)?
+      None ->
+        mut (f, p, t, e) = (resolve state req)?
+        (f, p, t, e, None, [])
+  mut (file_id, path, title_id, episode_id, torrent, in_pack) = _mv198
+  if torrent.is_some
+    state.sessions.insert (Session { id: session_id, user: user.id, dir: session_dir state session_id remote, child: Mutex.new None, last_access: Mutex.new (os_monotonic_ms ()), remote: Some path, title_id: title_id, episode_id: episode_id, torrent: torrent, feed: Some feed, private: private, vod: None, ram: remote, played: sync.AtomicUsize.new 0, paused: sync.AtomicBool.new false, subs_dir: if (remote) == true then Some (remote_subs_dir state path) else None })
+  (family.check_play state user title_id episode_id)?
+  if (user.tracked and (not private)) and (req.start.is_none or (req.start == (Some 0.0)))
+    mut device: String = ((((sqlx.query_scalar "SELECT device FROM sessions WHERE id = ?").bind user.session_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?) ?? ""
+    family.record_play state user.id (if (episode_id.is_some) == true then None else title_id) episode_id device 0.0
+  _mv200 = do
+    _m199 = if (remote) == true then (probe_url path (if (torrent.is_some) == true then 240 else 45)) else (probe state file_id path)
+    match _m199
+      Ok(p) ->
+        mut p = p
+        p
+      Err(e) ->
+        mut e = e
+        state.sessions.stop session_id
+        return Err e
+        ()
+  mut p = _mv200
+  _mv207 = do
+    _m201 = req.start
+    match _m201
+      Some(s) ->
+        mut s = s
+        _mx202 = 0.0
+        if (s > _mx202) == true then s else _mx202
+      None ->
+        _mv206 = do
+          _ms203 = (episode_id, title_id)
+          mut _mf204 = false
+          mut _mres205: Option[Option[i64]] = None
+          if not _mf204
+            if ((_ms203.0.is_some))
+              mut e = (_ms203.0.unwrap)
+              _mf204 = true
+              _mres205 = Some (((((sqlx.query_scalar "SELECT position FROM watch_state WHERE user_id = ? AND episode_id = ?").bind user.id).bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+          if not _mf204
+            if ((_ms203.0.is_none) and (_ms203.1.is_some))
+              mut t = (_ms203.1.unwrap)
+              _mf204 = true
+              _mres205 = Some (((((sqlx.query_scalar "SELECT position FROM watch_state WHERE user_id = ? AND title_id = ?").bind user.id).bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+          if not _mf204
+            _mf204 = true
+            _mres205 = Some (None)
+          _mres205.unwrap
+        mut pos: Option[i64] = _mv206
+        ((pos.filter (fn (p) = p >= (trunc_i64 RESUME_MIN))).map (fn (p) = (trunc_i64 p) as f64)) ?? 0.0
+  mut start = _mv207
+  mut default_audio = (p.audio.position (fn (_cp0) = disposition _cp0.1 "default")) ?? 0
+  _ss208 = p.audio.length
+  _ss209 = 1
+  _mn210 = req.audio ?? default_audio
+  _mn211 = if (_ss208 > _ss209) == true then (_ss208 - _ss209) else 0
+  mut audio = if (_mn210 < _mn211) == true then _mn210 else _mn211
+  _call212 = (p.audio.get audio).map fn (_cp0)
+    mut s = _cp0.1
+    (sv s "codec_name", trunc_u32 (((s.get_opt "channels").and_then (fn (_jv:json.Json) = _jv.as_u64)) ?? 2))
+  mut (acodec, achannels) = _call212 ?? ""
+  mut video_reason = video_ok req.caps p
+  _ifv217 = do
+    if req.burn_subtitle.is_some
+      ("transcode", "burning in an image subtitle")
+    elif req.crop
+      ("transcode", "cropping black bars")
+    elif req.force_transcode
+      ("transcode", "asked for a lower quality")
+    elif let Some(_ifb213) = video_reason
+      mut r = _ifb213
+      ("transcode", r)
+    elif not (container_ok req.caps p.format)
+      _fmt214 = (p.format.split ",").next ?? "these"
+      ("remux", "this device can't open $_fmt214 files; repackaging")
+    else
+      mut _sc216 = ((not req.caps.mkv) and (p.video_codec == "hevc"))
+      if _sc216
+        _ms215 = p.video_tag
+        _sc216 = (not ((_ms215 == "hvc1") or (_ms215 == "dvh1")))
+      if (_sc216 and true)
+        ("remux", "retagging HEVC as hvc1 for this device")
+      elif not (audio_ok req.caps acodec achannels)
+        ("remux", "this device can't play ${acodec.to_upper} audio; converting the sound only")
+      elif audio != default_audio
+        ("remux", "a different audio track was picked")
+      else
+        ("direct", "Playing the file as it is")
+  mut (mode, reason) = _ifv217
+  mut vod_on = false
+  _ifv220 = do
+    if (mode == "direct") and remote
+      state.sessions.insert (Session { id: session_id, user: user.id, dir: session_dir state session_id remote, child: Mutex.new None, last_access: Mutex.new (os_monotonic_ms ()), remote: Some path, title_id: title_id, episode_id: episode_id, torrent: torrent, feed: Some feed, private: private, vod: None, ram: remote, played: sync.AtomicUsize.new 0, paused: sync.AtomicBool.new false, subs_dir: if (remote) == true then Some (remote_subs_dir state path) else None })
+      ("/api/stream/remote/$session_id?k=$feed", false, "direct", 0.0)
+    elif mode == "direct"
+      ("/api/stream/file/$file_id", false, "direct", 0.0)
+    else
+      mut dir = session_dir state session_id remote
+      mut bounds = if (req.vod_hls) == true then (vod_bounds path mode p.duration) else None
+      _mv219 = do
+        match bounds
+          Some(bounds) ->
+            mut bounds = bounds
+            mut v = Vod { bounds: bounds, probe: p, path: path, audio: audio, mode: mode, req: req, attempt: sync.AtomicUsize.new 0, r_from: Mutex.new 0, restarting: Mutex.new (), runs: Mutex.new [], scales: None, subs: None, bandwidth: if (mode == "remux") == true then p.bitrate else (vod_bitrate p req), size: if (mode == "remux") == true then (p.width, p.height) else (vod_size p req) }
+            mut seg = v.segment_at start
+            v.runs.with_lock (fn (_mg218) = _mg218.push (seg, datetime.now_utc.timestamp_millis))
+            mut (child, how, attempt) = (start_ffmpeg_with p path (v.seek_for seg) audio mode dir req (Some (VodStart { seg: seg, fresh: true, first_attempt: 0 })))?
+            v.attempt = sync.AtomicUsize.new attempt
+            v.r_from = Mutex.new seg
+            (child, how, Some v)
+          None ->
+            mut (child, how) = (start_ffmpeg p path start audio mode dir req)?
+            (child, how, None)
+      mut (child, how, vod) = _mv219
+      vod_on = vod.is_some
+      state.sessions.insert (Session { id: session_id, user: user.id, dir: dir, child: Mutex.new (Some child), last_access: Mutex.new (os_monotonic_ms ()), remote: if (remote) == true then Some path else None, title_id: title_id, episode_id: episode_id, torrent: torrent, feed: Some feed, private: private, vod: vod, ram: remote, played: sync.AtomicUsize.new 0, paused: sync.AtomicBool.new false, subs_dir: if (remote) == true then Some (remote_subs_dir state path) else None })
+      mut playlist = "index.m3u8"
+      ("/api/hls/$session_id/$playlist", true, how, if (vod_on) == true then 0.0 else start)
+  mut (url, hls, how, stream_start) = _ifv220
+  log.info "play: session=$session_id mode=$mode how=$how vod=$vod_on remote=$remote codec=${p.video_codec} tag=${p.video_tag} pix_fmt=${p.pix_fmt} ${p.width}x${p.height} hdr=${p.hdr} dovi_only=${p.dovi_only} format=${p.format}"
+  _call221 = p.audio.map fn (_cp0)
+    mut i = _cp0.0
+    mut s = _cp0.1
+    MediaTrack { index: i, language: tag s "language", title: tag s "title", codec: sv s "codec_name", channels: ((s.get_opt "channels").and_then (fn (_jv:json.Json) = _jv.as_u64)).map (fn (c) = trunc_u32 c), default: disposition s "default", forced: false, url: None, image: false }
+  mut audio_tracks = _call221
+  _call224 = p.subs.map fn (_cp0)
+    mut i = _cp0.0
+    mut s = _cp0.1
+    mut codec = sv s "codec_name"
+    mut image = is_image_sub codec
+    _tmp222 = fn ()
+      mut base = if (remote) == true then "/api/stream/remote/$session_id/sub/$i" else "/api/stream/file/$file_id/sub/$i"
+      if stream_start > 0.0
+        "$base?offset=${_ben_fmt_float stream_start 3}"
+      else
+        base
+    _blk223 = do
+      mut base = if (remote) == true then "/api/stream/remote/$session_id/sub/$i" else "/api/stream/file/$file_id/sub/$i"
+      if stream_start > 0.0
+        "$base?offset=${_ben_fmt_float stream_start 3}"
+      else
+        base
+    MediaTrack { index: i, language: tag s "language", title: tag s "title", codec: codec, channels: None, default: disposition s "default", forced: disposition s "forced", url: if ((not image)) == true then Some _blk223 else None, image: image }
+  mut subtitles = _call224
+  mut subtitles: Array[MediaTrack] = subtitles
+  if not remote
+    mut saved: Array[(i64, String, bool, bool, String)] = (((sqlx.query_as "SELECT id, language, hi, forced, provider FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced").bind file_id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_bool 3, _row.get_text 4)))?
+    for _for225 in saved.enumerate
+      mut k = _for225.0
+      mut id = (_for225.1).0
+      mut lang = (_for225.1).1
+      mut hi = (_for225.1).2
+      mut forced = (_for225.1).3
+      mut provider = (_for225.1).4
+      mut base = "/api/subtitles/saved/$id/vtt"
+      _fmt226 = if (hi) == true then " SDH" else ""
+      _fmt227 = if (forced) == true then " (forced)" else ""
+      _fmt228 = if (provider == "disk") == true then "file" else provider
+      subtitles.push (MediaTrack { index: 2000 + k, language: lang, title: "${subtitles.language_name lang}$_fmt226$_fmt227 · $_fmt228", codec: "saved", channels: None, default: false, forced: forced, url: Some (if (stream_start > 0.0) == true then "$base?offset=${_ben_fmt_float stream_start 3}" else base), image: false })
+  if (vod_on and true)
+    if let Some(_ifb229) = state.sessions.get session_id
+      mut s = _ifb229
+      if let Some(_ifb230) = s.vod
+        mut v = _ifb230
+        _call232 = (subtitles.filter (fn (t:MediaTrack) = not t.image)).filter_map fn (t:MediaTrack)
+          _ifv231 = do
+            if not t.title.is_empty
+              t.title
+            elif not t.language.is_empty
+              subtitles.language_name t.language
+            else
+              "Subtitles ${t.index + 1}"
+          mut name = _ifv231
+          t.url.map (fn (url) = VodSub { name: name, language: t.language, default: t.default, forced: t.forced, url: url })
+        mut list = _call232
+        v.subs.set list
+    if not remote
+      mut text: Array[i64] = (p.subs.filter (fn (_cp0) = not (is_image_sub (sv _cp0.1 "codec_name")))).map (fn (_cp0) = _cp0.0)
+      extract_local_subs path (state.config.data_dir.join "subtitles") file_id text
+  _mv233 = do
+    match title_id
+      Some(t) ->
+        mut t = t
+        (((sqlx.query "SELECT title, poster, fanart FROM titles WHERE id = ?").bind t).fetch_optional state.db)?
+      None -> None
+  mut t = _mv233
+  _mv241 = do
+    match episode_id
+      Some(e) ->
+        mut e = e
+        mut ep = (((sqlx.query "SELECT title_id, season, number, name FROM episodes WHERE id = ?").bind e).fetch_one state.db)?
+        mut (tid, season, number) = (ep.get_int_by "title_id", ep.get_int_by "season", ep.get_int_by "number")
+        mut key = (season * 10000) + number
+        _tmp234 = fn (next:bool)
+          mut (cmp, order) = if (next) == true then (">", "ASC") else ("<", "DESC")
+          "SELECT e.id FROM episodes e WHERE e.title_id = ? AND e.season > 0 AND e.season * 10000 + e.number $cmp ?\n                     AND EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e.id AND f.present = 1)\n                     ORDER BY e.season * 10000 + e.number $order LIMIT 1"
+        _ca235 = do
+          mut next: bool = true
+          mut (cmp, order) = if (next) == true then (">", "ASC") else ("<", "DESC")
+          "SELECT e.id FROM episodes e WHERE e.title_id = ? AND e.season > 0 AND e.season * 10000 + e.number $cmp ?\n                     AND EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e.id AND f.present = 1)\n                     ORDER BY e.season * 10000 + e.number $order LIMIT 1"
+        mut on_drive_next: Option[i64] = ((((sqlx.query_scalar _ca235).bind tid).bind key).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+        _ca236 = do
+          mut next: bool = false
+          mut (cmp, order) = if (next) == true then (">", "ASC") else ("<", "DESC")
+          "SELECT e.id FROM episodes e WHERE e.title_id = ? AND e.season > 0 AND e.season * 10000 + e.number $cmp ?\n                     AND EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = e.id AND f.present = 1)\n                     ORDER BY e.season * 10000 + e.number $order LIMIT 1"
+        mut on_drive_prev: Option[i64] = ((((sqlx.query_scalar _ca236).bind tid).bind key).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+        mut (next, prev, next_source, previous_source) = (on_drive_next, on_drive_prev, None, None)
+        if not in_pack.is_empty
+          mut all: Array[(i64, i64, i64)] = (((sqlx.query_as "SELECT id, season, number FROM episodes WHERE title_id = ? AND season > 0").bind tid).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_int 2)))?
+          _tmp237 = fn (id:i64)
+            (all.find (fn (e:(i64, i64, i64)) = e.0 == id)).map (fn (e:(i64, i64, i64)) = (e.1 * 10000) + e.2)
+          mut order = _tmp237
+          mut packed: Array[(i64, i64)] = (all.filter (fn (e:(i64, i64, i64)) = in_pack.contains (e.1, e.2))).map (fn (e:(i64, i64, i64)) = ((e.1 * 10000) + e.2, e.0))
+          _ifl238 = (packed.filter (fn (_cp0) = _cp0.0 > key)).min
+          if (_ifl238.is_some)
+            mut k = ((_ifl238.unwrap)).0
+            mut id = ((_ifl238.unwrap)).1
+            if (on_drive_next.and_then order).is_none_or (fn (d) = d > k)
+              (next, next_source) = (Some id, req.source)
+          _ifl239 = (packed.filter (fn (_cp0) = _cp0.0 < key)).max
+          if (_ifl239.is_some)
+            mut k = ((_ifl239.unwrap)).0
+            mut id = ((_ifl239.unwrap)).1
+            if (on_drive_prev.and_then order).is_none_or (fn (d) = d < k)
+              (prev, previous_source) = (Some id, req.source)
+        _fmt240 = ep.get_text_by "name"
+        (Some "S${_ben_fmt_dec (season as i64) 2}E${_ben_fmt_dec (number as i64) 2} · $_fmt240", next, prev, next_source, previous_source)
+      None -> (None, None, None, None, None)
+  mut (subtitle, next, prev, next_source, previous_source) = _mv241
+  mut subtitle_language = wanted_subtitles state user.id
+  mut audio_lang = ((p.audio.get audio).map (fn (_cp0) = tag _cp0.1 "language")) ?? ""
+  mut subtitle_pick = pick_subtitle subtitles subtitle_language audio_lang
+  if (private and true)
+    log.info ("${mode how "playing privately"}")
+  else
+    log.info ("file=${file_id} " + "${mode how "playing {path}: {reason}"}")
+  Ok (PlayInfo { session: session_id, method: mode, reason: if (mode == "direct") == true then reason else "$reason ($how)", url: url, hls: hls, start: stream_start, resume: start, vod: vod_on, duration: p.duration, audio: audio_tracks, audio_selected: audio, subtitles: subtitles, title: (t.map (fn (r) = r.get_text_by "title")) ?? "", subtitle: subtitle, title_id: title_id, episode_id: episode_id, file_id: file_id, next_episode: next, previous_episode: prev, next_source: next_source, previous_source: previous_source, poster: t.and_then (fn (r) = r.get_opt_text_by "poster"), fanart: t.and_then (fn (r) = r.get_opt_text_by "fanart"), width: p.width, height: p.height, subtitle_pick: subtitle_pick, subtitle_language: subtitle_language })
+
+## The person's subtitle language when they want subtitles on ("eng"), else
+## "". Their own choice, else the server's first subtitle language.
+pub def wanted_subtitles state:AppState user_id:i64 -> String
+  mut row: Option[(String, String)] = (((sqlx.query_as "SELECT subtitles, subtitle_language FROM users WHERE id = ?").bind user_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1))).ok.flatten
+  _mv248 = do
+    _ms242 = row
+    mut _mf243 = false
+    mut _mres244: Option[String] = None
+    if not _mf243
+      if (_ms242.is_some)
+        mut on = ((_ms242.unwrap)).0
+        mut lang = ((_ms242.unwrap)).1
+        if (on == "on")
+          _mf243 = true
+          _ifv247 = do
+            if lang.trim.is_empty
+              _opt246 = (state.settings.list "subtitles.languages").next
+              _opt246 ?? "eng"
+            else
+              lang
+          mut lang = _ifv247
+          _mres244 = Some ((subtitles.files.lang3 lang) ?? lang)
+    if not _mf243
+      _mf243 = true
+      _mres244 = Some ("")
+    _mres244.unwrap
+  _mv248
+
+## The subtitle to start with. With a language wanted: the file's own text
+## track in it (full before forced, plain before SDH, the file's default
+## first), then a saved one, then a picture one. Without: forced subtitles
+## in the audio's language (the foreign bits of an English film). Never the
+## file's default track just for being default (a MULTi release flags its
+## French subtitles default).
+pub def pick_subtitle subs:Array[MediaTrack] want:String audio_lang:String -> Option[i64]
+  _tmp249 = fn (t:MediaTrack)
+    mut l = t.title.to_lower
+    ((l.contains "sdh") or (l.contains "hearing")) or ((l.split (fn (c:String) = not c.is_alphanumeric)).any (fn (w) = (w == "hi") or (w == "cc")))
+  _tmp251 = fn (t:MediaTrack)
+    _ca250 = do
+      mut t: MediaTrack = t
+      mut l = t.title.to_lower
+      ((l.contains "sdh") or (l.contains "hearing")) or ((l.split (fn (c:String) = not c.is_alphanumeric)).any (fn (w) = (w == "hi") or (w == "cc")))
+    (t.image, t.codec == "saved", t.forced, _ca250, not t.default, t.index)
+  if not want.is_empty
+    _call253 = subs.filter fn (t:MediaTrack)
+      _ca252 = do
+        mut t: MediaTrack = t
+        (subtitles.files.lang3 t.language) ?? ""
+      _ca252 == want
+    mut best: Array[MediaTrack] = _call253
+    best.sort_by_key fn (t)
+      _ca255 = do
+        mut t: MediaTrack = t
+        _ca254 = do
+          mut t: MediaTrack = t
+          mut l = t.title.to_lower
+          ((l.contains "sdh") or (l.contains "hearing")) or ((l.split (fn (c:String) = not c.is_alphanumeric)).any (fn (w) = (w == "hi") or (w == "cc")))
+        (t.image, t.codec == "saved", t.forced, _ca254, not t.default, t.index)
+      _ca255
+    return (best.find (fn (t:MediaTrack) = not t.forced)).map (fn (t:MediaTrack) = t.index)
+  mut audio = (subtitles.files.lang3 audio_lang) ?? ""
+  _call261 = subs.filter fn (t:MediaTrack)
+    mut _sc260 = t.forced
+    if _sc260
+      mut _sc257 = audio.is_empty
+      if not _sc257
+        _ca256 = do
+          mut t: MediaTrack = t
+          (subtitles.files.lang3 t.language) ?? ""
+        _sc257 = (_ca256 == audio)
+      mut _sc259 = _sc257
+      if not _sc259
+        _ca258 = do
+          mut t: MediaTrack = t
+          (subtitles.files.lang3 t.language) ?? ""
+        _sc259 = _ca258.is_empty
+      _sc260 = _sc259
+    _sc260
+  mut forced: Array[MediaTrack] = _call261
+  forced.sort_by_key fn (t)
+    _ca263 = do
+      mut t: MediaTrack = t
+      _ca262 = do
+        mut t: MediaTrack = t
+        mut l = t.title.to_lower
+        ((l.contains "sdh") or (l.contains "hearing")) or ((l.split (fn (c:String) = not c.is_alphanumeric)).any (fn (w) = (w == "hi") or (w == "cc")))
+      (t.image, t.codec == "saved", t.forced, _ca262, not t.default, t.index)
+    _ca263
+  forced.first.map (fn (t:MediaTrack) = t.index)
+
+const VIDEO_EXT: Array[String] = ["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"]
+## A release on Premiumize: the file in it to play, as a direct link.
+## The last part: the episodes (season, number) in the release, for Up Next.
+type Resolved = (i64, String, Option[i64], Option[i64], Option[TorrentFile], Array[(i64, i64)])
+## A release to stream: from Premiumize when it has it, else as a torrent through qBittorrent.
+def resolve_remote state:AppState req:PlayRequest src:SourceRef feed:String user:i64 private:bool -> AppResult[Resolved]
+  _mv267 = do
+    _ms264 = (req.episode_id, req.title_id)
+    mut _mf265 = false
+    mut _mres266 = None
+    if not _mf265
+      if ((_ms264.0.is_some))
+        mut e = (_ms264.0.unwrap)
+        _mf265 = true
+        _mres266 = Some (((((sqlx.query_scalar "SELECT title_id FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?, Some e))
+    if not _mf265
+      if ((_ms264.0.is_none))
+        mut t = _ms264.1
+        _mf265 = true
+        _mres266 = Some ((t, None))
+    _mres266.unwrap
+  mut (title_id, episode_id) = _mv267
+  _mv268 = do
+    match episode_id
+      Some(e) ->
+        mut e = e
+        Some ((((sqlx.query_as "SELECT season, number FROM episodes WHERE id = ?").bind e).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?)
+      None -> None
+  mut episode: Option[(i64, i64)] = _mv268
+  mut src = ((indexers.resolve_source state src).map_err (fn (e) = bad "Couldn't get the link for that release: $e"))?
+  _opt269 = src.magnet.or_else (fn () = src.download)
+  mut link = (if (_opt269.is_some) == true then Ok (_opt269.unwrap) else Err (bad "That release has no link."))?
+  mut key = debrid.key state
+  mut why_not_debrid = ""
+  if not key.is_empty
+    _m270 = state.debrid.api.directdl key link
+    match _m270
+      Ok(files) ->
+        mut files = files
+        _call271 = files.filter fn (f)
+          (f.path.rsplit ".").next.is_some_and (fn (x) = VIDEO_EXT.contains x.to_lower)
+        mut videos: Array[RemoteFile] = _call271.filter (fn (f) = (not (f.path.to_lower.contains "sample")) or (files.length == 1))
+        _mv277 = do
+          _ms272 = episode
+          mut _mf273 = false
+          mut _mres274: Option[RemoteFile] = None
+          if not _mf273
+            if (_ms272.is_some)
+              mut season = ((_ms272.unwrap)).0
+              mut number = ((_ms272.unwrap)).1
+              _mf273 = true
+              _opt275 = (videos.find (fn (f:RemoteFile) = (library.scan.episode_number ((f.path.rsplit "/").next ?? f.path)) == (Some (season, number)))).or_else (fn () = if (videos.length == 1) == true then videos.first else None)
+              _mres274 = Some ((if (_opt275.is_some) == true then Ok (_opt275.unwrap) else Err (bad "S${_ben_fmt_dec (season as i64) 2}E${_ben_fmt_dec (number as i64) 2} isn't in that release."))?)
+          if not _mf273
+            if (_ms272.is_none)
+              _mf273 = true
+              _opt276 = videos.max_by_key (fn (f) = f.size)
+              _mres274 = Some ((if (_opt276.is_some) == true then Ok (_opt276.unwrap) else Err (bad "No video in that release."))?)
+          _mres274.unwrap
+        mut pick = _mv277
+        if (private and true)
+          hash = ((src.infohash.or_else (fn () = premiumize.magnet_hash link)).map (fn (h) = h.to_lower)) ?? ""
+          state_cap = state
+          key_cap = key
+          link_cap = link
+          _sp278 = fn ()
+            debrid.forget_private state_cap key_cap link_cap hash
+          spawn _sp278
+          log.info "streaming privately from Premiumize"
+        else
+          log.info "streaming ${pick.path} from Premiumize (${src.title})"
+        mut in_pack: Array[(i64, i64)] = videos.filter_map (fn (f:RemoteFile) = library.scan.episode_number ((f.path.rsplit "/").next ?? f.path))
+        return Ok (0, pick.link, title_id, episode_id, None, in_pack)
+      Err(e) ->
+        mut e = e
+        why_not_debrid = e
+    if req.debrid_only
+      return Err (bad "Premiumize doesn't have that one ready ($why_not_debrid). Pick one marked Ready.")
+    return Err (fetch_to_cloud state src link why_not_debrid user private)
+  if req.debrid_only
+    return Err (bad "Streams here come from Premiumize only: add its key in Server Settings › Downloads.")
+  _call280 = (torrent_stream.start state src episode).map_err fn (e)
+    _fmt279 = if (why_not_debrid.is_empty) == true then "" else " (Premiumize: $why_not_debrid)"
+    bad "Couldn't stream that torrent: $e$_fmt279"
+  mut file = _call280?
+  mut port = (state.config.listen.rsplit ":").next ?? "8797"
+  Ok (0, "http://127.0.0.1:$port/api/stream/feed/$feed", title_id, episode_id, Some file, [])
+
+## A release Premiumize doesn't have yet: its cloud-only transfer (started
+## now, or the one already running), as "still fetching", or why it can't.
+def fetch_to_cloud state:AppState src:SourceRef link:String why_not_cached:String user:i64 private:bool -> AppError
+  mut hash = (src.infohash.or_else (fn () = premiumize.magnet_hash link)).map (fn (h) = h.to_lower)
+  _tmp281 = fn ()
+    ((((sqlx.query_as "SELECT state, name, cloud_progress, error FROM debrid_downloads\n             WHERE provider = ? AND (src = ? OR (hash IS NOT NULL AND lower(hash) = ?)) ORDER BY id DESC LIMIT 1").bind debrid.PROVIDER).bind link).bind (hash ?? "")).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1, _row.get_float 2, _row.get_opt_text 3))
+  _mv283 = do
+    _ca282 = do
+      ((((sqlx.query_as "SELECT state, name, cloud_progress, error FROM debrid_downloads\n             WHERE provider = ? AND (src = ? OR (hash IS NOT NULL AND lower(hash) = ?)) ORDER BY id DESC LIMIT 1").bind debrid.PROVIDER).bind link).bind (hash ?? "")).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1, _row.get_float 2, _row.get_opt_text 3))
+    match _ca282
+      Ok(r) ->
+        mut r = r
+        r
+      Err(e) ->
+        mut e = e
+        return AppError.Internal e
+  mut row = _mv283
+  _mv290 = do
+    _ms284 = row
+    mut _mf285 = false
+    mut _mres286: Option[AppError] = None
+    if not _mf285
+      if (_ms284.is_some)
+        mut st = ((_ms284.unwrap)).0
+        mut name = ((_ms284.unwrap)).1
+        mut progress = ((_ms284.unwrap)).2
+        if (st == "cloud")
+          _mf285 = true
+          _mres286 = Some (AppError.Fetching { name: name, progress: progress })
+    if not _mf285
+      if (_ms284.is_some)
+        mut st = ((_ms284.unwrap)).0
+        mut name = ((_ms284.unwrap)).1
+        if (((st == "in_cloud") or (st == "completed")) or (st == "downloading"))
+          _mf285 = true
+          _mres286 = Some (AppError.Fetching { name: name, progress: 1.0 })
+    if not _mf285
+      if (_ms284.is_some)
+        mut st = ((_ms284.unwrap)).0
+        mut name = ((_ms284.unwrap)).1
+        mut error = ((_ms284.unwrap)).3
+        if (st == "failed")
+          _mf285 = true
+          _fmt287 = error ?? ""
+          _mres286 = Some (bad "Premiumize couldn't get $name: $_fmt287. Pick another release.")
+    if not _mf285
+      _mf285 = true
+      _mv289 = do
+        _m288 = downloads.add_debrid state user link hash torrent_stream.CATEGORY true private
+        match _m288
+          Ok(_) -> AppError.Fetching { name: src.title, progress: 0.0 }
+          Err(e) ->
+            mut e = e
+            bad "Premiumize doesn't have that release ($why_not_cached) and couldn't fetch it: $e. Pick another release."
+      _mres286 = Some (_mv289)
+    _mres286.unwrap
+  _mv290
+
+## For passing debrid files through: no overall timeout (a film takes hours), only to connect.
+static mut STREAM_HTTP: Client = (reqwest.Client.builder.connect_timeout (15 * 1000)).build.expect "HTTP client"
+static mut REMOTE_PROBES: Mutex[Dict[String, json.Json]] = Mutex.new (Dict {})
+## ffprobe over HTTP (remembered for the session's life of the server).
+def probe_url url:String timeout_secs:u64 -> AppResult[Probe]
+  if let Some(_ifb292) = REMOTE_PROBES.with_lock (fn (_mg291) = _mg291.get url)
+    mut v = _ifb292
+    return Ok (parse_probe v)
+  mut out = ((((Ok (((process.Command.new ffprobe).args ["-v", "error", "-rw_timeout", "${timeout_secs * 1000000}", "-print_format", "json", "-show_format", "-show_streams", url]).kill_on_drop true).output).map_err (fn (_) = bad "The stream took too long to open."))?).map_err (fn (e) = "can't run ffprobe: $e"))?
+  if not out.status.success
+    return Err (bad "Can't read the stream: ${out.stderr.trim}")
+  mut json: json.Json = ((json.try_parse out.stdout).map_err (fn (_e) = error.anyhow "$_e"))?
+  _mtx293 = REMOTE_PROBES
+  mut cache = _mtx293.raw_lock
+  mut _held294 = true
+  defer
+    if _held294
+      _mtx293.raw_store cache
+      _mtx293.unlock
+  if cache.length > 200
+    cache.clear
+  cache.insert url json
+  Ok (parse_probe json)
+
+def remote_session state:AppState user:User id:String -> AppResult[(Session, String)]
+  _opt295 = state.sessions.get id
+  mut s = (if (_opt295.is_some) == true then Ok (_opt295.unwrap) else Err AppError.NotFound)?
+  if (s.user != user.id) and (user.role != Role.Owner)
+    return Err AppError.Forbidden
+  _opt296 = s.remote
+  mut url = (if (_opt296.is_some) == true then Ok (_opt296.unwrap) else Err AppError.NotFound)?
+  s.touch
+  Ok (s, url)
+
+## `?k=`: the session's own secret, standing in for the sign-in.
+@derive(FromJson)
+struct StreamKey
+  k: Option[String]
+
+## The debrid file, passed through with byte ranges (so the browser can seek, and canvas crop works).
+def remote_file _arg0:State[AppState] user:Result[User, AppError] _arg2:axum.AxumPath[String] _arg3:Query[StreamKey] req:Request -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  mut key = _arg3._0
+  mut keyed = (state.sessions.get id).filter (fn (s) = (key.k.is_some and s.feed.is_some) and (s.feed == key.k))
+  _mv298 = do
+    match keyed
+      Some(s) ->
+        mut s = s
+        s.touch
+        _opt297 = s.remote
+        mut url = (if (_opt297.is_some) == true then Ok (_opt297.unwrap) else Err AppError.NotFound)?
+        (s, url)
+      None -> (remote_session state (user?) id)?
+  mut (s, url) = _mv298
+  if let Some(_ifb299) = s.torrent
+    mut t = _ifb299
+    mut s2 = s
+    return Ok (torrent_stream.serve state t req.headers (fn () = s2.touch))
+  mut file = ((remote_cache.open url STREAM_HTTP).map_err (fn (e) = "can't reach Premiumize: $e"))?
+  mut name = (((url.split ["?", "#"]).next ?? url).rsplit "/").next ?? ""
+  mut ctype = torrent_stream.content_type name
+  mut s2 = s
+  Ok (file.serve req.headers ctype (fn () = s2.touch))
+
+## ffmpeg's reads of a streaming torrent (by the session's secret; ffmpeg can't sign in).
+def feed_file _arg0:State[AppState] _arg1:axum.AxumPath[String] req:Request -> AppResult[Response]
+  mut state = _arg0.inner
+  mut secret = _arg1.inner
+  _opt300 = state.sessions.by_feed secret
+  mut s = (if (_opt300.is_some) == true then Ok (_opt300.unwrap) else Err AppError.NotFound)?
+  _opt301 = s.torrent
+  mut t = (if (_opt301.is_some) == true then Ok (_opt301.unwrap) else Err AppError.NotFound)?
+  mut s2 = s
+  Ok (torrent_stream.serve state t req.headers (fn () = s2.touch))
+
+## How a streaming torrent is coming along (the player shows it while it starts).
+def torrent_status _arg0:State[AppState] user:User _arg2:axum.AxumPath[String] -> AppResult[Json[json.Json]]
+  mut state = _arg0.inner
+  mut hash = _arg2.inner
+  (grown_up user)?
+  mut _sc304 = (hash.length == 40)
+  if _sc304
+    _call303 = (_ben_utf8_chars hash).all fn (c:String)
+      _asc302 = c
+      (((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) >= 48) and ((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) <= 57)) or (((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) >= 65) and ((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) <= 70)) or (((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) >= 97) and ((if (_asc302.is_empty) == true then -1 else (str_byte_at _asc302 0)) <= 102))
+    _sc304 = _call303
+  if not _sc304
+    return Err AppError.NotFound
+  Ok (Json ((torrent_stream.status state hash.to_lower)?))
+
+def remote_subtitle _arg0:State[AppState] user:User _arg2:axum.AxumPath[(String, String)] q:Query[SubQuery] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = (_arg2.inner).0
+  mut n = (_arg2.inner).1
+  mut (s, url) = (remote_session state user id)?
+  _prs305 = (_ben_trim_end_matches n ".vtt").parse[i64]
+  mut n: i64 = ((if (_prs305.is_some) == true then Ok (_prs305.unwrap) else Err "parse error").map_err (fn (_) = AppError.NotFound))?
+  mut dir = remote_subs_dir state url
+  mut cache = dir.join "$n.vtt"
+  if (fs.metadata cache).is_err and (fs.metadata (dir.join "failed")).is_err
+    _call307 = ((REMOTE_PROBES.with_lock (fn (_mg306) = _mg306.get url)).map parse_probe).map fn (p)
+      (p.subs.filter (fn (_cp0) = not (is_image_sub (sv _cp0.1 "codec_name")))).map (fn (_cp0) = _cp0.0)
+    mut text: Array[i64] = _call307 ?? [n]
+    extract_remote_subs url dir text
+  mut deadline = (os_monotonic_ms ()) + (240 * 1000)
+  while (fs.metadata cache).is_err and ((os_monotonic_ms ()) < deadline)
+    if (fs.metadata (dir.join "failed")).is_ok
+      break
+    s.touch
+    sync.sleep_ms 500
+  if (fs.metadata cache).is_err
+    return Err AppError.NotFound
+  vtt_response url n cache q.offset q.hls
+
+## Where a remote file's subtitles go: by file (the link without its query), so
+## they outlive the session (seeks and track changes start new ones).
+def remote_subs_dir state:AppState url:String -> Path
+  mut key = (url.split "?").next ?? url
+  _mtx308 = SUB_DIRS
+  mut m = _mtx308.raw_lock
+  mut _held309 = true
+  defer
+    if _held309
+      _mtx308.raw_store m
+      _mtx308.unlock
+  mut id = (m.entry key).or_insert_with (fn () = auth.new_token[:16])
+  state.config.ram_dir.join "subs-$id"
+
+## Link → its subtitles' random folder id (memory only).
+static mut SUB_DIRS: Mutex[Dict[String, String]] = Mutex.new (Dict {})
+def forget_subs_dir dir:Path -> ()
+  mut name = (dir.file_name.map (fn (n) = n)) ?? ""
+  SUB_DIRS.with_lock (fn (_mg310) = _mg310.retain (fn (_, id) = "subs-$id" != name))
+
+static mut SUB_JOBS: Mutex[Set[Path]] = Mutex.new (Set {})
+## Pulls every text subtitle of a remote file in one read (they're spread through the whole file).
+def extract_remote_subs url:String dir:Path subs:Array[i64] -> ()
+  if (subs.is_empty or (dir.join "${subs[0]}.vtt").exists) or (not (SUB_JOBS.with_lock (fn (_mg311) = _mg311.insert dir)))
+    return ()
+  _sp313 = fn ()
+    fs.remove_file (dir.join "failed")
+    fs.mkdir_p dir
+    mut cmd = process.Command.new ffmpeg
+    cmd.args ["-hide_banner", "-loglevel", "error", "-nostdin", "-reconnect", "1", "-rw_timeout", "20000000", "-i", url]
+    for n in subs
+      (cmd.args ["-map", "0:s:$n", "-f", "webvtt", "-y"]).arg (dir.join "$n.part")
+    mut ok = (cmd.kill_on_drop true).output.is_ok_and (fn (o) = o.status.success)
+    if (ok and true)
+      for n in subs
+        fs.rename (dir.join "$n.part") (dir.join "$n.vtt")
+    else
+      fs.write_bytes (dir.join "failed") []
+    SUB_JOBS.with_lock (fn (_mg312) = _mg312.remove dir)
+    ()
+  spawn _sp313
+
+## A file's text subtitles as WebVTT, all in one read of the file, into the
+## cache the subtitle endpoint uses (`<file id>-<n>.vtt`).
+def extract_local_subs path:String dir:Path file_id:i64 subs:Array[i64] -> ()
+  missing: Array[i64] = subs.filter (fn (n) = not (dir.join "$file_id-$n.vtt").exists)
+  key = dir.join "$file_id-all"
+  if missing.is_empty or (not (SUB_JOBS.with_lock (fn (_mg314) = _mg314.insert key)))
+    return ()
+  _sp316 = fn ()
+    fs.mkdir_p dir
+    mut cmd = process.Command.new ffmpeg
+    cmd.args ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", path]
+    for n in missing
+      (cmd.args ["-map", "0:s:$n", "-f", "webvtt", "-y"]).arg (dir.join "$file_id-$n.part")
+    if (cmd.kill_on_drop true).output.is_ok_and (fn (o) = o.status.success)
+      for n in missing
+        mut done = dir.join "$file_id-$n.vtt"
+        if not done.exists
+          fs.rename (dir.join "$file_id-$n.part") done
+    for n in missing
+      fs.remove_file (dir.join "$file_id-$n.part")
+    SUB_JOBS.with_lock (fn (_mg315) = _mg315.remove key)
+    ()
+  spawn _sp316
+
+## Where the player was when it closed, sent with the stop so the last
+## resume point can't arrive after the session is gone.
+@derive(FromJson, Default)
+struct StopAt
+  file_id: Option[i64]
+  position: Option[f64]
+  duration: Option[f64]
+
+impl StopAt
+  pub def default -> StopAt
+    StopAt
+      file_id: None
+      position: None
+      duration: None
+  pub def default_val -> StopAt = StopAt.default
+
+def stop _arg0:State[AppState] user:User _arg2:axum.AxumPath[String] _arg3:Query[StopAt] -> StatusCode
+  mut state = _arg0.inner
+  mut session = _arg2.inner
+  mut at = _arg3._0
+  if let Some(_ifb317) = (state.sessions.get session).filter (fn (s) = (s.user == user.id) or (user.role == Role.Owner))
+    mut s = _ifb317
+    if s.user == user.id
+      if let Some(_ifb318) = at.position
+        mut position = _ifb318
+        mut r = ProgressReport { file_id: at.file_id ?? 0, position: position, duration: at.duration ?? 0.0, ended: false, session: Some session }
+        if let Err(_ifb319) = record_progress state user r
+          mut e = _ifb319
+          log.warn "last resume point of $session: $e"
+    state.sessions.stop session
+  StatusCode.NO_CONTENT
+
+def file_path state:AppState id:i64 -> AppResult[String]
+  _opt320 = (((sqlx.query_scalar "SELECT path FROM media_files WHERE id = ? AND present = 1").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  _tv321 = if (_opt320.is_some) == true then Ok (_opt320.unwrap) else Err AppError.NotFound
+  _tv321
+
+## The file itself, with byte ranges (direct play).
+def direct _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] req:Request -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = _arg2.inner
+  (file_allowed state user id)?
+  mut path = (file_path state id)?
+  Ok ((tower_http.ServeFile.new path).handle_range req.headers)
+
+## A text subtitle stream as WebVTT, cached.
+@derive(FromJson, Default)
+struct SubQuery
+  @serde(default)
+  offset: f64
+  ## For an HLS subtitle playlist (iOS): the timestamp map AVPlayer wants.
+  @serde(default)
+  hls: bool
+
+impl SubQuery
+  pub def default -> SubQuery
+    SubQuery
+      offset: 0.0
+      hls: false
+  pub def default_val -> SubQuery = SubQuery.default
+
+## WebVTT for an HLS subtitle rendition: cue times are the film's, as the
+## VOD stream's are, so time 0 maps to media time 0.
+pub def hls_vtt body:String -> String
+  mut lines = body.splitn 2 "\n"
+  mut head = (lines.next ?? "WEBVTT").trim_end
+  mut rest = lines.next ?? ""
+  "$head\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n$rest"
+
+def subtitle _arg0:State[AppState] user:User _arg2:axum.AxumPath[(i64, String)] q:Query[SubQuery] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut id = (_arg2.inner).0
+  mut n = (_arg2.inner).1
+  (file_allowed state user id)?
+  _prs322 = (_ben_trim_end_matches n ".vtt").parse[i64]
+  mut n: i64 = ((if (_prs322.is_some) == true then Ok (_prs322.unwrap) else Err "parse error").map_err (fn (_) = AppError.NotFound))?
+  mut path = (file_path state id)?
+  mut cache = (state.config.data_dir.join "subtitles").join "$id-$n.vtt"
+  vtt_response path n cache q.offset q.hls
+
+## Extracts subtitle stream `n` as WebVTT (cached), shifted for streams starting at `offset`.
+pub def vtt_response input:String n:i64 cache:Path offset:f64 hls:bool -> AppResult[Response]
+  if (fs.metadata cache).is_err
+    (fs.mkdir_p (Some (cache.parent)).unwrap)?
+    mut tmp = cache.with_extension "${auth.new_token[:8]}.tmp"
+    mut cmd = process.Command.new ffmpeg
+    cmd.args ["-hide_banner", "-loglevel", "error", "-nostdin"]
+    if input.starts_with "http"
+      cmd.args ["-reconnect", "1", "-rw_timeout", "20000000"]
+    mut out = (((cmd.args ["-i", input, "-map", "0:s:$n", "-f", "webvtt", "-y"]).arg tmp).output.map_err (fn (e) = "can't run ffmpeg: $e"))?
+    if not out.status.success
+      fs.remove_file tmp
+      return Err (bad "Couldn't read that subtitle: ${out.stderr.trim}")
+    (fs.rename tmp cache)?
+  mut body = (fs.read_to_string cache)?
+  mut body = if (offset > 0.0) == true then (shift_vtt body offset) else body
+  mut body = if (hls) == true then (hls_vtt body) else body
+  Ok (axum.response_text "" 200)
+
+def vtt_time t:String -> Option[f64]
+  mut secs = 0.0
+  for part in t.trim.split ":"
+    _prs323 = part.parse[f64]
+    secs = (secs * 60.0) + ((if (_prs323.is_some) == true then Ok (_prs323.unwrap) else Err "parse error").ok?)
+  Some secs
+
+def fmt_vtt_time t:f64 -> String
+  mut ms = (trunc_i32 (math_round (t * 1000.0))) as i64
+  "${_ben_fmt_dec ((ms / 3600000) as i64) 2}:${_ben_fmt_dec (((ms / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((ms / 1000) % 60) as i64) 2}.${_ben_fmt_dec ((ms % 1000) as i64) 3}"
+
+## Moves every cue `offset` seconds earlier, dropping the ones that end before 0.
+pub def shift_vtt body:String offset:f64 -> String
+  mut out = String.with_capacity body.length
+  for block in (body.replace "\r\n" "\n").split "\n\n"
+    _le324 = (str_lines block).find (fn (l:String) = l.contains "-->")
+    if _le324.is_none
+      out += block
+      out += "\n\n"
+      continue
+    mut line = (_le324.unwrap)
+    _so325 = line
+    _dlm326 = "-->"
+    _soi327 = str_index_of _so325 _dlm326
+    mut (a, rest) = (if _soi327 >= 0 then Some (_so325[0:_soi327], _so325[(_soi327 + _dlm326.length):]) else None).unwrap
+    mut rest = rest.trim.splitn 2 " "
+    mut (b, settings) = (rest.next ?? "", rest.next ?? "")
+    _le328 = (vtt_time a, vtt_time b)
+    if not (((_le328.0.is_some) and (_le328.1.is_some)))
+      continue
+    mut a = (_le328.0.unwrap)
+    mut b = (_le328.1.unwrap)
+    if (b - offset) <= 0.0
+      continue
+    _mx329 = a - offset
+    _mx330 = 0.0
+    mut timing = "${fmt_vtt_time (if (_mx329 > _mx330) == true then _mx329 else _mx330)} --> ${fmt_vtt_time (b - offset)} $settings"
+    out += block.replacen line timing.trim_end 1
+    out += "\n\n"
+  out
+
+## Playlist and segments of a session; waits a little for ones still being written.
+def hls_file _arg0:State[AppState] user:User _arg2:axum.AxumPath[(String, String)] -> AppResult[Response]
+  mut state = _arg0.inner
+  mut session = (_arg2.inner).0
+  mut name = (_arg2.inner).1
+  _opt331 = state.sessions.get session
+  mut s = (if (_opt331.is_some) == true then Ok (_opt331.unwrap) else Err AppError.NotFound)?
+  if (s.user != user.id) and (user.role != Role.Owner)
+    return Err AppError.Forbidden
+  hls_file_of s name
+
+## A playlist or segment of a session; waits a little for ones still being written.
+pub def hls_file_of s:Session name:String -> AppResult[Response]
+  mut _sc335 = ((((name == "index.m3u8") or (name == "master.m3u8")) or ((name.starts_with "sub") and (name.ends_with ".m3u8"))) or (name == "init.mp4"))
+  if not _sc335
+    mut _sc334 = ((name.starts_with "seg") and (name.ends_with ".m4s"))
+    if _sc334
+      _call333 = (_ben_utf8_chars name[3:name.length - 4]).all fn (c:String)
+        _asc332 = c
+        ((if (_asc332.is_empty) == true then -1 else (str_byte_at _asc332 0)) >= 48) and ((if (_asc332.is_empty) == true then -1 else (str_byte_at _asc332 0)) <= 57)
+      _sc334 = _call333
+    _sc335 = _sc334
+  mut valid = _sc335
+  if not valid
+    return Err AppError.NotFound
+  s.touch
+  if let Some(_ifb336) = s.vod
+    mut v = _ifb336
+    mut m3u8 = fn (body:String) = axum.response_text "" 200
+    if name == "index.m3u8"
+      _ca337 = do
+        mut body: String = v.playlist
+        axum.response_text "" 200
+      return Ok _ca337
+    if name == "master.m3u8"
+      _ca338 = do
+        mut body: String = v.master s.dir
+        axum.response_text "" 200
+      return Ok _ca338
+    _sp339 = name
+    _pfx340 = "sub"
+    _call343 = (if (_sp339.starts_with _pfx340) == true then Some _sp339[_pfx340.length:] else None).and_then fn (x)
+      _ss341 = x
+      _sfx342 = ".m3u8"
+      if (_ss341.ends_with _sfx342) == true then Some _ss341[0:(_ss341.length - _sfx342.length)] else None
+    _call345 = _call343.and_then fn (x)
+      _prs344 = x.parse[i64]
+      (if (_prs344.is_some) == true then Ok (_prs344.unwrap) else Err "parse error").ok
+    _ifl346 = _call345
+    if (_ifl346.is_some)
+      mut k = (_ifl346.unwrap)
+      _opt347 = (v.sub_playlist k).map m3u8
+      return if (_opt347.is_some) == true then Ok (_opt347.unwrap) else Err AppError.NotFound
+    _sp348 = name
+    _pfx349 = "seg"
+    _call352 = (if (_sp348.starts_with _pfx349) == true then Some _sp348[_pfx349.length:] else None).and_then fn (x)
+      _ss350 = x
+      _sfx351 = ".m4s"
+      if (_ss350.ends_with _sfx351) == true then Some _ss350[0:(_ss350.length - _sfx351.length)] else None
+    _call354 = _call352.and_then fn (x)
+      _prs353 = x.parse[i64]
+      (if (_prs353.is_some) == true then Ok (_prs353.unwrap) else Err "parse error").ok
+    _ifl355 = _call354
+    if (_ifl355.is_some)
+      mut n = (_ifl355.unwrap)
+      if (n + 1) >= v.bounds.length
+        return Err AppError.NotFound
+      (s.vod_ensure v n)?
+  mut file = s.dir.join name
+  mut deadline = (os_monotonic_ms ()) + (20 * 1000)
+  _sp356 = name
+  _pfx357 = "seg"
+  _call360 = (if (_sp356.starts_with _pfx357) == true then Some _sp356[_pfx357.length:] else None).and_then fn (x)
+    _ss358 = x
+    _sfx359 = ".m4s"
+    if (_ss358.ends_with _sfx359) == true then Some _ss358[0:(_ss358.length - _sfx359.length)] else None
+  _call362 = _call360.and_then fn (x)
+    _prs361 = x.parse[i64]
+    (if (_prs361.is_some) == true then Ok (_prs361.unwrap) else Err "parse error").ok
+  mut vod_seg = s.vod.zip _call362
+  while true
+    _ifl363 = vod_seg
+    mut _ifm364 = false
+    if not _ifm364
+      if (_ifl363.is_some)
+        mut v = ((_ifl363.unwrap)).0
+        mut n = ((_ifl363.unwrap)).1
+        if (not (s.vod_ready v n))
+          _ifm364 = true
+          if (os_monotonic_ms ()) > deadline
+            return Err AppError.NotFound
+          sync.sleep_ms 150
+          continue
+    _ifl365 = fs.read_bytes file
+    if (_ifl365.is_ok)
+      mut bytes = (_ifl365.unwrap)
+      _sp366 = name
+      _pfx367 = "seg"
+      _call370 = (if (_sp366.starts_with _pfx367) == true then Some _sp366[_pfx367.length:] else None).and_then fn (x)
+        _ss368 = x
+        _sfx369 = ".m4s"
+        if (_ss368.ends_with _sfx369) == true then Some _ss368[0:(_ss368.length - _sfx369.length)] else None
+      _call372 = _call370.and_then fn (x)
+        _prs371 = x.parse[i64]
+        (if (_prs371.is_some) == true then Ok (_prs371.unwrap) else Err "parse error").ok
+      mut seg_n = _call372
+      _ifl373 = (s.vod, seg_n)
+      if ((_ifl373.0.is_some) and (_ifl373.1.is_some))
+        mut v = (_ifl373.0.unwrap)
+        mut n = (_ifl373.1.unwrap)
+        v.fix_segment s.dir n bytes
+      if s.ram
+        if let Some(_ifb374) = seg_n
+          mut n = _ifb374
+          s.ram_played n
+      mut ctype = if (name.ends_with ".m3u8") == true then "application/vnd.apple.mpegurl" else "video/mp4"
+      return Ok (axum.response_text "" 200)
+    if (os_monotonic_ms ()) > deadline
+      return Err AppError.NotFound
+    sync.sleep_ms 200
+  ()
+
+## Resume point and watched state; 90% counts as watched.
+def progress _arg0:State[AppState] user:User _arg2:Json[ProgressReport] -> AppResult[StatusCode]
+  mut state = _arg0.inner
+  mut r = _arg2.inner
+  if let Some(_ifb375) = r.session.and_then (fn (id) = state.sessions.get id)
+    mut s = _ifb375
+    s.touch
+  (record_progress state user r)?
+  Ok StatusCode.NO_CONTENT
+
+def record_progress state:AppState user:User r:ProgressReport -> AppResult[()]
+  mut session = r.session.and_then (fn (id) = state.sessions.get id)
+  _mv378 = do
+    _m376 = session.filter (fn (s) = s.remote.is_some)
+    match _m376
+      Some(s) ->
+        mut s = s
+        (s.title_id, s.episode_id)
+      None ->
+        _opt377 = (((sqlx.query "SELECT title_id, episode_id FROM media_files WHERE id = ?").bind r.file_id).fetch_optional state.db)?
+        mut row = (if (_opt377.is_some) == true then Ok (_opt377.unwrap) else Err AppError.NotFound)?
+        (row.get_opt_int_by "title_id", row.get_opt_int_by "episode_id")
+  mut (title_id, episode_id) = _mv378
+  if (not user.tracked) or (session.is_some_and (fn (s) = s.private))
+    return Ok ()
+  (save_progress state user.id title_id episode_id r.position r.duration r.ended)?
+  family.record_play state user.id (if (episode_id.is_some) == true then None else title_id) episode_id "" r.position
+  Ok ()
+
+## Resume points start here (seconds); less counts as not started.
+pub const RESUME_MIN: f64 = 10.0
+## Records how far someone got: watched at 90% (or the end), else the
+## position once past 10 seconds. A rewatch of something already watched
+## keeps its watched mark while its new position is saved (Continue
+## Watching shows it; finishing it again counts another play). Every
+## device of the person's hears of the change (watch::WatchFeed).
+pub def save_progress state:AppState user_id:i64 title_id:Option[i64] episode_id:Option[i64] position:f64 duration:f64 ended:bool -> AppResult[()]
+  mut r = ProgressReport { file_id: 0, position: position, duration: duration, ended: ended, session: None }
+  mut watched = r.ended or ((r.duration > 0.0) and ((r.position / r.duration) >= 0.9))
+  mut (t, e) = if (episode_id.is_some) == true then (None, episode_id) else (title_id, None)
+  if t.is_none and e.is_none
+    return Ok ()
+  mut conflict = if (t.is_some) == true then "(user_id, title_id) WHERE title_id IS NOT NULL" else "(user_id, episode_id) WHERE episode_id IS NOT NULL"
+  mut now = datetime.Utc.now.to_rfc3339
+  if (watched and true)
+    ((((((sqlx.query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, 1, 0, 1, ?)\n             ON CONFLICT $conflict DO UPDATE SET play_count = watch_state.play_count + CASE WHEN watch_state.played = 0 OR watch_state.position > 0 THEN 1 ELSE 0 END,\n                played = 1, position = 0, last_played = excluded.last_played").bind user_id).bind t).bind e).bind now).execute state.db)?
+  elif r.position >= RESUME_MIN
+    (((((((sqlx.query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, last_played) VALUES (?, ?, ?, 0, ?, ?)\n             ON CONFLICT $conflict DO UPDATE SET position = excluded.position, last_played = excluded.last_played").bind user_id).bind t).bind e).bind (trunc_i64 r.position)).bind now).execute state.db)?
+  else
+    return Ok ()
+  state.watch.bump user_id
+  Ok ()
+
+def probe_of codec:String pix:String transfer:String format:String audio:String -> Probe
+  parse_probe (Dict { "format": Dict { "duration": "100.0", "format_name": format, "bit_rate": "5000000" }, "streams": [Dict { "codec_type": "video", "codec_name": codec, "pix_fmt": pix, "color_transfer": transfer, "width": 3840, "height": 2160 }, Dict { "codec_type": "audio", "codec_name": audio, "channels": 6, "disposition": Dict { "default": 1 } }, Dict { "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle" }] })
+
+def sub index:i64 language:String title:String codec:String default:bool forced:bool -> MediaTrack
+  MediaTrack { index: index, language: language, title: title, codec: codec, channels: None, default: default, forced: forced, url: None, image: codec == "hdmv_pgs_subtitle" }
+
+@test
+def test_subtitle_picks -> ()
+  mut multi = [sub 2 "fre" "VFQ" "subrip" true false, sub 3 "eng" "English (forced)" "subrip" false true, sub 4 "eng" "English SDH" "subrip" false false, sub 5 "eng" "English" "subrip" false false, sub 6 "eng" "" "hdmv_pgs_subtitle" false false]
+  assert_eq (pick_subtitle multi "eng" "eng") (Some 5)
+  assert_eq (pick_subtitle multi "" "eng") (Some 3)
+  assert_eq (pick_subtitle multi "" "fre") None
+  mut fr = [sub 2 "fre" "" "subrip" true false, sub 3 "en" "" "subrip" false true]
+  assert_eq (pick_subtitle fr "eng" "eng") None
+  assert_eq (pick_subtitle [sub 6 "eng" "" "hdmv_pgs_subtitle" false false, sub 2000 "eng" "" "saved" false false] "eng" "eng") (Some 2000)
+  assert_eq (pick_subtitle [sub 6 "English" "" "hdmv_pgs_subtitle" false false] "eng" "eng") (Some 6)
+
+test "subtitle_picks"
+  test_subtitle_picks
+
+@test
+def test_decisions -> ()
+  mut _su379 = ClientCaps.default
+  _su379.h264 = true
+  _su379.av1 = true
+  _su379.vp9 = true
+  _su379.opus = true
+  _su379.flac = true
+  _su379.max_height = 2160
+  mut chrome = _su379
+  mut p = probe_of "h264" "yuv420p" "bt709" "mov,mp4,m4a" "aac"
+  assert ((video_ok chrome p).is_none and (container_ok chrome p.format))
+  mut hevc = probe_of "hevc" "yuv420p10le" "smpte2084" "matroska,webm" "eac3"
+  assert hevc.hdr
+  assert ((video_ok chrome hevc).unwrap.contains "HEVC")
+  mut _su380 = ClientCaps.default
+  _su380.h264 = true
+  _su380.hevc = true
+  _su380.ac3 = true
+  _su380.eac3 = true
+  _su380.hdr = true
+  _su380.max_height = 2160
+  mut safari = _su380
+  assert (video_ok safari hevc).is_none
+  assert (not (container_ok safari hevc.format))
+  mut _su381 = safari
+  _su381.max_height = 1080
+  mut phone = _su381
+  assert ((video_ok phone hevc).unwrap.contains "2160p")
+  assert (is_image_sub (sv hevc.subs[0].1 "codec_name"))
+
+test "decisions"
+  test_decisions
+
+@test
+def test_dolby_vision_profile_5_is_converted -> ()
+  mut v = Dict { "format": Dict { "duration": "100.0", "format_name": "matroska,webm", "bit_rate": "20000000" }, "streams": [Dict { "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le", "width": 3840, "height": 2160, "side_data_list": [Dict { "side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0 }] }] }
+  mut p = parse_probe v
+  assert p.dovi_only
+  mut _su382 = ClientCaps.default
+  _su382.h264 = true
+  _su382.hevc = true
+  _su382.hdr = true
+  _su382.mkv = true
+  mut mpv = _su382
+  assert ((video_ok mpv p).unwrap.contains "Dolby Vision")
+  mut _su383 = PlayRequest.default
+  _su383.caps = mpv
+  mut req = _su383
+  mut vk = (ffmpeg_args p "/f.mkv" 0.0 0 "transcode" (Path "/tmp/x") req 0).join " "
+  assert (((vk.contains "hevc_vulkan") and (vk.contains "color_trc=smpte2084")) and (vk.contains "40000000"))
+  mut _su384 = PlayRequest.default
+  mut _su385 = ClientCaps.default
+  _su385.h264 = true
+  _su385.max_height = 1080
+  _su384.caps = _su385
+  mut sdr = _su384
+  mut vk = (ffmpeg_args p "/f.mkv" 0.0 0 "transcode" (Path "/tmp/x") sdr 0).join " "
+  assert ((vk.contains "h264_vulkan") and (vk.contains "colorspace=bt709"))
+  v["streams"][0]["side_data_list"][0]["dv_bl_signal_compatibility_id"] = 1
+  assert (not (parse_probe v).dovi_only)
+
+test "dolby_vision_profile_5_is_converted"
+  test_dolby_vision_profile_5_is_converted
+
+@test
+def test_args_use_the_gpu_first_then_fall_back -> ()
+  mut hevc = probe_of "hevc" "yuv420p10le" "smpte2084" "matroska,webm" "eac3"
+  mut _su386 = PlayRequest.default
+  mut _su387 = ClientCaps.default
+  _su387.h264 = true
+  _su387.max_height = 1080
+  _su386.caps = _su387
+  mut req = _su386
+  mut out = Path "/tmp/x"
+  mut vk = (ffmpeg_args hevc "/f.mkv" 30.0 0 "transcode" out req 0).join " "
+  assert (((vk.contains "h264_vulkan") and (vk.contains "tonemapping=bt.2390")) and (vk.contains "-ss 30.000"))
+  mut cpu = (ffmpeg_args hevc "/f.mkv" 0.0 0 "transcode" out req 2).join " "
+  assert ((cpu.contains "libx264") and (cpu.contains "tonemapx"))
+  mut remux = (ffmpeg_args hevc "/f.mkv" 0.0 0 "remux" out req 0).join " "
+  assert (((remux.contains "-c:v copy") and (remux.contains "hvc1")) and (remux.contains "-c:a aac"))
+  mut _su388 = req
+  _su388.burn_subtitle = Some 0
+  mut burn = _su388
+  mut b = (ffmpeg_args hevc "/f.mkv" 0.0 0 "transcode" out burn 0).join " "
+  assert ((b.contains "[0:v:0][0:s:0]overlay") and (b.contains "-map [v]"))
+
+test "args_use_the_gpu_first_then_fall_back"
+  test_args_use_the_gpu_first_then_fall_back
+
+@test
+def test_shifts_and_drops_cues -> ()
+  mut vtt = "WEBVTT\n\n00:30.998 --> 00:32.966\nBefore\n\n01:05.000 --> 01:10.500 line:90%\nAfter\n"
+  mut out = shift_vtt vtt 60.0
+  assert (out.starts_with "WEBVTT\n\n")
+  assert (not (out.contains "Before"))
+  assert (out.contains "00:00:05.000 --> 00:00:10.500 line:90%\nAfter")
+
+test "shifts_and_drops_cues"
+  test_shifts_and_drops_cues
+

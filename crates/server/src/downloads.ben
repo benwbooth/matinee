@@ -651,7 +651,10 @@ def list _arg0:State[AppState] _owner:Owner -> AppResult[Json[Listing]]
       _mres164.unwrap
     mut (label, r_class, progress) = _mv165
     items.push (Item { id: "pm:${r.id}", source: PROVIDER, name: r.name, state: label, r_class: r_class, progress: progress, size: total, done: done, speed: speed, eta: if (((speed > 0.0) and (total > done))) == true then Some ((trunc_i32 ((total - done) / speed)) as i64) else None, category: r.category, added: r.created_at, error: r.error, path: r.dest, title_id: None, title: None, hash: r.hash.map (fn (h) = h.to_lower) })
-  mut grabs: Dict[String, (i64, String)] = (((sqlx.query_as "SELECT lower(d.hash), d.title_id, t.title FROM acquire_downloads d JOIN titles t ON t.id = d.title_id WHERE d.hash IS NOT NULL ORDER BY d.id").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_text 2)))?).map (fn (_cp0) = (_cp0.0, (_cp0.1, _cp0.2)))
+  mut grab_rows: Array[(String, i64, String)] = ((sqlx.query_as "SELECT lower(d.hash), d.title_id, t.title FROM acquire_downloads d JOIN titles t ON t.id = d.title_id WHERE d.hash IS NOT NULL ORDER BY d.id").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1, _row.get_text 2)))?
+  mut grabs: Dict[String, (i64, String)] = Dict {}
+  for _gr in grab_rows
+    grabs.insert _gr.0 (_gr.1, _gr.2)
   for _it in items
     mut it = _it
     _ifl166 = it.hash.and_then (fn (h:String) = grabs.get h)

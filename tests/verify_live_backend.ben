@@ -1,0 +1,330 @@
+## End-to-end live backend verification for Matinee (`matinee.service`).
+## Uses an ephemeral owner account + high-entropy random Bearer token,
+## exercises live HTTPS + localhost endpoints, byte-range streaming, and abrupt
+## client disconnect, and ALWAYS deletes every ephemeral DB row on teardown.
+import crypto
+import datetime
+import fs
+import json
+import net
+import process
+import reqwest
+import sqlite
+import sqlx
+import string
+import sync
+
+const DB_PATH: String = "/srv/matinee/data/matinee.db"
+const LOCAL_BASE: String = "http://127.0.0.1:8797"
+const HTTPS_BASE: String = "https://matinee.benwbooth-nixos.duckdns.org"
+
+def _assert_no_sqlite_value label:String body:String -> Result[(), String]
+  if body.contains "SqliteValue"
+    return Err "$label: response contains 'SqliteValue'!"
+  Ok ()
+
+def _get_json client:reqwest.Client url:String token:String label:String -> Result[(i64, String, json.Json), String]
+  mut rb = client.get url
+  if not token.is_empty
+    rb = rb.bearer_auth token
+  resp = match rb.send
+    Ok(r) -> r
+    Err(e) -> return Err "$label ($url): request failed: ${e.to_string}"
+  code = resp.status.as_u16
+  body = (resp.text) ?? ""
+  if code != 200
+    preview = if body.length > 240 then body[0:240] else body
+    return Err "$label ($url): expected HTTP 200, got $code (body: $preview)"
+  (_assert_no_sqlite_value label body)?
+  parsed = match json.try_parse body
+    Ok(j) -> j
+    Err(e) ->
+      preview = if body.length > 600 then body[0:600] else body
+      return Err "$label ($url): invalid JSON: $e (len=${body.length}, body=$preview)"
+  Ok (code, body, parsed)
+
+def _check_healthz client:reqwest.Client base:String label:String -> Result[(), String]
+  url = "$base/healthz"
+  resp = match (client.get url).send
+    Ok(r) -> r
+    Err(e) -> return Err "$label ($url): request failed: ${e.to_string}"
+  code = resp.status.as_u16
+  body = ((resp.text) ?? "").trim
+  if code != 200
+    return Err "$label ($url): expected 200, got $code (body=$body)"
+  print "  [PASS] GET $url -> $code ($body)"
+  Ok ()
+
+def _check_range_stream client:reqwest.Client base:String file_id:i64 token:String label:String -> Result[(), String]
+  url = "$base/api/stream/file/$file_id"
+  resp = match (((client.get url).bearer_auth token).r_header "Range" "bytes=0-65535").send
+    Ok(r) -> r
+    Err(e) -> return Err "$label ($url): request failed: ${e.to_string}"
+  code = resp.status.as_u16
+  if code != 206
+    return Err "$label ($url): expected 206 Partial Content, got $code"
+  hdrs = resp.headers
+  cr = match hdrs.get "content-range"
+    Some(v) -> (v.to_str) ?? ""
+    None -> return Err "$label ($url): missing Content-Range header"
+  if not (cr.starts_with "bytes 0-65535/")
+    return Err "$label ($url): unexpected Content-Range: $cr"
+  cl = match hdrs.get "content-length"
+    Some(v) -> (v.to_str) ?? ""
+    None -> return Err "$label ($url): missing Content-Length header"
+  if cl.trim != "65536"
+    return Err "$label ($url): expected Content-Length 65536, got '$cl'"
+  bs = match resp.bytes
+    Ok(b) -> b
+    Err(e) -> return Err "$label ($url): failed reading body bytes: $e"
+  if bs.length != 65536
+    return Err "$label ($url): expected 65536 bytes received, got ${bs.length}"
+  print "  [PASS] GET $url (Range: bytes=0-65535) -> $code, content-range='$cr', content-length=$cl, received=${bs.length} bytes"
+  Ok ()
+
+def _check_abrupt_disconnect file_id:i64 token:String -> Result[(), String]
+  stream = match net.TcpStream.connect "127.0.0.1:8797"
+    Ok(s) -> s
+    Err(e) -> return Err "raw TCP connect 127.0.0.1:8797 failed: $e"
+  req = "GET /api/stream/file/$file_id HTTP/1.1\r\nHost: 127.0.0.1:8797\r\nAuthorization: Bearer $token\r\nConnection: close\r\n\r\n"
+  w = net.net_write stream.fd req
+  if w <= 0
+    net.net_close stream.fd
+    return Err "raw TCP write failed"
+  mut buf: Array[u8] = [0; 4096]
+  match stream.read_exact buf
+    Ok(_) -> ()
+    Err(e) ->
+      net.net_close stream.fd
+      return Err "raw TCP read_exact(4096) failed: $e"
+  ## Immediately close socket while full file is still streaming
+  net.net_close stream.fd
+  print "  [PASS] Raw TCP GET /api/stream/file/$file_id: read 4096 bytes and immediately closed socket"
+  Ok ()
+
+def _cleanup_ephemeral db:sqlx.SqlitePool uid:i64 username:String tok_hash:String -> ()
+  if not tok_hash.is_empty
+    _ = ((sqlx.query "DELETE FROM api_tokens WHERE token_hash = ?").bind tok_hash).execute db
+  if uid > 0
+    _ = ((sqlx.query "DELETE FROM api_tokens WHERE user_id = ?").bind uid).execute db
+    _ = ((sqlx.query "DELETE FROM sessions WHERE user_id = ?").bind uid).execute db
+    _ = ((sqlx.query "DELETE FROM watch_state WHERE user_id = ?").bind uid).execute db
+    _ = ((sqlx.query "DELETE FROM plays WHERE user_id = ?").bind uid).execute db
+    _ = ((sqlx.query "DELETE FROM users WHERE id = ?").bind uid).execute db
+  if not username.is_empty
+    _ = ((sqlx.query "DELETE FROM users WHERE username = ?").bind username).execute db
+
+def run_verification db:sqlx.SqlitePool username:String raw_token:String tok_hash:String -> Result[(), String]
+  mut ephemeral_uid: i64 = 0
+  defer
+    _cleanup_ephemeral db ephemeral_uid username tok_hash
+
+  now_str = datetime.Utc.now.to_rfc3339
+  _ = (((((sqlx.query "INSERT INTO users (username, display_name, role, avatar, disabled, created_at) VALUES (?, ?, 'owner', 'popcorn', 0, ?)").bind username).bind "Ephemeral Verifier").bind now_str).execute db).map_err (fn (e) = "insert ephemeral user failed: $e")?
+
+  uid_row = (((sqlx.query "SELECT id FROM users WHERE username = ?").bind username).fetch_one db).map_err (fn (e) = "fetch ephemeral user id failed: $e")?
+  ephemeral_uid = uid_row.get_int_by "id"
+  if ephemeral_uid <= 0
+    return Err "invalid ephemeral user id: $ephemeral_uid"
+
+  _ = ((((((sqlx.query "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?)").bind ephemeral_uid).bind "ephemeral-verify").bind tok_hash).bind now_str).execute db).map_err (fn (e) = "insert ephemeral api_token failed: $e")?
+
+  print "Created ephemeral test user '$username' (id=$ephemeral_uid) with high-entropy Bearer token."
+
+  client = ((reqwest.Client.builder.timeout 20000).build).map_err (fn (e) = "build reqwest client: $e")?
+
+  print "\n=== 1. Health Checks ==="
+  (_check_healthz client LOCAL_BASE "local healthz")?
+  (_check_healthz client HTTPS_BASE "https healthz")?
+
+  print "\n=== 2. Auth & Profile (/api/me) ==="
+  (_, _, me_local) = (_get_json client "$LOCAL_BASE/api/me" raw_token "local /api/me")?
+  me_u_local = (me_local.get "username").to_str
+  if me_u_local != username
+    return Err "local /api/me returned wrong username: '$me_u_local' != '$username'"
+  print "  [PASS] GET $LOCAL_BASE/api/me -> 200, username='$me_u_local', role='${(me_local.get "role").to_str}', zero SqliteValue"
+
+  (_, _, me_https) = (_get_json client "$HTTPS_BASE/api/me" raw_token "https /api/me")?
+  me_u_https = (me_https.get "username").to_str
+  if me_u_https != username
+    return Err "https /api/me returned wrong username: '$me_u_https' != '$username'"
+  print "  [PASS] GET $HTTPS_BASE/api/me -> 200, username='$me_u_https', role='${(me_https.get "role").to_str}', zero SqliteValue"
+
+  print "\n=== 3. Library Endpoints ==="
+  (_, home_body, home_j) = (_get_json client "$HTTPS_BASE/api/library/home" raw_token "https /api/library/home")?
+  if not home_j.is_array
+    return Err "/api/library/home did not return a JSON array"
+  print "  [PASS] GET $HTTPS_BASE/api/library/home -> 200, rows=${home_j.length}, bytes=${home_body.length}, zero SqliteValue"
+
+  (_, lib_body_local, lib_local) = (_get_json client "$LOCAL_BASE/api/library" raw_token "local /api/library")?
+  total_local = (lib_local.get "total").to_i64
+  if total_local <= 0
+    return Err "local /api/library expected total > 0, got $total_local"
+  print "  [PASS] GET $LOCAL_BASE/api/library -> 200, total=$total_local, items=${(lib_local.get "items").length}, bytes=${lib_body_local.length}, zero SqliteValue"
+
+  (_, lib_body_https, lib_https) = (_get_json client "$HTTPS_BASE/api/library" raw_token "https /api/library")?
+  total_https = (lib_https.get "total").to_i64
+  if total_https <= 0
+    return Err "https /api/library expected total > 0, got $total_https"
+  print "  [PASS] GET $HTTPS_BASE/api/library -> 200, total=$total_https, items=${(lib_https.get "items").length}, bytes=${lib_body_https.length}, zero SqliteValue"
+
+  (_, genres_body, genres_j) = (_get_json client "$HTTPS_BASE/api/library/genres" raw_token "https /api/library/genres")?
+  if not genres_j.is_array
+    return Err "/api/library/genres did not return a JSON array"
+  g_items = genres_j.items
+  if g_items.is_empty
+    return Err "/api/library/genres returned empty array"
+  mut genre_sample: Array[String] = []
+  for gi in g_items
+    if not gi.is_string
+      return Err "/api/library/genres contains non-string element: ${gi.raw} (kind=${gi.kind})"
+    gs = gi.to_str
+    if gs.is_empty or gs == "0"
+      return Err "/api/library/genres contains invalid genre string: '$gs'"
+    if genre_sample.length < 6
+      genre_sample.push gs
+  print "  [PASS] GET $HTTPS_BASE/api/library/genres -> 200, count=${g_items.length}, sample=[${genre_sample.join ", "}], bytes=${genres_body.length}, zero SqliteValue"
+
+  print "\n=== 4. Title Detail & Episodes (/api/titles/<id>) ==="
+  mut target_title_id: i64 = 0
+  mut target_title_name: String = ""
+  tulsa_opt = ((sqlx.query "SELECT id, title FROM titles WHERE title LIKE '%Tulsa King%' LIMIT 1").fetch_optional db).map_err (fn (e) = "query Tulsa King: $e")?
+  if let Some(r) = tulsa_opt
+    target_title_id = r.get_int_by "id"
+    target_title_name = r.get_text_by "title"
+  else
+    fallback_opt = ((sqlx.query "SELECT t.id, t.title FROM titles t WHERE t.kind = 'series' AND EXISTS (SELECT 1 FROM episodes e WHERE e.title_id = t.id AND e.season > 0) LIMIT 1").fetch_optional db).map_err (fn (e) = "query fallback series: $e")?
+    if let Some(r) = fallback_opt
+      target_title_id = r.get_int_by "id"
+      target_title_name = r.get_text_by "title"
+  if target_title_id <= 0
+    return Err "could not find Tulsa King or any series with episodes in database"
+  print "  Selected title from DB: id=$target_title_id title='$target_title_name'"
+
+  (_, detail_body, detail_j) = (_get_json client "$HTTPS_BASE/api/titles/$target_title_id" raw_token "https /api/titles/$target_title_id")?
+  mut d_title = (detail_j.get "title").to_str
+  if d_title.is_empty
+    d_title = ((detail_j.get "card").get "title").to_str
+  if d_title.is_empty or d_title == "0" or (d_title.contains "SqliteValue")
+    return Err "/api/titles/$target_title_id invalid title string: '$d_title'"
+  d_overview = (detail_j.get "overview").to_str
+  ov_prefix = if d_overview.length > 140 then "${d_overview[0:140]}..." else d_overview
+  print "  [PASS] GET $HTTPS_BASE/api/titles/$target_title_id -> 200, bytes=${detail_body.length}, zero SqliteValue"
+  print "    title    = \"$d_title\""
+  print "    overview = \"$ov_prefix\""
+
+  eps = (detail_j.get "episodes").items
+  if eps.is_empty
+    return Err "/api/titles/$target_title_id returned 0 episodes"
+  mut reg_count: i64 = 0
+  mut printed_eps: i64 = 0
+  for ep in eps
+    season = (ep.get "season").to_i64
+    num = (ep.get "number").to_i64
+    ename = (ep.get "name").to_str
+    air_date = (ep.get "air_date").to_str
+    if ename.contains "SqliteValue"
+      return Err "episode name contains SqliteValue: '$ename'"
+    if season > 0
+      reg_count += 1
+      if num <= 0
+        return Err "regular episode (season=$season) has invalid number=$num"
+      if ename.is_empty or ename == "0"
+        return Err "regular episode S${season}E${num} has invalid name='$ename'"
+      if printed_eps < 2
+        print "    ep[$printed_eps]    = S${season}E${num} name=\"$ename\" air_date=\"$air_date\""
+        printed_eps += 1
+  if reg_count <= 0
+    return Err "/api/titles/$target_title_id had no regular episodes (season > 0)"
+  print "    total episodes=${eps.length}, regular episodes (season>0, number>0)=$reg_count"
+
+  print "\n=== 5. Other API Endpoints ==="
+  other_paths = ["/api/calendar", "/api/requests", "/api/issues", "/api/downloads", "/api/health"]
+  for p in other_paths
+    (_, b_https, j_https) = (_get_json client "$HTTPS_BASE$p" raw_token "https $p")?
+    (_, b_local, _) = (_get_json client "$LOCAL_BASE$p" raw_token "local $p")?
+    print "  [PASS] GET $p -> 200 (https=${b_https.length}B, local=${b_local.length}B), zero SqliteValue"
+    if p == "/api/health"
+      checks = (j_https.get "checks").items
+      mut found_qbit = false
+      for ch in checks
+        if (ch.get "name").to_str == "qbit"
+          found_qbit = true
+          q_level = (ch.get "level").to_str
+          q_msg = (ch.get "message").to_str
+          print "    /api/health qbit check: level='$q_level' message='$q_msg'"
+          if q_msg.is_empty
+            return Err "/api/health qbit check has empty message"
+      if not found_qbit
+        print "    /api/health checks count=${checks.length} (qbit check not yet populated)"
+
+  print "\n=== 6. Media Streaming (Range + Abrupt Disconnect) ==="
+  mf_rows = ((sqlx.query "SELECT id, path, size FROM media_files WHERE present = 1 AND size >= 65536 ORDER BY size DESC LIMIT 20").fetch_all db).map_err (fn (e) = "query media_files: $e")?
+  mut stream_file_id: i64 = 0
+  mut stream_file_path: String = ""
+  mut stream_file_size: i64 = 0
+  for r in mf_rows
+    p = r.get_text_by "path"
+    if fs.path_exists p
+      stream_file_id = r.get_int_by "id"
+      stream_file_path = p
+      stream_file_size = r.get_int_by "size"
+      break
+  if stream_file_id <= 0
+    print "  [WARN] No present=1 media_files >= 65536B found on disk; skipping streaming tests"
+  else
+    print "  Selected media file: id=$stream_file_id size=$stream_file_size path='$stream_file_path'"
+    (_check_range_stream client LOCAL_BASE stream_file_id raw_token "local range stream")?
+    (_check_range_stream client HTTPS_BASE stream_file_id raw_token "https range stream")?
+    (_check_abrupt_disconnect stream_file_id raw_token)?
+    sync.sleep_ms 400
+    (_check_healthz client LOCAL_BASE "post-disconnect local healthz")?
+    (_check_healthz client HTTPS_BASE "post-disconnect https healthz")?
+
+  Ok ()
+
+def main -> ()
+  db = match sqlx.connect "sqlite://$DB_PATH"
+    Ok(p) -> p
+    Err(e) ->
+      print "FATAL: failed to connect to $DB_PATH: $e"
+      process.exit 1
+  _ = ((sqlx.query "PRAGMA busy_timeout = 5000").execute db)
+  _ = ((sqlx.query "PRAGMA foreign_keys = ON").execute db)
+
+  rand_user_hex = crypto.hex_encode ((crypto.random_bytes 8) ?? [])
+  rand_tok_hex = crypto.hex_encode ((crypto.random_bytes 32) ?? [])
+  if rand_user_hex.length != 16 or rand_tok_hex.length != 64
+    print "FATAL: crypto.random_bytes did not return expected entropy"
+    process.exit 1
+
+  username = "__ephemeral_verify_$rand_user_hex"
+  raw_token = "mt_$rand_tok_hex"
+  tok_hash = crypto.hex_encode (crypto.sha256_bytes raw_token.bytes)
+
+  res = run_verification db username raw_token tok_hash
+
+  ## Independent post-teardown DB audit (verifies defer cleaned up everything)
+  print "\n=== 7. Teardown Cleanup Verification ==="
+  u_rem = match (((sqlx.query "SELECT COUNT(*) AS cnt FROM users WHERE username = ?").bind username).fetch_one db)
+    Ok(r) -> r.get_int_by "cnt"
+    Err(e) ->
+      print "FATAL: cleanup audit (users) failed: $e"
+      process.exit 1
+  t_rem = match (((sqlx.query "SELECT COUNT(*) AS cnt FROM api_tokens WHERE token_hash = ?").bind tok_hash).fetch_one db)
+    Ok(r) -> r.get_int_by "cnt"
+    Err(e) ->
+      print "FATAL: cleanup audit (api_tokens) failed: $e"
+      process.exit 1
+  print "  Remaining ephemeral rows in DB: users=$u_rem, api_tokens=$t_rem"
+  if u_rem != 0 or t_rem != 0
+    print "FATAL: ephemeral test rows were NOT completely deleted!"
+    process.exit 1
+  print "  [PASS] Zero ephemeral test rows remain in $DB_PATH"
+
+  match res
+    Ok(_) ->
+      print "\nALL LIVE BACKEND VERIFICATION CHECKS PASSED."
+    Err(e) ->
+      print "\nVERIFICATION FAILED: $e"
+      process.exit 1
