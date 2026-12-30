@@ -119,8 +119,9 @@ Item {
                 onClicked: hv.forget(row.p)
             }
         }
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: view; notch: 120 }
     }
-    KineticWheel { anchors.fill: view; flickable: view; notch: 120 }
 
     GLabel {
         anchors.centerIn: parent

@@ -165,8 +165,8 @@ Item {
                     onClicked: dv.browseGenreOf(gchip.modelData, false)
                     GTip { visible: gchip.hovered; text: "Popular " + gchip.modelData.toLowerCase() + " movies and shows" }
                 }
+                KineticWheel { flickable: genreBar; horizontal: true }
             }
-            KineticWheel { anchors.fill: genreBar; flickable: genreBar; horizontal: true }
             RowArrows { flickable: genreBar; buttonSize: Theme.controlHeight }
         }
         model: dv.results !== null ? [{ key: "results", title: dv.results.length ? "Results for “" + dv.query.trim() + "”" : "Nothing found for “" + dv.query.trim() + "”", items: dv.results }]
@@ -215,14 +215,14 @@ Item {
                         onAdd: it => dv.add(it)
                         onWatchlist: it => dv.watch(it)
                     }
+                    KineticWheel { flickable: rowList; horizontal: true; notch: Math.round(160 * Theme.pt) }
                 }
-                KineticWheel { flickable: rowList; horizontal: true; notch: Math.round(160 * Theme.pt) }
                 RowArrows { flickable: rowList }
             }
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: list; notch: 120 }
     }
-    KineticWheel { anchors.fill: list; flickable: list; notch: 120; visible: list.visible }
     // Skeletons while the rows load.
     Column {
         visible: dv.rows === null && dv.results === null && dv.browsing === null
@@ -281,8 +281,8 @@ Item {
                 contentItem: GLabel { id: chipText; text: modelData || "All"; horizontalAlignment: Text.AlignHCenter; color: "white" }
                 onClicked: dv.setGenre(modelData)
             }
+            KineticWheel { flickable: chips; horizontal: true }
         }
-        KineticWheel { anchors.fill: chips; flickable: chips; horizontal: true }
         RowArrows { flickable: chips; buttonSize: Theme.controlHeight }
         GridView {
             id: grid
@@ -320,8 +320,8 @@ Item {
             onContentHeightChanged: Qt.callLater(check)
             onHeightChanged: Qt.callLater(check)
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            KineticWheel { flickable: grid; notch: 120 }
         }
-        KineticWheel { anchors.fill: grid; flickable: grid; notch: 120 }
         BusyDots { anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12; running: dv.browseLoading }
     }
 

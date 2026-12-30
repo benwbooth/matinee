@@ -207,6 +207,8 @@ Rectangle {
         contentHeight: col.height
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: flick; notch: 80 }
         Column {
             id: col
             width: flick.width
@@ -389,7 +391,6 @@ Rectangle {
             }
         }
     }
-    KineticWheel { anchors.fill: flick; flickable: flick; notch: 80 }
 
     component Choice: AbstractButton {
         id: ch

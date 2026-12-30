@@ -87,8 +87,8 @@ Item {
             }
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: list; notch: 100 }
     }
-    KineticWheel { anchors.fill: list; flickable: list; notch: 100 }
     GLabel { anchors.centerIn: list; visible: rv.list !== null && rv.list.length === 0; text: rv.scope === "pending" ? "Nothing waiting." : "No requests yet."; color: Theme.fgSecondary; font.pixelSize: Theme.title }
     BusyDots { anchors.centerIn: parent; running: rv.list === null }
 }

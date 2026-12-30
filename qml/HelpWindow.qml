@@ -32,12 +32,14 @@ Sheet {
         }
     }
     ListView {
+        id: helpList
         width: parent.width
         height: Math.min(contentHeight, (hw.parent ? hw.parent.height : 700) - 220)
         clip: true
         spacing: 12
         model: hw.page === 0 ? hw.topics : hw.keys
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: helpList; notch: 100 }
         delegate: Loader {
             required property var modelData
             width: ListView.view.width - 12

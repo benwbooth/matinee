@@ -123,6 +123,7 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: flick; notch: 120 }
         Column {
             id: body
             y: 16
@@ -155,7 +156,6 @@ Item {
             }
         }
     }
-    KineticWheel { anchors.fill: flick; flickable: flick; notch: 120 }
     BusyDots { anchors.centerIn: parent; running: sv.list === null }
 
     Rectangle {
@@ -256,10 +256,20 @@ Item {
                 height: Math.round(90 * Theme.pt)
                 radius: 8
                 color: Theme.field
-                ScrollView {
+                Flickable {
+                    id: listFlick
                     anchors.fill: parent
                     anchors.margins: 4
+                    clip: true
+                    contentWidth: width
+                    contentHeight: Math.max(height, listTa.implicitHeight)
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    KineticWheel { flickable: listFlick; notch: 60 }
                     TextArea {
+                        id: listTa
+                        width: listFlick.width
+                        height: Math.max(listFlick.height, implicitHeight)
                         text: Array.isArray(row.val) ? row.val.join("\n") : String(row.val || "")
                         color: Theme.fg
                         font.family: Theme.family

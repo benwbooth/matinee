@@ -37,8 +37,8 @@ Column {
                 onOpen: i => row.open(i)
                 onPlay: i => row.play(i)
             }
+            KineticWheel { flickable: list; horizontal: true; notch: Math.round(160 * Theme.pt) }
         }
-        KineticWheel { flickable: list; horizontal: true; notch: Math.round(160 * Theme.pt) }
         RowArrows { flickable: list }
         HoverHandler { id: rowHover }
     }

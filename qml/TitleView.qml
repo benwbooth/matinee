@@ -462,8 +462,8 @@ Item {
                             GLabel { width: parent.width; text: modelData.name; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.small; wrapMode: Text.Wrap; maximumLineCount: 2 }
                             GLabel { width: parent.width; text: modelData.role || ""; color: Theme.fgSecondary; horizontalAlignment: Text.AlignHCenter; font.pixelSize: Theme.caption; wrapMode: Text.Wrap; maximumLineCount: 2 }
                         }
+                        KineticWheel { flickable: castList; horizontal: true; notch: 140 }
                     }
-                    KineticWheel { anchors.fill: castList; flickable: castList; horizontal: true; notch: 140 }
                     RowArrows { flickable: castList; buttonSize: Math.round(34 * Theme.pt) }
                 }
             }
@@ -526,8 +526,8 @@ Item {
                 }
             }
         }
+        KineticWheel { flickable: flick; notch: 120 }
     }
-    KineticWheel { anchors.fill: flick; flickable: flick; notch: 120 }
     // Stremio's layout: the streams beside the details.
     Rectangle {
         visible: tv.sidePanel

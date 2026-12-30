@@ -294,8 +294,8 @@ Item {
             }
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: list; notch: 100 }
     }
-    KineticWheel { anchors.fill: list; flickable: list; notch: 100 }
     GLabel {
         anchors.centerIn: list
         visible: dl.listing !== null && dl.items.length === 0

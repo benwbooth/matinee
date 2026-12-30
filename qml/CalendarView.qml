@@ -193,8 +193,8 @@ Item {
                 }
             }
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            KineticWheel { flickable: dayList; notch: 100 }
         }
-        KineticWheel { anchors.fill: dayList; flickable: dayList; notch: 100; visible: dayList.visible }
         GLabel { anchors.centerIn: parent; visible: cv.mode === "day" && cv.events !== null && dayList.count === 0; text: "Nothing on this day."; color: Theme.fgSecondary; font.pixelSize: Theme.title }
 
         // ---- week: seven columns ----
@@ -232,8 +232,9 @@ Item {
                         spacing: 4
                         model: cv.on(cv.iso(parent.day))
                         delegate: Chip { required property var modelData; ev: modelData; width: wList.width }
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        KineticWheel { flickable: wList; notch: 60 }
                     }
-                    KineticWheel { anchors.fill: wList; flickable: wList; notch: 60 }
                     TapHandler { onDoubleTapped: { cv.anchor = parent.day; cv.mode = "day" } }
                 }
             }
@@ -266,6 +267,8 @@ Item {
                 contentHeight: weeks.height
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                KineticWheel { flickable: monthFlick; notch: 80 }
                 Column {
                     id: weeks
                     width: parent.width
@@ -319,7 +322,6 @@ Item {
                     }
                 }
             }
-            KineticWheel { anchors.fill: monthFlick; flickable: monthFlick; notch: 80 }
             }
         }
 
@@ -343,8 +345,8 @@ Item {
                 }
             }
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            KineticWheel { flickable: agenda; notch: 120 }
         }
-        KineticWheel { anchors.fill: agenda; flickable: agenda; notch: 120; visible: agenda.visible }
     }
     BusyDots { anchors.centerIn: parent; running: cv.events === null }
 }

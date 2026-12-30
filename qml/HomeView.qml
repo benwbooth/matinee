@@ -154,8 +154,8 @@ Item {
             onPlay: i => home.play(i)
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: list; notch: 120 }
     }
-    KineticWheel { flickable: list; notch: 120 }
     Column {
         anchors.centerIn: parent
         spacing: 12

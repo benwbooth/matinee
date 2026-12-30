@@ -224,8 +224,8 @@ Item {
             }
         }
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        KineticWheel { flickable: list; notch: 100 }
     }
-    KineticWheel { anchors.fill: list; flickable: list; notch: 100 }
     // Sites still searching (they answer later, into the cache) apart from
     // ones that failed, and a fresh search.
     Column {
