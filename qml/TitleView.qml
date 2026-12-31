@@ -166,9 +166,20 @@ Item {
         return eps.length > 0 && eps.every(e => e.played)
     }
     readonly property bool seasonWatched: episodes.length > 0 && episodes.every(e => e.played)
+    readonly property bool seasonMonitored: detail !== null && detail.monitored && episodes.length > 0 && episodes.every(e => !!e.monitored)
+    function toggleSeasonMonitor() {
+        if (!detail || tv.season < 0) return
+        const next = !tv.seasonMonitored
+        const s = tv.season
+        const sname = s === 0 ? "Specials" : ("Season " + s)
+        Async.send(App.m, "PATCH", "/api/acquire/title/" + tv.titleId + "/season/" + s, { monitored: next }, () => {
+            App.toast(next ? ("Monitoring " + sname + ".") : ("Stopped monitoring " + sname + "."))
+            tv.refresh()
+        }, err => App.toast(err, true))
+    }
 
     readonly property var card: detail ? detail.card : ({})
-    readonly property bool isShow: detail !== null && (detail.episodes || []).length > 0
+    readonly property bool isShow: detail !== null && (card.kind === "series" || (detail.episodes || []).length > 0)
     readonly property int currentSeason: {
         if (!detail) return 0
         const eps = (detail.episodes || []).filter(e => e.season > 0)
@@ -200,7 +211,7 @@ Item {
         if (watchMode === "latest") return tv.currentSeason > 0 ? ("✓ Watching: Season " + tv.currentSeason + " ▾") : "✓ Watching: Current Season ▾"
         if (watchMode === "future") return "✓ Watching: Upcoming ▾"
         if (watchMode !== "") return "✓ Watching ▾"
-        return App.role === "owner" ? "＋ Add ▾" : "Request ▾"
+        return App.role === "owner" ? "＋ Watch / Download ▾" : "Request ▾"
     }
     readonly property var seasons: {
         if (!detail) return []
@@ -340,6 +351,8 @@ Item {
                     GLabel {
                         width: parent.width
                         color: Theme.fgSecondary
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
                         text: tv.detail ? [tv.card.year, tv.card.certification, App.duration(tv.detail.runtime),
                                            tv.card.rating ? "★ " + Number(tv.card.rating).toFixed(1) : "",
                                            (tv.detail.genres || []).slice(0, 3).join(", ")].filter(x => x).join("  ·  ") : ""
@@ -583,16 +596,25 @@ Item {
             }
 
             // Seasons and episodes.
-            Row {
+            Flow {
+                width: parent.width
                 visible: tv.isShow && tv.seasons.length > 0
                 spacing: 12
-                GLabel { anchors.verticalCenter: parent.verticalCenter; text: "Season"; font.bold: true; font.pixelSize: Theme.title }
+                GLabel { height: Math.round(26 * Theme.pt); verticalAlignment: Text.AlignVCenter; text: "Season"; font.bold: true; font.pixelSize: Theme.title }
                 GCombo {
                     width: Math.round(150 * Theme.pt)
                     model: tv.seasons.map(s => s === 0 ? "Specials" : "Season " + s)
                     currentIndex: tv.seasons.indexOf(tv.season)
                     tip: "Pick a season"
                     onActivated: i => tv.season = tv.seasons[i]
+                }
+                PushButton {
+                    visible: App.role === "owner" && tv.episodes.length > 0 && tv.card.kind !== "sports"
+                    text: tv.seasonMonitored ? "✓ Monitoring Season" : "Monitor Season"
+                    tip: tv.seasonMonitored
+                        ? "Matinee watches and downloads episodes in this season (click to stop)"
+                        : "Watch and download every episode in this season"
+                    onClicked: tv.toggleSeasonMonitor()
                 }
                 PushButton {
                     visible: !tv.card.locked && tv.episodes.length > 0
