@@ -27,6 +27,7 @@ QtObject {
         { id: "stopplay", group: "Playing", action: "Leave full screen, then stop", keys: ["Esc"] },
 
         { id: "settings", group: "Matinee", action: "Settings", keys: ["Ctrl+,"] },
+        { id: "sidebar", group: "Matinee", action: "Show or hide the sidebar", keys: ["Ctrl+Alt+S"] },
         { id: "fullscreenwin", group: "Matinee", action: "Full screen window", keys: ["Ctrl+Shift+F"] },
         { id: "close", group: "Matinee", action: "Close the window", keys: ["Ctrl+W"] },
         { id: "quit", group: "Matinee", action: "Quit", keys: ["Ctrl+Q"] },

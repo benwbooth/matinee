@@ -1363,6 +1363,148 @@ def test_app_menu inout tr:TestRunner binary:String td:String server_url:String 
     return ()
   record tr "app_menu_open_and_escape" true "opened AppMenu (${open_cnt} items), Escape closed cleanly"
 
+def find_by_id root:json.Json want_id:String -> Option[json.Json]
+  for tn in walk_tree root
+    if (tn.node.s "id") == want_id
+      return Some tn.node
+  None
+
+def sidebar_width_of root:json.Json -> f64
+  match find_by_id root "sidebar"
+    Some(n) -> n.f "w"
+    None -> -1.0
+
+def test_sidebar_resize_shortcut_and_persistence inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+  ## Verify MacMenuButton is used in the toolbar and sidebar starts at default width (~214).
+  mut has_mac_btn = false
+  for tn in walk_tree init_root
+    if (tn.node.s "t").contains "MacMenuButton"
+      has_mac_btn = true
+      break
+  if not has_mac_btn
+    record tr "sidebar_resize_shortcut_persistence" false "MacMenuButton not found in toolbar"
+    return ()
+  w0 = sidebar_width_of init_root
+  if w0 < 210.0 or w0 > 218.0
+    record tr "sidebar_resize_shortcut_persistence" false "expected default sidebar.w ~214, got ${w0}"
+    return ()
+
+  sub_td = "${td}/sidebar_persist"
+  shared_cfg = "${sub_td}/shared_cfg"
+  _ = fs.mkdir_p "${shared_cfg}/matinee-desktop"
+  _ = fs.write_text "${shared_cfg}/matinee-desktop/settings.json" "{\"welcomed\":true}"
+  p1 = run_probe binary [
+    "wait 600",
+    "paint",
+    "press 214 300",
+    "move 700 300",
+    "wait 40",
+    "paint",
+    "dump max_clamp",
+    "move 50 300",
+    "wait 40",
+    "paint",
+    "dump min_clamp",
+    "move 310 300",
+    "release 310 300",
+    "wait 120",
+    "paint",
+    "dump after_drag",
+    "quit"
+  ] sub_td "pass_sb1" server_url 45 ["XDG_CONFIG_HOME", "MATINEE_TEST_RESTORE", "BEN_TEST_RESTORE"] [shared_cfg, "1", "1"]
+  err1 = check_clean "sidebar_drag" p1 baseline_js true
+  if not err1.is_empty
+    record tr "sidebar_resize_shortcut_persistence" false err1
+    return ()
+  r_max = match load_dump_root "${p1.out_dir}/max_clamp.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing max_clamp.json"
+      return ()
+  r_min = match load_dump_root "${p1.out_dir}/min_clamp.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing min_clamp.json"
+      return ()
+  r_drag = match load_dump_root "${p1.out_dir}/after_drag.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing after_drag.json"
+      return ()
+  w_max = sidebar_width_of r_max
+  w_min = sidebar_width_of r_min
+  w_drag = sidebar_width_of r_drag
+  if w_max < 424.0 or w_max > 432.0
+    record tr "sidebar_resize_shortcut_persistence" false "max clamp expected ~428, got ${w_max}"
+    return ()
+  if w_min < 176.0 or w_min > 184.0
+    record tr "sidebar_resize_shortcut_persistence" false "min clamp expected ~180, got ${w_min}"
+    return ()
+  if w_drag < 305.0 or w_drag > 315.0
+    record tr "sidebar_resize_shortcut_persistence" false "dragged sidebar.w expected ~310, got ${w_drag}"
+    return ()
+
+  ## Pass 2: verify sidebarWidth restored before first frame, double-click resets to 214, Ctrl+Alt+S toggles hide/show.
+  p2 = run_probe binary [
+    "paint",
+    "dump first_frame",
+    "wait 600",
+    "dblclick 310 300",
+    "wait 120",
+    "paint",
+    "dump after_dblclick",
+    "key S Ctrl+Alt",
+    "wait 260",
+    "paint",
+    "dump after_hide",
+    "key S Ctrl+Alt",
+    "wait 260",
+    "paint",
+    "dump after_show",
+    "quit"
+  ] sub_td "pass_sb2" server_url 45 ["XDG_CONFIG_HOME", "MATINEE_TEST_RESTORE", "BEN_TEST_RESTORE"] [shared_cfg, "1", "1"]
+  err2 = check_clean "sidebar_restore" p2 baseline_js true
+  if not err2.is_empty
+    record tr "sidebar_resize_shortcut_persistence" false err2
+    return ()
+  r_ff = match load_dump_root "${p2.out_dir}/first_frame.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing first_frame.json"
+      return ()
+  r_dbl = match load_dump_root "${p2.out_dir}/after_dblclick.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing after_dblclick.json"
+      return ()
+  r_hide = match load_dump_root "${p2.out_dir}/after_hide.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing after_hide.json"
+      return ()
+  r_show = match load_dump_root "${p2.out_dir}/after_show.json"
+    Some(r) -> r
+    None ->
+      record tr "sidebar_resize_shortcut_persistence" false "missing after_show.json"
+      return ()
+  w_ff = sidebar_width_of r_ff
+  w_dbl = sidebar_width_of r_dbl
+  w_hide = sidebar_width_of r_hide
+  w_show = sidebar_width_of r_show
+  if w_ff < 305.0 or w_ff > 315.0
+    record tr "sidebar_resize_shortcut_persistence" false "first-frame restored sidebar.w expected ~310, got ${w_ff}"
+    return ()
+  if w_dbl < 210.0 or w_dbl > 218.0
+    record tr "sidebar_resize_shortcut_persistence" false "double-click reset sidebar.w expected ~214, got ${w_dbl}"
+    return ()
+  if w_hide > 1.0
+    record tr "sidebar_resize_shortcut_persistence" false "Ctrl+Alt+S did not hide sidebar, got w=${w_hide}"
+    return ()
+  if w_show < 210.0 or w_show > 218.0
+    record tr "sidebar_resize_shortcut_persistence" false "second Ctrl+Alt+S did not restore sidebar, got w=${w_show}"
+    return ()
+  record tr "sidebar_resize_shortcut_persistence" true "MacMenuButton present, drag=${w_drag} (clamps ${w_min}..${w_max}), pre-first-frame restore=${w_ff}, dblclick=${w_dbl}, Ctrl+Alt+S hide->${w_show}"
+
 def test_titlebar_drag inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mut tpt = Point { found: false, x: 0, y: 0 }
   for tn in walk_tree init_root
@@ -2214,6 +2356,7 @@ def run_suite -> i64
         test_poster_card_to_title_and_streams tr binary td server_url init_root baseline_js
         test_search_typing tr binary td server_url init_root baseline_js
         test_app_menu tr binary td server_url init_root baseline_js
+        test_sidebar_resize_shortcut_and_persistence tr binary td server_url init_root baseline_js
         test_titlebar_drag tr binary td server_url init_root baseline_js
         test_window_close tr binary td server_url init_root baseline_js
         test_fullscreen_toggle tr binary td server_url baseline_js

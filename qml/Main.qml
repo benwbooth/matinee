@@ -40,6 +40,16 @@ ApplicationWindow {
         category: "session"
         location: QC.StandardPaths.writableLocation(QC.StandardPaths.AppConfigLocation) + "/session.ini"
         property string state: ""
+        Component.onCompleted: {
+            if (win.testing && !win.sessionInTests) return
+            let s = null
+            try { s = JSON.parse(state || "null") } catch (e) {}
+            if (!s) return
+            if (typeof s.sidebarWidth === "number" && s.sidebarWidth > 0) {
+                win.sidebarWidth = Math.max(win.minSidebarWidth, Math.min(win.maxSidebarWidth, Math.round(s.sidebarWidth)))
+            }
+            if (s.sidebar !== undefined) win.sidebarShown = s.sidebar
+        }
     }
     property bool sessionRestored: false
     property bool restoringSession: false
@@ -48,7 +58,7 @@ ApplicationWindow {
     function saveSession() {
         if ((testing && !sessionInTests) || quitting || !sessionRestored || restoringSession || !m.signedIn) return
         lastSession.state = JSON.stringify({
-            page: page, titles: titleStack, sidebar: sidebarShown, calendar: calendarView.mode,
+            page: page, titles: titleStack, sidebar: sidebarShown, sidebarWidth: sidebarWidth, calendar: calendarView.mode,
             season: titleView.season >= 0 ? titleView.season : titleView.restoreSeason,
             search: search.text, playing: player.snapshot()
         })
@@ -66,6 +76,9 @@ ApplicationWindow {
         if (s.page) page = s.page
         if (typeof s.season === "number") titleView.restoreSeason = s.season
         if (Array.isArray(s.titles)) titleStack = s.titles.filter(t => typeof t === "number")
+        if (typeof s.sidebarWidth === "number" && s.sidebarWidth > 0) {
+            sidebarWidth = Math.max(minSidebarWidth, Math.min(maxSidebarWidth, Math.round(s.sidebarWidth)))
+        }
         if (s.sidebar !== undefined) sidebarShown = s.sidebar
         if (s.calendar) calendarView.mode = s.calendar
         if (s.playing && s.playing.request) {
@@ -160,6 +173,7 @@ ApplicationWindow {
         // Nothing saved yet (first start): straight to signing in, once the
         // window is up (a popup opened before that never shows on Qt 6.12).
         firstSignIn.start()
+        Qt.callLater(() => { win.sidebarAnimReady = true })
         if (testing) testTimer.start()
     }
     Timer { id: firstSignIn; interval: 250; onTriggered: if (!m.starting && !m.signedIn && !signIn.visible) signIn.open() }
@@ -214,7 +228,7 @@ ApplicationWindow {
             mk("refresh", "Load Again", "view-refresh")
         ] },
         { title: "View", items: [
-            Object.assign(mk("sidebar", "Sidebar", "sidebar-show|view-left-pane"), { checkable: true, checked: sidebarShown }),
+            Object.assign(mk("sidebar", "Sidebar", "sidebar-show-symbolic"), { checkable: true, checked: sidebarShown }),
             mk("fullscreenwin", "Full Screen", "view-fullscreen")
         ] },
         { title: "Help", items: [
@@ -223,7 +237,17 @@ ApplicationWindow {
             mk("welcome", "Welcome Tour", "help-hint|help-about")
         ] }
     ]
+    readonly property int defaultSidebarWidth: Math.round(190 * Theme.pt)
+    readonly property int minSidebarWidth: Math.round(160 * Theme.pt)
+    readonly property int maxSidebarWidth: Math.round(380 * Theme.pt)
     property bool sidebarShown: true
+    property int sidebarWidth: defaultSidebarWidth
+    property real sidebarReveal: sidebarShown ? 1.0 : 0.0
+    property bool sidebarAnimReady: false
+    Behavior on sidebarReveal {
+        enabled: !Theme.reduceMotion && win.sidebarAnimReady && !win.restoringSession
+        NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+    }
     function act(id) {
         switch (id) {
         case "about": aboutSheet.open(); break
@@ -294,7 +318,7 @@ ApplicationWindow {
 
     // ---- keyboard (not while playing: the player has its own keys) ----
     Repeater {
-        model: ["home", "discover", "movies", "shows", "sports", "search", "back", "refresh", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
+        model: ["home", "discover", "movies", "shows", "sports", "search", "back", "refresh", "sidebar", "settings", "fullscreenwin", "close", "quit", "help", "shortcutlist"]
         delegate: Item {
             required property string modelData
             Shortcut {
@@ -340,8 +364,8 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
                 GButton {
-                    iconName: "sidebar-show|view-left-pane"
-                    tip: "Show or hide the sidebar"
+                    iconName: "sidebar-show-symbolic"
+                    tip: Help.tip("Show or hide the sidebar", "sidebar")
                     checked: win.sidebarShown
                     onClicked: win.sidebarShown = !win.sidebarShown
                 }
@@ -389,11 +413,12 @@ ApplicationWindow {
                     onTextChanged: if (text !== "" && win.page !== "search" && win.page !== "discover") { win.page = "search"; win.titleStack = [] }
                     Keys.onEscapePressed: { text = ""; win.go("home") }
                 }
-                GButton {
+                MacMenuButton {
                     id: menuButton
-                    iconName: "open-menu|application-menu"
-                    tip: "Menu"
-                    onClicked: appMenu.openBelow(menuButton)
+                    menu: appMenu
+                    dark: Theme.dark
+                    fg: Theme.fg
+                    tip: qsTr("Menu")
                 }
             }
         }
@@ -403,103 +428,172 @@ ApplicationWindow {
             id: sidebar
             anchors.top: toolbar.bottom
             anchors.bottom: parent.bottom
-            width: win.sidebarShown ? Math.round(190 * Theme.pt) : 0
+            width: Math.round(win.sidebarWidth * win.sidebarReveal)
             visible: width > 0
             color: Theme.sidebar
             clip: true
-            Behavior on width { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
-            Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.separator }
-            Column {
-                x: 10
-                y: 12
-                width: parent.width - 20
-                spacing: 2
-                GLabel { leftPadding: 8; text: "Library"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
-                Repeater {
-                    model: [
-                        { id: "home", text: "Home", icon: "go-home", tip: "What you're watching and what's new" },
-                        { id: "discover", text: "Discover", icon: "compass|applications-internet", tip: "Trending, popular and coming soon, in the library or not: add or stream anything" },
-                        { id: "movies", text: "Movies", icon: "video-x-generic", tip: "Every movie" },
-                        { id: "shows", text: "Shows", icon: "video-television|video-x-generic", tip: "Every show" },
-                        { id: "sports", text: "Sports", icon: "applications-games|trophy", tip: "Leagues and events" }
-                    ]
-                    delegate: Rectangle {
-                        required property var modelData
-                        width: parent.width
-                        height: Theme.sidebarRow
-                        radius: Theme.radius
-                        readonly property bool current: win.page === modelData.id
-                        color: current ? Theme.selectedInactive : rowHover.hovered ? Theme.hover : "transparent"
-                        HoverHandler { id: rowHover }
-                        TapHandler { onTapped: win.go(parent.modelData.id) }
-                        Row {
-                            x: 8
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 8
-                            GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                            GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+            // Keep inner content laid out at full sidebarWidth so collapsing clips cleanly without squishing text.
+            Item {
+                id: sidebarInner
+                x: 0
+                y: 0
+                width: win.sidebarWidth
+                height: parent.height
+                Column {
+                    x: 10
+                    y: 12
+                    width: parent.width - 20
+                    spacing: 2
+                    GLabel { leftPadding: 8; text: "Library"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
+                    Repeater {
+                        model: [
+                            { id: "home", text: "Home", icon: "go-home", tip: "What you're watching and what's new" },
+                            { id: "discover", text: "Discover", icon: "compass|applications-internet", tip: "Trending, popular and coming soon, in the library or not: add or stream anything" },
+                            { id: "movies", text: "Movies", icon: "video-x-generic", tip: "Every movie" },
+                            { id: "shows", text: "Shows", icon: "video-television|video-x-generic", tip: "Every show" },
+                            { id: "sports", text: "Sports", icon: "applications-games|trophy", tip: "Leagues and events" }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: parent.width
+                            height: Theme.sidebarRow
+                            radius: Theme.radius
+                            readonly property bool current: win.page === modelData.id
+                            color: current ? Theme.selectedInactive : rowHover.hovered ? Theme.hover : "transparent"
+                            HoverHandler { id: rowHover }
+                            TapHandler { onTapped: win.go(parent.modelData.id) }
+                            Row {
+                                x: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 8
+                                GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+                            }
+                            GTip { visible: rowHover.hovered; text: (parent && parent.modelData) ? Help.tip(parent.modelData.tip, parent.modelData.id) : "" }
                         }
-                        GTip { visible: rowHover.hovered; text: (parent && parent.modelData) ? Help.tip(parent.modelData.tip, parent.modelData.id) : "" }
+                    }
+                    Item { width: 1; height: 12 }
+                    GLabel { leftPadding: 8; text: "Activity"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
+                    Repeater {
+                        model: [
+                            { id: "calendar", text: "Calendar", icon: "view-calendar|office-calendar", tip: "Episodes, movies and games coming up", owner: false },
+                            { id: "history", text: "History", icon: "document-open-recent|appointment-recurring", tip: "What you watched, and Clear History", owner: false },
+                            { id: "requests", text: "Requests", icon: "mail-message|dialog-question", tip: "What the family asked for", owner: false },
+                            { id: "downloads", text: "Downloads", icon: "folder-download|download", tip: "What qBittorrent and Premiumize are fetching", owner: true },
+                            { id: "server", text: "Server Settings", icon: "preferences-system|configure", tip: "Everything the server does, explained", owner: true }
+                        ].filter(x => !x.owner || App.role === "owner")
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: parent.width
+                            height: Theme.sidebarRow
+                            radius: Theme.radius
+                            readonly property bool current: win.page === modelData.id && win.openTitle === 0
+                            color: current ? Theme.selectedInactive : rowHover2.hovered ? Theme.hover : "transparent"
+                            HoverHandler { id: rowHover2 }
+                            TapHandler { onTapped: win.go(parent.modelData.id) }
+                            Row {
+                                x: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 8
+                                GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                                GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+                            }
+                            GTip { visible: rowHover2.hovered; text: (parent && parent.modelData) ? parent.modelData.tip : "" }
+                        }
                     }
                 }
-                Item { width: 1; height: 12 }
-                GLabel { leftPadding: 8; text: "Activity"; font.pixelSize: Theme.small; font.bold: true; color: Theme.fgSecondary; height: Theme.sidebarRow }
-                Repeater {
-                    model: [
-                        { id: "calendar", text: "Calendar", icon: "view-calendar|office-calendar", tip: "Episodes, movies and games coming up", owner: false },
-                        { id: "history", text: "History", icon: "document-open-recent|appointment-recurring", tip: "What you watched, and Clear History", owner: false },
-                        { id: "requests", text: "Requests", icon: "mail-message|dialog-question", tip: "What the family asked for", owner: false },
-                        { id: "downloads", text: "Downloads", icon: "folder-download|download", tip: "What qBittorrent and Premiumize are fetching", owner: true },
-                        { id: "server", text: "Server Settings", icon: "preferences-system|configure", tip: "Everything the server does, explained", owner: true }
-                    ].filter(x => !x.owner || App.role === "owner")
-                    delegate: Rectangle {
-                        required property var modelData
-                        width: parent.width
-                        height: Theme.sidebarRow
-                        radius: Theme.radius
-                        readonly property bool current: win.page === modelData.id && win.openTitle === 0
-                        color: current ? Theme.selectedInactive : rowHover2.hovered ? Theme.hover : "transparent"
-                        HoverHandler { id: rowHover2 }
-                        TapHandler { onTapped: win.go(parent.modelData.id) }
-                        Row {
-                            x: 8
+                // Who is signed in, at the bottom: click for the account menu.
+                AbstractButton {
+                    id: meButton
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 8
+                    x: 8
+                    width: parent.width - 16
+                    height: Math.round(40 * Theme.pt)
+                    visible: m.signedIn
+                    hoverEnabled: true
+                    background: Rectangle { radius: Theme.radius; color: meButton.down || accountMenu.visible ? Theme.pressed : meButton.hovered ? Theme.hover : "transparent" }
+                    contentItem: Row {
+                        spacing: 8
+                        leftPadding: 8
+                        Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 8
-                            GIcon { name: Theme.glyph(modelData.icon); size: 16; tint: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
-                            GLabel { text: modelData.text; anchors.verticalCenter: parent.verticalCenter }
+                            width: 26; height: 26; radius: 13
+                            color: Theme.accent
+                            GLabel { anchors.centerIn: parent; text: (win.me.display_name || "?").charAt(0).toUpperCase(); color: "white"; font.bold: true; font.pixelSize: Theme.small }
                         }
-                        GTip { visible: rowHover2.hovered; text: (parent && parent.modelData) ? parent.modelData.tip : "" }
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            GLabel { text: win.me.display_name || ""; width: sidebarInner.width - 80; font.weight: Font.DemiBold }
+                            GLabel { text: win.me.private ? "Incognito" : (App.role === "owner" ? "Owner" : App.role === "adult" ? "Adult" : App.role === "kid" ? "Kid" : ""); color: win.me.private ? "#ffb3bd" : Theme.fgTertiary; font.pixelSize: Theme.caption }
+                        }
                     }
+                    onClicked: accountMenu.openAt(meButton, 0, -accountMenu.implicitHeight - 6)
+                    GTip { visible: meButton.hovered && !accountMenu.visible; text: "Your account: Incognito, settings, sign out" }
                 }
             }
-            // Who is signed in, at the bottom: click for the account menu.
-            AbstractButton {
-                id: meButton
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: 8
-                x: 8
-                width: parent.width - 16
-                height: Math.round(40 * Theme.pt)
-                visible: m.signedIn
-                hoverEnabled: true
-                background: Rectangle { radius: Theme.radius; color: meButton.down || accountMenu.visible ? Theme.pressed : meButton.hovered ? Theme.hover : "transparent" }
-                contentItem: Row {
-                    spacing: 8
-                    leftPadding: 8
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 26; height: 26; radius: 13
-                        color: Theme.accent
-                        GLabel { anchors.centerIn: parent; text: (win.me.display_name || "?").charAt(0).toUpperCase(); color: "white"; font.bold: true; font.pixelSize: Theme.small }
-                    }
-                    Column {
-                        anchors.verticalCenter: parent.verticalCenter
-                        GLabel { text: win.me.display_name || ""; width: sidebar.width - 80; font.weight: Font.DemiBold }
-                        GLabel { text: win.me.private ? "Incognito" : (App.role === "owner" ? "Owner" : App.role === "adult" ? "Adult" : App.role === "kid" ? "Kid" : ""); color: win.me.private ? "#ffb3bd" : Theme.fgTertiary; font.pixelSize: Theme.caption }
-                    }
-                }
-                onClicked: accountMenu.openAt(meButton, 0, -accountMenu.implicitHeight - 6)
-                GTip { visible: meButton.hovered && !accountMenu.visible; text: "Your account: Incognito, settings, sign out" }
+            // Subtle 1px divider that highlights to 2px accent on hover/drag.
+            Rectangle {
+                anchors.right: parent.right
+                width: (sidebarResize.containsMouse || sidebarResize.dragging) ? 2 : 1
+                height: parent.height
+                color: (sidebarResize.containsMouse || sidebarResize.dragging) ? Theme.accentBright : Theme.separator
+                Behavior on color { enabled: !Theme.reduceMotion; ColorAnimation { duration: 100 } }
+            }
+        }
+
+        // Drag-to-resize handle on sidebar right edge (double-click to reset).
+        MouseArea {
+            id: sidebarResize
+            visible: win.sidebarShown && win.sidebarReveal > 0.95
+            anchors.top: toolbar.bottom
+            anchors.bottom: parent.bottom
+            x: sidebar.width - 4
+            width: 9
+            z: 1000
+            hoverEnabled: true
+            preventStealing: true
+            acceptedButtons: Qt.LeftButton
+            cursorShape: Qt.SplitHCursor
+            property bool dragging: false
+            property real startX: 0
+            property int startW: 0
+            onPressed: function(mouse) {
+                if (mouse.button !== Qt.LeftButton) return
+                const p = mapToItem(null, mouse.x, mouse.y)
+                if (!p || isNaN(p.x)) return
+                dragging = true
+                startX = p.x
+                startW = win.sidebarWidth
+            }
+            onPositionChanged: function(mouse) {
+                if (!dragging || !(mouse.buttons & Qt.LeftButton)) return
+                const p = mapToItem(null, mouse.x, mouse.y)
+                if (!p || isNaN(p.x)) return
+                const minW = win.minSidebarWidth
+                const maxW = Math.max(minW, Math.min(win.maxSidebarWidth, Math.round(win.width * 0.45)))
+                win.sidebarWidth = Math.max(minW, Math.min(maxW, Math.round(startW + (p.x - startX))))
+            }
+            onReleased: function(mouse) {
+                if (!dragging) return
+                dragging = false
+                win.saveSession()
+            }
+            onCanceled: {
+                if (!dragging) return
+                dragging = false
+                win.saveSession()
+            }
+            onDoubleClicked: {
+                dragging = false
+                win.sidebarWidth = win.defaultSidebarWidth
+                win.saveSession()
+            }
+            GTip {
+                visible: sidebarResize.containsMouse && !sidebarResize.dragging
+                x: 12
+                y: Math.max(8, Math.min(sidebarResize.height - height - 8, Math.round(sidebarResize.mouseY - height / 2)))
+                text: "Drag to resize · double-click to reset"
             }
         }
 
