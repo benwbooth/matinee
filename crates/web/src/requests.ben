@@ -1,0 +1,1053 @@
+## Auto-ported from requests.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import web_sys
+import leptos
+import api
+import matinee_core
+import lib
+from api import ApiError
+from lib import ctx
+from library import img
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+def status_label s:String -> String
+  match s
+    "pending" ->
+      "Waiting"
+    "approved" ->
+      "Approved: on its way"
+    "available" ->
+      "Ready to watch"
+    "denied" ->
+      "Not this time"
+    "failed" ->
+      "Couldn't get it"
+    _ ->
+      ""
+
+def monitor_label m:String -> String
+  match m
+    "all" ->
+      "All seasons"
+    "latest" ->
+      "Current season"
+    "future" ->
+      "Upcoming episodes"
+    _ ->
+      ""
+
+## The "Ask for it" dialog: an optional note, and watch mode / seasons for a show.
+pub def RequestDialog item:NewRequest seasons:Array[i64] on_done:Callback[bool] -> ui.El
+  mut ctx = ctx
+  mut note = leptos.RwSignal.new ""
+  mut monitor = leptos.RwSignal.new "all"
+  mut vec_val: Array[i64] = []
+  mut picked = leptos.RwSignal.new vec_val
+  mut busy = leptos.RwSignal.new false
+  mut kid = ctx.is_kid
+  mut name = item.name
+  mut is_movie = item.kind == "movie"
+  mut opt_val: Option[Quota] = None
+  mut quota = leptos.RwSignal.new opt_val
+  task = fn ()
+    if let Ok(mut q) = api.quota
+      quota.set (Some q)
+      ()
+    else
+      ()
+  spawn task
+  helper = fn (_)
+    mut r = item
+    r.note = note.get_untracked
+    r.seasons = picked.get_untracked
+    r.monitor = if is_movie then "" else monitor.get_untracked
+    busy.set true
+    task_2 = fn ()
+      match api.create_request r
+        Ok(mut q) ->
+          match_val = match q.status
+            "available" -> "Done: it's ready."
+            "approved" -> "Done: it's on its way."
+            _ -> if (kid) == true then "Asked! You'll get a message when a grown-up answers." else "Requested."
+          ctx.say match_val true
+          on_done.run true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+          busy.set false
+          ()
+    spawn task_2
+    ()
+  mut submit = helper
+  _on_click9 = fn (_) = on_done.run false
+  _on_click10 = fn (ev) = ev.stop_propagation
+  _on_click11 = fn (_) = on_done.run false
+  call_res = (quota.get.filter (fn (q) = not q.unlimited)).and_then fn (q)
+    mut (used, limit, what) = if (is_movie) == true then (q.movies_used, q.movie_limit, "movie") else (q.seasons_used, q.season_limit, "season")
+    limit.map fn (l)
+      max_val = l - used
+      max_val_2 = 0
+      ui.Label text="${if (max_val > max_val_2) == true then max_val else max_val_2} of $l $what requests left this ${q.days} days."
+  helper_2 = fn ()
+    call_res_2 = seasons.map fn (s)
+      mut s = s
+      _on_click15 = fn (_)
+        picked.update fn (inout p)
+          if let Some(mut i) = p.position (fn (x) = x == s)
+            p.remove i
+            ()
+          else
+            p.push s
+            p.sort
+            ()
+      ui.Button text="Season $s" action="button:click"
+    ui.Column children=[ui.Label text="Which seasons? (none picked = all)", ui.Column children=[ui.Label text="$call_res_2"]]
+  call_res_3 = seasons.map fn (s)
+    mut s = s
+    _on_click21 = fn (_)
+      picked.update fn (inout p)
+        if let Some(mut i) = p.position (fn (x) = x == s)
+          p.remove i
+          ()
+        else
+          p.push s
+          p.sort
+          ()
+    ui.Button text="Season $s" action="button:click"
+  monitor_choices = [("all", "All seasons"), ("latest", "Current season"), ("future", "Upcoming episodes (starting now)")].map fn ((mut m, mut lbl))
+    _on_click_mon = fn (_)
+      monitor.set m
+    ui.Button text=lbl primary=(monitor.get == m) action="button:click"
+  val_monitor = if (not is_movie) == true then Some (ui.Column children=[ui.Label text="Which episodes to watch & download?", ui.Row children=monitor_choices]) else None
+  val = if ((not seasons.is_empty)) == true then Some (ui.Column children=[ui.Label text="Which seasons? (none picked = all)", ui.Column children=[ui.Label text="$call_res_3"]]) else None
+  _on_input27 = fn (ev)
+    note.set (event_target_value ev)
+  _on_click28 = fn (_) = on_done.run false
+  _on_click29 = submit
+  ui.Column children=[ui.Column children=[ui.Column children=[], ui.Row children=[ui.Row children=[ui.Label text=(if (kid) == true then "Ask to watch" else "Request") size=18 bold=true, ui.Label text="$name"], ui.Button text="✕" action="button:click"], ui.Column children=[ui.Label text="$call_res", ui.Label text="$val_monitor", ui.Label text="$val", ui.Label text=(if (kid) == true then "Anything to tell them? (optional)" else "Note (optional)"), ui.TextArea text=note.get placeholder=(if (kid) == true then "For the sleepover on Friday" else "") action="textarea:input", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text=(if (kid) == true then "Ask" else "Request") primary=true enabled=(not busy.get) action="button:click"]]]]
+
+pub def Requests -> ui.El
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut approver = ctx.is_owner
+  mut opt_val: Option[Array[MediaRequest]] = None
+  mut inbox = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[Array[MediaRequest]] = None
+  mut mine = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    task = fn ()
+      if (approver and true)
+        match api.requests "all"
+          Ok(mut l) ->
+            inbox.set (Some l)
+          Err(mut e) ->
+            ctx.r_fail e
+      match api.requests "mine"
+        Ok(mut l) -> mine.set (Some l)
+        Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+        Err(_) -> mine.set (Some [])
+    spawn task
+    ()
+  do
+    task_2 = fn ()
+      if (approver and true)
+        match api.requests "all"
+          Ok(mut l) ->
+            inbox.set (Some l)
+          Err(mut e) ->
+            ctx.r_fail e
+      match api.requests "mine"
+        Ok(mut l) -> mine.set (Some l)
+        Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+        Err(_) -> mine.set (Some [])
+    spawn task_2
+    ()
+  mut tab = leptos.RwSignal.new (if ((web_sys.window.and_then (fn (w) = w.location.hash.ok)) == (Some "#issues")) == true then "issues" else "requests")
+  mut status_filter = leptos.RwSignal.new ""
+  mut kind_filter = leptos.RwSignal.new ""
+  helper_2 = fn (l:Array[MediaRequest]) -> Array[MediaRequest]
+    mut (st, k) = (status_filter.get, kind_filter.get)
+    l.filter (fn (q:MediaRequest) = (st.is_empty or (q.status == st)) and (k.is_empty or (q.kind == k)))
+  _on_click49 = fn (_)
+    tab.set "requests"
+  _on_click50 = fn (_)
+    tab.set "issues"
+  helper_3 = fn ()
+    _on_click51 = fn (_)
+      tab.set "blocklist"
+    ui.Button text="Blocklist" action="button:click"
+  _on_click53 = fn (_)
+    tab.set "blocklist"
+  val = if (approver) == true then Some (ui.Button text="Blocklist" action="button:click") else None
+  val_2 = if ((tab.get == "issues")) == true then Some Issues else None
+  val_3 = if ((tab.get == "blocklist")) == true then Some Blocklist else None
+  call_res = leptos.Callback.new fn (_)
+    do
+      task_3 = fn ()
+        if (approver and true)
+          match api.requests "all"
+            Ok(mut l) ->
+              inbox.set (Some l)
+            Err(mut e) ->
+              ctx.r_fail e
+        match api.requests "mine"
+          Ok(mut l) -> mine.set (Some l)
+          Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+          Err(_) -> mine.set (Some [])
+      spawn task_3
+      ()
+  helper_4 = fn ()
+    _on_change66 = fn (ev)
+      status_filter.set (event_target_value ev)
+    _on_change67 = fn (ev)
+      kind_filter.set (event_target_value ev)
+    _on_click68 = fn (_)
+      task_4 = fn ()
+        match api.import_seerr
+          Ok(mut m) ->
+            ctx.say m true
+            do
+              task_5 = fn ()
+                if (approver and true)
+                  match api.requests "all"
+                    Ok(mut l) ->
+                      inbox.set (Some l)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                match api.requests "mine"
+                  Ok(mut l) -> mine.set (Some l)
+                  Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                  Err(_) -> mine.set (Some [])
+              spawn task_5
+              ()
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_4
+    ui.Row children=[ui.ComboBox action="select:change", ui.ComboBox action="select:change", ui.Label text="", ui.Button text="Import from Seerr" action="button:click"]
+  _on_change80 = fn (ev)
+    status_filter.set (event_target_value ev)
+  _on_change81 = fn (ev)
+    kind_filter.set (event_target_value ev)
+  _on_click82 = fn (_)
+    task_6 = fn ()
+      match api.import_seerr
+        Ok(mut m) ->
+          ctx.say m true
+          do
+            task_7 = fn ()
+              if (approver and true)
+                match api.requests "all"
+                  Ok(mut l) ->
+                    inbox.set (Some l)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              match api.requests "mine"
+                Ok(mut l) -> mine.set (Some l)
+                Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                Err(_) -> mine.set (Some [])
+            spawn task_7
+            ()
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_6
+  val_4 = if (approver) == true then Some (ui.Row children=[ui.ComboBox action="select:change", ui.ComboBox action="select:change", ui.Label text="", ui.Button text="Import from Seerr" action="button:click"]) else None
+  helper_5 = fn ()
+    match_val = match inbox.get
+      None -> (ui.Label text="Loading\u{2026}").into_any
+      Some(mut l) ->
+        mut pending: Array[MediaRequest] = l.filter (fn (q) = q.status == "pending")
+        arg_val = do
+          mut l: Array[MediaRequest] = l.filter (fn (q) = q.status != "pending")
+          mut (st, k) = (status_filter.get, kind_filter.get)
+          l.filter (fn (q:MediaRequest) = (st.is_empty or (q.status == st)) and (k.is_empty or (q.kind == k)))
+        mut done: Array[MediaRequest] = arg_val.take 60
+        branch_val = do
+          if pending.is_empty
+            (ui.Label text="Nothing waiting.").into_any
+          else
+            call_res_2 = pending.map fn (q:MediaRequest)
+              call_res_3 = leptos.Callback.new fn (_)
+                do
+                  task_8 = fn ()
+                    if (approver and true)
+                      match api.requests "all"
+                        Ok(mut l) ->
+                          inbox.set (Some l)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    match api.requests "mine"
+                      Ok(mut l) -> mine.set (Some l)
+                      Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                      Err(_) -> mine.set (Some [])
+                  spawn task_8
+                  ()
+              InboxRow q=q on_change=call_res_3
+            (ui.Column children=[ui.Label text="$call_res_2"]).into_any
+        helper_6 = fn ()
+          call_res_4 = done.map fn (q:MediaRequest)
+            call_res_5 = leptos.Callback.new fn (_)
+              do
+                task_9 = fn ()
+                  if (approver and true)
+                    match api.requests "all"
+                      Ok(mut l) ->
+                        inbox.set (Some l)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  match api.requests "mine"
+                    Ok(mut l) -> mine.set (Some l)
+                    Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                    Err(_) -> mine.set (Some [])
+                spawn task_9
+                ()
+            RequestRow q=q show_who=true on_change=call_res_5
+          ui.Column children=[ui.Label text="Answered" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_4"]]
+        call_res_6 = done.map fn (q:MediaRequest)
+          call_res_7 = leptos.Callback.new fn (_)
+            do
+              task_10 = fn ()
+                if (approver and true)
+                  match api.requests "all"
+                    Ok(mut l) ->
+                      inbox.set (Some l)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                match api.requests "mine"
+                  Ok(mut l) -> mine.set (Some l)
+                  Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                  Err(_) -> mine.set (Some [])
+              spawn task_10
+              ()
+          RequestRow q=q show_who=true on_change=call_res_7
+        val_5 = if ((not done.is_empty)) == true then Some (ui.Column children=[ui.Label text="Answered" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_6"]]) else None
+        (ui.Column children=[ui.Label text="$branch_val", ui.Label text="$val_5"]).into_any
+    ui.Column children=[ui.Label text="To answer" size=18 bold=true, ui.Label text="$match_val"]
+  match_val_2 = match inbox.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut l) ->
+      mut pending: Array[MediaRequest] = l.filter (fn (q) = q.status == "pending")
+      arg_val_2 = do
+        mut l: Array[MediaRequest] = l.filter (fn (q) = q.status != "pending")
+        mut (st, k) = (status_filter.get, kind_filter.get)
+        l.filter (fn (q:MediaRequest) = (st.is_empty or (q.status == st)) and (k.is_empty or (q.kind == k)))
+      mut done: Array[MediaRequest] = arg_val_2.take 60
+      branch_val_2 = do
+        if pending.is_empty
+          (ui.Label text="Nothing waiting.").into_any
+        else
+          call_res_8 = pending.map fn (q:MediaRequest)
+            call_res_9 = leptos.Callback.new fn (_)
+              do
+                task_11 = fn ()
+                  if (approver and true)
+                    match api.requests "all"
+                      Ok(mut l) ->
+                        inbox.set (Some l)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  match api.requests "mine"
+                    Ok(mut l) -> mine.set (Some l)
+                    Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                    Err(_) -> mine.set (Some [])
+                spawn task_11
+                ()
+            InboxRow q=q on_change=call_res_9
+          (ui.Column children=[ui.Label text="$call_res_8"]).into_any
+      helper_7 = fn ()
+        call_res_10 = done.map fn (q:MediaRequest)
+          call_res_11 = leptos.Callback.new fn (_)
+            do
+              task_12 = fn ()
+                if (approver and true)
+                  match api.requests "all"
+                    Ok(mut l) ->
+                      inbox.set (Some l)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                match api.requests "mine"
+                  Ok(mut l) -> mine.set (Some l)
+                  Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                  Err(_) -> mine.set (Some [])
+              spawn task_12
+              ()
+          RequestRow q=q show_who=true on_change=call_res_11
+        ui.Column children=[ui.Label text="Answered" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_10"]]
+      call_res_12 = done.map fn (q:MediaRequest)
+        call_res_13 = leptos.Callback.new fn (_)
+          do
+            task_13 = fn ()
+              if (approver and true)
+                match api.requests "all"
+                  Ok(mut l) ->
+                    inbox.set (Some l)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              match api.requests "mine"
+                Ok(mut l) -> mine.set (Some l)
+                Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                Err(_) -> mine.set (Some [])
+            spawn task_13
+            ()
+        RequestRow q=q show_who=true on_change=call_res_13
+      val_6 = if ((not done.is_empty)) == true then Some (ui.Column children=[ui.Label text="Answered" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_12"]]) else None
+      (ui.Column children=[ui.Label text="$branch_val_2", ui.Label text="$val_6"]).into_any
+  val_7 = if (approver) == true then Some (ui.Column children=[ui.Label text="To answer" size=18 bold=true, ui.Label text="$match_val_2"]) else None
+  match_val_3 = match mine.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut l) if l.is_empty -> (ui.Label text="Nothing yet. Find something above and ask for it.").into_any
+    Some(mut l) ->
+      call_res_14 = l.map fn (q)
+        call_res_15 = leptos.Callback.new fn (_)
+          do
+            task_14 = fn ()
+              if (approver and true)
+                match api.requests "all"
+                  Ok(mut l) ->
+                    inbox.set (Some l)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              match api.requests "mine"
+                Ok(mut l) -> mine.set (Some l)
+                Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                Err(_) -> mine.set (Some [])
+            spawn task_14
+            ()
+        RequestRow q=q show_who=false on_change=call_res_15
+      (ui.Column children=[ui.Label text="$call_res_14"]).into_any
+  ui.Column children=[ui.Label text="Requests" size=22 bold=true, ui.Column children=[ui.Button text="Requests" action="button:click", ui.Button text="Problems" action="button:click", ui.Label text="$val"], ui.Label text="$val_2", ui.Label text="$val_3", ui.Column children=[AskForSomething on_asked=call_res, ui.Label text="$val_4", ui.Label text="$val_7", ui.Column children=[ui.Label text=(if (kid) == true then "What I asked for" else "My requests") size=18 bold=true, ui.Label text="$match_val_3"]]]
+
+def RequestRow q:MediaRequest show_who:bool on_change:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut id = q.id
+  mut pending = q.status == "pending"
+  mut status_class = "pill status-${q.status}"
+  val = q.name
+  val_2 = (q.year.map (fn (y) = "  $y")) ?? ""
+  val_3 = if (show_who) == true then Some "${q.user_name} · " else None
+  val_4 = if (q.certification.is_empty) == true then "Not rated" else q.certification
+  helper = fn ()
+    formatted = if (q.seasons.length == 1) == true then "" else "s"
+    formatted_2 = (q.seasons.map i64.to_string).join ", "
+    " · season$formatted $formatted_2"
+  formatted_3 = if (q.seasons.length == 1) == true then "" else "s"
+  formatted_4 = (q.seasons.map i64.to_string).join ", "
+  mon_text = if q.kind != "movie" then monitor_label q.monitor else ""
+  val_5 = if ((not q.seasons.is_empty)) == true then Some " · season$formatted_3 $formatted_4" else (if (not mon_text.is_empty) == true then Some " · $mon_text" else None)
+  helper_2 = fn ()
+    val_6 = "“${q.note}”"
+    ui.Column children=[ui.Label text="$val_6"]
+  val_7 = "“${q.note}”"
+  val_8 = if ((not q.note.is_empty)) == true then Some (ui.Column children=[ui.Label text="$val_7"]) else None
+  helper_3 = fn ()
+    val_9 = q.reason
+    ui.Column children=[ui.Label text="$val_9"]
+  val_10 = q.reason
+  val_11 = if ((not q.reason.is_empty)) == true then Some (ui.Column children=[ui.Label text="$val_10"]) else None
+  mut cond = ctx.is_owner
+  if cond
+    cond = q.status is "failed" | "approved"
+  helper_4 = fn ()
+    _on_click222 = fn (_)
+      task = fn ()
+        match api.retry_request id
+          Ok(mut r) ->
+            ctx.say (if (r.status == "failed") == true then r.reason else "Sent again.") (r.status != "failed")
+            on_change.run
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task
+    ui.Button text="Retry" action="button:click"
+  _on_click226 = fn (_)
+    task_2 = fn ()
+      match api.retry_request id
+        Ok(mut r) ->
+          ctx.say (if (r.status == "failed") == true then r.reason else "Sent again.") (r.status != "failed")
+          on_change.run
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  val_12 = if (cond) == true then Some (ui.Button text="Retry" action="button:click") else None
+  helper_5 = fn ()
+    _on_click230 = fn (_)
+      task_3 = fn ()
+        match api.delete_request id
+          Ok(()) -> on_change.run
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_3
+    ui.Button text="Delete" action="button:click"
+  _on_click237 = fn (_)
+    task_4 = fn ()
+      match api.delete_request id
+        Ok(()) -> on_change.run
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_4
+  val_13 = if ((ctx.is_owner and (not pending))) == true then Some (ui.Button text="Delete" action="button:click") else None
+  helper_6 = fn ()
+    _on_click244 = fn (_)
+      task_5 = fn ()
+        match api.cancel_request id
+          Ok(()) -> on_change.run
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_5
+    ui.Button text="Take back" action="button:click"
+  _on_click251 = fn (_)
+    task_6 = fn ()
+      match api.cancel_request id
+        Ok(()) -> on_change.run
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_6
+  val_14 = if (pending) == true then Some (ui.Button text="Take back" action="button:click") else None
+  ui.Column children=[ui.Column children=[ui.Column children=(q.poster.map (fn (p) = ui.Image path=(img p 200)))], ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Label text="$val_2"], ui.Column children=[ui.Label text="$val_3", ui.Label text="$val_4", ui.Label text="$val_5"], ui.Label text="$val_8", ui.Label text="$val_11"], ui.Column children=[ui.Label text=(status_label q.status), ui.Column children=((q.title_id.filter (fn (_) = q.status == "available")).map (fn (t) = ui.Column children=[ui.Label text="Open"])), ui.Label text="$val_12", ui.Label text="$val_13", ui.Label text="$val_14"]]
+
+def InboxRow q:MediaRequest on_change:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut id = q.id
+  mut for_kid = q.for_kid
+  mut busy = leptos.RwSignal.new false
+  helper = fn (approve:bool, d:Decision)
+    busy.set true
+    task = fn ()
+      match api.decide_request id approve d
+        Ok(mut r) ->
+          formatted = if (approve) == true then "Approved" else "Said no to"
+          ctx.say "$formatted ${r.name}" true
+          on_change.run
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+          busy.set false
+          ()
+    spawn task
+    ()
+  helper_2 = fn (_)
+    mut reason = web_sys.window.and_then (fn (w) = (w.prompt_with_message "Tell them why? (optional)").ok.flatten)
+    if let Some(mut reason) = reason
+      mut updated = Decision.default
+      updated.reason = reason
+      do
+        mut approve: bool = false
+        mut d: Decision = updated
+        busy.set true
+        task_2 = fn ()
+          match api.decide_request id approve d
+            Ok(mut r) ->
+              formatted_2 = if (approve) == true then "Approved" else "Said no to"
+              ctx.say "$formatted_2 ${r.name}" true
+              on_change.run
+              ()
+            Err(mut e) ->
+              ctx.r_fail e
+              busy.set false
+              ()
+        spawn task_2
+        ()
+      ()
+    else
+      ()
+  mut deny = helper_2
+  val = q.name
+  val_2 = (q.year.map (fn (y) = "  $y")) ?? ""
+  val_3 = if (for_kid) == true then " wants to watch this" else " wants this downloaded"
+  val_4 = if (q.certification.is_empty) == true then "Not rated" else "Rated ${q.certification}"
+  helper_3 = fn ()
+    formatted_3 = if (q.seasons.length == 1) == true then "" else "s"
+    formatted_4 = (q.seasons.map i64.to_string).join ", "
+    " · season$formatted_3 $formatted_4"
+  formatted_5 = if (q.seasons.length == 1) == true then "" else "s"
+  formatted_6 = (q.seasons.map i64.to_string).join ", "
+  mon_text_inbox = if q.kind != "movie" then monitor_label q.monitor else ""
+  val_5 = if ((not q.seasons.is_empty)) == true then Some " · season$formatted_5 $formatted_6" else (if (not mon_text_inbox.is_empty) == true then Some " · $mon_text_inbox" else None)
+  val_6 = if (q.title_id.is_none) == true then Some " · not in the library yet" else None
+  helper_4 = fn ()
+    val_7 = "“${q.note}”"
+    ui.Column children=[ui.Label text="$val_7"]
+  val_8 = "“${q.note}”"
+  val_9 = if ((not q.note.is_empty)) == true then Some (ui.Column children=[ui.Label text="$val_8"]) else None
+  helper_5 = fn ()
+    val_10 = q.overview
+    ui.Column children=[ui.Column children=[ui.Label text="What's it about?"], ui.Label text="$val_10"]
+  val_11 = q.overview
+  val_12 = if ((not q.overview.is_empty)) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="What's it about?"], ui.Label text="$val_11"]) else None
+  _on_click288 = fn (_)
+    do
+      mut approve: bool = true
+      mut d: Decision = Decision.default_val
+      busy.set true
+      task_3 = fn ()
+        match api.decide_request id approve d
+          Ok(mut r) ->
+            formatted_7 = if (approve) == true then "Approved" else "Said no to"
+            ctx.say "$formatted_7 ${r.name}" true
+            on_change.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+            busy.set false
+            ()
+      spawn task_3
+      ()
+  helper_6 = fn ()
+    _on_click293 = fn (_)
+      mut updated_2 = Decision.default
+      updated_2.follow = true
+      do
+        mut approve: bool = true
+        mut d: Decision = updated_2
+        busy.set true
+        task_4 = fn ()
+          match api.decide_request id approve d
+            Ok(mut r) ->
+              formatted_8 = if (approve) == true then "Approved" else "Said no to"
+              ctx.say "$formatted_8 ${r.name}" true
+              on_change.run
+              ()
+            Err(mut e) ->
+              ctx.r_fail e
+              busy.set false
+              ()
+        spawn task_4
+        ()
+    _on_click299 = fn (_)
+      mut updated_3 = Decision.default
+      updated_3.hours = Some 24
+      do
+        mut approve: bool = true
+        mut d: Decision = updated_3
+        busy.set true
+        task_5 = fn ()
+          match api.decide_request id approve d
+            Ok(mut r) ->
+              formatted_9 = if (approve) == true then "Approved" else "Said no to"
+              ctx.say "$formatted_9 ${r.name}" true
+              on_change.run
+              ()
+            Err(mut e) ->
+              ctx.r_fail e
+              busy.set false
+              ()
+        spawn task_5
+        ()
+    ui.Column children=[ui.Button text="Approve + download" enabled=(not busy.get) action="button:click", ui.Button text="For 24 h" enabled=(not busy.get) action="button:click"]
+  _on_click306 = fn (_)
+    mut updated_4 = Decision.default
+    updated_4.follow = true
+    do
+      mut approve: bool = true
+      mut d: Decision = updated_4
+      busy.set true
+      task_6 = fn ()
+        match api.decide_request id approve d
+          Ok(mut r) ->
+            formatted_10 = if (approve) == true then "Approved" else "Said no to"
+            ctx.say "$formatted_10 ${r.name}" true
+            on_change.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+            busy.set false
+            ()
+      spawn task_6
+      ()
+  _on_click312 = fn (_)
+    mut updated_5 = Decision.default
+    updated_5.hours = Some 24
+    do
+      mut approve: bool = true
+      mut d: Decision = updated_5
+      busy.set true
+      task_7 = fn ()
+        match api.decide_request id approve d
+          Ok(mut r) ->
+            formatted_11 = if (approve) == true then "Approved" else "Said no to"
+            ctx.say "$formatted_11 ${r.name}" true
+            on_change.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+            busy.set false
+            ()
+      spawn task_7
+      ()
+  val_13 = if (for_kid) == true then Some (ui.Column children=[ui.Button text="Approve + download" enabled=(not busy.get) action="button:click", ui.Button text="For 24 h" enabled=(not busy.get) action="button:click"]) else None
+  _on_click319 = deny
+  ui.Column children=[ui.Column children=[ui.Column children=(q.poster.map (fn (p) = ui.Image path=(img p 200)))], ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Label text="$val_2"], ui.Column children=[ui.Label text="${q.user_name}" bold=true, ui.Label text="$val_3"], ui.Column children=[ui.Label text="$val_4", ui.Label text="$val_5", ui.Label text="$val_6"], ui.Label text="$val_9", ui.Label text="$val_12"], ui.Row children=[ui.Button text="Approve" primary=true enabled=(not busy.get) action="button:click", ui.Label text="$val_13", ui.Button text="Deny" enabled=(not busy.get) action="button:click"]]
+
+## Search for anything (in the library or not) and ask for it.
+def AskForSomething on_asked:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut q = leptos.RwSignal.new ""
+  mut opt_val: Option[Array[LookupResult]] = None
+  mut results = leptos.RwSignal.new opt_val
+  mut searching = leptos.RwSignal.new false
+  mut opt_val_2: Option[LookupResult] = None
+  mut asking = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    mut term = q.get_untracked
+    if term.trim.length < 2
+      return ()
+    searching.set true
+    task = fn ()
+      match api.lookup term
+        Ok(mut r) ->
+          results.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      searching.set false
+      ()
+    spawn task
+    ()
+  mut search = helper
+  _on_submit325 = fn (ev)
+    ev.prevent_default
+    search ()
+    ()
+  _on_input326 = fn (ev)
+    q.set (event_target_value ev)
+  call_res = results.get.map fn (r)
+    if r.is_empty
+      (ui.Label text="Nothing found. Try other words.").into_any
+    else
+      call_res_2 = r.map fn (item)
+        mut it = item
+        mut status = do
+          if item.allowed and item.title_id.is_some
+            Some "You can watch this"
+          elif item.pending
+            Some "Asked already"
+          else
+            None
+        val = item.name
+        val_2 = if (item.kind == "movie") == true then " · Movie" else " · Show"
+        val_3 = if ((not item.certification.is_empty)) == true then Some " · ${item.certification}" else None
+        match_val = match (status, item.title_id.filter (fn (_) = item.allowed))
+          (_, Some(mut t)) -> (ui.Column children=[ui.Label text="Open"]).into_any
+          (Some(mut s), None) -> (ui.Label text="$s").into_any
+          (None, _) ->
+            _on_click344 = fn (_)
+              asking.set (Some it)
+            (ui.Button text=(if (kid) == true then "Ask" else "Request") primary=true action="button:click").into_any
+          _ -> panic "non-exhaustive match"
+        ui.Column children=[ui.Column children=[ui.Column children=(item.poster.map (fn (p) = ui.Image path=(img p 300)))], ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Column children=((item.year.map (fn (y) = "$y")) ?? ""), ui.Label text="$val_2", ui.Label text="$val_3"], ui.Label text="$match_val"]
+      (ui.Column children=[ui.Label text="$call_res_2"]).into_any
+  call_res_3 = asking.get.map fn (it)
+    mut seasons = if (it.kind == "series") == true then it.seasons else []
+    mut updated = NewRequest.default
+    updated.title_id = it.title_id
+    updated.kind = it.kind
+    updated.tmdb_id = it.tmdb_id
+    updated.tvdb_id = it.tvdb_id
+    updated.imdb_id = it.imdb_id
+    updated.name = it.name
+    updated.year = it.year
+    updated.poster = it.poster
+    updated.overview = it.overview
+    updated.certification = it.certification
+    mut req = updated
+    call_res_4 = leptos.Callback.new fn (ok:bool)
+      asking.set None
+      if (ok and true)
+        on_asked.run
+        mut term = q.get_untracked
+        task_2 = fn ()
+          if let Ok(mut r) = api.lookup term
+            results.set (Some r)
+          else
+            ()
+        spawn task_2
+        ()
+      else
+        ()
+    RequestDialog item=req seasons=seasons on_done=call_res_4
+  ui.Column children=[ui.Column children=[ui.Label text=(if (kid) == true then "Ask for something new" else "Request something") size=18 bold=true, ui.Row action="form:submit" children=[ui.TextField text=q.get placeholder="A movie or show" action="input:input", ui.Button text=(if (searching.get) == true then "Searching\u{2026}" else "Search") primary=true enabled=(not searching.get)], ui.Label text="$call_res"], ui.Label text="$call_res_3"]
+
+def kind_label k:String -> String
+  match k
+    "video" ->
+      "Picture"
+    "audio" ->
+      "Sound"
+    "subtitles" ->
+      "Subtitles"
+    _ ->
+      "Something else"
+
+## "Report a problem" with a title (from its page).
+pub def ReportIssue title_id:i64 name:String episodes:Array[(i64, String)] on_done:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut kind = leptos.RwSignal.new "audio"
+  mut opt_val: Option[i64] = None
+  mut episode = leptos.RwSignal.new opt_val
+  mut text = leptos.RwSignal.new ""
+  mut busy = leptos.RwSignal.new false
+  helper = fn (_)
+    mut updated = NewIssue.default
+    updated.title_id = title_id
+    updated.episode_id = episode.get_untracked
+    updated.kind = kind.get_untracked
+    updated.description = text.get_untracked
+    mut n = updated
+    busy.set true
+    task = fn ()
+      match api.report_issue n
+        Ok(_) ->
+          ctx.say "Thanks: it's been passed on." true
+          on_done.run
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+          busy.set false
+          ()
+    spawn task
+    ()
+  mut submit = helper
+  _on_click358 = fn (_) = on_done.run
+  _on_click359 = fn (ev) = ev.stop_propagation
+  _on_click360 = fn (_) = on_done.run
+  call_res = ["video", "audio", "subtitles", "other"].map fn (k)
+    _on_click361 = fn (_)
+      kind.set k
+    ui.Button text=(kind_label k) action="button:click"
+  helper_2 = fn ()
+    _on_change363 = fn (ev)
+      parsed = (event_target_value ev).parse[i64]
+      episode.set (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+    ui.Column children=[ui.Label text="Which episode?", ui.ComboBox action="select:change"]
+  _on_change366 = fn (ev)
+    parsed_2 = (event_target_value ev).parse[i64]
+    episode.set (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+  val = if ((not episodes.is_empty)) == true then Some (ui.Column children=[ui.Label text="Which episode?", ui.ComboBox action="select:change"]) else None
+  _on_input369 = fn (ev)
+    text.set (event_target_value ev)
+  _on_click370 = fn (_) = on_done.run
+  _on_click371 = submit
+  ui.Column children=[ui.Column children=[ui.Column children=[], ui.Row children=[ui.Row children=[ui.Label text="Report a problem" size=18 bold=true, ui.Label text=name], ui.Button text="✕" action="button:click"], ui.Column children=[ui.Label text="What's wrong?", ui.Column children=[ui.Label text="$call_res"], ui.Label text="$val", ui.Label text="Tell us more", ui.TextArea text=text.get placeholder="No sound after the first ten minutes" action="textarea:input", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Send" primary=true enabled=(not (busy.get or text.get.trim.is_empty)) action="button:click"]]]]
+
+## Problem reports: mine, or (approvers) everyone's.
+def Issues -> ui.El
+  mut ctx = ctx
+  mut status = leptos.RwSignal.new "open"
+  mut opt_val: Option[Array[Issue]] = None
+  mut list = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[Issue] = None
+  mut open_one = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    mut st = status.get_untracked
+    task = fn ()
+      match api.issues st
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  do
+    mut st = status.get_untracked
+    task_2 = fn ()
+      match api.issues st
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+    ()
+  _on_change380 = fn (ev)
+    status.set (event_target_value ev)
+    do
+      mut st = status.get_untracked
+      task_3 = fn ()
+        match api.issues st
+          Ok(mut l) ->
+            list.set (Some l)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_3
+      ()
+    ()
+  match_val = match list.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut l) if l.is_empty -> (ui.Label text="Nothing here.").into_any
+    Some(mut l) ->
+      call_res = l.map fn (i)
+        mut i2 = i
+        _on_click387 = fn (_)
+          open_one.set (Some i2)
+        val = i.title
+        val_2 = "${kind_label i.kind} · ${i.created_by_name} · ${lib.when i.created_at}"
+        ui.Column children=[ui.Column children=[ui.Column children=(i.poster.map (fn (p) = ui.Image path=(img p 200)))], ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Column children=(i.episode.map (fn (e) = ui.Label text=" · $e"))], ui.Column children=[ui.Label text="$val_2"]], ui.Label text=(if (i.status == "open") == true then "Open" else "Fixed")]
+      (ui.Column children=[ui.Label text="$call_res"]).into_any
+  call_res_2 = open_one.get.map fn (i)
+    call_res_3 = leptos.Callback.new fn (_)
+      open_one.set None
+      do
+        mut st = status.get_untracked
+        task_4 = fn ()
+          match api.issues st
+            Ok(mut l) ->
+              list.set (Some l)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+        ()
+      ()
+    IssueSheet issue=i on_close=call_res_3
+  ui.Column children=[ui.Column children=[ui.Row children=[ui.Label text="Problems" size=18 bold=true, ui.ComboBox action="select:change"], ui.Label text="Report a problem from a title's page (the ⚑ button).", ui.Label text="$match_val"], ui.Label text="$call_res_2"]
+
+def IssueSheet issue:Issue on_close:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut current = leptos.RwSignal.new issue
+  mut reply = leptos.RwSignal.new ""
+  mut id = issue.id
+  task = fn ()
+    if let Ok(mut i) = api.issue id
+      current.set i
+      ()
+    else
+      ()
+  spawn task
+  mut manager = ctx.is_owner
+  helper = fn (_)
+    mut text = reply.get_untracked
+    task_2 = fn ()
+      match api.issue_comment id text
+        Ok(mut i) ->
+          current.set i
+          reply.set ""
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+    ()
+  mut send = helper
+  helper_2 = fn (resolve:bool)
+    task_3 = fn ()
+      match api.issue_status id resolve
+        Ok(mut i) ->
+          current.set i
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+    ()
+  _on_click405 = fn (_) = on_close.run
+  _on_click406 = fn (ev) = ev.stop_propagation
+  val = current.get.episode ?? ""
+  _on_click408 = fn (_) = on_close.run
+  call_res = current.get.comments.map fn (c)
+    val_2 = c.body
+    ui.Column children=[ui.Column children=[ui.Label text="${c.user_name}" bold=true, ui.Label text="  ${lib.when c.created_at}"], ui.Column children=[ui.Label text="$val_2"]]
+  _on_input411 = fn (ev)
+    reply.set (event_target_value ev)
+  block_val = do
+    mut open = current.get.status == "open"
+    helper_3 = fn ()
+      _on_click412 = fn (_)
+        do
+          mut resolve: bool = true
+          task_4 = fn ()
+            match api.issue_status id resolve
+              Ok(mut i) ->
+                current.set i
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_4
+          ()
+      ui.Button text="Mark fixed" action="button:click"
+    _on_click417 = fn (_)
+      do
+        mut resolve: bool = true
+        task_5 = fn ()
+          match api.issue_status id resolve
+            Ok(mut i) ->
+              current.set i
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_5
+        ()
+    val_3 = if ((manager and open)) == true then Some (ui.Button text="Mark fixed" action="button:click") else None
+    helper_4 = fn ()
+      _on_click422 = fn (_)
+        do
+          mut resolve: bool = false
+          task_6 = fn ()
+            match api.issue_status id resolve
+              Ok(mut i) ->
+                current.set i
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_6
+          ()
+      ui.Button text="Reopen" action="button:click"
+    _on_click427 = fn (_)
+      do
+        mut resolve: bool = false
+        task_7 = fn ()
+          match api.issue_status id resolve
+            Ok(mut i) ->
+              current.set i
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_7
+        ()
+    val_4 = if ((not open)) == true then Some (ui.Button text="Reopen" action="button:click") else None
+    ui.Column children=[ui.Label text="$val_3", ui.Label text="$val_4"]
+  _on_click433 = send
+  ui.Column children=[ui.Column children=[ui.Column children=[], ui.Row children=[ui.Row children=[ui.Label text="${current.get.title}: ${kind_label current.get.kind}" size=18 bold=true, ui.Label text="$val"], ui.Button text="✕" action="button:click"], ui.Column children=[ui.Column children=[ui.Label text="$call_res"], ui.TextArea text=reply.get placeholder="Reply" action="textarea:input", ui.Row children=[ui.Label text="$block_val", ui.Button text="Reply" primary=true enabled=(not reply.get.trim.is_empty) action="button:click"]]]]
+
+## Blocked titles (owner).
+def Blocklist -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[ListEntry]] = None
+  mut list = leptos.RwSignal.new opt_val
+  helper = fn ()
+    task = fn ()
+      match api.blocklist
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.blocklist
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  match_val = match list.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut l) if l.is_empty -> (ui.Label text="Nothing blocked.").into_any
+    Some(mut l) ->
+      call_res = l.map fn (b)
+        mut id = b.id
+        val = b.name
+        val_2 = (b.year.map (fn (y) = "  $y")) ?? ""
+        formatted = (b.added_by.map (fn (n) = "by $n · ")) ?? ""
+        val_3 = "$formatted${lib.when b.added_at}"
+        val_4 = if ((not b.reason.is_empty)) == true then Some " · ${b.reason}" else None
+        _on_click449 = fn (_)
+          task_3 = fn ()
+            match api.unblock id
+              Ok(()) ->
+                do
+                  task_4 = fn ()
+                    match api.blocklist
+                      Ok(mut l) ->
+                        list.set (Some l)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  spawn task_4
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_3
+        ui.Column children=[ui.Column children=[ui.Column children=(b.poster.map (fn (p) = ui.Image path=(img p 200)))], ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Label text="$val_2"], ui.Column children=[ui.Label text="$val_3", ui.Label text="$val_4"]], ui.Button text="Unblock" action="button:click"]
+      (ui.Column children=[ui.Label text="$call_res"]).into_any
+  ui.Column children=[ui.Label text="Blocklist" size=18 bold=true, ui.Label text="Blocked titles can't be requested and kids never see them, even if approved before. Block from Discover (⊘) or a title's page.", ui.Label text="$match_val"]
+

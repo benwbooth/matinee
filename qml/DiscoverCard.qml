@@ -150,7 +150,7 @@ Item {
                             width: parent.width
                             spacing: 5
                             topPadding: 4
-                            CardButton { visible: dc.canAdd; primary: true; text: dc.owner ? "＋ Add" : "Request"; tip: dc.owner ? "Add it: Matinee watches for it and downloads it" : "Ask for it to be added"; onClicked: dc.add(dc.item) }
+                            CardButton { visible: dc.canAdd; primary: true; text: dc.owner ? "＋ Add" : "Request"; tip: dc.item.kind === "series" ? "Choose which episodes to watch and download" : (dc.owner ? "Add it: Matinee watches for it and downloads it" : "Ask for it to be added"); onClicked: dc.add(dc.item) }
                             CardButton { visible: !dc.kid; text: "▶ Stream"; tip: "Stream it now: nothing is saved on the drive"; onClicked: dc.stream(dc.item) }
                             CardButton { visible: dc.kid; primary: true; text: "Ask"; tip: "A grown-up gets a message and can say yes"; onClicked: dc.open(dc.item) }
                             CardButton { text: dc.item.on_watchlist ? "✓" : "☆"; tip: dc.item.on_watchlist ? "On your watchlist" : "Add to your watchlist"; onClicked: dc.watchlist(dc.item) }

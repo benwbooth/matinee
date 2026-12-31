@@ -156,27 +156,13 @@ pub def sync_episodes state:AppState id:i64 m:MetaTitle monitor_new:bool -> Resu
 
 ## Which episodes a new show monitors (Sonarr's "Monitor" choice when adding).
 def monitor_for choice:String seasons:Array[i64] e:matinee_core.MetaEpisode all:Array[matinee_core.MetaEpisode] -> bool
-  if e.season == 0
-    return false
-  if not seasons.is_empty
-    return seasons.contains e.season
-  ts_val = datetime.Utc.now.format "%Y-%m-%d"
+  mut now = datetime.Utc.now
+  ts_val = now.format "%Y-%m-%d"
   mut today = "$ts_val"
   mut first = ((all.filter (fn (x:matinee_core.MetaEpisode) = x.season > 0)).map (fn (x:matinee_core.MetaEpisode) = x.season)).min ?? 1
-  mut latest = ((all.filter (fn (x:matinee_core.MetaEpisode) = x.season > 0)).map (fn (x:matinee_core.MetaEpisode) = x.season)).max ?? 1
-  match choice
-    "none" ->
-      false
-    "future" ->
-      e.air_date.is_none_or (fn (d) = d > today)
-    "pilot" ->
-      (e.season == first) and (e.number == 1)
-    "first" ->
-      e.season == first
-    "latest" ->
-      e.season == latest
-    _ ->
-      true
+  mut sdates: Array[(i64, Option[String], Option[String])] = all.map (fn (x:matinee_core.MetaEpisode) = (x.season, x.air_date, x.air_date_utc))
+  mut current = catalog.current_season_num sdates now today
+  catalog.episode_should_monitor choice seasons e.season e.number e.air_date e.air_date_utc first current now today
 
 ## Adds a show to the library (or, when it's already here, monitors the
 ## asked-for seasons). Returns the title id.
@@ -184,12 +170,12 @@ pub def add_series state:AppState req:AddSeries -> Result[i64, String]
   mut existing: Option[i64] = (((sqlx.query_scalar "SELECT title_id FROM external_ids x JOIN titles t ON t.id = x.title_id WHERE x.kind = 'tvdb' AND x.value = ? AND t.kind = 'series' LIMIT 1").bind "${req.tvdb}").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   mut id = match existing
     Some(mut id) ->
-      (((((sqlx.query "UPDATE titles SET monitored = COALESCE(?, monitored), quality_profile_id = COALESCE(?, quality_profile_id) WHERE id = ?").bind req.monitored).bind req.profile_id).bind id).execute state.db)?
-      if req.seasons.is_empty
-        (((sqlx.query "UPDATE episodes SET monitored = 1 WHERE title_id = ? AND season > 0").bind id).execute state.db)?
+      if req.profile_id.is_some
+        ((((sqlx.query "UPDATE titles SET quality_profile_id = COALESCE(?, quality_profile_id) WHERE id = ?").bind req.profile_id).bind id).execute state.db)?
+      if not (req.monitored ?? true)
+        ((((sqlx.query "UPDATE titles SET monitored = COALESCE(?, monitored) WHERE id = ?").bind req.monitored).bind id).execute state.db)?
       else
-        for s in req.seasons
-          ((((sqlx.query "UPDATE episodes SET monitored = 1 WHERE title_id = ? AND season = ?").bind id).bind s).execute state.db)?
+        (catalog.apply_series_monitor state id req.monitor req.seasons)?
       id
     None ->
       mut m = (metadata.series state req.tvdb)?
@@ -198,7 +184,11 @@ pub def add_series state:AppState req:AddSeries -> Result[i64, String]
       mut root = _ben_trim_end_matches (state.settings.text "naming.tv_root") "/"
       mut now = datetime.Utc.now.to_rfc3339
       mut series_type = (req.series_type.filter (fn (t:String) = (t == "standard") or (t == "daily") or (t == "anime"))) ?? m.series_type
-      mut id: i64 = ((((((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, path, monitored, added_at, updated_at, source, source_id, series_type, quality_profile_id)\n                 VALUES ('series', ?, ?, ?, ?, ?, ?, ?, 'matinee', ?, ?, ?) RETURNING id").bind m.title).bind m.title.to_lower).bind m.year).bind "$root/$folder").bind (req.monitored ?? true)).bind now).bind now).bind req.tvdb).bind series_type).bind req.profile_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      mut norm_mon = req.monitor.trim.to_ascii_lower
+      mut is_none = (norm_mon == "none") and req.seasons.is_empty
+      mut want_mon = if is_none then false else (req.monitored ?? true)
+      mut monitor_new_val = if is_none then "none" else "all"
+      mut id: i64 = (((((((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, path, monitored, monitor_new, added_at, updated_at, source, source_id, series_type, quality_profile_id)\n                 VALUES ('series', ?, ?, ?, ?, ?, ?, ?, ?, 'matinee', ?, ?, ?) RETURNING id").bind m.title).bind m.title.to_lower).bind m.year).bind "$root/$folder").bind want_mon).bind monitor_new_val).bind now).bind now).bind req.tvdb).bind series_type).bind req.profile_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
       (save_details state id m)?
       (sync_episodes state id m false)?
       for e in m.episodes

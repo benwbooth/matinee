@@ -61,11 +61,27 @@ Item {
                    id => (then === "stream" ? streamTitle : openTitle)(id))
     }
     function add(it) {
+        if (it.kind === "series") {
+            watchSheet.item = it
+            watchSheet.open()
+            return
+        }
+        submitAdd(it, "")
+    }
+    function submitAdd(it, monitor) {
         const req = { title_id: it.title_id, kind: it.kind, tmdb_id: it.tmdb_id, tvdb_id: it.tvdb_id, imdb_id: it.imdb_id,
-                      name: it.name, year: it.year, poster: it.poster, overview: it.overview || "" }
+                      name: it.name, year: it.year, poster: it.poster, overview: it.overview || "", monitor: monitor }
         Async.send(App.m, "POST", "/api/requests", req, () => {
             mark(it, "requested")
-            App.toast(App.role === "owner" ? "Added " + it.name + ": Matinee is looking for it." : "Asked for " + it.name + ".")
+            const labels = { all: "all seasons", latest: "current season", future: "upcoming episodes" }
+            const scope = labels[monitor] || ""
+            if (App.role === "owner") {
+                if (monitor === "future") App.toast("Watching upcoming episodes of " + it.name + ": Matinee will download new episodes as they air.")
+                else if (scope) App.toast("Added " + it.name + " (" + scope + "): Matinee is looking for it.")
+                else App.toast("Added " + it.name + ": Matinee is looking for it.")
+            } else {
+                App.toast(scope ? ("Requested " + it.name + " (" + scope + ").") : ("Asked for " + it.name + "."))
+            }
         })
     }
     function watch(it) {
@@ -323,6 +339,75 @@ Item {
             KineticWheel { flickable: grid; notch: 120 }
         }
         BusyDots { anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12; running: dv.browseLoading }
+    }
+
+    Sheet {
+        id: watchSheet
+        property var item: null
+        title: (App.role === "owner" ? "Watch & Download " : "Request ") + (item ? item.name : "")
+        message: "Choose which episodes Matinee should watch for and download."
+        onClosed: item = null
+        WatchOption {
+            heading: "All Seasons"
+            detail: "Download every season and automatically get new episodes"
+            onClicked: { const it = watchSheet.item; watchSheet.close(); if (it) dv.submitAdd(it, "all") }
+        }
+        WatchOption {
+            heading: "Current Season"
+            detail: "Download the current season and automatically get new episodes"
+            onClicked: { const it = watchSheet.item; watchSheet.close(); if (it) dv.submitAdd(it, "latest") }
+        }
+        WatchOption {
+            heading: "Upcoming Episodes (Starting Now)"
+            detail: "Only watch for and download new episodes from now on"
+            onClicked: { const it = watchSheet.item; watchSheet.close(); if (it) dv.submitAdd(it, "future") }
+        }
+        buttons: [
+            PushButton { text: "Cancel"; onClicked: watchSheet.close() }
+        ]
+    }
+
+    component WatchOption: AbstractButton {
+        id: wo
+        property string heading: ""
+        property string detail: ""
+        width: parent ? parent.width : 380
+        height: woCol.implicitHeight + 20
+        hoverEnabled: true
+        background: Rectangle {
+            radius: Theme.radius + 2
+            color: wo.down ? Theme.pressed
+                 : wo.hovered ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                 : Theme.field
+            border.width: 1
+            border.color: wo.hovered ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6) : Qt.rgba(1, 1, 1, 0.08)
+            Behavior on color { ColorAnimation { duration: 90 } }
+        }
+        Column {
+            id: woCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 3
+            GLabel {
+                width: parent.width
+                text: wo.heading
+                font.bold: true
+                color: Theme.fg
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+            }
+            GLabel {
+                width: parent.width
+                text: wo.detail
+                font.pixelSize: Theme.small
+                color: Theme.fgSecondary
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+            }
+        }
     }
 
     // A filter: a chip that stays lit while on.

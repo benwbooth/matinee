@@ -1,6 +1,7 @@
 ## End-to-end regression tests for POST /api/requests (Add show/movie) against
 ## an isolated `matinee-server` instance (never touches `/srv/matinee/data`).
 import crypto
+import datetime
 import env
 import fs
 import json
@@ -103,7 +104,7 @@ test "requests_add_show_payloads_and_validation"
   _ = process.spawn_detached "/bin/sh" ["-c", start_cmd]
   ready = _wait_for_server port 10000
   pid_s = ((fs.read_text pid_file) ?? "").trim
-  pid_i = pid_s.parse[i64] ?? 0
+  mut pid_i = pid_s.parse[i64] ?? 0
   defer
     if pid_i > 0
       _ = process.kill_pid pid_i 15
@@ -170,3 +171,239 @@ test "requests_add_show_payloads_and_validation"
   assert (req5_id > 0)
   stored_tmdb: i64 = ((((sqlx.query_scalar "SELECT COALESCE(tmdb_id, 0) FROM requests WHERE id = ?").bind req5_id).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
   assert_eq stored_tmdb 987654
+
+def _ep_mon_map detail:json.Json -> Dict[String, bool]
+  mut out: Dict[String, bool] = Dict {}
+  eps = detail["episodes"].as_array ?? []
+  for ep in eps
+    s = ep["season"].as_i64 ?? -1
+    n = ep["number"].as_i64 ?? -1
+    m = ep["monitored"].as_bool ?? false
+    out.insert "S${s}E${n}" m
+  out
+
+test "series_monitor_scopes_e2e"
+  bin = _server_bin
+  assert (fs.path_exists bin)
+  port: i64 = 19130
+  base = "/tmp/mat-mon-test-${process.id}"
+  short_ram = "/tmp/mm"
+  _ = fs.remove_dir_all base
+  _ = fs.mkdir_p "$base/data"
+  _ = fs.mkdir_p short_ram
+  db_path = "$base/data/matinee.db"
+  pid_file = "$base/server.pid"
+  start_cmd = "(cd /tmp && exec env BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$base/crash' MATINEE_LISTEN=127.0.0.1:$port MATINEE_DB=sqlite://$db_path MATINEE_DATA_DIR='$base/data' MATINEE_RAM_DIR='$short_ram' MATINEE_MIGRATIONS_DIR=/home/ben/src/matinee/migrations '$bin' serve) </dev/null >'$base/out.log' 2>'$base/err.log' & echo \$! > '$pid_file'"
+  _ = process.spawn_detached "/bin/sh" ["-c", start_cmd]
+  ready = _wait_for_server port 10000
+  pid_s = ((fs.read_text pid_file) ?? "").trim
+  mut pid_i = pid_s.parse[i64] ?? 0
+  defer
+    if pid_i > 0
+      _ = process.kill_pid pid_i 15
+      mut w: i64 = 0
+      while w < 2000
+        if (process.kill_pid pid_i 0) != 0
+          break
+        sync.sleep_ms 50
+        w += 50
+    _ = fs.remove_dir_all base
+    _ = fs.remove_dir_all short_ram
+  assert ready
+  assert (pid_i > 0)
+
+  ## Create ephemeral owner with high-entropy random password
+  pw_hex = crypto.hex_encode ((crypto.random_bytes 16) ?? [])
+  setup_body = "{\"username\":\"monowner\",\"display_name\":\"Mon Owner\",\"password\":\"$pw_hex\"}"
+  (c_su, h_su, _) = (_http_raw port "POST" "/api/setup" "" setup_body).unwrap
+  assert_eq c_su 200
+  cookie = _extract_set_cookie h_su
+  assert (cookie.starts_with "matinee_session=")
+
+  ## Configure acquire.series_mode = "matinee" via PATCH /api/settings (also verifies multi-key settings update doesn't deadlock)
+  (c_set, _, b_set) = (_http_raw port "PATCH" "/api/settings" cookie "{\"acquire.series_mode\":\"matinee\",\"general.server_name\":\"Matinee Scope Test\"}").unwrap
+  assert_eq c_set 200
+  assert (b_set.contains "Matinee Scope Test")
+  pool = (sqlx.connect "sqlite://$db_path").unwrap
+
+  ## Seed series 1 (no TVDB external_id — tests direct title_id fallback) with S0, S1, S2 (past), S3 (past + future + TBA)
+  sid: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, monitored, in_library, monitor_new, added_at, updated_at, source, source_id) VALUES ('series', 'Scope Show', 'scope show', 2024, 'Monitor scope test show.', 'TV-14', 0, 0, 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 515151) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  assert (sid > 0)
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 0, 1, 'Special', '2024-01-01', '2024-01-01T00:00:00Z', 0, 1000)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 1, 1, 'S1E1', '2024-02-01', '2024-02-01T00:00:00Z', 0, 1101)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 1, 2, 'S1E2', '2024-02-08', '2024-02-08T00:00:00Z', 0, 1102)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 1, 'S2E1', '2025-02-01', '2025-02-01T00:00:00Z', 0, 1201)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 2, 'S2E2', '2025-02-08', '2025-02-08T00:00:00Z', 0, 1202)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 3, 1, 'S3E1 Past', '2026-01-10', '2026-01-10T00:00:00Z', 0, 1301)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 3, 2, 'S3E2 Future', '2099-06-01', '2099-06-01T00:00:00Z', 0, 1302)").bind sid).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 3, 3, 'S3E3 TBA', NULL, NULL, 0, 1303)").bind sid).execute pool).unwrap
+
+  ## 1. POST /api/requests with monitor = "future"
+  (cf, _, bf) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":$sid,\"monitor\":\"future\"}").unwrap
+  assert_eq cf 200
+  jf = (json.try_parse bf).unwrap
+  assert_eq (jf["monitor"].as_str ?? "") "future"
+  assert_eq (jf["status"].as_str ?? "") "approved"
+
+  (t_mon, t_lib, t_mnew) = (((sqlx.query_as "SELECT monitored, in_library, monitor_new FROM titles WHERE id = ?").bind sid).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_text 2))).unwrap
+  assert_eq t_mon 1
+  assert_eq t_lib 1
+  assert_eq t_mnew "all"
+
+  ## Verify GET /api/titles/{id} returns accurate per-episode monitored flags & monitor_new
+  (cd1, _, bd1) = (_http_raw port "GET" "/api/titles/$sid" cookie "").unwrap
+  assert_eq cd1 200
+  jd1 = (json.try_parse bd1).unwrap
+  assert_eq (jd1["monitored"].as_bool ?? false) true
+  assert_eq (jd1["monitor_new"].as_str ?? "") "all"
+  m1 = _ep_mon_map jd1
+  assert_eq (m1.get "S0E1" ?? true) false
+  assert_eq (m1.get "S1E1" ?? true) false
+  assert_eq (m1.get "S1E2" ?? true) false
+  assert_eq (m1.get "S2E1" ?? true) false
+  assert_eq (m1.get "S2E2" ?? true) false
+  assert_eq (m1.get "S3E1" ?? true) false
+  assert_eq (m1.get "S3E2" ?? false) true
+  assert_eq (m1.get "S3E3" ?? false) true
+
+  ## 2. PATCH /api/acquire/title/{id} with monitor = "latest", search = false
+  (cl, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$sid" cookie "{\"monitor\":\"latest\",\"search\":false}").unwrap
+  assert_eq cl 200
+  (cd2, _, bd2) = (_http_raw port "GET" "/api/titles/$sid" cookie "").unwrap
+  assert_eq cd2 200
+  jd2 = (json.try_parse bd2).unwrap
+  assert_eq (jd2["monitored"].as_bool ?? false) true
+  assert_eq (jd2["monitor_new"].as_str ?? "") "all"
+  m2 = _ep_mon_map jd2
+  assert_eq (m2.get "S0E1" ?? true) false
+  assert_eq (m2.get "S1E1" ?? true) false
+  assert_eq (m2.get "S1E2" ?? true) false
+  assert_eq (m2.get "S2E1" ?? true) false
+  assert_eq (m2.get "S2E2" ?? true) false
+  assert_eq (m2.get "S3E1" ?? false) true
+  assert_eq (m2.get "S3E2" ?? false) true
+  assert_eq (m2.get "S3E3" ?? false) true
+
+  ## 3. PATCH /api/acquire/title/{id} with monitor = "all", search = false
+  (ca, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$sid" cookie "{\"monitor\":\"all\",\"search\":false}").unwrap
+  assert_eq ca 200
+  (cd3, _, bd3) = (_http_raw port "GET" "/api/titles/$sid" cookie "").unwrap
+  assert_eq cd3 200
+  jd3 = (json.try_parse bd3).unwrap
+  m3 = _ep_mon_map jd3
+  assert_eq (m3.get "S0E1" ?? true) false
+  assert_eq (m3.get "S1E1" ?? false) true
+  assert_eq (m3.get "S1E2" ?? false) true
+  assert_eq (m3.get "S2E1" ?? false) true
+  assert_eq (m3.get "S2E2" ?? false) true
+  assert_eq (m3.get "S3E1" ?? false) true
+  assert_eq (m3.get "S3E2" ?? false) true
+  assert_eq (m3.get "S3E3" ?? false) true
+
+  ## 4. PATCH /api/acquire/title/{id} with monitor = "none"
+  (cn, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$sid" cookie "{\"monitor\":\"none\"}").unwrap
+  assert_eq cn 200
+  (t_mon4, t_mnew4) = (((sqlx.query_as "SELECT monitored, monitor_new FROM titles WHERE id = ?").bind sid).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1))).unwrap
+  assert_eq t_mon4 0
+  assert_eq t_mnew4 "none"
+  (cd4, _, bd4) = (_http_raw port "GET" "/api/titles/$sid" cookie "").unwrap
+  assert_eq cd4 200
+  jd4 = (json.try_parse bd4).unwrap
+  assert_eq (jd4["monitored"].as_bool ?? true) false
+  assert_eq (jd4["monitor_new"].as_str ?? "") "none"
+  m4 = _ep_mon_map jd4
+  assert_eq (m4.get "S0E1" ?? true) false
+  assert_eq (m4.get "S1E1" ?? true) false
+  assert_eq (m4.get "S2E1" ?? true) false
+  assert_eq (m4.get "S3E1" ?? true) false
+  assert_eq (m4.get "S3E2" ?? true) false
+  assert_eq (m4.get "S3E3" ?? true) false
+
+  ## 5. POST /api/requests re-adding unmonitored existing show with monitor = "latest"
+  (cr, _, br) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":$sid,\"monitor\":\"latest\"}").unwrap
+  assert_eq cr 200
+  jr = (json.try_parse br).unwrap
+  assert_eq (jr["monitor"].as_str ?? "") "latest"
+  assert_eq (jr["status"].as_str ?? "") "approved"
+  (cd5, _, bd5) = (_http_raw port "GET" "/api/titles/$sid" cookie "").unwrap
+  assert_eq cd5 200
+  jd5 = (json.try_parse bd5).unwrap
+  assert_eq (jd5["monitored"].as_bool ?? false) true
+  assert_eq (jd5["monitor_new"].as_str ?? "") "all"
+  m5 = _ep_mon_map jd5
+  assert_eq (m5.get "S0E1" ?? true) false
+  assert_eq (m5.get "S1E1" ?? true) false
+  assert_eq (m5.get "S2E1" ?? true) false
+  assert_eq (m5.get "S3E1" ?? false) true
+  assert_eq (m5.get "S3E2" ?? false) true
+  assert_eq (m5.get "S3E3" ?? false) true
+
+  ## 6. Same via external_ids TVDB path (exercises acquire.series.add_series Some(id) fix!)
+  sid2: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, monitored, in_library, monitor_new, added_at, updated_at, source, source_id) VALUES ('series', 'TVDB Scope Show', 'tvdb scope show', 2024, 'TVDB existing show.', 'TV-14', 0, 0, 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 777123) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  _ = (((sqlx.query "INSERT INTO external_ids (title_id, kind, value) VALUES (?, 'tvdb', '777123')").bind sid2).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 1, 1, 'S1E1', '2024-02-01', '2024-02-01T00:00:00Z', 0, 2101)").bind sid2).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 1, 'S2E1', '2026-01-10', '2026-01-10T00:00:00Z', 0, 2201)").bind sid2).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 2, 'S2E2 Future', '2099-07-01', '2099-07-01T00:00:00Z', 0, 2202)").bind sid2).execute pool).unwrap
+  (cr2, _, br2) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":$sid2,\"monitor\":\"latest\"}").unwrap
+  assert_eq cr2 200
+  jr2 = (json.try_parse br2).unwrap
+  assert_eq (jr2["monitor"].as_str ?? "") "latest"
+  assert_eq (jr2["status"].as_str ?? "") "approved"
+  (cd6, _, bd6) = (_http_raw port "GET" "/api/titles/$sid2" cookie "").unwrap
+  assert_eq cd6 200
+  jd6 = (json.try_parse bd6).unwrap
+  m6 = _ep_mon_map jd6
+  assert_eq (m6.get "S1E1" ?? true) false
+  assert_eq (m6.get "S2E1" ?? false) true
+  assert_eq (m6.get "S2E2" ?? false) true
+
+  ## 7. Invalid monitor: "bogus" returns 400 on both endpoints
+  (cb1, _, bb1) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":$sid,\"monitor\":\"bogus\"}").unwrap
+  assert_eq cb1 400
+  assert (bb1.contains "Watch mode:")
+  (cb2, _, bb2) = (_http_raw port "PATCH" "/api/acquire/title/$sid" cookie "{\"monitor\":\"bogus\"}").unwrap
+  assert_eq cb2 400
+  assert (bb2.contains "Watch mode:")
+
+  ## 8. Renewed upcoming season & today air_date (no air_date_utc) edge cases
+  now_today_fmt = datetime.Utc.now.format "%Y-%m-%d"
+  today_str = "$now_today_fmt"
+  sid3: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, monitored, in_library, monitor_new, added_at, updated_at, source, source_id) VALUES ('series', 'Renewed Show', 'renewed show', 2024, 'Renewed show test.', 'TV-14', 0, 0, 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 777456) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 1, 1, 'S1E1', '2024-02-01', '2024-02-01T00:00:00Z', 0, 3101)").bind sid3).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 1, 'S2E1 Past', '2025-05-01', '2025-05-01T00:00:00Z', 0, 3201)").bind sid3).execute pool).unwrap
+  _ = ((((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 2, 2, 'S2E2 Tonight', ?, NULL, 0, 3202)").bind sid3).bind today_str).execute pool).unwrap
+  _ = (((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 3, 1, 'S3E1 Renewed', '2099-09-01', '2099-09-01T00:00:00Z', 0, 3301)").bind sid3).execute pool).unwrap
+
+  ## "future" includes tonight (air_date == today, air_date_utc == NULL) + S3E1, excludes past S1E1 & S2E1
+  (cr3f, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$sid3" cookie "{\"monitor\":\"future\",\"search\":false}").unwrap
+  assert_eq cr3f 200
+  (_, _, bd3f) = (_http_raw port "GET" "/api/titles/$sid3" cookie "").unwrap
+  m3f = _ep_mon_map (json.try_parse bd3f).unwrap
+  assert_eq (m3f.get "S1E1" ?? true) false
+  assert_eq (m3f.get "S2E1" ?? true) false
+  assert_eq (m3f.get "S2E2" ?? false) true
+  assert_eq (m3f.get "S3E1" ?? false) true
+
+  ## "latest" monitors current season S2 AND renewed upcoming S3, excludes old S1
+  (cr3l, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$sid3" cookie "{\"monitor\":\"latest\",\"search\":false}").unwrap
+  assert_eq cr3l 200
+  (_, _, bd3l) = (_http_raw port "GET" "/api/titles/$sid3" cookie "").unwrap
+  m3l = _ep_mon_map (json.try_parse bd3l).unwrap
+  assert_eq (m3l.get "S1E1" ?? true) false
+  assert_eq (m3l.get "S2E1" ?? false) true
+  assert_eq (m3l.get "S2E2" ?? false) true
+  assert_eq (m3l.get "S3E1" ?? false) true
+
+  ## 9. Movie PATCH monitor: "all" -> monitored=1, in_library=1; monitor: "none" -> monitored=0; nonexistent -> 404
+  mid: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, monitored, in_library, added_at, updated_at, source, source_id) VALUES ('movie', 'Scope Movie', 'scope movie', 2025, 'Movie test.', 'PG-13', 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 888111) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  (cm1, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$mid" cookie "{\"monitor\":\"all\",\"search\":false}").unwrap
+  assert_eq cm1 200
+  (mm1, ml1) = (((sqlx.query_as "SELECT monitored, in_library FROM titles WHERE id = ?").bind mid).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1))).unwrap
+  assert_eq mm1 1
+  assert_eq ml1 1
+  (cm2, _, _) = (_http_raw port "PATCH" "/api/acquire/title/$mid" cookie "{\"monitor\":\"none\"}").unwrap
+  assert_eq cm2 200
+  (mm2, _) = (((sqlx.query_as "SELECT monitored, in_library FROM titles WHERE id = ?").bind mid).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1))).unwrap
+  assert_eq mm2 0
+  (c404, _, _) = (_http_raw port "PATCH" "/api/acquire/title/99999999" cookie "{\"monitor\":\"all\"}").unwrap
+  assert_eq c404 404

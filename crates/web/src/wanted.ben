@@ -1,0 +1,834 @@
+## Auto-ported from wanted.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import leptos
+import api
+import matinee_core
+import subtitles
+import library
+import lib
+from lib import ctx
+from sources import size_text
+from sources import SourcesFor
+from sources import SourcesSheet
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def score_text n:i64 -> String
+  mut s = "${if (n < 0) == true then -n else n}"
+  mut out = ""
+  for (mut i, mut c) in (_ben_utf8_chars s).enumerate
+    if (i > 0) and (((s.length - i) % 3) == 0)
+      out += ","
+    out += c
+  formatted = if (n < 0) == true then "−" else ""
+  "$formatted$out"
+
+pub def Wanted -> ui.El
+  mut ctx = ctx
+  mut reason = leptos.RwSignal.new "missing"
+  mut kind = leptos.RwSignal.new ""
+  mut opt_val: Option[WantedReply] = None
+  mut reply = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[SourcesFor] = None
+  mut picking = leptos.RwSignal.new opt_val_2
+  mut busy = leptos.RwSignal.new false
+  helper = fn ()
+    mut (r, k) = (reason.get_untracked, kind.get_untracked)
+    task = fn ()
+      match api.wanted r k
+        Ok(mut w) ->
+          reply.set (Some w)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  leptos.Effect.new fn (_)
+    reason.track
+    kind.track
+    if reason.get_untracked != "subtitles"
+      do
+        mut (r, k) = (reason.get_untracked, kind.get_untracked)
+        task_2 = fn ()
+          match api.wanted r k
+            Ok(mut w) ->
+              reply.set (Some w)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_2
+        ()
+      ()
+    else
+      ()
+  helper_2 = fn (_)
+    busy.set true
+    task_3 = fn ()
+      match api.acquire_run "search"
+        Ok(mut m) ->
+          ctx.say m true
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set false
+      do
+        mut (r, k) = (reason.get_untracked, kind.get_untracked)
+        task_4 = fn ()
+          match api.wanted r k
+            Ok(mut w) ->
+              reply.set (Some w)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+        ()
+      ()
+    spawn task_3
+    ()
+  mut search_now = helper_2
+  _on_click16 = fn (_)
+    reason.set "missing"
+  formatted = (reply.get.map (fn (r) = " ${r.missing}")) ?? ""
+  _on_click18 = fn (_)
+    reason.set "upgrade"
+  formatted_2 = (reply.get.map (fn (r) = " ${r.upgrades}")) ?? ""
+  _on_click20 = fn (_)
+    reason.set "subtitles"
+  _on_change21 = fn (ev)
+    kind.set (event_target_value ev)
+  _on_click22 = search_now
+  val = if ((reason.get == "subtitles")) == true then Some subtitles.WantedSubtitles else None
+  call_res = reply.get.map fn (r)
+    if r.items.is_empty
+      (ui.Column children=[ui.Label text="Nothing wanted."]).into_any
+    else
+      call_res_2 = r.items.map fn (w)
+        mut what = match (w.season, w.number)
+          (Some(mut s), Some(mut e)) ->
+            formatted_3 = if (w.episode_title.is_empty) == true then "" else " · ${w.episode_title}"
+            "S${_ben_fmt_dec (s as i64) 2}E${_ben_fmt_dec (e as i64) 2}$formatted_3"
+          _ -> (w.year.map (fn (y) = "$y")) ?? ""
+        mut label = "${w.title} · $what"
+        mut target = SourcesFor { title_id: Some w.title_id, episode_id: w.episode_id, label: label }
+        val_2 = w.title
+        branch_val = do
+          if w.not_out_yet
+            " · not out yet: searched once it's released"
+          else
+            (w.last_search.map (fn (t) = " · searched ${lib.when t}")) ?? " · not searched yet"
+        _on_click44 = fn (_)
+          picking.set (Some target)
+        ui.Row children=[ui.Column children=(w.poster.map (fn (p) = ui.Image path=(library.img p 92))), ui.Row children=[ui.Column children=[ui.Label text="$val_2"], ui.Column children=[ui.Label text="$what"], ui.Column children=[ui.Column children=((w.air_date.map (fn (d) = "Aired $d")) ?? ""), ui.Column children=((w.file_quality.map (fn (q) = " · has $q")) ?? ""), ui.Label text="$branch_val"]], ui.Button text="Find" action="button:click"]
+      call_res_2.into_any
+  call_res_3 = picking.get.map fn (t)
+    call_res_4 = leptos.Callback.new fn (_)
+      picking.set None
+    SourcesSheet target=t on_close=call_res_4
+  ui.Column children=[ui.Row children=[ui.Column children=[ui.Button text="Missing$formatted" action="button:click", ui.Button text="Could be better$formatted_2" action="button:click", ui.Button text="Subtitles" action="button:click"], ui.ComboBox action="select:change", ui.Label text="", ui.Button text=(if (busy.get) == true then "Searching\u{2026}" else "Search some now") enabled=(not busy.get) action="button:click"], ui.Label text="$val", ui.Column children=[ui.Label text="Monitored episodes that have aired and movies that are out, with no file, or a file below the profile's cutoff. Monitoring comes from Sonarr, Radarr and Sportarr until Matinee takes over.", ui.Column children=[ui.Label text="$call_res"]], ui.Label text="$call_res_3"]
+
+def verdict_label v:String -> (String, String)
+  match v
+    "same" ->
+      ("Same pick", "ok")
+    "better" ->
+      ("Matinee's is better", "ok")
+    "equal" ->
+      ("Different, as good", "ok")
+    "worse" ->
+      ("App's is better", "bad")
+    "different" ->
+      ("Different", "warn")
+    "arr_only" ->
+      ("Only the app grabbed", "warn")
+    _ ->
+      ("Only Matinee", "off")
+
+pub def Shadow -> ui.El
+  mut ctx = ctx
+  mut verdict = leptos.RwSignal.new ""
+  mut opt_val: Option[Array[ShadowDecision]] = None
+  mut rows = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[ShadowSummary] = None
+  mut summary = leptos.RwSignal.new opt_val_2
+  mut opt_val_3: Option[String] = None
+  mut busy = leptos.RwSignal.new opt_val_3
+  helper = fn ()
+    mut v = verdict.get_untracked
+    task = fn ()
+      match api.shadow v
+        Ok(mut r) ->
+          rows.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      if let Ok(mut s) = api.shadow_summary
+        summary.set (Some s)
+        ()
+      else
+        ()
+    spawn task
+    ()
+  leptos.Effect.new fn (_)
+    verdict.track
+    do
+      mut v = verdict.get_untracked
+      task_2 = fn ()
+        match api.shadow v
+          Ok(mut r) ->
+            rows.set (Some r)
+          Err(mut e) ->
+            ctx.r_fail e
+        if let Ok(mut s) = api.shadow_summary
+          summary.set (Some s)
+          ()
+        else
+          ()
+      spawn task_2
+      ()
+    ()
+  helper_2 = fn (job:String)
+    busy.set (Some job)
+    task_3 = fn ()
+      match api.acquire_run job
+        Ok(mut m) ->
+          ctx.say m true
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set None
+      do
+        mut v = verdict.get_untracked
+        task_4 = fn ()
+          match api.shadow v
+            Ok(mut r) ->
+              rows.set (Some r)
+            Err(mut e) ->
+              ctx.r_fail e
+          if let Ok(mut s) = api.shadow_summary
+            summary.set (Some s)
+            ()
+          else
+            ()
+        spawn task_4
+        ()
+      ()
+    spawn task_3
+    ()
+  call_res = summary.get.map fn (s)
+    call_res_2 = s.modes.map fn ((mut k, mut m))
+      match_val = match k
+        "series" -> "Shows"
+        "movie" -> "Movies"
+        _ -> "Sports"
+      ui.Label text="$match_val: $m"
+    val = (s.last_rss.map (fn (t) = "Last check for new releases ${lib.when t}")) ?? "No check for new releases yet since Matinee started"
+    call_res_3 = s.verdicts.map fn ((mut v, mut n))
+      mut (l, c) = verdict_label v
+      ui.Label text="$l: $n"
+    val_2 = if ((s.arr_only > 0)) == true then Some (ui.Label text="Only the app grabbed: ${s.arr_only}") else None
+    ui.Column children=[ui.Row children=[ui.Label text="$call_res_2", ui.Label text="$val"], ui.Row children=[ui.Label text="$call_res_3", ui.Label text="$val_2"]]
+  _on_change74 = fn (ev)
+    verdict.set (event_target_value ev)
+  _on_click75 = fn (_)
+    do
+      mut job: String = "rss"
+      busy.set (Some job)
+      task_5 = fn ()
+        match api.acquire_run job
+          Ok(mut m) ->
+            ctx.say m true
+          Err(mut e) ->
+            ctx.r_fail e
+        busy.set None
+        do
+          mut v = verdict.get_untracked
+          task_6 = fn ()
+            match api.shadow v
+              Ok(mut r) ->
+                rows.set (Some r)
+              Err(mut e) ->
+                ctx.r_fail e
+            if let Ok(mut s) = api.shadow_summary
+              summary.set (Some s)
+              ()
+            else
+              ()
+          spawn task_6
+          ()
+        ()
+      spawn task_5
+      ()
+  _on_click83 = fn (_)
+    do
+      mut job: String = "compare"
+      busy.set (Some job)
+      task_7 = fn ()
+        match api.acquire_run job
+          Ok(mut m) ->
+            ctx.say m true
+          Err(mut e) ->
+            ctx.r_fail e
+        busy.set None
+        do
+          mut v = verdict.get_untracked
+          task_8 = fn ()
+            match api.shadow v
+              Ok(mut r) ->
+                rows.set (Some r)
+              Err(mut e) ->
+                ctx.r_fail e
+            if let Ok(mut s) = api.shadow_summary
+              summary.set (Some s)
+              ()
+            else
+              ()
+          spawn task_8
+          ()
+        ()
+      spawn task_7
+      ()
+  call_res_4 = rows.get.map fn (r)
+    if r.is_empty
+      (ui.Column children=[ui.Label text="Nothing yet. Picks appear after the next check for new releases."]).into_any
+    else
+      call_res_5 = r.map fn (d)
+        mut (vl, vc) = verdict_label d.verdict
+        formatted = if (d.what.is_empty) == true then "" else " · ${d.what}"
+        val_3 = "${d.title}$formatted"
+        helper_3 = fn ()
+          formatted_2 = if (d.cached) == true then "on Premiumize · " else ""
+          ui.Column children=[ui.Label text="Matinee", ui.Label text="${d.release_title}", ui.Label text="${d.quality} · ${score_text d.score} · $formatted_2${size_text d.size} · ${d.indexer} · ${d.reason} of ${d.candidates} releases · ${lib.when d.at}"]
+        formatted_3 = if (d.cached) == true then "on Premiumize · " else ""
+        val_4 = if ((not d.release_title.is_empty)) == true then Some (ui.Column children=[ui.Label text="Matinee", ui.Label text="${d.release_title}", ui.Label text="${d.quality} · ${score_text d.score} · $formatted_3${size_text d.size} · ${d.indexer} · ${d.reason} of ${d.candidates} releases · ${lib.when d.at}"]) else None
+        call_res_6 = d.arr_title.map fn (t)
+          opt_val_4 = d.arr_score.map score_text
+          formatted_4 = d.arr_quality ?? ""
+          formatted_5 = opt_val_4 ?? "?"
+          formatted_6 = (d.arr_at.map (fn (a) = " · ${lib.when a}")) ?? ""
+          ui.Column children=[ui.Label text="App", ui.Label text="$t", ui.Label text="$formatted_4 · $formatted_5$formatted_6"]
+        ui.Row children=[ui.Row children=[ui.Row children=[ui.Label text="$val_3"], ui.Label text=vl], ui.Label text="$val_4", ui.Label text="$call_res_6", ui.Column children=(d.message.map (fn (m) = ui.Label text="$m"))]
+      call_res_5.into_any
+  ui.Column children=[ui.Label text="Until Matinee takes over, it only decides what it would download and writes it down. Here each pick sits next to what Sonarr, Radarr or Sportarr grabbed for the same episode or movie.", ui.Label text="$call_res", ui.Row children=[ui.ComboBox action="select:change", ui.Label text="", ui.Button text=(if (busy.get == (Some "rss")) == true then "Checking\u{2026}" else "Check new releases") enabled=(not busy.get.is_some) action="button:click", ui.Button text=(if (busy.get == (Some "compare")) == true then "Comparing\u{2026}" else "Compare now") enabled=(not busy.get.is_some) action="button:click"], ui.Column children=[ui.Label text="$call_res_4"]]
+
+def state_label s:String -> (String, String)
+  match s
+    "downloading" ->
+      ("Downloading", "dl")
+    "importing" ->
+      ("Importing", "checking")
+    "imported" ->
+      ("In the library", "up")
+    "failed" ->
+      ("Replaced", "error")
+    _ ->
+      ("?", "")
+
+## Matinee's own downloads (once it downloads by itself) and its blocklist.
+pub def Queue -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[QueueItem]] = None
+  mut rows = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[Array[BlocklistEntry]] = None
+  mut blocked = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    task = fn ()
+      match api.acquire_queue
+        Ok(mut r) ->
+          rows.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      if let Ok(mut b) = api.release_blocklist
+        blocked.set (Some b)
+        ()
+      else
+        ()
+    spawn task
+    ()
+  mut load = helper
+  do
+    task_2 = fn ()
+      match api.acquire_queue
+        Ok(mut r) ->
+          rows.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      if let Ok(mut b) = api.release_blocklist
+        blocked.set (Some b)
+        ()
+      else
+        ()
+    spawn task_2
+    ()
+  mut timer = (set_interval_with_handle load (15 * 1000)).ok
+  on_cleanup fn ()
+    if let Some(mut t) = timer
+      t.clear
+      ()
+    else
+      ()
+  call_res = rows.get.map fn (r)
+    if r.is_empty
+      (ui.Column children=[ui.Label text="Nothing yet. Matinee only downloads by itself after the switch (System › Settings › Acquisition)."]).into_any
+    else
+      call_res_2 = r.map fn (q)
+        mut (label, r_class) = state_label q.state
+        formatted = if (q.what.is_empty) == true then "" else " · ${q.what}"
+        val = "${q.title}$formatted"
+        val_2 = q.release_title
+        val_3 = if ((q.state == "downloading")) == true then Some (ui.Row children=[ui.Label text=""]) else None
+        formatted_2 = if (q.route == "premiumize") == true then "Premiumize" else "qBittorrent"
+        formatted_3 = (q.message.map (fn (m) = " · $m")) ?? ""
+        val_4 = "${q.quality} · $formatted_2 · ${lib.when q.added_at}$formatted_3"
+        ui.Row children=[ui.Row children=[ui.Row children=[ui.Label text="$val"], ui.Label text=label], ui.Column children=[ui.Label text="$val_2"], ui.Label text="$val_3", ui.Column children=[ui.Label text="$val_4"]]
+      call_res_2.into_any
+  call_res_3 = blocked.get.map fn (b)
+    if b.is_empty
+      (ui.Column children=[ui.Label text="Empty."]).into_any
+    else
+      call_res_4 = b.map fn (x)
+        mut id = x.id
+        val_5 = x.title
+        val_6 = x.release_title
+        val_7 = "${x.reason} · ${lib.when x.at}"
+        _on_click158 = fn (_)
+          task_3 = fn ()
+            if let Err(mut e) = api.release_unblock id
+              ctx.r_fail e
+            do
+              task_4 = fn ()
+                match api.acquire_queue
+                  Ok(mut r) ->
+                    rows.set (Some r)
+                  Err(mut e) ->
+                    ctx.r_fail e
+                if let Ok(mut b) = api.release_blocklist
+                  blocked.set (Some b)
+                  ()
+                else
+                  ()
+              spawn task_4
+              ()
+            ()
+          spawn task_3
+        ui.Row children=[ui.Row children=[ui.Column children=[ui.Label text="$val_5"], ui.Column children=[ui.Label text="$val_6"], ui.Column children=[ui.Label text="$val_7"]], ui.Button text="Remove" action="button:click"]
+      call_res_4.into_any
+  ui.Column children=[ui.Label text="What Matinee downloads by itself, once it has taken over from Sonarr, Radarr or Sportarr. Nothing here ever waits for you: a download that stalls (10 minutes), has a program or no video in it, or can't be imported (15 minutes) is put on the blocklist and the next best release is fetched.", ui.Column children=[ui.Label text="$call_res"], ui.Label text="Blocklist" size=15 bold=true, ui.Label text="Releases Matinee won't take again for that title.", ui.Column children=[ui.Label text="$call_res_3"]]
+
+## The owner's download settings on a title page: monitored, profile, when a
+## movie counts as out, and Search now.
+pub def TitleDownloads title_id:i64 kind:String -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[TitleAcquire] = None
+  mut info = leptos.RwSignal.new opt_val
+  mut vec_val: Array[QualityProfile] = []
+  mut profiles = leptos.RwSignal.new vec_val
+  mut busy = leptos.RwSignal.new false
+  task = fn ()
+    if let Ok(mut i) = api.title_acquire title_id
+      info.set (Some i)
+    if let Ok(mut s) = api.quality_setup
+      profiles.set s.profiles
+      ()
+    else
+      ()
+  spawn task
+  helper = fn (v:json.Json)
+    task_2 = fn ()
+      match api.set_title_acquire title_id v
+        Ok(mut i) ->
+          info.set (Some i)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+    ()
+  helper_2 = fn (_)
+    busy.set true
+    task_3 = fn ()
+      match api.search_title title_id
+        Ok(mut m) ->
+          ctx.say m true
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set false
+      ()
+    spawn task_3
+    ()
+  mut search = helper_2
+  helper_3 = fn (season:i64, on:bool)
+    task_4 = fn ()
+      match api.set_season_monitored title_id season on
+        Ok(mut i) ->
+          info.set (Some i)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_4
+    ()
+  mut movie = kind == "movie"
+  mut show = kind == "series"
+  mut sport = kind == "sports"
+  mut for_kind = kind
+  call_res = info.get.map fn (i)
+    mut for_kind = for_kind
+    match_val = match i.mode
+      "matinee" -> " · Matinee downloads it"
+      "shadow" -> " · shadow mode (the old app still downloads)"
+      _ -> " · off"
+    formatted = if (i.monitored) == true then "monitored" else "not monitored"
+    _on_change184 = fn (ev)
+      do
+        mut v: json.Json = Dict { "monitored": event_target_checked ev }
+        task_5 = fn ()
+          match api.set_title_acquire title_id v
+            Ok(mut i) ->
+              info.set (Some i)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_5
+        ()
+    _on_change188 = fn (ev)
+      do
+        mut v: json.Json = Dict { "keep": event_target_checked ev }
+        task_6 = fn ()
+          match api.set_title_acquire title_id v
+            Ok(mut i) ->
+              info.set (Some i)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_6
+        ()
+    _on_change192 = fn (ev)
+      parsed = (event_target_value ev).parse[i64]
+      do
+        mut v: json.Json = Dict { "profile_id": (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0 }
+        task_7 = fn ()
+          match api.set_title_acquire title_id v
+            Ok(mut i) ->
+              info.set (Some i)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_7
+        ()
+    helper_4 = fn ()
+      mut m = i.min_availability
+      _on_change197 = fn (ev)
+        do
+          mut v: json.Json = Dict { "min_availability": event_target_value ev }
+          task_8 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_8
+          ()
+      ui.Row children=[ui.Label text="Counts as out", ui.ComboBox action="select:change"]
+    block_val = do
+      mut m = i.min_availability
+      _on_change202 = fn (ev)
+        do
+          mut v: json.Json = Dict { "min_availability": event_target_value ev }
+          task_9 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_9
+          ()
+      ui.Row children=[ui.Label text="Counts as out", ui.ComboBox action="select:change"]
+    val = if (movie) == true then Some block_val else None
+    helper_5 = fn ()
+      mut n = i.monitor_new
+      mut t = i.series_type
+      _on_change208 = fn (ev)
+        do
+          mut v: json.Json = Dict { "monitor_new": event_target_value ev }
+          task_10 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_10
+          ()
+      _on_change212 = fn (ev)
+        do
+          mut v: json.Json = Dict { "series_type": event_target_value ev }
+          task_11 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_11
+          ()
+      ui.Column children=[ui.Row children=[ui.Label text="New seasons", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Kind of show", ui.ComboBox action="select:change"]]
+    block_val_2 = do
+      mut n = i.monitor_new
+      mut t = i.series_type
+      _on_change217 = fn (ev)
+        do
+          mut v: json.Json = Dict { "monitor_new": event_target_value ev }
+          task_12 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_12
+          ()
+      _on_change221 = fn (ev)
+        do
+          mut v: json.Json = Dict { "series_type": event_target_value ev }
+          task_13 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_13
+          ()
+      watch_btns = [("all", "All seasons"), ("latest", "Current season"), ("future", "Upcoming (starting now)"), ("none", "Stop watching")].map fn ((mut mode, mut lbl))
+        _on_click_watch = fn (_)
+          do
+            v: json.Json = Dict { "monitor": mode, "search": mode != "none" }
+            task_watch = fn ()
+              match api.set_title_acquire title_id v
+                Ok(mut i) ->
+                  info.set (Some i)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_watch
+            ()
+        ui.Button text=lbl action="button:click"
+      ui.Column children=[ui.Row children=[ui.Label text="Watch & download", ui.Row children=watch_btns], ui.Row children=[ui.Label text="New seasons", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Kind of show", ui.ComboBox action="select:change"]]
+    val_2 = if (show) == true then Some block_val_2 else None
+    helper_6 = fn ()
+      mut parts = i.monitored_parts
+      mut types = i.event_types
+      helper_7 = fn (list:String, item:String, on:bool, key:String)
+        mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+        if (on and true)
+          v.push item
+        do
+          mut v: json.Json = Dict { "key": v.join "," }
+          task_14 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_14
+          ()
+        ()
+      call_res_2 = ["Early Prelims", "Prelims", "Main Card"].map fn (p)
+        mut on = (parts.split ",").any (fn (x) = x.trim == p)
+        mut list = parts
+        _on_change231 = fn (ev)
+          do
+            mut list: String = list
+            mut item: String = p
+            mut on: bool = event_target_checked ev
+            mut key: String = "monitored_parts"
+            mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+            if (on and true)
+              v.push item
+            do
+              mut v: json.Json = Dict { "key": v.join "," }
+              task_15 = fn ()
+                match api.set_title_acquire title_id v
+                  Ok(mut i) ->
+                    info.set (Some i)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_15
+              ()
+            ()
+        ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text="$p"]
+      _on_change237 = fn (ev)
+        parsed_2 = (event_target_value ev).parse[i64]
+        do
+          mut v: json.Json = Dict { "delete_after_days": (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error") ?? 0 }
+          task_16 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_16
+          ()
+      call_res_3 = [("PPV", "Numbered events"), ("FightNight", "Fight Nights"), ("ContenderSeries", "Contender Series"), ("Other", "Everything else")].map fn ((mut v, mut l))
+        mut on = (types.split ",").any (fn (x) = x.trim == v)
+        mut list = types
+        _on_change242 = fn (ev)
+          do
+            mut list: String = list
+            mut item: String = v
+            mut on: bool = event_target_checked ev
+            mut key: String = "event_types"
+            mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+            if (on and true)
+              v.push item
+            do
+              mut v: json.Json = Dict { "key": v.join "," }
+              task_17 = fn ()
+                match api.set_title_acquire title_id v
+                  Ok(mut i) ->
+                    info.set (Some i)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_17
+              ()
+            ()
+        ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text="$l"]
+      ui.Column children=[ui.Column children=[ui.Label text="Card parts" bold=true, ui.Label text="$call_res_2"], ui.Row children=[ui.Label text="Delete events after (days)", ui.TextField text="${i.delete_after_days}" action="input:change"], ui.Column children=[ui.Label text="Events to follow" bold=true, ui.Label text="$call_res_3"]]
+    block_val_3 = do
+      mut parts = i.monitored_parts
+      mut types = i.event_types
+      helper_8 = fn (list:String, item:String, on:bool, key:String)
+        mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+        if (on and true)
+          v.push item
+        do
+          mut v: json.Json = Dict { "key": v.join "," }
+          task_18 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_18
+          ()
+        ()
+      call_res_4 = ["Early Prelims", "Prelims", "Main Card"].map fn (p)
+        mut on = (parts.split ",").any (fn (x) = x.trim == p)
+        mut list = parts
+        _on_change253 = fn (ev)
+          do
+            mut list: String = list
+            mut item: String = p
+            mut on: bool = event_target_checked ev
+            mut key: String = "monitored_parts"
+            mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+            if (on and true)
+              v.push item
+            do
+              mut v: json.Json = Dict { "key": v.join "," }
+              task_19 = fn ()
+                match api.set_title_acquire title_id v
+                  Ok(mut i) ->
+                    info.set (Some i)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_19
+              ()
+            ()
+        ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text="$p"]
+      _on_change259 = fn (ev)
+        parsed_3 = (event_target_value ev).parse[i64]
+        do
+          mut v: json.Json = Dict { "delete_after_days": (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error") ?? 0 }
+          task_20 = fn ()
+            match api.set_title_acquire title_id v
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_20
+          ()
+      call_res_5 = [("PPV", "Numbered events"), ("FightNight", "Fight Nights"), ("ContenderSeries", "Contender Series"), ("Other", "Everything else")].map fn ((mut v, mut l))
+        mut on = (types.split ",").any (fn (x) = x.trim == v)
+        mut list = types
+        _on_change264 = fn (ev)
+          do
+            mut list: String = list
+            mut item: String = v
+            mut on: bool = event_target_checked ev
+            mut key: String = "event_types"
+            mut v: Array[String] = ((list.split ",").map (fn (s) = s.trim)).filter (fn (s) = (not s.is_empty) and (s != item))
+            if (on and true)
+              v.push item
+            do
+              mut v: json.Json = Dict { "key": v.join "," }
+              task_21 = fn ()
+                match api.set_title_acquire title_id v
+                  Ok(mut i) ->
+                    info.set (Some i)
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_21
+              ()
+            ()
+        ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text="$l"]
+      ui.Column children=[ui.Column children=[ui.Label text="Card parts" bold=true, ui.Label text="$call_res_4"], ui.Row children=[ui.Label text="Delete events after (days)", ui.TextField text="${i.delete_after_days}" action="input:change"], ui.Column children=[ui.Label text="Events to follow" bold=true, ui.Label text="$call_res_5"]]
+    val_3 = if (sport) == true then Some block_val_3 else None
+    helper_9 = fn ()
+      call_res_6 = i.seasons.map fn (s)
+        mut season = s.season
+        mut all = (s.monitored == s.episodes) and (s.episodes > 0)
+        mut some = (s.monitored > 0) and (not all)
+        mut label = if (season == 0) == true then "Specials" else "Season $season"
+        _on_change272 = fn (ev)
+          do
+            mut season: i64 = season
+            mut on: bool = event_target_checked ev
+            task_22 = fn ()
+              match api.set_season_monitored title_id season on
+                Ok(mut i) ->
+                  info.set (Some i)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_22
+            ()
+        ui.Row children=[ui.CheckBox checked=all action="input:change", ui.Label text="$label", ui.Label text=" ${s.have} of ${s.episodes} here"]
+      ui.Column children=[ui.Label text="$call_res_6"]
+    call_res_7 = i.seasons.map fn (s)
+      mut season = s.season
+      mut all = (s.monitored == s.episodes) and (s.episodes > 0)
+      mut some = (s.monitored > 0) and (not all)
+      mut label = if (season == 0) == true then "Specials" else "Season $season"
+      _on_change278 = fn (ev)
+        do
+          mut season: i64 = season
+          mut on: bool = event_target_checked ev
+          task_23 = fn ()
+            match api.set_season_monitored title_id season on
+              Ok(mut i) ->
+                info.set (Some i)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_23
+          ()
+      ui.Row children=[ui.CheckBox checked=all action="input:change", ui.Label text="$label", ui.Label text=" ${s.have} of ${s.episodes} here"]
+    val_4 = if ((show and (not i.seasons.is_empty))) == true then Some (ui.Column children=[ui.Label text="$call_res_7"]) else None
+    _on_click284 = search
+    ui.Column children=[ui.Column children=[ui.Label text="Downloading" bold=true, ui.Label text="  $formatted$match_val"], ui.Row children=[ui.CheckBox checked=i.monitored action="input:change", ui.Label text="Monitored"], ui.Row children=[ui.CheckBox checked=i.keep action="input:change", ui.Label text="Keep (never clean up)"], ui.Column children=[ui.Row children=[ui.Label text="Profile", ui.ComboBox action="select:change"], ui.Label text="$val", ui.Label text="$val_2"], ui.Label text="$val_3", ui.Label text="$val_4", ui.Row children=[ui.Button text=(if (busy.get) == true then "Searching\u{2026}" else "Search now") enabled=(not busy.get) action="button:click"]]
+  ui.Label text="$call_res"
+

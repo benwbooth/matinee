@@ -170,6 +170,10 @@ struct TitleUpdate
   keep: Option[bool]
   ## Sports: delete event files this many days after the event (0 = off).
   delete_after_days: Option[i64]
+  ## Watch/monitor scope: all, latest, future, missing, pilot, first or none.
+  monitor: Option[String]
+  ## Search for wanted episodes/movie straight away after updating monitor scope.
+  search: Option[bool]
 
 impl TitleUpdate
   pub def default -> TitleUpdate
@@ -183,6 +187,8 @@ impl TitleUpdate
       event_types: None
       keep: None
       delete_after_days: None
+      monitor: None
+      search: None
   pub def default_val -> TitleUpdate = TitleUpdate.default
 
 ## Monitoring, profile and (movies) when it counts as out.
@@ -196,7 +202,13 @@ def update_title arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3
     return Err (bad "New seasons: all or none.")
   if u.series_type.is_some_and (fn (m) = not ((m == "standard") or (m == "daily") or (m == "anime")))
     return Err (bad "Kind of show: standard, daily or anime.")
+  if u.monitor.is_some_and (fn (m) = not ((m == "all") or (m == "latest") or (m == "future") or (m == "missing") or (m == "pilot") or (m == "first") or (m == "none")))
+    return Err (bad "Watch mode: all, latest, future or none.")
+  if u.delete_after_days.is_some_and (fn (d) = not ((d >= 0) and (d <= 3650)))
+    return Err (bad "Delete after: between 0 and 3650 days.")
   (((((((sqlx.query "UPDATE titles SET monitored = COALESCE(?, monitored), min_availability = COALESCE(?, min_availability), monitor_new = COALESCE(?, monitor_new), series_type = COALESCE(?, series_type) WHERE id = ?").bind u.monitored).bind u.min_availability).bind u.monitor_new).bind u.series_type).bind id).execute state.db)?
+  if u.monitored == (Some true)
+    (((sqlx.query "UPDATE titles SET in_library = 1 WHERE id = ?").bind id).execute state.db)?
   if let Some(mut parts) = u.monitored_parts
     ts_val = datetime.Utc.now.format "%Y-%m-%d"
     mut today = "$ts_val"
@@ -204,11 +216,38 @@ def update_title arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3
     (((((sqlx.query "UPDATE episodes SET monitored_parts = ? WHERE title_id = ? AND (air_date IS NULL OR air_date >= ?)").bind parts).bind id).bind today).execute state.db)?
   if let Some(mut types) = u.event_types
     ((((sqlx.query "UPDATE titles SET event_types = ? WHERE id = ?").bind types).bind id).execute state.db)?
-  if u.delete_after_days.is_some_and (fn (d) = not ((d >= 0) and (d <= 3650)))
-    return Err (bad "Delete after: between 0 and 3650 days.")
   (((((sqlx.query "UPDATE titles SET keep = COALESCE(?, keep), delete_after_days = COALESCE(?, delete_after_days) WHERE id = ?").bind u.keep).bind u.delete_after_days).bind id).execute state.db)?
   if let Some(mut p) = u.profile_id
     ((((sqlx.query "UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind (if ((p > 0)) == true then Some p else None)).bind id).execute state.db)?
+  if let Some(mut m) = u.monitor
+    let Some(mut kind) = (((sqlx.query_scalar "SELECT kind FROM titles WHERE id = ?").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))? else
+      return Err AppError.NotFound
+    if kind == "series"
+      (catalog.apply_series_monitor state id m [])?
+      if let Some(mut mn) = u.monitor_new
+        ((((sqlx.query "UPDATE titles SET monitor_new = ? WHERE id = ?").bind mn).bind id).execute state.db)?
+    else
+      mut want_mon = m != "none"
+      (((((sqlx.query "UPDATE titles SET monitored = ?, in_library = CASE WHEN ? THEN 1 ELSE in_library END WHERE id = ?").bind want_mon).bind want_mon).bind id).execute state.db)?
+    if (u.search == (Some true)) and (m != "none")
+      state_cap = state
+      id_cap = id
+      kind_cap = kind
+      task = fn ()
+        if let Ok(mut cat) = catalog.load state_cap
+          if kind_cap == "movie"
+            app_sync.search_one state_cap cat id_cap []
+            ()
+          else
+            mut eps: Array[i64] = ((cat.episodes_of id_cap).filter (fn (e) = (cat.episode_want e).is_some)).map (fn (e) = e.id)
+            if not eps.is_empty
+              app_sync.search_one state_cap cat id_cap eps
+              ()
+            else
+              ()
+        else
+          ()
+      spawn task
   Ok (Json ((title_acquire state id)?))
 
 ## Searches now for everything wanted of a title.

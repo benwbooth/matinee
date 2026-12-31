@@ -1,0 +1,489 @@
+## Auto-ported from family.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+
+## A person's family rules (kids), quota and approving rights (anyone).
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct FamilyRules
+  user_id: i64
+  ## Titles rated up to this age play without asking (None: only approved ones).
+  max_age: Option[i64]
+  allow_unrated: bool
+  allowed_genres: Array[String]
+  blocked_genres: Array[String]
+  ## Also allowed: what's approved for this (older) sibling.
+  inherit_from: Option[i64]
+  ## Not-allowed titles show locked with a Request button (else hidden).
+  show_locked: bool
+  ## "weekday" / "weekend" → ["07:00", "20:00"]; missing = any time.
+  hours: Dict[String, Array[String]]
+  weekly_requests: Option[i64]
+  auto_approve: bool
+  can_approve: bool
+  ## Their own limits (None = the global default).
+  movie_limit: Option[i64]
+  season_limit: Option[i64]
+  quota_days: Option[i64]
+
+impl FamilyRules
+  pub def default -> FamilyRules
+    FamilyRules
+      user_id: 0
+      max_age: None
+      allow_unrated: false
+      allowed_genres: []
+      blocked_genres: []
+      inherit_from: None
+      show_locked: false
+      hours: Dict {}
+      weekly_requests: None
+      auto_approve: false
+      can_approve: false
+      movie_limit: None
+      season_limit: None
+      quota_days: None
+  pub def default_val -> FamilyRules = FamilyRules.default
+
+## A title a parent allowed (for one kid, or every kid when user_id is None).
+@derive(Debug, Eq, Json, FromJson)
+pub struct Grant
+  id: i64
+  user_id: Option[i64]
+  title_id: i64
+  title: String
+  poster: Option[String]
+  season: Option[i64]
+  until: Option[String]
+  granted_at: String
+
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct GrantRequest
+  user_id: Option[i64]
+  title_id: i64
+  season: Option[i64]
+  ## Time-limited (hours).
+  hours: Option[i64]
+
+impl GrantRequest
+  pub def default -> GrantRequest
+    GrantRequest
+      user_id: None
+      title_id: 0
+      season: None
+      hours: None
+  pub def default_val -> GrantRequest = GrantRequest.default
+
+## One viewing session, for the parent's activity page.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct PlayRecord
+  ## The play's own id (to remove it from your history).
+  id: i64
+  title_id: Option[i64]
+  episode_id: Option[i64]
+  title: String
+  poster: Option[String]
+  episode: Option[String]
+  device: String
+  started_at: String
+  last_seen: String
+  position: f64
+
+impl PlayRecord
+  pub def default -> PlayRecord
+    PlayRecord
+      id: 0
+      title_id: None
+      episode_id: None
+      title: ""
+      poster: None
+      episode: None
+      device: ""
+      started_at: ""
+      last_seen: ""
+      position: 0.0
+  pub def default_val -> PlayRecord = PlayRecord.default
+
+## A request to watch (kids) or to get (anyone) a title.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct MediaRequest
+  id: i64
+  user_id: i64
+  user_name: String
+  user_avatar: String
+  title_id: Option[i64]
+  kind: String
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  overview: String
+  certification: String
+  seasons: Array[i64]
+  monitor: String
+  note: String
+  ## pending, approved, denied, available, failed
+  status: String
+  follow: bool
+  reason: String
+  decided_by_name: Option[String]
+  decided_at: Option[String]
+  created_at: String
+  ## The requester is a kid (so approving also allows watching).
+  for_kid: bool
+
+impl MediaRequest
+  pub def default -> MediaRequest
+    MediaRequest
+      id: 0
+      user_id: 0
+      user_name: ""
+      user_avatar: ""
+      title_id: None
+      kind: ""
+      name: ""
+      year: None
+      poster: None
+      overview: ""
+      certification: ""
+      seasons: []
+      monitor: ""
+      note: ""
+      status: ""
+      follow: false
+      reason: ""
+      decided_by_name: None
+      decided_at: None
+      created_at: ""
+      for_kid: false
+  pub def default_val -> MediaRequest = MediaRequest.default
+
+## Something to request: a title in the catalog, or one the lookup found.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct NewRequest
+  title_id: Option[i64]
+  kind: String
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  overview: String
+  certification: String
+  seasons: Array[i64]
+  monitor: String
+  note: String
+
+impl NewRequest
+  pub def default -> NewRequest
+    NewRequest
+      title_id: None
+      kind: ""
+      tmdb_id: None
+      tvdb_id: None
+      imdb_id: None
+      name: ""
+      year: None
+      poster: None
+      overview: ""
+      certification: ""
+      seasons: []
+      monitor: ""
+      note: ""
+  pub def default_val -> NewRequest = NewRequest.default
+
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct Decision
+  ## Also download it.
+  follow: bool
+  ## Allow it for this many hours only.
+  hours: Option[i64]
+  reason: String
+
+impl Decision
+  pub def default -> Decision
+    Decision
+      follow: false
+      hours: None
+      reason: ""
+  pub def default_val -> Decision = Decision.default
+
+## A lookup result (title not necessarily in the catalog).
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct LookupResult
+  kind: String
+  name: String
+  year: Option[i64]
+  overview: String
+  poster: Option[String]
+  certification: String
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  seasons: Array[i64]
+  ## Already in the catalog under this id.
+  title_id: Option[i64]
+  ## For kids: they may already watch it.
+  allowed: bool
+  ## Already asked and waiting.
+  pending: bool
+
+impl LookupResult
+  pub def default -> LookupResult
+    LookupResult
+      kind: ""
+      name: ""
+      year: None
+      overview: ""
+      poster: None
+      certification: ""
+      tmdb_id: None
+      tvdb_id: None
+      imdb_id: None
+      seasons: []
+      title_id: None
+      allowed: false
+      pending: false
+  pub def default_val -> LookupResult = LookupResult.default
+
+## Something from Discover (or search), with how it stands here.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct DiscoverItem
+  kind: String
+  name: String
+  year: Option[i64]
+  overview: String
+  poster: Option[String]
+  backdrop: Option[String]
+  rating: Option[f64]
+  genres: Array[String]
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  ## In the library under this id.
+  title_id: Option[i64]
+  ## available, partial, pending, requested, blocked, or "".
+  status: String
+  ## Kids: may already watch it.
+  allowed: bool
+  on_watchlist: bool
+  ## Movies: out on digital or disc somewhere (TMDB release types 4/5).
+  on_video: bool
+  ## When it first came out on digital or disc, if known (YYYY-MM-DD).
+  video_date: Option[String]
+  ## First release (movies) or first air date (shows), if known (YYYY-MM-DD).
+  release_date: Option[String]
+
+impl DiscoverItem
+  pub def default -> DiscoverItem
+    DiscoverItem
+      kind: ""
+      name: ""
+      year: None
+      overview: ""
+      poster: None
+      backdrop: None
+      rating: None
+      genres: []
+      tmdb_id: None
+      tvdb_id: None
+      imdb_id: None
+      title_id: None
+      status: ""
+      allowed: false
+      on_watchlist: false
+      on_video: false
+      video_date: None
+      release_date: None
+  pub def default_val -> DiscoverItem = DiscoverItem.default
+
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct DiscoverRow
+  key: String
+  title: String
+  items: Array[DiscoverItem]
+
+impl DiscoverRow
+  pub def default -> DiscoverRow
+    DiscoverRow
+      key: ""
+      title: ""
+      items: []
+  pub def default_val -> DiscoverRow = DiscoverRow.default
+
+## A watchlist or blocklist entry.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct ListEntry
+  id: i64
+  kind: String
+  title_id: Option[i64]
+  tmdb_id: Option[i64]
+  tvdb_id: Option[i64]
+  imdb_id: Option[String]
+  name: String
+  year: Option[i64]
+  poster: Option[String]
+  reason: String
+  added_by: Option[String]
+  added_at: String
+
+impl ListEntry
+  pub def default -> ListEntry
+    ListEntry
+      id: 0
+      kind: ""
+      title_id: None
+      tmdb_id: None
+      tvdb_id: None
+      imdb_id: None
+      name: ""
+      year: None
+      poster: None
+      reason: ""
+      added_by: None
+      added_at: ""
+  pub def default_val -> ListEntry = ListEntry.default
+
+## A reported problem with a title.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct Issue
+  id: i64
+  title_id: i64
+  title: String
+  poster: Option[String]
+  episode_id: Option[i64]
+  episode: Option[String]
+  season: Option[i64]
+  ## video, audio, subtitles, other
+  kind: String
+  ## open, resolved
+  status: String
+  created_by: i64
+  created_by_name: String
+  created_at: String
+  updated_at: String
+  comments: Array[IssueComment]
+
+impl Issue
+  pub def default -> Issue
+    Issue
+      id: 0
+      title_id: 0
+      title: ""
+      poster: None
+      episode_id: None
+      episode: None
+      season: None
+      kind: ""
+      status: ""
+      created_by: 0
+      created_by_name: ""
+      created_at: ""
+      updated_at: ""
+      comments: []
+  pub def default_val -> Issue = Issue.default
+
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct IssueComment
+  id: i64
+  user_name: String
+  body: String
+  created_at: String
+
+impl IssueComment
+  pub def default -> IssueComment
+    IssueComment
+      id: 0
+      user_name: ""
+      body: ""
+      created_at: ""
+  pub def default_val -> IssueComment = IssueComment.default
+
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(default)
+pub struct NewIssue
+  title_id: i64
+  episode_id: Option[i64]
+  season: Option[i64]
+  kind: String
+  description: String
+
+impl NewIssue
+  pub def default -> NewIssue
+    NewIssue
+      title_id: 0
+      episode_id: None
+      season: None
+      kind: ""
+      description: ""
+  pub def default_val -> NewIssue = NewIssue.default
+
+## How much someone has left to request.
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct Quota
+  days: i64
+  movies_used: i64
+  movie_limit: Option[i64]
+  seasons_used: i64
+  season_limit: Option[i64]
+  ## The owner (and people with no limits) aren't counted.
+  unlimited: bool
+
+impl Quota
+  pub def default -> Quota
+    Quota
+      days: 0
+      movies_used: 0
+      movie_limit: None
+      seasons_used: 0
+      season_limit: None
+      unlimited: false
+  pub def default_val -> Quota = Quota.default
+
+## Counts for the sidebar badges.
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct Badges
+  pending_requests: i64
+  open_issues: i64
+
+impl Badges
+  pub def default -> Badges
+    Badges
+      pending_requests: 0
+      open_issues: 0
+  pub def default_val -> Badges = Badges.default
+
+## Which events someone gets notified about.
+pub const NOTIFY_EVENTS: Array[(String, String)] = [("request_pending", "Someone asks for something (approvers)"), ("request_approved", "Your request was approved"), ("request_denied", "Your request was turned down"), ("request_available", "Something you asked for is ready"), ("request_failed", "A download couldn't start (approvers)"), ("issue_created", "Someone reported a problem (approvers)"), ("issue_comment", "A reply on a problem report"), ("issue_resolved", "A problem you reported was fixed"), ("health", "Something on the server stopped (or started) working (owner)")]
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct NotifyPrefs
+  events: Array[String]
+
+impl NotifyPrefs
+  pub def default -> NotifyPrefs
+    NotifyPrefs
+      events: []
+  pub def default_val -> NotifyPrefs = NotifyPrefs.default
+
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct PushDevice
+  id: i64
+  label: String
+  created_at: String
+
+impl PushDevice
+  pub def default -> PushDevice
+    PushDevice
+      id: 0
+      label: ""
+      created_at: ""
+  pub def default_val -> PushDevice = PushDevice.default
+

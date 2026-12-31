@@ -70,7 +70,8 @@ Item {
                     color: Theme.fgSecondary
                     font.pixelSize: Theme.small
                     text: [modelData.user_name, modelData.kind === "movie" ? "Movie" : "Show",
-                           (modelData.seasons || []).length ? "Seasons " + modelData.seasons.join(", ") : "",
+                           (modelData.seasons || []).length ? "Seasons " + modelData.seasons.join(", ")
+                               : (modelData.kind !== "movie" ? (({ all: "All seasons", latest: "Current season", future: "Upcoming episodes" })[modelData.monitor] || "") : ""),
                            Qt.formatDate(new Date(modelData.created_at), "d MMM")].filter(x => x).join("  ·  ")
                 }
                 GLabel { width: parent.width; visible: modelData.note !== ""; text: "“" + modelData.note + "”"; color: Theme.fgSecondary; font.italic: true; wrapMode: Text.Wrap; elide: Text.ElideNone }

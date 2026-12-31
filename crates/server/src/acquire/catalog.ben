@@ -120,6 +120,90 @@ def date_passed d:Option[String] now:datetime.DateTime plus_days:i64 -> bool
       ((datetime.NaiveDate.parse_from_str ((t.get 0..10)?) "%Y-%m-%d").ok.and_then (fn (n) = n.and_hms_opt 0 0 0)).map (fn (n) = n.and_utc)
   call_res.is_some_and (fn (t) = (t + (datetime.TimeDelta.days plus_days)) <= now)
 
+## Whether an episode has not aired yet as of `now` / `today` (YYYY-MM-DD).
+pub def is_upcoming_episode air_utc:Option[String] air_date:Option[String] now:datetime.DateTime today:String -> bool
+  if let Some(mut t) = air_utc.and_then (fn (s:String) = (datetime.DateTime.parse_from_rfc3339 s).ok)
+    return t.to_utc > now
+  if let Some(mut d) = air_date
+    mut dt = d.trim
+    if not dt.is_empty
+      return dt >= today
+  true
+
+## Current season for "latest" scope: highest season > 0 that has at least one
+## already-aired episode (so `season >= current_season` covers both the current
+## season and any renewed upcoming season), or max(season > 0) / 1 if unreleased.
+## Each tuple in `seasons_with_dates` is `(season, air_date, air_date_utc)`.
+pub def current_season_num seasons_with_dates:Array[(i64, Option[String], Option[String])] now:datetime.DateTime today:String -> i64
+  mut max_aired: i64 = 0
+  mut max_any: i64 = 0
+  for item in seasons_with_dates
+    mut s = item.0
+    mut air_date = item.1
+    mut air_utc = item.2
+    if s <= 0
+      continue
+    if s > max_any
+      max_any = s
+    if not (is_upcoming_episode air_utc air_date now today)
+      if s > max_aired
+        max_aired = s
+  if max_aired > 0
+    return max_aired
+  if max_any > 0
+    return max_any
+  1
+
+## Whether an episode should be monitored under `choice` (or explicit `seasons`).
+pub def episode_should_monitor choice:String seasons:Array[i64] season:i64 number:i64 air_date:Option[String] air_date_utc:Option[String] first_season:i64 current_season:i64 now:datetime.DateTime today:String -> bool
+  if not seasons.is_empty
+    return seasons.contains season
+  if season <= 0
+    return false
+  mut norm = choice.trim.to_ascii_lower
+  if norm.is_empty
+    norm = "all"
+  match norm
+    "none" -> false
+    "future" -> is_upcoming_episode air_date_utc air_date now today
+    "pilot" -> (season == first_season) and (number == 1)
+    "first" -> season == first_season
+    "latest" -> season >= current_season
+    _ -> true
+
+## Applies a watch/monitor scope to an existing series and all of its episodes.
+pub def apply_series_monitor state:AppState id:i64 choice:String seasons:Array[i64] -> Result[(), String]
+  mut norm = choice.trim.to_ascii_lower
+  if norm.is_empty
+    norm = "all"
+  if (norm == "none") and seasons.is_empty
+    mut tx = state.db.begin?
+    (((sqlx.query "UPDATE titles SET monitored = 0, monitor_new = 'none' WHERE id = ?").bind id).execute tx)?
+    (((sqlx.query "UPDATE episodes SET monitored = 0 WHERE title_id = ?").bind id).execute tx)?
+    tx.commit?
+    return Ok ()
+  mut rows: Array[(i64, i64, i64, Option[String], Option[String])] = (((sqlx.query_as "SELECT id, season, number, air_date, air_date_utc FROM episodes WHERE title_id = ?").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_int 2, _row.get_opt_text 3, _row.get_opt_text 4)))?
+  mut now = datetime.Utc.now
+  ts_val = now.format "%Y-%m-%d"
+  mut today = "$ts_val"
+  mut first_season: i64 = 0
+  mut sdates: Array[(i64, Option[String], Option[String])] = []
+  for row in rows
+    mut s = row.1
+    if (s > 0) and ((first_season == 0) or (s < first_season))
+      first_season = s
+    sdates.push (s, row.3, row.4)
+  if first_season == 0
+    first_season = 1
+  mut current_season = current_season_num sdates now today
+  mut tx = state.db.begin?
+  (((sqlx.query "UPDATE titles SET monitored = 1, in_library = 1, monitor_new = 'all' WHERE id = ?").bind id).execute tx)?
+  for row in rows
+    mut want = episode_should_monitor norm seasons row.1 row.2 row.3 row.4 first_season current_season now today
+    ((((sqlx.query "UPDATE episodes SET monitored = ? WHERE id = ?").bind want).bind row.0).execute tx)?
+  tx.commit?
+  Ok ()
+
 pub def load state:AppState -> Result[Catalog, String]
   mut now = datetime.Utc.now
   mut setup = (store.load state)?

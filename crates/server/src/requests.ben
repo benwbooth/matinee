@@ -82,7 +82,7 @@ def may_approve state:AppState user:User -> AppResult[bool]
   Ok match_val
 
 def row_dto r:SqliteRow -> MediaRequest
-  MediaRequest { id: r.get_int_by "id", user_id: r.get_int_by "user_id", user_name: r.get_text_by "user_name", user_avatar: r.get_text_by "user_avatar", title_id: r.get_opt_int_by "title_id", kind: r.get_text_by "kind", name: r.get_text_by "name", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", overview: r.get_text_by "overview", certification: r.get_text_by "certification", seasons: (json.try_parse (r.get_text_by "seasons")) ?? json.null_val, note: r.get_text_by "note", status: r.get_text_by "status", follow: r.get_bool_by "follow", reason: r.get_text_by "reason", decided_by_name: r.get_opt_text_by "decided_by_name", decided_at: r.get_opt_text_by "decided_at", created_at: r.get_text_by "created_at", for_kid: (r.get_text_by "user_role") == "kid" }
+  MediaRequest { id: r.get_int_by "id", user_id: r.get_int_by "user_id", user_name: r.get_text_by "user_name", user_avatar: r.get_text_by "user_avatar", title_id: r.get_opt_int_by "title_id", kind: r.get_text_by "kind", name: r.get_text_by "name", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", overview: r.get_text_by "overview", certification: r.get_text_by "certification", seasons: (json.try_parse (r.get_text_by "seasons")) ?? json.null_val, monitor: r.get_text_by "monitor", note: r.get_text_by "note", status: r.get_text_by "status", follow: r.get_bool_by "follow", reason: r.get_text_by "reason", decided_by_name: r.get_opt_text_by "decided_by_name", decided_at: r.get_opt_text_by "decided_at", created_at: r.get_text_by "created_at", for_kid: (r.get_text_by "user_role") == "kid" }
 
 const SELECT: String = "SELECT q.*, u.display_name AS user_name, u.avatar AS user_avatar, u.role AS user_role, d.display_name AS decided_by_name\n    FROM requests q JOIN users u ON u.id = q.user_id LEFT JOIN users d ON d.id = q.decided_by"
 def one state:AppState id:i64 -> AppResult[MediaRequest]
@@ -151,6 +151,10 @@ def create arg:State[AppState] user:User arg_2:Json[NewRequest] -> AppResult[Jso
   scrutinee = r.kind
   if (not ((scrutinee == "movie") or (scrutinee == "series"))) or r.name.trim.is_empty
     return Err (bad "Say what you'd like.")
+  mut mon_norm = r.monitor.trim.to_ascii_lower
+  if not ((mon_norm == "") or (mon_norm == "all") or (mon_norm == "latest") or (mon_norm == "future") or (mon_norm == "none"))
+    return Err (bad "Watch mode: all, latest, future or none.")
+  r.monitor = mon_norm
   mut note: String = (_ben_arr_take_str (_ben_utf8_chars r.note.trim) (300 as i64)).string.join ""
   mut dup: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM requests WHERE user_id = ? AND status = 'pending' AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?))").bind user.id).bind r.title_id).bind r.tmdb_id).bind r.tvdb_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   if let Some(mut id) = dup
@@ -170,7 +174,7 @@ def create arg:State[AppState] user:User arg_2:Json[NewRequest] -> AppResult[Jso
     if (r.kind == "series") and (qu.season_limit.is_some_and (fn (l) = (qu.seasons_used + asking) > l))
       return Err (bad "Not enough season requests left: ${qu.seasons_used} of ${qu.season_limit ?? 0} used in the last ${qu.days} days.")
   mut token = auth.new_token[:24]
-  mut id: i64 = (((((((((((((((((sqlx.query_scalar "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, overview, certification, seasons, note, created_at, action_token)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind user.id).bind r.title_id).bind r.kind).bind r.tmdb_id).bind r.tvdb_id).bind r.imdb_id).bind r.name.trim).bind r.year).bind r.poster).bind r.overview).bind r.certification).bind (((Ok (r.seasons.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).bind note).bind family.now_text).bind token).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut id: i64 = ((((((((((((((((((sqlx.query_scalar "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, overview, certification, seasons, monitor, note, created_at, action_token)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind user.id).bind r.title_id).bind r.kind).bind r.tmdb_id).bind r.tvdb_id).bind r.imdb_id).bind r.name.trim).bind r.year).bind r.poster).bind r.overview).bind r.certification).bind (((Ok (r.seasons.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).bind r.monitor).bind note).bind family.now_text).bind token).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   mut who: String = (((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind user.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
   state.events.emit ((EventInput.new "request.created" Level.Info "requests" "$who requested ${r.name}").by user.id)
   mut auto = (user.role == Role.Owner) or ((user.role == Role.Adult) and (((((sqlx.query_scalar "SELECT auto_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false))
@@ -407,12 +411,31 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
       tvdb_opt = (discover.resolve_series_tvdb state None tmdb_opt imdb_opt)?
       if let Some(resolved_tvdb) = tvdb_opt
         ((((sqlx.query "UPDATE requests SET tvdb_id = COALESCE(tvdb_id, ?) WHERE id = ?").bind resolved_tvdb).bind q.id).execute state.db)?
+    if tvdb_opt.is_none
+      if let Some(tid) = q.title_id
+        (acquire.catalog.apply_series_monitor state tid q.monitor q.seasons)?
+        if (q.monitor != "none") or (not q.seasons.is_empty)
+          state_cap = state
+          id_cap = tid
+          task = fn ()
+            if let Ok(mut cat) = acquire.catalog.load state_cap
+              mut eps: Array[i64] = ((cat.episodes_of id_cap).filter (fn (e) = (cat.episode_want e).is_some)).map (fn (e) = e.id)
+              if not eps.is_empty
+                acquire.app_sync.search_one state_cap cat id_cap eps
+                ()
+              else
+                ()
+            else
+              ()
+          spawn task
+        return Ok ()
     mut tvdb = (if (tvdb_opt.is_some) == true then Ok (tvdb_opt.unwrap) else Err "no TVDB id for ${q.name}")?
     mut updated_2 = acquire.series.AddSeries.default
     updated_2.tvdb = tvdb
     updated_2.monitored = Some true
+    updated_2.monitor = q.monitor
     updated_2.seasons = q.seasons
-    updated_2.search = true
+    updated_2.search = (q.monitor != "none") or (not q.seasons.is_empty)
     mut id = (acquire.series.add_series state updated_2)?
     ((((sqlx.query "UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind id).bind q.id).execute state.db)?
     return Ok ()
@@ -427,16 +450,41 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
     mut path = if (app == "radarr") == true then "movie/$sid" else "series/$sid"
     mut item = (arr.get path)?
     item["monitored"] = true
+    mut do_search = true
     if app == "sonarr"
-      if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
-        for _s in seasons
-          mut s = _s
-          mut n = ((s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
-          if (n > 0) and (q.seasons.is_empty or (q.seasons.contains n))
-            s["monitored"] = true
+      mut mon_choice = if q.monitor.is_empty then "all" else q.monitor
+      if (mon_choice == "none") and q.seasons.is_empty
+        item["monitored"] = false
+        do_search = false
+        if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
+          for _s in seasons
+            mut s = _s
+            s["monitored"] = false
+      else
+        if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
+          mut max_s: i64 = 0
+          for _s in seasons
+            mut n = ((_s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+            if n > max_s
+              max_s = n
+          for _s in seasons
+            mut s = _s
+            mut n = ((s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+            if not q.seasons.is_empty
+              if q.seasons.contains n
+                s["monitored"] = true
+            elif mon_choice == "latest"
+              s["monitored"] = (n > 0) and (n == max_s)
+            elif mon_choice == "future"
+              s["monitored"] = (n > 0) and (n == max_s)
+            elif n > 0
+              s["monitored"] = true
+        if (mon_choice == "future") and q.seasons.is_empty
+          do_search = false
     (arr.put path item)?
-    mut cmd = if (app == "radarr") == true then (Dict { "name": "MoviesSearch", "movieIds": [sid] }) else (Dict { "name": "SeriesSearch", "seriesId": sid })
-    (arr.post "command" cmd)?
+    if do_search
+      mut cmd = if (app == "radarr") == true then (Dict { "name": "MoviesSearch", "movieIds": [sid] }) else (Dict { "name": "SeriesSearch", "seriesId": sid })
+      (arr.post "command" cmd)?
     src
     return Ok ()
   mut term = match (q.kind, (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?, (((sqlx.query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
@@ -497,13 +545,36 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
     item["minimumAvailability"] = if (min.is_empty) == true then "released" else min
   else
     item["seasonFolder"] = true
+    mut mon_choice = if q.monitor.is_empty then "all" else q.monitor
+    mut sonarr_monitor = if not q.seasons.is_empty then "none" else match mon_choice
+      "future" -> "future"
+      "latest" -> "latestSeason"
+      "none" -> "none"
+      _ -> "all"
     if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
+      mut max_s: i64 = 0
+      for _s in seasons
+        mut n = ((_s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+        if n > max_s
+          max_s = n
       for _s in seasons
         mut s = _s
         mut n = ((s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
-        s["monitored"] = (n > 0) and (q.seasons.is_empty or (q.seasons.contains n))
-    item["addOptions"] = Dict { "searchForMissingEpisodes": true, "monitor": if (q.seasons.is_empty) == true then "all" else "none" }
-    item["monitorNewItems"] = if (state.settings.bool "requests.sonarr_monitor_new") == true then "all" else "none"
+        if not q.seasons.is_empty
+          s["monitored"] = (n > 0) and (q.seasons.contains n)
+        elif mon_choice == "none"
+          s["monitored"] = false
+        elif mon_choice == "latest"
+          s["monitored"] = (n > 0) and (n == max_s)
+        else
+          s["monitored"] = n > 0
+    mut search_missing = (sonarr_monitor != "none") and (sonarr_monitor != "future")
+    item["addOptions"] = Dict { "searchForMissingEpisodes": search_missing, "monitor": sonarr_monitor }
+    if (mon_choice == "none") and q.seasons.is_empty
+      item["monitored"] = false
+      item["monitorNewItems"] = "none"
+    else
+      item["monitorNewItems"] = if (state.settings.bool "requests.sonarr_monitor_new") == true then "all" else "none"
   (arr.post (if (app == "radarr") == true then "movie" else "series") item)?
   state.scheduler.run_now "library_import"
   Ok ()

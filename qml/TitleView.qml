@@ -126,6 +126,35 @@ Item {
             }
         ]
     }
+    AppMenu {
+        id: watchMenu
+        flat: true
+        accent: Theme.accent
+        dark: Theme.dark
+        popupType: Popup.Item
+        model: [{ title: "Watch", items: [
+            { id: "all", text: "All Seasons", icon: "download|folder-download", checkable: tv.detail !== null && tv.detail.monitored, checked: tv.watchMode === "all" },
+            { id: "latest", text: tv.currentSeason > 0 ? ("Current Season (Season " + tv.currentSeason + ")") : "Current Season", icon: "go-jump|view-calendar-upcoming-days", checkable: tv.detail !== null && tv.detail.monitored, checked: tv.watchMode === "latest" },
+            { id: "future", text: "Upcoming Episodes (Starting Now)", icon: "view-calendar-upcoming-events|clock", checkable: tv.detail !== null && tv.detail.monitored, checked: tv.watchMode === "future" },
+            { separator: true, inWindow: tv.detail !== null && tv.detail.monitored && App.role === "owner" },
+            { id: "none", text: "Stop Watching", icon: "process-stop|list-remove", inWindow: tv.detail !== null && tv.detail.monitored && App.role === "owner" }
+        ] }]
+        onTriggered: mode => tv.setWatchMode(mode)
+    }
+    AppMenu {
+        id: movieMenu
+        flat: true
+        accent: Theme.accent
+        dark: Theme.dark
+        popupType: Popup.Item
+        model: [{ title: "Movie", items: [
+            { id: "search", text: "Search for a Better Copy", icon: "edit-find|system-search" },
+            { separator: true },
+            { id: "replace", text: "Delete and Download Another…", icon: "view-refresh|edit-redo" },
+            { id: "delete", text: "Delete File…", icon: "edit-delete|user-trash" }
+        ] }]
+        onTriggered: id => tv.manageEpisode(null, id)
+    }
     // POST /api/watched: {title_id | episode_id, season?, played, up_to?}.
     function mark(body) {
         Async.send(App.m, "POST", "/api/watched", body, () => tv.refresh())
@@ -140,6 +169,39 @@ Item {
 
     readonly property var card: detail ? detail.card : ({})
     readonly property bool isShow: detail !== null && (detail.episodes || []).length > 0
+    readonly property int currentSeason: {
+        if (!detail) return 0
+        const eps = (detail.episodes || []).filter(e => e.season > 0)
+        if (!eps.length) return 0
+        const today = new Date().toISOString().slice(0, 10)
+        let airedMax = 0
+        let anyMax = 0
+        for (let i = 0; i < eps.length; i++) {
+            const e = eps[i]
+            if (e.season > anyMax) anyMax = e.season
+            if (e.air_date && e.air_date <= today && e.season > airedMax) airedMax = e.season
+        }
+        return airedMax > 0 ? airedMax : anyMax
+    }
+    readonly property string watchMode: {
+        if (!detail || !detail.monitored) return ""
+        const eps = (detail.episodes || []).filter(e => e.season > 0)
+        if (eps.length === 0) return "all"
+        const monEps = eps.filter(e => !!e.monitored)
+        if (monEps.length === eps.length) return "all"
+        const cur = tv.currentSeason
+        if (monEps.length > 0 && monEps.every(e => e.season >= cur) && eps.filter(e => e.season >= cur).every(e => !!e.monitored)) return "latest"
+        const today = new Date().toISOString().slice(0, 10)
+        if (monEps.every(e => !e.air_date || e.air_date >= today) && (monEps.length > 0 || detail.monitor_new === "all")) return "future"
+        return "custom"
+    }
+    readonly property string watchLabel: {
+        if (watchMode === "all") return "✓ Watching: All Seasons ▾"
+        if (watchMode === "latest") return tv.currentSeason > 0 ? ("✓ Watching: Season " + tv.currentSeason + " ▾") : "✓ Watching: Current Season ▾"
+        if (watchMode === "future") return "✓ Watching: Upcoming ▾"
+        if (watchMode !== "") return "✓ Watching ▾"
+        return App.role === "owner" ? "＋ Add ▾" : "Request ▾"
+    }
     readonly property var seasons: {
         if (!detail) return []
         const s = []
@@ -175,6 +237,31 @@ Item {
             App.toast(App.role === "owner" ? "Added: Matinee is looking for it." : "Asked.")
             load()
         })
+    }
+    function setWatchMode(mode) {
+        if (!tv.detail) return
+        const labels = { all: "all seasons", latest: "current season", future: "upcoming episodes", none: "stopped watching" }
+        const label = labels[mode] || mode
+        if (!tv.detail.monitored) {
+            if (mode === "none") return
+            Async.send(App.m, "POST", "/api/requests", { title_id: tv.titleId, monitor: mode }, () => {
+                App.toast(App.role === "owner"
+                    ? (mode === "future"
+                        ? "Watching upcoming episodes: Matinee will download new episodes as they air."
+                        : "Added (" + label + "): Matinee is looking for it.")
+                    : ("Requested (" + label + ")."))
+                tv.load()
+            }, err => App.toast(err, true))
+        } else {
+            Async.send(App.m, "PATCH", "/api/acquire/title/" + tv.titleId, { monitor: mode, search: mode !== "none" }, () => {
+                App.toast(mode === "none"
+                    ? "Stopped watching " + (tv.card.title || "this show") + "."
+                    : mode === "future"
+                        ? "Watching upcoming episodes starting now."
+                        : "Watching " + label + ": Matinee is looking for missing episodes.")
+                tv.refresh()
+            }, err => App.toast(err, true))
+        }
     }
     function playMain() {
         if (isShow && nextEpisode) play({ episode_id: nextEpisode.id, title_id: titleId })
@@ -257,7 +344,8 @@ Item {
                                            tv.card.rating ? "★ " + Number(tv.card.rating).toFixed(1) : "",
                                            (tv.detail.genres || []).slice(0, 3).join(", ")].filter(x => x).join("  ·  ") : ""
                     }
-                    Row {
+                    Flow {
+                        width: parent.width
                         spacing: 10
                         PushButton {
                             primary: true
@@ -287,10 +375,21 @@ Item {
                             onClicked: tv.mark({ title_id: tv.titleId, played: !tv.allWatched })
                         }
                         PushButton {
-                            visible: tv.detail !== null && !tv.detail.monitored && tv.grownUp && tv.card.kind !== "sports"
+                            visible: tv.detail !== null && !tv.isShow && !tv.detail.monitored && tv.grownUp && tv.card.kind !== "sports"
                             text: App.role === "owner" ? "＋ Add" : "Request"
-                            tip: App.role === "owner" ? "Add it to the library: Matinee watches for it and downloads it (new episodes too)" : "Ask for it to be added"
+                            tip: App.role === "owner" ? "Add it to the library: Matinee watches for it and downloads it" : "Ask for it to be added"
                             onClicked: tv.add()
+                        }
+                        PushButton {
+                            id: watchShowBtn
+                            visible: tv.detail !== null && tv.isShow && tv.grownUp && tv.card.kind !== "sports" && (!tv.detail.monitored || App.role === "owner")
+                            text: tv.watchLabel
+                            tip: tv.detail && tv.detail.monitored
+                                ? "Change which episodes Matinee watches for and downloads, or stop watching"
+                                : (App.role === "owner"
+                                    ? "Choose which episodes Matinee should watch for and download"
+                                    : "Choose which episodes to request")
+                            onClicked: watchMenu.openBelow(watchShowBtn)
                         }
                         PushButton {
                             visible: tv.isShow && App.role === "owner" && tv.upNextEpisode !== null && (!tv.upNextEpisode.file || tv.upNextEpisode.file.present === false)
@@ -309,7 +408,7 @@ Item {
                         GButton {
                             id: movieMore
                             visible: tv.detail !== null && !tv.isShow && tv.hasFile && tv.card.kind === "movie" && App.role === "owner"
-                            anchors.verticalCenter: parent.verticalCenter
+                            height: Math.round(26 * Theme.pt)
                             flat: false
                             iconName: "view-more-horizontal|application-menu"
                             tip: "Search for a better copy, replace or delete the movie's file"
@@ -317,7 +416,8 @@ Item {
                         }
                         GLabel {
                             visible: tv.detail !== null && !tv.hasFile && !tv.grownUp
-                            anchors.verticalCenter: parent.verticalCenter
+                            height: Math.round(26 * Theme.pt)
+                            verticalAlignment: Text.AlignVCenter
                             text: "Not on the drive yet."
                             color: Theme.fgSecondary
                         }

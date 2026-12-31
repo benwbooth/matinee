@@ -1,0 +1,1046 @@
+## Auto-ported from discover.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import js_sys
+import web_sys
+import leptos
+import wasm_bindgen
+import api
+import matinee_core
+import library
+from lib import ctx
+from library import img
+from requests import RequestDialog
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+def badge status:String -> Option[(String, String)]
+  match status
+    "available" ->
+      Some ("Here", "ok")
+    "partial" ->
+      Some ("Partly here", "ok")
+    "pending" ->
+      Some ("Asked", "wait")
+    "requested" ->
+      Some ("On its way", "wait")
+    "blocked" ->
+      Some ("Blocked", "bad")
+    _ ->
+      None
+
+const VIDEO_KEY: String = "matinee.discover.video"
+const RELEASED_KEY: String = "matinee.discover.released"
+## A Discover filter as last set in this browser.
+def pref key:String default:bool -> bool
+  ((web_sys.window.and_then (fn (w) = w.local_storage.ok.flatten)).and_then (fn (s) = (s.get_item key).ok.flatten)).map_or default (fn (v) = v == "1")
+
+def save_pref key:String on:bool -> ()
+  if let Some(mut s) = web_sys.window.and_then (fn (w) = w.local_storage.ok.flatten)
+    s.set_item key (if (on) == true then "1" else "0")
+
+## Discover's filters: On video only, Released only.
+struct DiscoverFilters
+  video: RwSignal[bool]
+  released: RwSignal[bool]
+
+impl DiscoverFilters
+  def new -> DiscoverFilters
+    DiscoverFilters { video: leptos.RwSignal.new (pref VIDEO_KEY false), released: leptos.RwSignal.new (pref RELEASED_KEY true) }
+
+
+## The two filter toggles.
+def FilterToggles filters:DiscoverFilters on_change:Callback[()] -> ui.El
+  helper = fn (sig:RwSignal[bool], key:String, label:String, tip:String)
+    _on_click1 = fn (_)
+      mut on = not sig.get_untracked
+      sig.set on
+      save_pref key on
+      on_change.run
+      ()
+    ui.Button text=(if (sig.get) == true then "✓ $label" else label) action="button:click"
+  arg_val = do
+    mut sig: RwSignal[bool] = filters.released
+    mut key: String = RELEASED_KEY
+    mut label: String = "Released only"
+    mut tip: String = "Leave out movies and shows that aren't out yet"
+    _on_click3 = fn (_)
+      mut on = not sig.get_untracked
+      sig.set on
+      save_pref key on
+      on_change.run
+      ()
+    ui.Button text=(if (sig.get) == true then "✓ $label" else label) action="button:click"
+  arg_val_2 = do
+    mut sig: RwSignal[bool] = filters.video
+    mut key: String = VIDEO_KEY
+    mut label: String = "On video only"
+    mut tip: String = "Only movies already out on digital or disc (shows stay)"
+    _on_click5 = fn (_)
+      mut on = not sig.get_untracked
+      sig.set on
+      save_pref key on
+      on_change.run
+      ()
+    ui.Button text=(if (sig.get) == true then "✓ $label" else label) action="button:click"
+  ui.Column children=[ui.Label text="$arg_val", ui.Label text="$arg_val_2"]
+
+def entry_of it:DiscoverItem -> ListEntry
+  mut updated = ListEntry.default
+  updated.kind = it.kind
+  updated.title_id = it.title_id
+  updated.tmdb_id = it.tmdb_id
+  updated.tvdb_id = it.tvdb_id
+  updated.imdb_id = it.imdb_id
+  updated.name = it.name
+  updated.year = it.year
+  updated.poster = it.poster
+  updated
+
+## A title's page: in the library already, or put there unmonitored first
+## (nothing downloads; its page has Stream and Add). `then` is "" or "/stream".
+pub def open_item item:DiscoverItem then:String -> ()
+  mut ctx = ctx
+  helper = fn (id:i64)
+    if let Some(mut w) = web_sys.window
+      w.location.set_hash "title/$id$then"
+      ()
+    else
+      ()
+  if let Some(mut t) = item.title_id
+    arg_val = do
+      mut id: i64 = t
+      if let Some(mut w) = web_sys.window
+        w.location.set_hash "title/$id$then"
+        ()
+      else
+        ()
+    return arg_val
+  mut body = Dict { "kind": item.kind, "tmdb_id": item.tmdb_id, "tvdb_id": item.tvdb_id, "imdb_id": item.imdb_id }
+  ctx.say "Opening ${item.name}\u${}" true
+  task = fn ()
+    match api.discover_open body
+      Ok(mut id) ->
+        do
+          mut id: i64 = id
+          if let Some(mut w) = web_sys.window
+            w.location.set_hash "title/$id$then"
+            ()
+          else
+            ()
+      Err(mut e) ->
+        ctx.r_fail e
+  spawn task
+
+## One title card, as Seerr draws them: the poster with its kind and status,
+## and on hover what it's about and what you can do. Clicking opens its page.
+pub def DiscoverCard item:DiscoverItem asking:RwSignal[Option[DiscoverItem]] -> ui.El
+  mut ctx = ctx
+  mut kid = ctx.is_kid
+  mut owner = ctx.is_owner
+  mut on_list = leptos.RwSignal.new item.on_watchlist
+  mut status = leptos.RwSignal.new item.status
+  mut (it2, it3, it4, it5) = (item, item, item, item)
+  helper = fn (ev:leptos.DomEvent)
+    ev.stop_propagation
+    mut e = entry_of it2
+    mut on = on_list.get_untracked
+    task = fn ()
+      mut res = do
+        if (on and true)
+          match e.title_id
+            Some(mut t) ->
+              api.watchlist_remove_title t
+            None ->
+              match api.watchlist
+                Ok(mut l) ->
+                  match l.find (fn (w) = (w.tmdb_id.is_some and (w.tmdb_id == e.tmdb_id)) or (w.imdb_id.is_some and (w.imdb_id == e.imdb_id)))
+                    Some(mut w) ->
+                      api.watchlist_remove w.id
+                    None -> Ok ()
+                Err(mut err) ->
+                  Err err
+        else
+          (api.watchlist_add e).map (fn (_x) = ())
+      match res
+        Ok(()) -> on_list.set (not on)
+        Err(err) -> ctx.r_fail err
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  mut toggle_watch = helper
+  helper_2 = fn (ev:leptos.DomEvent)
+    ev.stop_propagation
+    mut e = entry_of it3
+    let Some(mut reason) = web_sys.window.and_then (fn (w) = (w.prompt_with_message "Block ${e.name}? It can't be requested and kids won't see it. Reason (optional):").ok.flatten) else
+      return ()
+    e.reason = reason
+    task_2 = fn ()
+      match api.block e
+        Ok(_) ->
+          status.set "blocked"
+          ctx.say "Blocked ${e.name}" true
+          ()
+        Err(mut err) ->
+          ctx.r_fail err
+    spawn task_2
+    ()
+  mut block = helper_2
+  mut adding = leptos.RwSignal.new false
+  helper_3 = fn (ev:leptos.DomEvent)
+    ev.stop_propagation
+    if (not owner) or (it4.kind == "series")
+      asking.set (Some it4)
+      return ()
+    mut it = it4
+    adding.set true
+    task_3 = fn ()
+      mut updated = NewRequest.default
+      updated.title_id = it.title_id
+      updated.kind = it.kind
+      updated.tmdb_id = it.tmdb_id
+      updated.tvdb_id = it.tvdb_id
+      updated.imdb_id = it.imdb_id
+      updated.name = it.name
+      updated.year = it.year
+      updated.poster = it.poster
+      updated.overview = it.overview
+      mut req = updated
+      match api.create_request req
+        Ok(_) ->
+          status.set "requested"
+          ctx.say "Added ${it.name}: Matinee is looking for it." true
+        Err(mut e) ->
+          ctx.r_fail e
+      adding.set false
+      ()
+    spawn task_3
+    ()
+  mut add = helper_3
+  helper_4 = fn (ev:leptos.DomEvent)
+    ev.stop_propagation
+    open_item it5 "/stream"
+    ()
+  mut stream = helper_4
+  mut open = do
+    mut it = item
+    fn (_)
+      if kid and (not (it.allowed and it.title_id.is_some))
+        asking.set (Some it)
+        ()
+      else
+        open_item it ""
+        ()
+  helper_5 = fn ()
+    status.get is "" | "none"
+  mut show = item.kind != "movie"
+  _on_click41 = open
+  helper_6 = fn ()
+    val = item.name
+    ui.Column children=[ui.Label text="$val"]
+  val_2 = item.name
+  val_3 = if (item.poster.is_none) == true then Some (ui.Column children=[ui.Label text="$val_2"]) else None
+  call_res = (badge status.get).map fn ((mut t, mut c))
+    match_val = match c
+      "ok" -> "✓"
+      "wait" -> "●"
+      _ -> "⊘"
+    ui.Label text=match_val
+  helper_7 = fn ()
+    item.video_date.map_or "on video" (fn (d) = "on video since $d")
+  val_4 = item.name
+  val_5 = item.overview
+  arg_val = do
+    status.get is "" | "none"
+  helper_8 = fn ()
+    _on_click53 = add
+    ui.Button text=(if (owner) == true then "＋ Add" else "Request") primary=true enabled=(not adding.get) action="button:click"
+  _on_click55 = add
+  val_6 = if ((arg_val and (not kid))) == true then Some (ui.Button text=(if (owner) == true then "＋ Add" else "Request") primary=true enabled=(not adding.get) action="button:click") else None
+  helper_9 = fn ()
+    _on_click57 = stream
+    ui.Button text="▶ Stream" action="button:click"
+  _on_click59 = stream
+  val_7 = if ((not kid)) == true then Some (ui.Button text="▶ Stream" action="button:click") else None
+  val_8 = if (kid) == true then Some (ui.Button text="Ask" primary=true) else None
+  _on_click62 = toggle_watch
+  helper_10 = fn ()
+    _on_click63 = block
+    ui.Button text="⊘" action="button:click"
+  _on_click65 = block
+  val_9 = if ((owner and (status.get_untracked != "blocked"))) == true then Some (ui.Button text="⊘" action="button:click") else None
+  val_10 = if (item.on_video) == true then Some (ui.Label text="ON VIDEO") else None
+  ui.Column children=[ui.Column children=(item.poster.map (fn (p) = ui.Image path=(img p 300))), ui.Label text="$val_3", ui.Label text=(if (show) == true then "SERIES" else "MOVIE"), ui.Label text="$call_res", ui.Column children=[ui.Column children=[ui.Column children=([item.year.map (fn (y) = "$y"), if (item.on_video) == true then Some (item.video_date.map_or "on video" (fn (d) = "on video since $d")) else None].flatten.join " · ")], ui.Column children=[ui.Label text="$val_4"], ui.Column children=[ui.Label text="$val_5"], ui.Row children=[ui.Label text="$val_6", ui.Label text="$val_7", ui.Label text="$val_8", ui.Button text=(if (on_list.get) == true then "✓" else "☆") action="button:click", ui.Label text="$val_9"]], ui.Column children=(item.rating.map (fn (r) = ui.Label text="★ ${_ben_fmt_float r 1}")), ui.Label text="$val_10"]
+
+## Opens the request dialog for a Discover item.
+pub def AskHost asking:RwSignal[Option[DiscoverItem]] on_done:Callback[()] -> ui.El
+  call_res = asking.get.map fn (it)
+    mut updated = NewRequest.default
+    updated.title_id = it.title_id
+    updated.kind = it.kind
+    updated.tmdb_id = it.tmdb_id
+    updated.tvdb_id = it.tvdb_id
+    updated.imdb_id = it.imdb_id
+    updated.name = it.name
+    updated.year = it.year
+    updated.poster = it.poster
+    updated.overview = it.overview
+    mut req = updated
+    call_res_2 = leptos.Callback.new fn (ok:bool)
+      asking.set None
+      if (ok and true)
+        on_done.run
+      else
+        ()
+    RequestDialog item=req seasons=[] on_done=call_res_2
+  ui.Label text="$call_res"
+
+pub def Discover -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[DiscoverRow]] = None
+  mut rows = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[(String, String, String)] = None
+  mut browsing = leptos.RwSignal.new opt_val_2
+  mut vec_val: Array[String] = []
+  mut genres = leptos.RwSignal.new vec_val
+  mut opt_val_3: Option[DiscoverItem] = None
+  mut asking = leptos.RwSignal.new opt_val_3
+  mut q = leptos.RwSignal.new ""
+  mut opt_val_4: Option[Array[DiscoverItem]] = None
+  mut results = leptos.RwSignal.new opt_val_4
+  mut filters = DiscoverFilters.new
+  helper = fn ()
+    mut (v, r) = (filters.video.get_untracked, filters.released.get_untracked)
+    task = fn ()
+      match api.discover_rows v r
+        Ok(mut r) ->
+          rows.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+          rows.set (Some [])
+          ()
+    spawn task
+  mut private = leptos.Memo.new fn (_)
+    ctx.me.with fn (m)
+      m.is_some_and (fn (m) = m.private)
+  leptos.Effect.new fn (_)
+    mut cond = (not private.get)
+    if cond
+      cond = browsing.with_untracked fn (b)
+        b.is_some_and (fn (pair) = (pair.0 == "genre_erotica") or (pair.2 == "Erotica"))
+    if (cond and true)
+      browsing.set None
+    do
+      mut (v, r) = (filters.video.get_untracked, filters.released.get_untracked)
+      task_2 = fn ()
+        match api.discover_rows v r
+          Ok(mut r) ->
+            rows.set (Some r)
+          Err(mut e) ->
+            ctx.r_fail e
+            rows.set (Some [])
+            ()
+      spawn task_2
+    task_3 = fn ()
+      if let Ok(mut g) = api.discover_genres
+        genres.set g
+        ()
+      else
+        ()
+    spawn task_3
+    ()
+  helper_2 = fn ()
+    mut term = q.get_untracked
+    if term.trim.length < 2
+      results.set None
+      return ()
+    task_4 = fn ()
+      match api.discover_search term
+        Ok(mut r) ->
+          results.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_4
+    ()
+  mut search = helper_2
+  match_val = match browsing.get
+    Some((mut key, mut title, mut genre)) ->
+      call_res = leptos.Callback.new fn (_)
+        browsing.set None
+        do
+          mut (v, r) = (filters.video.get_untracked, filters.released.get_untracked)
+          task_5 = fn ()
+            match api.discover_rows v r
+              Ok(mut r) ->
+                rows.set (Some r)
+              Err(mut e) ->
+                ctx.r_fail e
+                rows.set (Some [])
+                ()
+          spawn task_5
+        ()
+      (Browse key=key title=title genre=genre asking=asking filters=filters on_back=call_res).into_any
+    None ->
+      _on_submit97 = fn (ev)
+        ev.prevent_default
+        search ()
+        ()
+      _on_input98 = fn (ev)
+        q.set (event_target_value ev)
+        if q.get_untracked.is_empty
+          results.set None
+        else
+          ()
+      call_res_2 = leptos.Callback.new fn (_)
+        rows.set None
+        do
+          mut (v, r) = (filters.video.get_untracked, filters.released.get_untracked)
+          task_6 = fn ()
+            match api.discover_rows v r
+              Ok(mut r) ->
+                rows.set (Some r)
+              Err(mut e) ->
+                ctx.r_fail e
+                rows.set (Some [])
+                ()
+          spawn task_6
+        ()
+      helper_3 = fn ()
+        call_res_3 = genres.get.map fn (g)
+          mut (g2, g3) = (g, g)
+          _on_click103 = fn (_)
+            browsing.set (Some ("popular_movies", g3, g3))
+          ui.Button text="$g" action="button:click"
+        ui.Row children=[ui.Label text="$call_res_3"]
+      call_res_4 = genres.get.map fn (g)
+        mut (g2, g3) = (g, g)
+        _on_click106 = fn (_)
+          browsing.set (Some ("popular_movies", g3, g3))
+        ui.Button text="$g" action="button:click"
+      val = if ((results.get.is_none and (not genres.get.is_empty))) == true then Some (ui.Row children=[ui.Label text="$call_res_4"]) else None
+      call_res_5 = results.get.map fn (r)
+        ui.Row children=[ui.Label text="Results" size=18 bold=true, ui.Column children=(if (r.is_empty) == true then (ui.Label text="Nothing found.").into_any else (ui.Column children=[ui.Column children=(r.map (fn (i) = DiscoverCard item=i asking=asking))]).into_any)]
+      match_val_2 = match rows.get
+        None ->
+          ((0..3).map (fn (_) = ui.Row children=[ui.Column children=[ui.Label text="\u{2026}" size=18 bold=true], library.HScroll r_class="sr-row"])).into_any
+        Some(mut r) if r.is_empty -> (ui.Label text="Nothing to show right now.").into_any
+        Some(mut r) ->
+          call_res_6 = r.map fn (row)
+            mut (key, title) = (row.key, row.title)
+            _on_click113 = fn (_)
+              browsing.set (Some (key, title, ""))
+            ui.Row children=[ui.Column children=[ui.Label text="${row.title}" size=18 bold=true, ui.Button text="See all ›" action="button:click"], library.HScroll r_class="sr-row"]
+          call_res_6.into_any
+      (ui.Column children=[ui.Label text="Discover" size=22 bold=true, ui.Row action="form:submit" children=[ui.TextField text=q.get placeholder="Search every movie and show" action="input:input", ui.Button text="Search" primary=true, FilterToggles filters=filters on_change=call_res_2], ui.Label text="$val", ui.Label text="$call_res_5", ui.Label text="$match_val_2"]).into_any
+    _ -> panic "non-exhaustive match"
+  call_res_7 = leptos.Callback.new fn (_)
+    do
+      mut (v, r) = (filters.video.get_untracked, filters.released.get_untracked)
+      task_7 = fn ()
+        match api.discover_rows v r
+          Ok(mut r) ->
+            rows.set (Some r)
+          Err(mut e) ->
+            ctx.r_fail e
+            rows.set (Some [])
+            ()
+      spawn task_7
+  ui.Column children=[ui.Label text="$match_val", AskHost asking=asking on_done=call_res_7]
+
+## A whole row as a grid with a genre filter, loading more as you scroll
+## (like Seerr), with Load more as a fallback.
+def Browse key:String title:String genre:String asking:RwSignal[Option[DiscoverItem]] filters:DiscoverFilters on_back:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[DiscoverItem] = []
+  mut items = leptos.RwSignal.new vec_val
+  mut page = leptos.RwSignal.new 1
+  mut genre_mode = not genre.is_empty
+  mut shows = leptos.RwSignal.new (key == "popular_series")
+  mut title = leptos.RwSignal.new title
+  mut genre = leptos.RwSignal.new genre
+  mut vec_val_2: Array[String] = []
+  mut genres = leptos.RwSignal.new vec_val_2
+  mut loading = leptos.RwSignal.new false
+  mut done = leptos.RwSignal.new false
+  mut key = leptos.StoredValue.new key
+  mut ref_val: leptos.NodeRef[leptos.Div] = leptos.NodeRef.new
+  mut sentinel = ref_val
+  mut opt_val: Option[IntersectionObserver] = None
+  mut observer = leptos.StoredValue.new opt_val
+  helper = fn ()
+    if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+      o.disconnect
+      o.observe el
+      ()
+    else
+      ()
+  helper_2 = fn (s:bool)
+    shows.set s
+    key.set_value (if (s) == true then "popular_series" else "popular_movies")
+    ()
+  helper_3 = fn (reset:bool)
+    if (reset and true)
+      page.set 1
+      items.set []
+      done.set false
+    loading.set true
+    mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+    task = fn ()
+      match api.discover_row k p g v r
+        Ok(mut more) ->
+          if more.is_empty
+            done.set true
+          items.update fn (inout v)
+            for m in more
+              if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                v.push m
+        Err(mut e) ->
+          ctx.r_fail e
+          done.set true
+      loading.set false
+      do
+        if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+          o.disconnect
+          o.observe el
+          ()
+        else
+          ()
+      ()
+    spawn task
+    ()
+  do
+    mut reset: bool = true
+    if (reset and true)
+      page.set 1
+      items.set []
+      done.set false
+    loading.set true
+    mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+    task_2 = fn ()
+      match api.discover_row k p g v r
+        Ok(mut more) ->
+          if more.is_empty
+            done.set true
+          items.update fn (inout v)
+            for m in more
+              if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                v.push m
+        Err(mut e) ->
+          ctx.r_fail e
+          done.set true
+      loading.set false
+      do
+        if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+          o.disconnect
+          o.observe el
+          ()
+        else
+          ()
+      ()
+    spawn task_2
+    ()
+  leptos.Effect.new fn (_)
+    let Some(mut el) = sentinel.get else
+      return ()
+    if observer.get_value.is_some
+      return ()
+    mut cb = wasm_bindgen.Closure.new fn (entries:js_sys.JsArray)
+      mut seen = entries.any (fn (e) = e.is_intersecting)
+      if ((seen and (not loading.get_untracked)) and (not done.get_untracked)) and (key.get_value != "watchlist")
+        page.update fn (inout p)
+          p += 1
+        do
+          mut reset: bool = false
+          if (reset and true)
+            page.set 1
+            items.set []
+            done.set false
+          loading.set true
+          mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+          task_3 = fn ()
+            match api.discover_row k p g v r
+              Ok(mut more) ->
+                if more.is_empty
+                  done.set true
+                items.update fn (inout v)
+                  for m in more
+                    if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                      v.push m
+              Err(mut e) ->
+                ctx.r_fail e
+                done.set true
+            loading.set false
+            do
+              if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+                o.disconnect
+                o.observe el
+                ()
+              else
+                ()
+            ()
+          spawn task_3
+          ()
+        ()
+      else
+        ()
+    mut opts = web_sys.IntersectionObserverInit.new
+    opts.set_root_margin "800px"
+    if let Ok(mut o) = web_sys.IntersectionObserver.new_with_options cb.unchecked_ref opts
+      o.observe el
+      observer.set_value (Some o)
+    cb.forget
+    ()
+  on_cleanup fn ()
+    if let Some(mut o) = observer.get_value
+      o.disconnect
+      ()
+    else
+      ()
+  task_4 = fn ()
+    if let Ok(mut g) = api.discover_genres
+      genres.set g
+      ()
+    else
+      ()
+  spawn task_4
+  _on_click149 = fn (_) = on_back.run
+  helper_4 = fn ()
+    _on_click150 = fn (_)
+      do
+        mut s: bool = false
+        shows.set s
+        key.set_value (if (s) == true then "popular_series" else "popular_movies")
+        ()
+      do
+        mut reset: bool = true
+        if (reset and true)
+          page.set 1
+          items.set []
+          done.set false
+        loading.set true
+        mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+        task_5 = fn ()
+          match api.discover_row k p g v r
+            Ok(mut more) ->
+              if more.is_empty
+                done.set true
+              items.update fn (inout v)
+                for m in more
+                  if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                    v.push m
+            Err(mut e) ->
+              ctx.r_fail e
+              done.set true
+          loading.set false
+          do
+            if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+              o.disconnect
+              o.observe el
+              ()
+            else
+              ()
+          ()
+        spawn task_5
+        ()
+      ()
+    _on_click157 = fn (_)
+      do
+        mut s: bool = true
+        shows.set s
+        key.set_value (if (s) == true then "popular_series" else "popular_movies")
+        ()
+      do
+        mut reset: bool = true
+        if (reset and true)
+          page.set 1
+          items.set []
+          done.set false
+        loading.set true
+        mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+        task_6 = fn ()
+          match api.discover_row k p g v r
+            Ok(mut more) ->
+              if more.is_empty
+                done.set true
+              items.update fn (inout v)
+                for m in more
+                  if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                    v.push m
+            Err(mut e) ->
+              ctx.r_fail e
+              done.set true
+          loading.set false
+          do
+            if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+              o.disconnect
+              o.observe el
+              ()
+            else
+              ()
+          ()
+        spawn task_6
+        ()
+      ()
+    ui.Column children=[ui.Button text="Movies" action="button:click", ui.Button text="Shows" action="button:click"]
+  _on_click165 = fn (_)
+    do
+      mut s: bool = false
+      shows.set s
+      key.set_value (if (s) == true then "popular_series" else "popular_movies")
+      ()
+    do
+      mut reset: bool = true
+      if (reset and true)
+        page.set 1
+        items.set []
+        done.set false
+      loading.set true
+      mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+      task_7 = fn ()
+        match api.discover_row k p g v r
+          Ok(mut more) ->
+            if more.is_empty
+              done.set true
+            items.update fn (inout v)
+              for m in more
+                if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                  v.push m
+          Err(mut e) ->
+            ctx.r_fail e
+            done.set true
+        loading.set false
+        do
+          if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+            o.disconnect
+            o.observe el
+            ()
+          else
+            ()
+        ()
+      spawn task_7
+      ()
+    ()
+  _on_click172 = fn (_)
+    do
+      mut s: bool = true
+      shows.set s
+      key.set_value (if (s) == true then "popular_series" else "popular_movies")
+      ()
+    do
+      mut reset: bool = true
+      if (reset and true)
+        page.set 1
+        items.set []
+        done.set false
+      loading.set true
+      mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+      task_8 = fn ()
+        match api.discover_row k p g v r
+          Ok(mut more) ->
+            if more.is_empty
+              done.set true
+            items.update fn (inout v)
+              for m in more
+                if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                  v.push m
+          Err(mut e) ->
+            ctx.r_fail e
+            done.set true
+        loading.set false
+        do
+          if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+            o.disconnect
+            o.observe el
+            ()
+          else
+            ()
+        ()
+      spawn task_8
+      ()
+    ()
+  val = if (genre_mode) == true then Some (ui.Column children=[ui.Button text="Movies" action="button:click", ui.Button text="Shows" action="button:click"]) else None
+  call_res = leptos.Callback.new fn (_)
+    do
+      mut reset: bool = true
+      if (reset and true)
+        page.set 1
+        items.set []
+        done.set false
+      loading.set true
+      mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+      task_9 = fn ()
+        match api.discover_row k p g v r
+          Ok(mut more) ->
+            if more.is_empty
+              done.set true
+            items.update fn (inout v)
+              for m in more
+                if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                  v.push m
+          Err(mut e) ->
+            ctx.r_fail e
+            done.set true
+        loading.set false
+        do
+          if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+            o.disconnect
+            o.observe el
+            ()
+          else
+            ()
+        ()
+      spawn task_9
+      ()
+  helper_5 = fn ()
+    _on_click186 = fn (_)
+      genre.set ""
+      if (genre_mode and true)
+        title.set "Everything popular"
+      do
+        mut reset: bool = true
+        if (reset and true)
+          page.set 1
+          items.set []
+          done.set false
+        loading.set true
+        mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+        task_10 = fn ()
+          match api.discover_row k p g v r
+            Ok(mut more) ->
+              if more.is_empty
+                done.set true
+              items.update fn (inout v)
+                for m in more
+                  if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                    v.push m
+            Err(mut e) ->
+              ctx.r_fail e
+              done.set true
+          loading.set false
+          do
+            if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+              o.disconnect
+              o.observe el
+              ()
+            else
+              ()
+          ()
+        spawn task_10
+        ()
+      ()
+    call_res_2 = genres.get.map fn (g)
+      mut (g2, g3) = (g, g)
+      _on_click192 = fn (_)
+        genre.set g3
+        if (genre_mode and true)
+          title.set g3
+        do
+          mut reset: bool = true
+          if (reset and true)
+            page.set 1
+            items.set []
+            done.set false
+          loading.set true
+          mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+          task_11 = fn ()
+            match api.discover_row k p g v r
+              Ok(mut more) ->
+                if more.is_empty
+                  done.set true
+                items.update fn (inout v)
+                  for m in more
+                    if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                      v.push m
+              Err(mut e) ->
+                ctx.r_fail e
+                done.set true
+            loading.set false
+            do
+              if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+                o.disconnect
+                o.observe el
+                ()
+              else
+                ()
+            ()
+          spawn task_11
+          ()
+        ()
+      ui.Button text="$g" action="button:click"
+    ui.Column children=[ui.Button text="All" action="button:click", ui.Label text="$call_res_2"]
+  _on_click200 = fn (_)
+    genre.set ""
+    if (genre_mode and true)
+      title.set "Everything popular"
+    do
+      mut reset: bool = true
+      if (reset and true)
+        page.set 1
+        items.set []
+        done.set false
+      loading.set true
+      mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+      task_12 = fn ()
+        match api.discover_row k p g v r
+          Ok(mut more) ->
+            if more.is_empty
+              done.set true
+            items.update fn (inout v)
+              for m in more
+                if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                  v.push m
+          Err(mut e) ->
+            ctx.r_fail e
+            done.set true
+        loading.set false
+        do
+          if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+            o.disconnect
+            o.observe el
+            ()
+          else
+            ()
+        ()
+      spawn task_12
+      ()
+    ()
+  call_res_3 = genres.get.map fn (g)
+    mut (g2, g3) = (g, g)
+    _on_click206 = fn (_)
+      genre.set g3
+      if (genre_mode and true)
+        title.set g3
+      do
+        mut reset: bool = true
+        if (reset and true)
+          page.set 1
+          items.set []
+          done.set false
+        loading.set true
+        mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+        task_13 = fn ()
+          match api.discover_row k p g v r
+            Ok(mut more) ->
+              if more.is_empty
+                done.set true
+              items.update fn (inout v)
+                for m in more
+                  if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                    v.push m
+            Err(mut e) ->
+              ctx.r_fail e
+              done.set true
+          loading.set false
+          do
+            if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+              o.disconnect
+              o.observe el
+              ()
+            else
+              ()
+          ()
+        spawn task_13
+        ()
+      ()
+    ui.Button text="$g" action="button:click"
+  val_2 = if ((key.get_value != "watchlist")) == true then Some (ui.Column children=[ui.Button text="All" action="button:click", ui.Label text="$call_res_3"]) else None
+  helper_6 = fn ()
+    _on_click214 = fn (_)
+      page.update fn (inout p)
+        p += 1
+      do
+        mut reset: bool = false
+        if (reset and true)
+          page.set 1
+          items.set []
+          done.set false
+        loading.set true
+        mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+        task_14 = fn ()
+          match api.discover_row k p g v r
+            Ok(mut more) ->
+              if more.is_empty
+                done.set true
+              items.update fn (inout v)
+                for m in more
+                  if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                    v.push m
+            Err(mut e) ->
+              ctx.r_fail e
+              done.set true
+          loading.set false
+          do
+            if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+              o.disconnect
+              o.observe el
+              ()
+            else
+              ()
+          ()
+        spawn task_14
+        ()
+      ()
+    ui.Button text=(if (loading.get) == true then "Loading\u{2026}" else "Load more") enabled=(not loading.get) action="button:click"
+  _on_click221 = fn (_)
+    page.update fn (inout p)
+      p += 1
+    do
+      mut reset: bool = false
+      if (reset and true)
+        page.set 1
+        items.set []
+        done.set false
+      loading.set true
+      mut (k, p, g, v, r) = (key.get_value, page.get_untracked, genre.get_untracked, filters.video.get_untracked, filters.released.get_untracked)
+      task_15 = fn ()
+        match api.discover_row k p g v r
+          Ok(mut more) ->
+            if more.is_empty
+              done.set true
+            items.update fn (inout v)
+              for m in more
+                if not (v.any (fn (x:DiscoverItem) = (x.name == m.name) and (x.year == m.year)))
+                  v.push m
+          Err(mut e) ->
+            ctx.r_fail e
+            done.set true
+        loading.set false
+        do
+          if let (Some(mut o), Some(mut el)) = (observer.get_value, sentinel.get_untracked)
+            o.disconnect
+            o.observe el
+            ()
+          else
+            ()
+        ()
+      spawn task_15
+      ()
+    ()
+  val_3 = if (((not done.get) and (key.get_value != "watchlist"))) == true then Some (ui.Button text=(if (loading.get) == true then "Loading\u{2026}" else "Load more") enabled=(not loading.get) action="button:click") else None
+  ui.Column children=[ui.Row children=[ui.Button text="‹ Discover" action="button:click", ui.Label text="${title.get}" size=22 bold=true, ui.Label text="$val", FilterToggles filters=filters on_change=call_res], ui.Label text="$val_2", ui.Column children=[ui.Column children=(items.get.map (fn (i) = DiscoverCard item=i asking=asking))], ui.Row children=[ui.Label text="$val_3"]]
+
