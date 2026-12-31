@@ -45,20 +45,18 @@ pub struct ImgQuery
 
 def allowed src:String -> bool
   if src.starts_with "jf:Items/"
-    _call1 = (_ben_utf8_chars src[3:]).all fn (c:String)
-      _asc0 = c
-      ((((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) >= 48) and ((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) <= 57)) or (((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) >= 65) and ((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) <= 90)) or (((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) >= 97) and ((if (_asc0.is_empty) == true then -1 else (str_byte_at _asc0 0)) <= 122))) or (c == "/")
-    return _call1
-  _sp2 = src
-  _pfx3 = "https://"
-  _call6 = (if (_sp2.starts_with _pfx3) == true then Some _sp2[_pfx3.length:] else None).or_else fn ()
-    _sp4 = src
-    _pfx5 = "http://"
-    if (_sp4.starts_with _pfx5) == true then Some _sp4[_pfx5.length:] else None
-  _le7 = _call6
-  if _le7.is_none
+    call_res = (_ben_utf8_chars src[3:]).all fn (c:String)
+      ch = c
+      ((((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 122))) or (c == "/")
+    return call_res
+  text = src
+  prefix_str = "https://"
+  call_res_2 = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).or_else fn ()
+    text_2 = src
+    prefix_str_2 = "http://"
+    if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
+  let Some(mut rest) = call_res_2 else
     return false
-  mut rest = (_le7.unwrap)
   mut end = rest.length
   mut i: i64 = 0
   while i < rest.length
@@ -72,35 +70,36 @@ def allowed src:String -> bool
 
 def fetch state:AppState src:String -> Result[Array[u8], String]
   mut http = (reqwest.Client.builder.timeout (20 * 1000)).build?
-  _ifv15 = do
-    _sp8 = src
-    _pfx9 = "jf:"
-    _ifl10 = if (_sp8.starts_with _pfx9) == true then Some _sp8[_pfx9.length:] else None
-    if (_ifl10.is_some)
-      mut path = (_ifl10.unwrap)
-      _le11 = (Jellyfin.sign_in state)?
-      if _le11.is_none
+  mut res = do
+    text = src
+    prefix_str = "jf:"
+    if let Some(mut path) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+      let Some(mut jf) = (Jellyfin.sign_in state)? else
         mut id = ""
         if path.starts_with "Items/"
           after = path[6:]
           parts = after.split "/"
           if not parts.is_empty
             id = parts[0]
-        _opt14 = (jellyfin_db.image_file state id)?
-        mut file = (if (_opt14.is_some) == true then Ok (_opt14.unwrap) else Err "no picture for that")?
-        return Ok ((fs.read_bytes file)?)
-      mut jf = (_le11.unwrap)
+        let Some(mut file) = (jellyfin_db.image_file state id)? else
+          return Err "no picture for that"
+        mut fb = (fs.read_bytes file)?
+        if fb.is_empty
+          return Err "empty image file"
+        return Ok fb
       ((http.get "${jf.base}/$path?maxWidth=1280").r_header "X-Emby-Token" jf.token).send?
     else
       (http.get src).send?
-  mut res = _ifv15
   if not res.status.is_success
     return (Err "HTTP ${res.status.as_u16}")
-  Ok (res.bytes?).to_vec
+  mut out_bytes = (res.bytes?).to_vec
+  if out_bytes.is_empty
+    return Err "empty image response"
+  Ok out_bytes
 
-pub def image _arg0:State[AppState] _user:User _arg2:Query[ImgQuery] -> AppResult[Response]
-  mut state = _arg0.inner
-  mut q = _arg2.inner
+pub def image arg:State[AppState] _user:User arg_2:Query[ImgQuery] -> AppResult[Response]
+  mut state = arg.inner
+  mut q = arg_2.inner
   serve state q.src q.w
 
 def encode_resized_jpeg raw:Array[u8] width:u32 -> Result[Array[u8], String]
@@ -112,6 +111,18 @@ def encode_resized_jpeg raw:Array[u8] width:u32 -> Result[Array[u8], String]
   (enc.encode_image rgb)?
   Ok enc.out_buf
 
+def write_bytes_atomic target:path.Path data:Array[u8] -> Result[(), String]
+  if data.is_empty
+    return Err "refusing to cache empty image"
+  tmp = "${target.raw}.tmp.${os_monotonic_ms}"
+  if let Err(e) = fs.write_bytes tmp data
+    _ = fs.remove_file tmp
+    return Err e
+  if let Err(e) = fs.rename tmp target.raw
+    _ = fs.remove_file tmp
+    return Err e
+  Ok ()
+
 def serve_with data_dir:path.Path src:String w:u32 fetcher:fn () -> Result[Array[u8], String] -> AppResult[Response]
   if not (allowed src)
     return Err AppError.NotFound
@@ -119,32 +130,38 @@ def serve_with data_dir:path.Path src:String w:u32 fetcher:fn () -> Result[Array
   mut hash = crypto.hex_encode (crypto.sha256_bytes src.bytes)
   mut dir = (data_dir.join "images").join hash[:2]
   mut file = dir.join "$hash-$width.jpg"
-  _mv20 = do
-    _m16 = fs.read_bytes file
-    match _m16
-      Ok(b) ->
-        mut b = b
-        b
-      Err(_) ->
-        mut original = dir.join "$hash-orig"
-        _mv18 = do
-          _m17 = fs.read_bytes original
-          match _m17
-            Ok(b) ->
-              mut b = b
-              b
-            Err(_) ->
-              mut b = ((fetcher ()).map_err (fn (e) = AppError.BadRequest "couldn't get the image: $e"))?
-              (fs.mkdir_p dir)?
-              (fs.write_bytes original b)?
-              b
-        raw = _mv18
-        _sp19 = fn () -> Result[Array[u8], String]
-          encode_resized_jpeg raw width
-        mut resized = ((spawn _sp19).join.map_err (fn (e) = AppError.Internal "$e"))?
-        (fs.write_bytes file resized)?
-        resized
-  mut bytes = _mv20
+  mut cached_opt: Option[Array[u8]] = None
+  if let Ok(b) = fs.read_bytes file
+    if not b.is_empty
+      cached_opt = Some b
+  mut bytes: Array[u8] = []
+  if let Some(b) = cached_opt
+    bytes = b
+  else
+    mut original = dir.join "$hash-orig"
+    mut raw_opt: Option[Array[u8]] = None
+    if let Ok(b) = fs.read_bytes original
+      if not b.is_empty
+        raw_opt = Some b
+    mut raw: Array[u8] = []
+    if let Some(b) = raw_opt
+      raw = b
+    else
+      mut b = ((fetcher ()).map_err (fn (e) = AppError.BadRequest "couldn't get the image: $e"))?
+      if b.is_empty
+        return Err (AppError.BadRequest "couldn't get the image: empty body")
+      (fs.mkdir_p dir)?
+      ((write_bytes_atomic original b).map_err (fn (e) = AppError.Internal "$e"))?
+      raw = b
+    raw_cap = raw
+    task = fn () -> Result[Array[u8], String]
+      encode_resized_jpeg raw_cap width
+    mut resized = ((spawn task).join.map_err (fn (e) = AppError.Internal "$e"))?
+    if resized.is_empty
+      return Err (AppError.Internal "resized image was empty")
+    (fs.mkdir_p dir)?
+    ((write_bytes_atomic file resized).map_err (fn (e) = AppError.Internal "$e"))?
+    bytes = resized
   mut resp = (((axum.Response.builder.status axum.StatusCode.OK).header "content-type" "image/jpeg").header "cache-control" "private, max-age=2592000, immutable").body (axum.Body.from_bytes bytes)
   Ok resp.unwrap
 
@@ -212,9 +229,67 @@ def test_serve_resizes_caches_and_returns_jpeg -> ()
 
   _ = fs.remove_tree tmp_dir.raw
 
+@test
+def test_serve_recovers_from_zero_byte_cache -> ()
+  mut pixels: Array[u8] = []
+  mut i: i64 = 0
+  while i < 200 * 100 * 3
+    pixels.push 120
+    i += 1
+  src_img = image.DynamicImage { width_val: 200, height_val: 100, pixels: pixels }
+  mut cur = fs.Cursor.new []
+  mut enc = image.JpegEncoder.new_with_quality cur 90
+  assert (enc.encode_image src_img.to_rgb8).is_ok
+  src_jpg = enc.out_buf
+  assert (src_jpg.length > 0)
+
+  tmp_dir = path.Path "/tmp/matinee_images_zero_cache_test"
+  _ = fs.remove_tree tmp_dir.raw
+  src_url = "https://image.tmdb.org/t/p/original/zero_cache_test.jpg"
+  hash = crypto.hex_encode (crypto.sha256_bytes src_url.bytes)
+  dir = (tmp_dir.join "images").join hash[:2]
+  assert (fs.mkdir_p dir).is_ok
+  resized_file = dir.join "$hash-92.jpg"
+  orig_file = dir.join "$hash-orig"
+
+  # 1. Poison both -orig and -92.jpg with 0-byte files -> must treat as cache miss & regenerate
+  assert (fs.write_bytes orig_file.raw []).is_ok
+  assert (fs.write_bytes resized_file.raw []).is_ok
+  r1 = serve_with tmp_dir src_url 92 (fn () = Ok src_jpg)
+  assert r1.is_ok
+  resp1 = r1.unwrap
+  assert_eq resp1.status.code 200
+  assert (resp1.body.length > 0)
+  assert_eq resp1.body[0] 255
+  assert_eq resp1.body[1] 216
+  assert ((fs.read_bytes resized_file).unwrap.length > 0)
+  assert ((fs.read_bytes orig_file).unwrap.length > 0)
+
+  # 2. Poison only resized file with 0 bytes -> regenerates from cached -orig without calling fetcher
+  assert (fs.write_bytes resized_file.raw []).is_ok
+  r2 = serve_with tmp_dir src_url 92 (fn () = Err "should use cached orig")
+  assert r2.is_ok
+  resp2 = r2.unwrap
+  assert (resp2.body.length > 0)
+  assert_eq resp2.body.length resp1.body.length
+
+  # 3. Empty fetcher body must error and never poison disk cache with 0-byte files
+  empty_url = "https://image.tmdb.org/t/p/original/empty_fetch_test.jpg"
+  ehash = crypto.hex_encode (crypto.sha256_bytes empty_url.bytes)
+  edir = (tmp_dir.join "images").join ehash[:2]
+  r3 = serve_with tmp_dir empty_url 92 (fn () = Ok [])
+  assert r3.is_err
+  assert (not (edir.join "$ehash-orig").exists)
+  assert (not (edir.join "$ehash-92.jpg").exists)
+
+  _ = fs.remove_tree tmp_dir.raw
+
 test "only_artwork_hosts"
   test_only_artwork_hosts
 
 test "serve_resizes_caches_and_returns_jpeg"
   test_serve_resizes_caches_and_returns_jpeg
+
+test "serve_recovers_from_zero_byte_cache"
+  test_serve_recovers_from_zero_byte_cache
 

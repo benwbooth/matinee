@@ -71,28 +71,26 @@ pub def routes -> Router[AppState]
   ((((Router.new.route "/api/issues" ((get list).post create)).route "/api/issues/{id}" (get one_issue)).route "/api/issues/{id}/comments" (post comment)).route "/api/issues/{id}/resolve" (post resolve)).route "/api/issues/{id}/reopen" (post reopen)
 
 pub def manages state:AppState user:User -> AppResult[bool]
-  _mv1 = do
-    _m0 = user.role
-    match _m0
-      Role.Owner -> true
-      Role.Adult -> ((((sqlx.query_scalar "SELECT can_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false
-      _ -> false
-  Ok _mv1
+  match_val = match user.role
+    Role.Owner -> true
+    Role.Adult -> ((((sqlx.query_scalar "SELECT can_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false
+    _ -> false
+  Ok match_val
 
 const SELECT: String = "SELECT i.*, t.title, t.poster, u.display_name AS created_by_name, e.season AS ep_season, e.number AS ep_number, e.name AS ep_name\n    FROM issues i JOIN titles t ON t.id = i.title_id JOIN users u ON u.id = i.created_by LEFT JOIN episodes e ON e.id = i.episode_id"
 def load state:AppState id:i64 -> AppResult[Issue]
-  _opt2 = (((sqlx.query "$SELECT WHERE i.id = ?").bind id).fetch_optional state.db)?
-  mut r = (if (_opt2.is_some) == true then Ok (_opt2.unwrap) else Err AppError.NotFound)?
+  let Some(mut r) = (((sqlx.query "$SELECT WHERE i.id = ?").bind id).fetch_optional state.db)? else
+    return Err AppError.NotFound
   mut issue = dto r
   issue.comments = ((((sqlx.query "SELECT c.*, u.display_name FROM issue_comments c JOIN users u ON u.id = c.user_id WHERE c.issue_id = ? ORDER BY c.id").bind id).fetch_all state.db)?).map (fn (c) = IssueComment { id: c.get_int_by "id", user_name: c.get_text_by "display_name", body: c.get_text_by "body", created_at: c.get_text_by "created_at" })
   Ok issue
 
 def dto r:SqliteRow -> Issue
-  _call5 = (r.get_opt_int_by "ep_season").map fn (s)
-    _fmt3 = _ben_fmt_dec (((r.get_opt_int_by "ep_number") ?? 0) as i64) 2
-    _fmt4 = (r.get_opt_text_by "ep_name") ?? ""
-    "S${_ben_fmt_dec (s as i64) 2}E$_fmt3 · $_fmt4"
-  Issue { id: r.get_int_by "id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", episode_id: r.get_opt_int_by "episode_id", episode: _call5, season: r.get_opt_int_by "season", kind: r.get_text_by "kind", status: r.get_text_by "status", created_by: r.get_int_by "created_by", created_by_name: r.get_text_by "created_by_name", created_at: r.get_text_by "created_at", updated_at: r.get_text_by "updated_at", comments: [] }
+  call_res = (r.get_opt_int_by "ep_season").map fn (s)
+    formatted = _ben_fmt_dec (((r.get_opt_int_by "ep_number") ?? 0) as i64) 2
+    formatted_2 = (r.get_opt_text_by "ep_name") ?? ""
+    "S${_ben_fmt_dec (s as i64) 2}E$formatted · $formatted_2"
+  Issue { id: r.get_int_by "id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", episode_id: r.get_opt_int_by "episode_id", episode: call_res, season: r.get_opt_int_by "season", kind: r.get_text_by "kind", status: r.get_text_by "status", created_by: r.get_int_by "created_by", created_by_name: r.get_text_by "created_by_name", created_at: r.get_text_by "created_at", updated_at: r.get_text_by "updated_at", comments: [] }
 
 def kind_label k:String -> String
   match k
@@ -110,25 +108,24 @@ struct ListQuery
   @serde(default)
   status: String
 
-def list _arg0:State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[Issue]]]
-  mut state = _arg0.inner
+def list arg:State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[Issue]]]
+  mut state = arg.inner
   mut all = (manages state user)?
   mut filter = [if (all) == true then "1 = 1" else "i.created_by = ${user.id}"]
-  _m6 = q.status
-  match _m6
+  match q.status
     "open" ->
       filter.push "i.status = 'open'"
     "resolved" ->
       filter.push "i.status = 'resolved'"
     _ ->
       ()
-  _fmt7 = filter.join " AND "
-  mut rows = ((sqlx.query "$SELECT WHERE $_fmt7 ORDER BY i.status = 'open' DESC, i.updated_at DESC LIMIT 300").fetch_all state.db)?
+  formatted = filter.join " AND "
+  mut rows = ((sqlx.query "$SELECT WHERE $formatted ORDER BY i.status = 'open' DESC, i.updated_at DESC LIMIT 300").fetch_all state.db)?
   Ok (Json (rows.map dto))
 
-def one_issue _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def one_issue arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   mut issue = (load state id)?
   if (issue.created_by != user.id) and (not ((manages state user)?))
     return Err AppError.NotFound
@@ -136,28 +133,27 @@ def one_issue _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppRes
 
 def tell state:AppState users:Array[i64] event:String title:String body:String id:i64 -> ()
   mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
-  mut _su8 = Payload.default
-  _su8.title = title
-  _su8.body = body
-  _su8.url = "$base/#issues"
-  _su8.tag = Some "issue-$id"
-  notify.send state users event _su8
+  mut updated = Payload.default
+  updated.title = title
+  updated.body = body
+  updated.url = "$base/#issues"
+  updated.tag = Some "issue-$id"
+  notify.send state users event updated
 
 def managers state:AppState except:i64 -> AppResult[Array[i64]]
   Ok ((((sqlx.query_scalar "SELECT u.id FROM users u LEFT JOIN user_rules r ON r.user_id = u.id\n         WHERE u.disabled = 0 AND u.id != ? AND (u.role = 'owner' OR (u.role = 'adult' AND COALESCE(r.can_approve, 0) = 1))").bind except).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
 
-def create _arg0:State[AppState] user:User _arg2:Json[NewIssue] -> AppResult[Json[Issue]]
-  mut state = _arg0.inner
-  mut n = _arg2.inner
+def create arg:State[AppState] user:User arg_2:Json[NewIssue] -> AppResult[Json[Issue]]
+  mut state = arg.inner
+  mut n = arg_2.inner
   mut viewer = (family.viewer state user)?
-  _ms9 = n.kind
-  if not ((_ms9 == "video") or (_ms9 == "audio") or (_ms9 == "subtitles") or (_ms9 == "other"))
+  scrutinee = n.kind
+  if not ((scrutinee == "video") or (scrutinee == "audio") or (scrutinee == "subtitles") or (scrutinee == "other"))
     return Err (bad "Pick what's wrong: picture, sound, subtitles or something else.")
   mut desc: String = (_ben_arr_take_str (_ben_utf8_chars n.description.trim) (2000 as i64)).string.join ""
   if desc.is_empty
     return Err (bad "Say a little about what's wrong.")
-  if let Some(_ifb10) = viewer.filter
-    mut f = _ifb10
+  if let Some(mut f) = viewer.filter
     mut ok: bool = (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind n.title_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
     if not ok
       return Err AppError.NotFound
@@ -174,10 +170,10 @@ def create _arg0:State[AppState] user:User _arg2:Json[NewIssue] -> AppResult[Jso
 struct Body
   body: String
 
-def comment _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Body] -> AppResult[Json[Issue]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
-  mut b = _arg3.inner
+def comment arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Body] -> AppResult[Json[Issue]]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  mut b = arg_3.inner
   mut issue = (load state id)?
   mut manager = (manages state user)?
   if (issue.created_by != user.id) and (not manager)
@@ -204,13 +200,13 @@ def set_status state:AppState user:User id:i64 status:String -> AppResult[Issue]
     tell state [issue.created_by] "issue_resolved" "${issue.title}: fixed" "The ${(kind_label issue.kind).to_lower} problem you reported has been sorted out." id
   load state id
 
-def resolve _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def resolve arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   Ok (Json ((set_status state user id "resolved")?))
 
-def reopen _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def reopen arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[Issue]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   Ok (Json ((set_status state user id "open")?))
 

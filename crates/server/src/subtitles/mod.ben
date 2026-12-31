@@ -120,10 +120,10 @@ pub def hash_local path:String -> Result[(String, u64), String]
 def hash_url url:String -> Result[(String, u64), String]
   mut c = (reqwest.Client.builder.timeout (90 * 1000)).build?
   mut first = ((c.get url).r_header "range" "bytes=0-${BLOCK - 1}").send?
-  _call1 = (((first.headers.get "content-range").and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then fn (v)
-    _prs0 = v.parse[u64]
-    (if (_prs0.is_some) == true then Ok (_prs0.unwrap) else Err "parse error").ok
-  mut size: u64 = (if (_call1.is_some) == true then Ok (_call1.unwrap) else Err "the stream didn't say its size")?
+  call_res = (((first.headers.get "content-range").and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then fn (v)
+    parsed = v.parse[u64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  mut size: u64 = (if (call_res.is_some) == true then Ok (call_res.unwrap) else Err "the stream didn't say its size")?
   mut head = first.bytes?
   mut tail = (((c.get url).r_header "range" "bytes=${if (size > BLOCK) == true then (size - BLOCK) else 0}-${size - 1}").send?).bytes?
   Ok (os_hash size head tail, size)
@@ -193,88 +193,57 @@ struct SearchQuery
   file_id: Option[i64]
 
 ## Subtitles for what's playing, best first, in the household's languages.
-def search _arg0:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
-  mut state = _arg0.inner
-  _ifl2 = user.role
-  if ((_ifl2 == Role.Kid) or (_ifl2 == Role.Guest))
+def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
+  mut state = arg.inner
+  if let Role.Kid | Role.Guest = user.role
     return Err AppError.Forbidden
-  _ifv9 = do
-    if let Some(_ifb3) = q.session.and_then (fn (id) = state.sessions.get id)
-      mut s = _ifb3
-      _call4 = (s.torrent.map (fn (t) = t.name)).or_else fn ()
+  branch_val = do
+    if let Some(mut s) = q.session.and_then (fn (id:String) = state.sessions.get id)
+      call_res = (s.torrent.map (fn (t) = t.name)).or_else fn ()
         s.remote.map (fn (u) = (((u.split "?").next ?? u).rsplit "/").next ?? "")
-      mut name = _call4 ?? ""
-      _mv6 = do
-        _m5 = s.remote
-        match _m5
-          Some(url) ->
-            mut url = url
-            (hash_url url).ok
-          None -> None
-      mut hashed = _mv6
+      mut name = call_res ?? ""
+      mut hashed = match s.remote
+        Some(mut url) ->
+          (hash_url url).ok
+        None -> None
       (s.title_id, s.episode_id, hashed, name)
-    elif let Some(_ifb7) = q.file_id
-      mut f = _ifb7
-      _opt8 = (((sqlx.query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind f).fetch_optional state.db)?
-      mut r = (if (_opt8.is_some) == true then Ok (_opt8.unwrap) else Err AppError.NotFound)?
+    elif let Some(mut f) = q.file_id
+      let Some(mut r) = (((sqlx.query "SELECT path, title_id, episode_id FROM media_files WHERE id = ?").bind f).fetch_optional state.db)? else
+        return Err AppError.NotFound
       mut path: String = r.get_text_by "path"
       (r.get_opt_int_by "title_id", r.get_opt_int_by "episode_id", (hash_local path).ok, (path.rsplit "/").next ?? "")
     else
       return Err (bad "Say what's playing.")
       ()
-  mut (title_id, episode_id, hashed, filename) = _ifv9
-  _mv13 = do
-    _ms10 = (title_id, episode_id)
-    mut _mf11 = false
-    mut _mres12 = None
-    if not _mf11
-      if ((_ms10.0.is_some))
-        mut t = (_ms10.0.unwrap)
-        _mf11 = true
-        _mres12 = Some (Some t)
-    if not _mf11
-      if ((_ms10.0.is_none) and (_ms10.1.is_some))
-        mut e = (_ms10.1.unwrap)
-        _mf11 = true
-        _mres12 = Some ((((sqlx.query_scalar "SELECT title_id FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
-    if not _mf11
-      _mf11 = true
-      _mres12 = Some (None)
-    _mres12.unwrap
-  mut title_id = _mv13
-  _le14 = title_id
-  if _le14.is_none
+  mut (title_id, episode_id, hashed, filename) = branch_val
+  mut title_id = match (title_id, episode_id)
+    (Some(mut t), _) -> Some t
+    (None, Some(mut e)) ->
+      (((sqlx.query_scalar "SELECT title_id FROM episodes WHERE id = ?").bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    _ -> None
+  let Some(mut title_id) = title_id else
     return Ok (Json [])
-  mut title_id = (_le14.unwrap)
-  _le15 = (((sqlx.query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb'").bind title_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
-  if _le15.is_none
+  let Some(mut imdb) = (((sqlx.query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb'").bind title_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))? else
     return Ok (Json [])
-  mut imdb = (_le15.unwrap)
-  _mv16 = do
-    match episode_id
-      Some(e) ->
-        mut e = e
-        mut (s, n) = (((sqlx.query_as "SELECT season, number FROM episodes WHERE id = ?").bind e).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
-        ("series", "$imdb:$s:$n")
-      None -> ("movie", imdb)
-  mut (kind, id) = _mv16
+  match_val = match episode_id
+    Some(mut e) ->
+      mut (s, n) = (((sqlx.query_as "SELECT season, number FROM episodes WHERE id = ?").bind e).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
+      ("series", "$imdb:$s:$n")
+    None -> ("movie", imdb)
+  mut (kind, id) = match_val
   mut extra: Array[String] = []
-  _ifl17 = hashed
-  if (_ifl17.is_some)
-    mut h = ((_ifl17.unwrap)).0
-    mut size = ((_ifl17.unwrap)).1
+  if let Some((mut h, mut size)) = hashed
     extra.push "videoHash=$h"
     extra.push "videoSize=$size"
   if not filename.is_empty
-    _fmt18 = (form_urlencoded.byte_serialize filename.bytes).string.join ""
-    extra.push "filename=$_fmt18"
-  _ifv21 = do
+    formatted = (form_urlencoded.byte_serialize filename.bytes).string.join ""
+    extra.push "filename=$formatted"
+  mut url = do
     if extra.is_empty
       "$OS_BASE/subtitles/$kind/$id.json"
     else
-      _fmt20 = extra.join "&"
-      "$OS_BASE/subtitles/$kind/$id/$_fmt20.json"
-  mut url = _ifv21
+      formatted_2 = extra.join "&"
+      "$OS_BASE/subtitles/$kind/$id/$formatted_2.json"
   mut reply: json.Json = ((((((http state)?).get url).send.map_err (fn (e) = bad "Can't reach OpenSubtitles (${e.without_url})"))?).json.map_err (fn (e) = bad "OpenSubtitles answered oddly: $e"))?
   mut langs: Array[String] = state.settings.list "subtitles.languages"
   mut mine = stream.wanted_subtitles state user.id
@@ -282,40 +251,37 @@ def search _arg0:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Jso
     langs.push mine
   mut release = indexers.release.parse filename
   mut found: Array[(i64, MediaTrack)] = []
-  _mtx22 = OFFERED
-  mut offered = _mtx22.raw_lock
-  mut _held23 = true
+  lock = OFFERED
+  mut offered = lock.raw_lock
+  mut lock_held = true
   defer
-    if _held23
-      _mtx22.raw_store offered
-      _mtx22.unlock
-  for _for24 in ((reply.get_opt "subtitles").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.enumerate
-    mut n = _for24.0
-    mut s = _for24.1
-    _tmp25 = fn (k:String)
+    if lock_held
+      lock.raw_store offered
+      lock.unlock
+  for (mut n, mut s) in ((reply.get_opt "subtitles").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.enumerate
+    helper = fn (k:String)
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ca26 = do
+    arg_val = do
       mut k: String = "id"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ca27 = do
+    arg_val_2 = do
       mut k: String = "url"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ca28 = do
+    arg_val_3 = do
       mut k: String = "lang"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    mut (id, link, lang) = (_ca26, _ca27, _ca28)
+    mut (id, link, lang) = (arg_val, arg_val_2, arg_val_3)
     if (id.is_empty or (not (link.starts_with "https://"))) or ((not langs.is_empty) and (not (langs.contains lang)))
       continue
-    _ca29 = do
+    mut name = do
       mut k: String = "movieReleaseName"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    mut name = _ca29
     mut p = indexers.release.parse name
     mut score = -(trunc_i64 n)
-    _ca30 = do
+    arg_val_4 = do
       mut k: String = "m"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    if _ca30 == "h"
+    if arg_val_4 == "h"
       score += 10000
     if (not release.group.is_empty) and (p.group.eq_ignore_ascii_case release.group)
       score += 1000
@@ -325,26 +291,25 @@ def search _arg0:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Jso
       score += 100
     mut hearing = (name.to_lower.contains "sdh") or (name.to_lower.contains ".hi.")
     offered.insert "os-$id" link
-    _fmt31 = if (name.is_empty) == true then "OpenSubtitles" else name
-    _fmt32 = if (hearing) == true then " · SDH" else ""
-    found.push (score, MediaTrack { index: 0, language: lang, title: "${language_name lang} · $_fmt31$_fmt32", codec: if (score >= 10000) == true then "exact match" else "online", channels: None, default: false, forced: false, url: Some "/api/subtitles/online/os-$id", image: false })
-  if _held23
-    _mtx22.raw_store offered
-    _mtx22.unlock
-    _held23 = false
-  found.sort_by_key (fn (_cp0) = -_cp0.0)
+    formatted_3 = if (name.is_empty) == true then "OpenSubtitles" else name
+    formatted_4 = if (hearing) == true then " · SDH" else ""
+    found.push (score, MediaTrack { index: 0, language: lang, title: "${language_name lang} · $formatted_3$formatted_4", codec: if (score >= 10000) == true then "exact match" else "online", channels: None, default: false, forced: false, url: Some "/api/subtitles/online/os-$id", image: false })
+  if lock_held
+    lock.raw_store offered
+    lock.unlock
+    lock_held = false
+  found.sort_by_key (fn (pair) = -pair.0)
   mut per_lang: Dict[String, i64] = Dict {}
-  _call33 = found.filter fn (_cp0)
-    mut t = _cp0.1
+  call_res_2 = found.filter fn (pair)
+    mut t = pair.1
     mut n = (per_lang.entry t.language).or_default
     n += 1
     n <= 6
-  _call34 = _call33.enumerate.map fn (_cp0)
-    mut i = _cp0.0
-    mut t = (_cp0.1).1
+  mut out: Array[MediaTrack] = call_res_2.enumerate.map fn (pair)
+    mut i = pair.0
+    mut t = (pair.1).1
     t.index = 1000 + i
     t
-  mut out: Array[MediaTrack] = _call34
   Ok (Json out)
 
 @derive(FromJson, Default)
@@ -365,35 +330,30 @@ def cache_path state:AppState id:String -> Path
 pub def srt_to_vtt srt:String -> String
   mut body = (_ben_trim_start_matches srt "\u{feff}").replace "\r\n" "\n"
   mut re = (regex.Regex.new r"(\d{2}:\d{2}:\d{2}),(\d{3})").unwrap
-  _fmt35 = re.replace_all body "\$1.\$2"
-  "WEBVTT\n\n$_fmt35"
+  formatted = re.replace_all body "\$1.\$2"
+  "WEBVTT\n\n$formatted"
 
 ## An online subtitle as WebVTT (downloaded once, then cached).
-def online _arg0:State[AppState] user:User _arg2:axum.AxumPath[String] q:Query[OffsetQuery] -> AppResult[Response]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
-  _ifl36 = user.role
-  if ((_ifl36 == Role.Kid) or (_ifl36 == Role.Guest))
+def online arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[OffsetQuery] -> AppResult[Response]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  if let Role.Kid | Role.Guest = user.role
     return Err AppError.Forbidden
   mut id = _ben_trim_end_matches id ".vtt"
-  _call38 = (_ben_utf8_chars id).all fn (c:String)
-    _asc37 = c
-    ((((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 48) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 57)) or (((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 65) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 90)) or (((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) >= 97) and ((if (_asc37.is_empty) == true then -1 else (str_byte_at _asc37 0)) <= 122))) or (c == "-")
-  if not _call38
+  call_res = (_ben_utf8_chars id).all fn (c:String)
+    ch = c
+    ((((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 122))) or (c == "-")
+  if not call_res
     return Err AppError.NotFound
   mut cache = cache_path state id
   if (fs.metadata cache).is_err
-    _opt40 = OFFERED.with_lock (fn (_mg39) = _mg39.get id)
-    mut link = (if (_opt40.is_some) == true then Ok (_opt40.unwrap) else Err AppError.NotFound)?
+    let Some(mut link) = OFFERED.with_lock (fn (guard) = guard.get id) else
+      return Err AppError.NotFound
     mut bytes = ((((((http state)?).get link).send.map_err (fn (e) = bad "Can't download the subtitle (${e.without_url})"))?).bytes.map_err (fn (_e) = error.anyhow "$_e"))?
-    _mv42 = do
-      _m41 = Ok bytes
-      match _m41
-        Ok(t) ->
-          mut t = t
-          t
-        Err(_) -> (encoding.WINDOWS_1252.decode bytes).0
-    mut text = _mv42
+    mut text = match Ok bytes
+      Ok(mut t) ->
+        t
+      Err(_) -> (encoding.WINDOWS_1252.decode bytes).0
     mut vtt = if ((_ben_trim_start_matches text "\u{feff}").starts_with "WEBVTT") == true then text else (srt_to_vtt text)
     (fs.mkdir_p (Some (cache.parent)).unwrap)?
     mut tmp = cache.with_extension "part"
@@ -410,9 +370,9 @@ pub def routes -> Router[AppState]
 @test
 def test_hash_and_vtt -> ()
   assert_eq (os_hash 100 [0; 8] [0; 8]) "0000000000000064"
-  _leb43 = 1
-  _leb44 = 2
-  assert_eq (os_hash 0 [trunc_u8 (_leb43 & 255), trunc_u8 ((_leb43 >> 8) & 255), trunc_u8 ((_leb43 >> 16) & 255), trunc_u8 ((_leb43 >> 24) & 255)] [trunc_u8 (_leb44 & 255), trunc_u8 ((_leb44 >> 8) & 255), trunc_u8 ((_leb44 >> 16) & 255), trunc_u8 ((_leb44 >> 24) & 255)]) "0000000000000003"
+  leb_val = 1
+  leb_val_2 = 2
+  assert_eq (os_hash 0 [trunc_u8 (leb_val & 255), trunc_u8 ((leb_val >> 8) & 255), trunc_u8 ((leb_val >> 16) & 255), trunc_u8 ((leb_val >> 24) & 255)] [trunc_u8 (leb_val_2 & 255), trunc_u8 ((leb_val_2 >> 8) & 255), trunc_u8 ((leb_val_2 >> 16) & 255), trunc_u8 ((leb_val_2 >> 24) & 255)]) "0000000000000003"
   mut v = srt_to_vtt "1\r\n00:00:01,500 --> 00:00:03,000\r\nHello\r\n"
   assert (v.starts_with "WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000\nHello")
 

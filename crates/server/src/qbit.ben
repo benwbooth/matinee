@@ -117,8 +117,8 @@ impl Qbit
     f self.snapshot.get
 
   def base state:AppState -> String
-    _fmt0 = _ben_trim_end_matches (state.settings.text "qbit.url") "/"
-    "$_fmt0/api/v2"
+    formatted = _ben_trim_end_matches (state.settings.text "qbit.url") "/"
+    "$formatted/api/v2"
 
   ## Forget the session (the address or login changed).
   pub def reset self -> ()
@@ -133,26 +133,12 @@ impl Qbit
     mut status = res.status
     mut cookie = ((((res.headers.get_all reqwest.r_header.SET_COOKIE).filter_map (fn (v) = v.to_str.ok)).filter_map (fn (v) = (v.split ";").next)).find (fn (kv) = kv.contains "=")).map (fn (_s) = "$_s")
     mut text = res.text ?? ""
-    _mv4 = do
-      _ms1 = cookie
-      mut _mf2 = false
-      mut _mres3: Option[Result[(), String]] = None
-      if not _mf2
-        if (_ms1.is_some)
-          mut c = (_ms1.unwrap)
-          if (status.is_success and (text.trim != "Fails."))
-            _mf2 = true
-            self.cookie.set (Some c)
-            _mres3 = Some (Ok ())
-      if not _mf2
-        if (status.as_u16 == 403)
-          _mf2 = true
-          return (Err "qBittorrent has banned Matinee's address after failed logins")
-      if not _mf2
-        _mf2 = true
-        return (Err "qBittorrent rejected the user name or password")
-      _mres3.unwrap
-    _mv4
+    match cookie
+      Some(mut c) if status.is_success and text.trim != "Fails." ->
+        self.cookie.set (Some c)
+        Ok ()
+      _ if status.as_u16 == 403 -> return (Err "qBittorrent has banned Matinee's address after failed logins")
+      _ -> return (Err "qBittorrent rejected the user name or password")
 
   ## One API call, signing in (again) when needed.
   pub def call self state:AppState method:String path:String query:Option[String] body:Option[(Array[u8], String)] -> Result[Reply, String]
@@ -161,17 +147,13 @@ impl Qbit
       if cookie.is_none
         (self.sign_in state None)?
         continue
-      _fmt5 = _ben_trim_start_matches path "/"
-      mut url = "${Qbit.base state}/$_fmt5"
-      if let Some(_ifb6) = query.filter (fn (q:String) = not q.is_empty)
-        mut q = _ifb6
+      formatted = _ben_trim_start_matches path "/"
+      mut url = "${Qbit.base state}/$formatted"
+      if let Some(mut q) = query.filter (fn (q:String) = not q.is_empty)
         url += "?"
         url += q
       mut req = (self.http.request method url).r_header reqwest.r_header.COOKIE cookie.unwrap
-      _ifl7 = body
-      if (_ifl7.is_some)
-        mut bytes = ((_ifl7.unwrap)).0
-        mut ctype = ((_ifl7.unwrap)).1
+      if let Some((mut bytes, mut ctype)) = body
         req = (req.r_header reqwest.r_header.CONTENT_TYPE ctype).body_bytes bytes
       mut res = (req.send.map_err (fn (e) = "can't reach qBittorrent (${e.without_url})"))?
       mut status = res.status
@@ -196,53 +178,48 @@ impl Qbit
 
   ## Follow `sync/maindata` every two seconds for as long as the server runs.
   pub def start state:AppState -> ()
-    _sp13 = fn ()
+    task = fn ()
       mut rid: i64 = 0
       mut prefs_at: Option[i64] = None
       while true
-        _m8 = state.qbit.sync_once state rid
-        match _m8
-          Ok(next) ->
-            mut next = next
+        match state.qbit.sync_once state rid
+          Ok(mut next) ->
             rid = next
-          Err(e) ->
-            mut e = e
+          Err(mut e) ->
             rid = 0
-            _blk11 = do
-              _mtx9 = state.qbit.snapshot
-              mut snap = _mtx9.raw_lock
-              mut _held10 = true
+            mut changed = do
+              lock = state.qbit.snapshot
+              mut snap = lock.raw_lock
+              mut lock_held = true
               defer
-                if _held10
-                  _mtx9.raw_store snap
-                  _mtx9.unlock
+                if lock_held
+                  lock.raw_store snap
+                  lock.unlock
               mut was = snap.connected
               snap.connected = false
               snap.error = Some "$e"
               was
-            mut changed = _blk11
             if (changed and true)
               log.warn "lost qBittorrent: $e"
-        if (prefs_at.is_none_or (fn (t) = ((os_monotonic_ms ()) - t) > (60 * 1000))) and (state.qbit.with_snapshot (fn (s) = s.connected))
-          if let Err(_ifb12) = state.qbit.refresh_meta state
-            mut e = _ifb12
+        if (prefs_at.is_none_or (fn (t) = (os_monotonic_ms - t) > (60 * 1000))) and (state.qbit.with_snapshot (fn (s) = s.connected))
+          if let Err(mut e) = state.qbit.refresh_meta state
             log.debug "qBittorrent preferences: $e"
-          prefs_at = Some (os_monotonic_ms ())
+          prefs_at = Some os_monotonic_ms
         sync.sleep_ms (2 * 1000)
       ()
-    spawn _sp13
+    spawn task
 
   def refresh_meta self state:AppState -> Result[(), String]
     mut prefs = (self.get_json state "app/preferences" None)?
     mut version = (((self.call state "GET" "app/version" None None)?).ok "version")?
     mut api = (((self.call state "GET" "app/webapiVersion" None None)?).ok "API version")?
-    _mtx14 = self.snapshot
-    mut snap = _mtx14.raw_lock
-    mut _held15 = true
+    lock = self.snapshot
+    mut snap = lock.raw_lock
+    mut lock_held = true
     defer
-      if _held15
-        _mtx14.raw_store snap
-        _mtx14.unlock
+      if lock_held
+        lock.raw_store snap
+        lock.unlock
     snap.preferences = prefs.as_object ?? Dict {}
     snap.version = Some version.body.trim
     snap.api_version = Some api.body.trim
@@ -258,13 +235,13 @@ impl Qbit
 
   ## Merge a maindata reply into the snapshot and work out what happened.
   pub def apply self data:json.Json -> Array[EventInput]
-    _mtx16 = self.snapshot
-    mut snap = _mtx16.raw_lock
-    mut _held17 = true
+    lock = self.snapshot
+    mut snap = lock.raw_lock
+    mut lock_held = true
     defer
-      if _held17
-        _mtx16.raw_store snap
-        _mtx16.unlock
+      if lock_held
+        lock.raw_store snap
+        lock.unlock
     mut first = (not snap.connected) or snap.synced_at.is_none
     mut full = ((data.get_opt "full_update").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
     mut before: Dict[String, (f64, String, String)] = Dict {}
@@ -275,58 +252,50 @@ impl Qbit
       snap.torrents.clear
       snap.categories.clear
       snap.tags.clear
-    if let Some(_ifb18) = (data.get_opt "torrents").and_then (fn (_jv:json.Json) = _jv.as_object)
-      mut torrents = _ifb18
-      _dmap19 = torrents
-      for _dk20 in _dmap19.keys
-        mut hash = _dk20
-        mut delta = _dmap19[_dk20]
+    if let Some(mut torrents) = (data.get_opt "torrents").and_then (fn (_jv:json.Json) = _jv.as_object)
+      entries = torrents
+      for key in entries.keys
+        mut hash = key
+        mut delta = entries[key]
         mut entry = (snap.torrents.entry hash).or_default
-        if let Some(_ifb21) = delta.as_object
-          mut d = _ifb21
-          _dmap22 = d
-          for _dk23 in _dmap22.keys
-            mut k = _dk23
-            mut v = _dmap22[_dk23]
+        if let Some(mut d) = delta.as_object
+          entries_2 = d
+          for key_2 in entries_2.keys
+            mut k = key_2
+            mut v = entries_2[key_2]
             entry.insert k v
     mut removed: Array[String] = []
     for hash in ((data.get_opt "torrents_removed").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
-      _rmk24 = hash
-      _rmv25 = snap.torrents.get _rmk24
-      _ = snap.torrents.remove _rmk24
-      if _rmv25.is_some
+      rem_key = hash
+      rem_val = snap.torrents.get rem_key
+      _ = snap.torrents.remove rem_key
+      if rem_val.is_some
         removed.push hash
-    if let Some(_ifb26) = (data.get_opt "categories").and_then (fn (_jv:json.Json) = _jv.as_object)
-      mut cats = _ifb26
-      _dmap27 = cats
-      for _dk28 in _dmap27.keys
-        mut k = _dk28
-        mut v = _dmap27[_dk28]
+    if let Some(mut cats) = (data.get_opt "categories").and_then (fn (_jv:json.Json) = _jv.as_object)
+      entries_3 = cats
+      for key_3 in entries_3.keys
+        mut k = key_3
+        mut v = entries_3[key_3]
         mut entry = (snap.categories.entry k).or_insert_with (fn () = Dict {})
-        _ifl29 = (entry.as_object_mut, v.as_object)
-        if ((_ifl29.0.is_some) and (_ifl29.1.is_some))
-          mut e = (_ifl29.0.unwrap)
-          mut d = (_ifl29.1.unwrap)
-          _dmap30 = d
-          for _dk31 in _dmap30.keys
-            mut dk = _dk31
-            mut dv = _dmap30[_dk31]
+        if let (Some(mut e), Some(mut d)) = (entry.as_object_mut, v.as_object)
+          entries_4 = d
+          for key_4 in entries_4.keys
+            mut dk = key_4
+            mut dv = entries_4[key_4]
             e.insert dk dv
     for c in ((data.get_opt "categories_removed").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
       _ = snap.categories.remove c
     for t in ((data.get_opt "tags").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map (fn (_jv:json.Json) = _jv.as_str)
       if not (snap.tags.any (fn (x:String) = x == t))
         snap.tags.push t
-    if let Some(_ifb32) = (data.get_opt "tags_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
-      mut gone = _ifb32
+    if let Some(mut gone) = (data.get_opt "tags_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
       snap.tags.retain fn (t)
         not (gone.any (fn (g:json.Json) = g.as_str == (Some t)))
-    if let Some(_ifb33) = (data.get_opt "server_state").and_then (fn (_jv:json.Json) = _jv.as_object)
-      mut ss = _ifb33
-      _dmap34 = ss
-      for _dk35 in _dmap34.keys
-        mut k = _dk35
-        mut v = _dmap34[_dk35]
+    if let Some(mut ss) = (data.get_opt "server_state").and_then (fn (_jv:json.Json) = _jv.as_object)
+      entries_5 = ss
+      for key_5 in entries_5.keys
+        mut k = key_5
+        mut v = entries_5[key_5]
         snap.server_state.insert k v
     snap.connected = true
     snap.error = None
@@ -334,45 +303,33 @@ impl Qbit
     if (first and true)
       return []
     mut events = []
-    _dmap36 = snap.torrents
-    for _dk37 in _dmap36.keys
-      mut hash = _dk37
-      mut t = _dmap36[_dk37]
+    entries_6 = snap.torrents
+    for key_6 in entries_6.keys
+      mut hash = key_6
+      mut t = entries_6[key_6]
       mut name = text t "name"
       mut st = text t "state"
-      _m38 = before.get hash
-      mut _mf39 = false
-      if not _mf39
-        if (_m38.is_none)
-          if (not full)
-            _mf39 = true
-            events.push ((EventInput.new "download.added" Level.Info "downloads" "Added torrent $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent")]))
-      if not _mf39
-        if (_m38.is_some)
-          mut progress = ((_m38.unwrap)).0
-          mut old_state = ((_m38.unwrap)).1
-          _mf39 = true
+      match before.get hash
+        None if not full ->
+          events.push ((EventInput.new "download.added" Level.Info "downloads" "Added torrent $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent")]))
+        Some((mut progress, mut old_state)) ->
           if (progress < 1.0) and ((num t "progress") >= 1.0)
             mut sz_j = (t.get "size") ?? json.null_val
             events.push ((EventInput.new "download.completed" Level.Info "downloads" "Finished downloading $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent"), ("size", sz_j)]))
-          _ca40 = do
+          mut cond = do
             mut s: String = st
             (s == "error") or (s == "missingFiles")
-          mut _sc42 = _ca40
-          if _sc42
-            _ca41 = do
+          if cond
+            arg_val = do
               mut s: String = old_state
               (s == "error") or (s == "missingFiles")
-            _sc42 = (not _ca41)
-          if (_sc42 and true)
+            cond = (not arg_val)
+          if (cond and true)
             events.push ((EventInput.new "download.failed" Level.Warning "downloads" "$name: ${describe_error st}").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent"), ("state", json.from_str st)]))
-      if not _mf39
-        _mf39 = true
-        ()
+        _ -> ()
     for hash in removed
-      _ifl43 = before.get hash
-      if (_ifl43.is_some)
-        mut name = ((_ifl43.unwrap)).2
+      if let Some(entry) = before.get hash
+        mut name = entry.2
         events.push ((EventInput.new "download.removed" Level.Info "downloads" "Removed torrent $name").data (json.from_entries [("hash", json.from_str hash), ("source", json.from_str "qbittorrent")]))
     events
 
@@ -395,17 +352,14 @@ def blocked path:String form:String -> Option[String]
   mut path = _ben_trim_start_matches path "/"
   if path.starts_with "auth/"
     return Some "Matinee signs in to qBittorrent itself."
-  _ifl44 = path
-  if ((_ifl44 == "app/rotateAPIKey") or (_ifl44 == "app/deleteAPIKey"))
+  if let "app/rotateAPIKey" | "app/deleteAPIKey" = path
     return Some "Matinee manages qBittorrent's access."
   if path == "app/setPreferences"
-    _call45 = (url.form_decode_pairs form).ok.and_then fn (kv)
-      kv.find (fn (_cp0) = _cp0.0 == "json")
-    mut json = _call45.and_then (fn (_cp0) = (json.try_parse _cp0.1).ok)
-    _le46 = json
-    if not (((_le46.is_some) and ((_le46.unwrap).as_object.is_some)))
+    call_res = (url.form_decode_pairs form).ok.and_then fn (kv)
+      kv.find (fn (pair) = pair.0 == "json")
+    mut json = call_res.and_then (fn (pair) = (json.try_parse pair.1).ok)
+    let Some(json.Json.Object(mut prefs)) = json else
       return Some "Preferences must be sent as json=..."
-    mut prefs = ((_le46.unwrap).as_object.unwrap)
     mut locked = ["web_ui_username", "web_ui_password", "web_ui_api_key", "bypass_local_auth", "bypass_auth_subnet_whitelist_enabled", "bypass_auth_subnet_whitelist", "web_ui_port", "web_ui_address"]
     if prefs.keys.any (fn (k) = locked.contains k)
       return Some "qBittorrent's login, address and port are Matinee's connection; change them in Matinee's settings and home-services instead."
@@ -415,24 +369,22 @@ pub def routes -> Router[AppState]
   Router.new.route "/api/qbit/{*path}" ((any pass).layer (DefaultBodyLimit.max ((64 * 1024) * 1024)))
 
 ## `/api/qbit/<path>` → qBittorrent's `/api/v2/<path>`, for the owner only.
-def pass _arg0:State[AppState] _arg1:Owner method:String _arg3:axum.AxumPath[String] _arg4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
-  mut state = _arg0.inner
-  mut _owner = _arg1._0
-  mut path = _arg3.inner
-  mut query = _arg4.inner
+def pass arg:State[AppState] arg_2:Owner method:String arg_3:axum.AxumPath[String] arg_4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
+  mut state = arg.inner
+  mut _owner = arg_2._0
+  mut path = arg_3.inner
+  mut query = arg_4.inner
   if (method != "GET") and (method != "POST")
     return Err AppError.NotFound
   mut ctype = ((headers.get "content-type").and_then (fn (v) = v.to_str.ok)) ?? ""
   mut form = if (ctype.starts_with "application/x-www-form-urlencoded") == true then (body.to_str ?? "") else ""
-  if let Some(_ifb47) = blocked path form
-    mut reason = _ifb47
+  if let Some(mut reason) = blocked path form
     return Err (bad reason)
   mut body_opt = if ((method == "POST")) == true then Some (body.data, if (ctype.is_empty) == true then "application/x-www-form-urlencoded" else ctype) else None
   mut reply = ((state.qbit.call state method path query body_opt).map_err (fn (e) = AppError.BadRequest "$e"))?
   mut res = Response.builder.status reply.status
   for name in [reqwest.r_header.CONTENT_TYPE, reqwest.r_header.CONTENT_DISPOSITION]
-    if let Some(_ifb48) = reply.headers.get name
-      mut v = _ifb48
+    if let Some(mut v) = reply.headers.get name
       res = res.r_header_bytes name v.bytes
   Ok (((res.body (Body.r_from reply.body.data)).map_err (fn (_e) = error.anyhow "$_e"))?)
 

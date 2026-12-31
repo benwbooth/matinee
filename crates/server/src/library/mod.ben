@@ -55,66 +55,45 @@ struct BrowseQuery
   offset: Option[i64]
   limit: Option[i64]
 
-def browse _arg0:State[AppState] user:User _arg2:Query[BrowseQuery] -> AppResult[Json[LibraryPage]]
-  mut state = _arg0.inner
-  mut q = _arg2.inner
+def browse arg:State[AppState] user:User arg_2:Query[BrowseQuery] -> AppResult[Json[LibraryPage]]
+  mut state = arg.inner
+  mut q = arg_2.inner
   mut v = (family.viewer state user)?
   mut where_ = ["(t.in_library = 1 OR t.monitored = 1 OR EXISTS (SELECT 1 FROM media_files f WHERE f.title_id = t.id))"]
   mut binds: Array[String] = []
-  if let Some(_ifb0) = q.kind.filter (fn (k) = ["movie", "series", "sports"].contains k)
-    mut k = _ifb0
+  if let Some(mut k) = q.kind.filter (fn (k) = ["movie", "series", "sports"].contains k)
     where_.push "t.kind = ?${binds.length + 2}"
     binds.push k
-  if let Some(_ifb1) = (q.q.map (fn (_s) = _s.trim)).filter (fn (t) = not t.is_empty)
-    mut text = _ifb1
-    _blk2 = do
+  if let Some(mut text) = (q.q.map (fn (_s) = _s.trim)).filter (fn (t) = not t.is_empty)
+    mut p = do
       mut p = "?${binds.length + 2}"
       p
-    mut p = _blk2
     where_.push "(t.title LIKE $p OR t.original_title LIKE $p)"
-    _fmt3 = text.replace "%" ""
-    binds.push "%$_fmt3%"
-  if let Some(_ifb4) = q.genre.filter (fn (g) = not g.is_empty)
-    mut g = _ifb4
+    formatted = text.replace "%" ""
+    binds.push "%$formatted%"
+  if let Some(mut g) = q.genre.filter (fn (g) = not g.is_empty)
     where_.push "EXISTS (SELECT 1 FROM json_each(t.genres) WHERE value = ?${binds.length + 2})"
     binds.push g
   mut locked = v.locked_expr
-  _fmt5 = where_.join " AND "
-  mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE c.id IN (SELECT t.id FROM titles t WHERE $_fmt5)"
+  formatted_2 = where_.join " AND "
+  mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE c.id IN (SELECT t.id FROM titles t WHERE $formatted_2)"
   if v.kid and (not v.show_locked)
     sql += " AND NOT $locked"
   if q.on_disk
     sql += " AND c.files > 0"
   mut count_sql = "SELECT COUNT(*) FROM ($sql)"
-  _mv9 = do
-    _ms6 = q.sort
-    mut _mf7 = false
-    mut _mres8: Option[String] = None
-    if not _mf7
-      if ((_ms6.is_some) and ((_ms6.unwrap) == "added"))
-        _mf7 = true
-        _mres8 = Some (" ORDER BY (SELECT added_at FROM titles WHERE id = c.id) DESC")
-    if not _mf7
-      if ((_ms6.is_some) and ((_ms6.unwrap) == "episode"))
-        _mf7 = true
-        _mres8 = Some (" ORDER BY (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0\n                AND EXISTS (SELECT 1 FROM media_files m WHERE m.episode_id = e.id AND m.present = 1)) DESC NULLS LAST,\n            (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0\n                AND COALESCE(e.air_date_utc, e.air_date) <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) DESC NULLS LAST, c.title")
-    if not _mf7
-      if ((_ms6.is_some) and ((_ms6.unwrap) == "year"))
-        _mf7 = true
-        _mres8 = Some (" ORDER BY c.year DESC NULLS LAST, c.title")
-    if not _mf7
-      if ((_ms6.is_some) and ((_ms6.unwrap) == "rating"))
-        _mf7 = true
-        _mres8 = Some (" ORDER BY c.rating DESC NULLS LAST, c.title")
-    if not _mf7
-      _mf7 = true
-      _mres8 = Some (" ORDER BY (SELECT sort_title FROM titles WHERE id = c.id)")
-    _mres8.unwrap
-  sql += _mv9
-  _cl10 = q.limit ?? 120
-  _mx11 = q.offset ?? 0
-  _mx12 = 0
-  mut (limit, offset) = (if (_cl10 < 1) == true then 1 else (if (_cl10 > 500) == true then 500 else _cl10), if (_mx11 > _mx12) == true then _mx11 else _mx12)
+  match_val = match q.sort
+    Some("added") -> " ORDER BY (SELECT added_at FROM titles WHERE id = c.id) DESC"
+    Some("episode") ->
+      " ORDER BY (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0\n                AND EXISTS (SELECT 1 FROM media_files m WHERE m.episode_id = e.id AND m.present = 1)) DESC NULLS LAST,\n            (SELECT MAX(COALESCE(e.air_date_utc, e.air_date)) FROM episodes e WHERE e.title_id = c.id AND e.season > 0\n                AND COALESCE(e.air_date_utc, e.air_date) <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) DESC NULLS LAST, c.title"
+    Some("year") -> " ORDER BY c.year DESC NULLS LAST, c.title"
+    Some("rating") -> " ORDER BY c.rating DESC NULLS LAST, c.title"
+    _ -> " ORDER BY (SELECT sort_title FROM titles WHERE id = c.id)"
+  sql += match_val
+  clamped_in = q.limit ?? 120
+  max_val = q.offset ?? 0
+  max_val_2 = 0
+  mut (limit, offset) = (if (clamped_in < 1) == true then 1 else (if (clamped_in > 500) == true then 500 else clamped_in), if (max_val > max_val_2) == true then max_val else max_val_2)
   sql += " LIMIT $limit OFFSET $offset"
   mut query = (sqlx.query sql).bind user.id
   mut count = (sqlx.query_scalar count_sql).bind user.id
@@ -124,8 +103,8 @@ def browse _arg0:State[AppState] user:User _arg2:Query[BrowseQuery] -> AppResult
   mut rows = (query.fetch_all state.db)?
   Ok (Json (LibraryPage { items: rows.map card, total: (count.fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))? }))
 
-def genres _arg0:State[AppState] user:User -> AppResult[Json[Array[String]]]
-  mut state = _arg0.inner
+def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
+  mut state = arg.inner
   (family.viewer state user)?
   Ok (Json (((sqlx.query_scalar "SELECT DISTINCT value FROM titles, json_each(titles.genres) ORDER BY value").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?))
 
@@ -137,8 +116,8 @@ def cards_where state:AppState v:Viewer filter:String order:String limit:i64 wit
   mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE $filter$hide ORDER BY $order LIMIT $limit"
   Ok (((((sqlx.query sql).bind v.id).fetch_all state.db)?).map card)
 
-def home _arg0:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
-  mut state = _arg0.inner
+def home arg:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
+  mut state = arg.inner
   mut v = (family.viewer state user)?
   mut uid = user.id
   mut rows: Array[HomeRow] = []
@@ -147,21 +126,17 @@ def home _arg0:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
   for r in resume
     mut tid: Option[i64] = r.get_opt_int_by "title_id"
     mut sid: Option[i64] = r.get_opt_int_by "series_id"
-    _le13 = tid.or_else (fn () = sid)
-    if _le13.is_none
+    let Some(mut id) = tid.or_else (fn () = sid) else
       continue
-    mut id = (_le13.unwrap)
-    _ifl14 = ((cards_where state v "c.id = $id" "c.id" 1 false)?).pop_opt
-    if (_ifl14.is_some)
-      mut c = (_ifl14.unwrap)
+    if let Some(mut c) = ((cards_where state v "c.id = $id" "c.id" 1 false)?).pop_opt
       c.position = Some (r.get_int_by "position")
       c.episode_id = r.get_opt_int_by "episode_id"
       c.playable = r.get_bool_by "playable"
       if sid.is_some
-        _fmt15 = _ben_fmt_dec ((r.get_int_by "season") as i64) 2
-        _fmt16 = _ben_fmt_dec ((r.get_int_by "number") as i64) 2
-        _fmt17 = r.get_text_by "name"
-        c.subtitle = Some "S${_fmt15}E$_fmt16 · $_fmt17"
+        formatted = _ben_fmt_dec ((r.get_int_by "season") as i64) 2
+        formatted_2 = _ben_fmt_dec ((r.get_int_by "number") as i64) 2
+        formatted_3 = r.get_text_by "name"
+        c.subtitle = Some "S${formatted}E$formatted_2 · $formatted_3"
       items.push c
   if not items.is_empty
     rows.push (HomeRow { key: "continue", title: "Continue watching", items: items })
@@ -169,15 +144,13 @@ def home _arg0:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
   mut items = []
   for r in next
     mut id: i64 = r.get_int_by "title_id"
-    _ifl18 = ((cards_where state v "c.id = $id" "c.id" 1 false)?).pop_opt
-    if (_ifl18.is_some)
-      mut c = (_ifl18.unwrap)
+    if let Some(mut c) = ((cards_where state v "c.id = $id" "c.id" 1 false)?).pop_opt
       c.episode_id = Some (r.get_int_by "episode_id")
       c.playable = true
-      _fmt19 = _ben_fmt_dec ((r.get_int_by "season") as i64) 2
-      _fmt20 = _ben_fmt_dec ((r.get_int_by "number") as i64) 2
-      _fmt21 = r.get_text_by "name"
-      c.subtitle = Some "S${_fmt19}E$_fmt20 · $_fmt21"
+      formatted_4 = _ben_fmt_dec ((r.get_int_by "season") as i64) 2
+      formatted_5 = _ben_fmt_dec ((r.get_int_by "number") as i64) 2
+      formatted_6 = r.get_text_by "name"
+      c.subtitle = Some "S${formatted_4}E$formatted_5 · $formatted_6"
       items.push c
   if not items.is_empty
     rows.push (HomeRow { key: "next", title: "Up next", items: items })
@@ -187,9 +160,7 @@ def home _arg0:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
   mut favorites = (cards_where state v "c.id IN (SELECT title_id FROM watch_state WHERE user_id = $uid AND favorite = 1 AND title_id IS NOT NULL)" "c.title" 30 false)?
   if not favorites.is_empty
     rows.push (HomeRow { key: "favorites", title: "Favorites", items: favorites })
-  for _for22 in [("series", "Shows"), ("movie", "Movies"), ("sports", "Sports")]
-    mut kind = _for22.0
-    mut label = _for22.1
+  for (mut kind, mut label) in [("series", "Shows"), ("movie", "Movies"), ("sports", "Sports")]
     mut items = (cards_where state v "c.kind = '$kind' AND c.files > 0" "c.rating DESC NULLS LAST" 24 false)?
     if not items.is_empty
       rows.push (HomeRow { key: kind, title: label, items: items })
@@ -198,43 +169,39 @@ def home _arg0:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
 def file_info r:SqliteRow -> FileInfo
   FileInfo { id: r.get_int_by "id", path: r.get_text_by "path", size: r.get_int_by "size", quality: r.get_text_by "quality", resolution: r.get_text_by "resolution", video_codec: r.get_text_by "video_codec", audio_codec: r.get_text_by "audio_codec", audio_channels: r.get_opt_float_by "audio_channels", hdr: r.get_text_by "hdr", languages: r.get_text_by "languages", subtitles: r.get_text_by "subtitles", duration: r.get_text_by "duration", release_group: r.get_text_by "release_group", present: r.get_bool_by "present" }
 
-def detail _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[TitleDetail]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def detail arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[TitleDetail]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   mut v = (family.viewer state user)?
   mut uid = user.id
-  _opt23 = ((cards_where state v "c.id = $id" "c.id" 1 true)?).pop_opt
-  mut card = (if (_opt23.is_some) == true then Ok (_opt23.unwrap) else Err AppError.NotFound)?
+  let Some(mut card) = ((cards_where state v "c.id = $id" "c.id" 1 true)?).pop_opt else
+    return Err AppError.NotFound
   mut t = (((sqlx.query "SELECT * FROM titles WHERE id = ?").bind id).fetch_one state.db)?
   mut ids: Array[(String, String)] = (((sqlx.query_as "SELECT kind, value FROM external_ids WHERE title_id = ? ORDER BY kind").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
   mut files: Array[FileInfo] = ((((sqlx.query "SELECT * FROM media_files WHERE title_id = ? ORDER BY path").bind id).fetch_all state.db)?).map file_info
   mut eps = ((((sqlx.query "SELECT e.*, COALESCE(w.played, 0) AS played, COALESCE(w.position, 0) AS position\n         FROM episodes e LEFT JOIN watch_state w ON w.episode_id = e.id AND w.user_id = ?\n         WHERE e.title_id = ? ORDER BY e.season, e.number").bind uid).bind id).fetch_all state.db)?
-  _call24 = eps.map fn (r)
+  mut episodes = eps.map fn (r)
     mut eid: i64 = r.get_int_by "id"
     EpisodeRow { id: eid, season: r.get_int_by "season", number: r.get_int_by "number", name: r.get_text_by "name", overview: r.get_text_by "overview", air_date: r.get_opt_text_by "air_date", runtime: r.get_int_by "runtime", played: r.get_bool_by "played", position: r.get_int_by "position", file: None }
-  mut episodes = _call24
   mut ep_files = (((sqlx.query "SELECT * FROM media_files WHERE title_id = ? AND episode_id IS NOT NULL").bind id).fetch_all state.db)?
   mut episodes = episodes
   for r in ep_files
     mut eid: i64 = r.get_int_by "episode_id"
-    if let Some(_ifb25) = episodes.find (fn (e:EpisodeRow) = e.id == eid)
-      mut e = _ifb25
+    if let Some(mut e) = episodes.find (fn (e:EpisodeRow) = e.id == eid)
       e.file = Some (file_info r)
   mut credits = ((((sqlx.query "SELECT p.id, p.name, p.image, c.role, c.character FROM credits c JOIN people p ON p.id = c.person_id WHERE c.title_id = ? ORDER BY c.ord").bind id).fetch_all state.db)?).map (fn (r) = Credit { person_id: r.get_int_by "id", name: r.get_text_by "name", role: r.get_text_by "role", character: r.get_text_by "character", image: r.get_opt_text_by "image" })
   mut collections: Array[CollectionRef] = []
   mut cols: Array[(i64, String)] = (((sqlx.query_as "SELECT c.id, c.name FROM collections c JOIN collection_titles ct ON ct.collection_id = c.id WHERE ct.title_id = ?").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
-  for _for26 in cols
-    mut cid = _for26.0
-    mut name = _for26.1
+  for (mut cid, mut name) in cols
     mut titles = (cards_where state v "c.id IN (SELECT title_id FROM collection_titles WHERE collection_id = $cid)" "c.year" 50 false)?
     collections.push (CollectionRef { id: cid, name: name, titles: titles })
   mut ws = ((((sqlx.query "SELECT played, position, favorite FROM watch_state WHERE user_id = ? AND title_id = ?").bind uid).bind id).fetch_optional state.db)?
   Ok (Json (TitleDetail { card: card, original_title: t.get_opt_text_by "original_title", overview: t.get_text_by "overview", status: t.get_text_by "status", runtime: t.get_int_by "runtime", genres: (json.try_parse (t.get_text_by "genres")) ?? json.null_val, studio: t.get_text_by "studio", first_aired: t.get_opt_text_by "first_aired", last_aired: t.get_opt_text_by "last_aired", release_digital: t.get_opt_text_by "release_digital", release_physical: t.get_opt_text_by "release_physical", in_cinemas: t.get_opt_text_by "in_cinemas", path: t.get_opt_text_by "path", monitored: t.get_bool_by "monitored", source: t.get_text_by "source", trailer: t.get_opt_text_by "trailer", ids: ids, episodes: episodes, files: files, credits: credits, collections: collections, played: (ws.map (fn (r) = r.get_bool_by "played")) ?? false, position: (ws.map (fn (r) = r.get_int_by "position")) ?? 0, favorite: (ws.map (fn (r) = r.get_bool_by "favorite")) ?? false }))
 
-def unmatched _arg0:State[AppState] user:User -> AppResult[Json[Array[UnmatchedFile]]]
-  mut state = _arg0.inner
+def unmatched arg:State[AppState] user:User -> AppResult[Json[Array[UnmatchedFile]]]
+  mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
   mut rows: Array[(i64, String, i64, String)] = ((sqlx.query_as "SELECT id, path, size, added_at FROM media_files WHERE title_id IS NULL AND present = 1 ORDER BY path").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_int 2, _row.get_text 3)))?
-  Ok (Json (rows.map (fn (_cp0) = UnmatchedFile { id: _cp0.0, path: _cp0.1, size: _cp0.2, added_at: _cp0.3 })))
+  Ok (Json (rows.map (fn (pair) = UnmatchedFile { id: pair.0, path: pair.1, size: pair.2, added_at: pair.3 })))
 

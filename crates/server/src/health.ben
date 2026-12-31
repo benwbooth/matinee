@@ -126,13 +126,13 @@ impl Health
 
 impl Health
   pub def report self -> HealthReport
-    _mtx0 = self.inner
-    mut inner = _mtx0.raw_lock
-    mut _held1 = true
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
     defer
-      if _held1
-        _mtx0.raw_store inner
-        _mtx0.unlock
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
     HealthReport { level: (inner.checks.map (fn (c:HealthCheck) = c.level)).max ?? Level.Info, checks: inner.checks, disks: inner.disks, containers: inner.containers, vpn: inner.vpn }
 
 
@@ -172,53 +172,49 @@ def disk label:String path:String -> Option[DiskUsage]
 pub def is_mount_point path:String -> bool
   mut trimmed = _ben_trim_end_matches path "/"
   mut path = if (trimmed.is_empty) == true then "/" else trimmed
-  _call2 = (fs.read_text "/proc/self/mountinfo").map fn (info)
+  call_res = (fs.read_text "/proc/self/mountinfo").map fn (info)
     (str_lines info).any (fn (l:String) = ((l.split " ").nth 4) == (Some path))
-  _call2 ?? false
+  call_res ?? false
 
 def check_media state:AppState inout disks:Array[DiskUsage] -> Array[Outcome]
   mut path = state.settings.text "health.media_path"
   mut out: Array[Outcome] = []
   mut mounted = (Path path).is_dir and (is_mount_point path)
-  _call3 = (fs.read_dir path).map fn (d_in)
+  call_res = (fs.read_dir path).map fn (d_in)
     mut d = d_in
     d.next.is_some
-  mut has_files = _call3 ?? false
+  mut has_files = call_res ?? false
   if (not mounted) or (not has_files)
     out.push (err "media_mount" "Media drive" "$path isn't mounted (or is empty). Nothing will be scanned or cleaned up until it's back.")
     return out
   out.push (ok "media_mount" "Media drive" "$path is mounted")
-  if let Some(_ifb4) = disk "Media drive" path
-    mut d = _ifb4
+  if let Some(mut d) = disk "Media drive" path
     mut pct = if (d.total_bytes > 0) == true then ((((trunc_i64 d.free_bytes) as f64) * 100.0) / ((trunc_i64 d.total_bytes) as f64)) else 0.0
     mut min = (trunc_i64 (state.settings.number "health.min_free_percent")) as f64
     mut text = "${human_bytes d.free_bytes} free of ${human_bytes d.total_bytes} (${_ben_fmt_float pct 0}%)"
-    _ifv5 = do
+    branch_val = do
       if pct < (min / 2.0)
         err "media_space" "Media free space" "$text, below half the ${_ben_fmt_float min 0}% floor"
       elif pct < min
         warn "media_space" "Media free space" "$text, below the ${_ben_fmt_float min 0}% floor"
       else
         ok "media_space" "Media free space" text
-    out.push _ifv5
+    out.push branch_val
     disks.push d
   out
 
 def check_data_dir state:AppState inout disks:Array[DiskUsage] -> Outcome
   mut dir = state.config.data_dir
-  _m6 = disk "Matinee data" dir
-  match _m6
-    Some(d) ->
-      mut d = d
+  match disk "Matinee data" dir
+    Some(mut d) ->
       mut text = "${human_bytes d.free_bytes} free"
-      _ifv7 = do
+      mut out = do
         if d.free_bytes < 1000000000
           err "data_space" "Matinee data" "$text; below 1 GB the database can't grow"
         elif d.free_bytes < 5000000000
           warn "data_space" "Matinee data" "$text; getting low"
         else
           ok "data_space" "Matinee data" text
-      mut out = _ifv7
       disks.push d
       out
     None ->
@@ -238,164 +234,79 @@ def read_vpn_status dir:String -> Option[VpnStatus]
   Some (VpnStatus { state: file.state, server: file.server, region: file.region, port: file.port, kill_switch_verified_at: file.kill_switch_verified_at, updated_at: file.updated_at, exit_ip: None })
 
 def age ts:Option[String] -> Option[TimeDelta]
-  (ts.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = datetime.Utc.now.sub_duration t.to_utc)
+  (ts.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = datetime.Utc.now.signed_duration_since t.to_utc)
 
 def check_vpn state:AppState -> (Array[Outcome], Option[VpnStatus])
   mut dir = state.settings.text "vpn.status_dir"
-  _le8 = read_vpn_status dir
-  if _le8.is_none
+  let Some(mut status) = read_vpn_status dir else
     mut port = (fs.read_text ((Path dir).join "forwarded_port")) ?? ""
     mut port = port.trim
     return ([if (port.is_empty or (port == "0")) == true then (err "vpn" "VPN" "No VPN status in $dir: the tunnel is down or the folder isn't mounted") else (warn "vpn" "VPN" "Forwarded port $port, but pia-vpn doesn't report its kill switch (update its image)")], None)
-  mut status = (_le8.unwrap)
   mut out: Array[Outcome] = []
   mut stale = (age status.updated_at).is_none_or (fn (a:TimeDelta) = a > VPN_STATUS_STALE)
-  _mv15 = do
-    _ms9 = status.state
-    mut _mf10 = false
-    mut _mres11: Option[Outcome] = None
-    if not _mf10
-      if (stale)
-        _mf10 = true
-        _mres11 = Some (err "vpn" "VPN" "pia-vpn hasn't updated its status for over 20 minutes")
-    if not _mf10
-      if (_ms9 == "connected")
-        _mf10 = true
-        _opt12 = status.region
-        _fmt13 = _opt12 ?? "PIA"
-        _fmt14 = (status.server.map (fn (s) = " ($s)")) ?? ""
-        _mres11 = Some (ok "vpn" "VPN" "Connected to $_fmt13$_fmt14")
-    if not _mf10
-      if (_ms9 == "connecting")
-        _mf10 = true
-        _mres11 = Some (warn "vpn" "VPN" "Connecting; downloads and indexers wait until it's up")
-    if not _mf10
-      mut other = _ms9
-      _mf10 = true
-      _mres11 = Some (err "vpn" "VPN" "Tunnel is $other; downloads and indexers are stopped by the kill switch")
-    _mres11.unwrap
-  out.push _mv15
+  match_val = match status.state
+    _ if stale -> err "vpn" "VPN" "pia-vpn hasn't updated its status for over 20 minutes"
+    "connected" ->
+      formatted = (status.region) ?? "PIA"
+      formatted_2 = (status.server.map (fn (s) = " ($s)")) ?? ""
+      ok "vpn" "VPN" "Connected to $formatted$formatted_2"
+    "connecting" -> warn "vpn" "VPN" "Connecting; downloads and indexers wait until it's up"
+    mut other ->
+      err "vpn" "VPN" "Tunnel is $other; downloads and indexers are stopped by the kill switch"
+  out.push match_val
   if (not stale) and (status.state == "connected")
-    _mv17 = do
-      _m16 = status.kill_switch_verified_at
-      match _m16
-        Some(_) -> ok "kill_switch" "Kill switch" "Traffic outside the tunnel is blocked (checked at connect)"
-        None -> err "kill_switch" "Kill switch" "pia-vpn didn't confirm its kill switch"
-    out.push _mv17
-    _mv21 = do
-      _ms18 = status.port
-      mut _mf19 = false
-      mut _mres20: Option[Outcome] = None
-      if not _mf19
-        if (_ms18.is_some)
-          mut p = (_ms18.unwrap)
-          if (p > 0)
-            _mf19 = true
-            _mres20 = Some (ok "vpn_port" "Forwarded port" "Port $p forwarded for incoming peers")
-      if not _mf19
-        _mf19 = true
-        _mres20 = Some (warn "vpn_port" "Forwarded port" "No forwarded port yet; torrents connect more slowly")
-      _mres20.unwrap
-    out.push _mv21
+    match_val_2 = match status.kill_switch_verified_at
+      Some(_) -> ok "kill_switch" "Kill switch" "Traffic outside the tunnel is blocked (checked at connect)"
+      None -> err "kill_switch" "Kill switch" "pia-vpn didn't confirm its kill switch"
+    out.push match_val_2
+    match_val_3 = match status.port
+      Some(mut p) if p > 0 -> ok "vpn_port" "Forwarded port" "Port $p forwarded for incoming peers"
+      _ ->
+        warn "vpn_port" "Forwarded port" "No forwarded port yet; torrents connect more slowly"
+    out.push match_val_3
   (out, Some status)
 
 def check_proxy state:AppState -> (Outcome, Option[String])
   mut previous = state.health.inner.get.proxy_checked
-  _mv27 = do
-    _ms22 = previous
-    mut _mf23 = false
-    mut _mres24 = None
-    if not _mf23
-      if (_ms22.is_some)
-        mut at = ((_ms22.unwrap)).0
-        mut r = ((_ms22.unwrap)).1
-        if ((datetime.Utc.now.sub_duration at) < PROXY_EVERY)
-          _mf23 = true
-          _mres24 = Some (r)
-    if not _mf23
-      _mf23 = true
+  mut result = match previous
+    Some((mut at, mut r)) if (datetime.Utc.now.signed_duration_since at) < PROXY_EVERY -> r
+    _ ->
       mut proxy = state.settings.text "vpn.proxy_url"
       mut (r, home) = (proxy_exit proxy, home_ip)
-      _mtx25 = state.health.inner
-      mut inner = _mtx25.raw_lock
-      mut _held26 = true
+      lock = state.health.inner
+      mut inner = lock.raw_lock
+      mut lock_held = true
       defer
-        if _held26
-          _mtx25.raw_store inner
-          _mtx25.unlock
+        if lock_held
+          lock.raw_store inner
+          lock.unlock
       inner.proxy_checked = Some (datetime.Utc.now, r)
       if home.is_some
         inner.home_ip = home
-      _mres24 = Some (r)
-    _mres24.unwrap
-  mut result = _mv27
+      r
   mut home = state.health.inner.get.home_ip
-  _mv35 = do
-    _ms28 = result
-    mut _mf29 = false
-    mut _mres30: Option[(Outcome, Option[String])] = None
-    if not _mf29
-      if (_ms28.is_ok)
-        mut e = (_ms28.unwrap)
-        if (home == (Some e.ip))
-          _mf29 = true
-          _mres30 = Some ((err "vpn_proxy" "VPN proxy" "Traffic through the VPN comes out at this home's own address ${e.ip}: the VPN isn't hiding it", Some e.ip))
-    if not _mf29
-      if (_ms28.is_ok)
-        mut e = (_ms28.unwrap)
-        _mf29 = true
-        _mv34 = do
-          _ms31 = (e.city, e.country)
-          mut _mf32 = false
-          mut _mres33: Option[String] = None
-          if not _mf32
-            if ((_ms31.0.is_some) and (_ms31.1.is_some))
-              mut c = (_ms31.0.unwrap)
-              mut k = (_ms31.1.unwrap)
-              _mf32 = true
-              _mres33 = Some (" ($c, $k)")
-          if not _mf32
-            if ((_ms31.0.is_none) and (_ms31.1.is_some))
-              mut k = (_ms31.1.unwrap)
-              _mf32 = true
-              _mres33 = Some (" ($k)")
-          if not _mf32
-            _mf32 = true
-            _mres33 = Some ("")
-          _mres33.unwrap
-        mut place = _mv34
-        _mres30 = Some ((ok "vpn_proxy" "VPN proxy" "Working; the internet sees ${e.ip}$place", Some e.ip))
-    if not _mf29
-      match _ms28
-        Err(e) ->
-          _mf29 = true
-          _mres30 = Some ((err "vpn_proxy" "VPN proxy" "Not working: $e. Indexer searches will fail", None))
-        _ -> ()
-    _mres30.unwrap
-  _mv35
+  match result
+    Ok(mut e) if home == (Some e.ip) ->
+      (err "vpn_proxy" "VPN proxy" "Traffic through the VPN comes out at this home's own address ${e.ip}: the VPN isn't hiding it", Some e.ip)
+    Ok(mut e) ->
+      mut place = match (e.city, e.country)
+        (Some(mut c), Some(mut k)) -> " ($c, $k)"
+        (None, Some(mut k)) -> " ($k)"
+        _ -> ""
+      (ok "vpn_proxy" "VPN proxy" "Working; the internet sees ${e.ip}$place", Some e.ip)
+    Err(e) ->
+      (err "vpn_proxy" "VPN proxy" "Not working: $e. Indexer searches will fail", None)
 
 ## Is the VPN proxy working right now? (Rechecked at most every 2 minutes.)
 pub def proxy_works state:AppState -> bool
   mut previous = state.health.inner.get.proxy_checked
-  _mv39 = do
-    _ms36 = previous
-    mut _mf37 = false
-    mut _mres38: Option[bool] = None
-    if not _mf37
-      if (_ms36.is_some)
-        mut at = ((_ms36.unwrap)).0
-        mut r = ((_ms36.unwrap)).1
-        if ((datetime.Utc.now.sub_duration at) < (TimeDelta.minutes 2))
-          _mf37 = true
-          _mres38 = Some (r.is_ok)
-    if not _mf37
-      _mf37 = true
+  match previous
+    Some((mut at, mut r)) if (datetime.Utc.now.signed_duration_since at) < (TimeDelta.minutes 2) -> r.is_ok
+    _ ->
       mut r = proxy_exit (state.settings.text "vpn.proxy_url")
       mut ok = r.is_ok
       state.health.inner.get.proxy_checked = Some (datetime.Utc.now, r)
-      _mres38 = Some (ok)
-    _mres38.unwrap
-  _mv39
+      ok
 
 ## Indexers: none on, some resting after failures, some failing for hours.
 def check_indexers state:AppState -> Array[Outcome]
@@ -406,49 +317,49 @@ def check_indexers state:AppState -> Array[Outcome]
   if on.is_empty
     out.push (err "indexers" "Indexers" "No indexers are switched on: nothing can be searched (System › Indexers)")
     return out
-  _tmp40 = fn (t:Option[String])
-    (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.sub_duration t.to_utc)
-  _call42 = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
-    _ca41 = do
+  helper = fn (t:Option[String])
+    (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.signed_duration_since t.to_utc)
+  call_res = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
+    arg_val = do
       mut t: Option[String] = r.3
-      (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.sub_duration t.to_utc)
-    _ca41.is_some_and (fn (d) = d > (TimeDelta.hours 6))
-  mut long: Array[String] = _call42.map (fn (r:(String, bool, Option[String], Option[String], i64)) = r.0)
-  _call43 = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
+      (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.signed_duration_since t.to_utc)
+    arg_val.is_some_and (fn (d) = d > (TimeDelta.hours 6))
+  mut long: Array[String] = call_res.map (fn (r:(String, bool, Option[String], Option[String], i64)) = r.0)
+  call_res_2 = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
     (r.2.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).is_some_and (fn (t) = t.to_utc > now)
-  mut resting: Array[String] = _call43.map (fn (r:(String, bool, Option[String], Option[String], i64)) = r.0)
-  _tmp44 = fn (v:Array[String])
+  mut resting: Array[String] = call_res_2.map (fn (r:(String, bool, Option[String], Option[String], i64)) = r.0)
+  helper_2 = fn (v:Array[String])
     (v.map (fn (s:String) = s)).join ", "
-  _ifv47 = do
+  branch_val = do
     if not long.is_empty
-      _ca45 = do
+      arg_val_2 = do
         mut v: Array[String] = long
         (v.map (fn (s:String) = s)).join ", "
-      err "indexers" "Indexers" "Not working for more than 6 hours: $_ca45"
+      err "indexers" "Indexers" "Not working for more than 6 hours: $arg_val_2"
     elif not resting.is_empty
-      _ca46 = do
+      arg_val_3 = do
         mut v: Array[String] = resting
         (v.map (fn (s:String) = s)).join ", "
-      warn "indexers" "Indexers" "Resting after failures: $_ca46 (${on.length - resting.length} of ${on.length} working)"
+      warn "indexers" "Indexers" "Resting after failures: $arg_val_3 (${on.length - resting.length} of ${on.length} working)"
     else
       ok "indexers" "Indexers" "${on.length} switched on, all working"
-  out.push _ifv47
-  _call50 = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
-    mut _sc49 = (r.4 == 0)
-    if _sc49
-      _ca48 = do
+  out.push branch_val
+  call_res_3 = on.filter fn (r:(String, bool, Option[String], Option[String], i64))
+    mut cond = (r.4 == 0)
+    if cond
+      arg_val_4 = do
         mut t: Option[String] = r.3
-        (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.sub_duration t.to_utc)
-      _sc49 = (_ca48.is_some_and (fn (d) = d > (TimeDelta.hours 6)))
-    _sc49
-  for r in _call50
+        (t.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = now.signed_duration_since t.to_utc)
+      cond = (arg_val_4.is_some_and (fn (d) = d > (TimeDelta.hours 6)))
+    cond
+  for r in call_res_3
     ((sqlx.query "UPDATE indexers SET long_fail_told = 1 WHERE name = ?").bind r.0).execute state.db
     mut owners: Array[i64] = ((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))) ?? []
-    mut _su51 = notify.Payload.default
-    _su51.title = "${r.0} isn't working"
-    _su51.body = "It has failed for more than 6 hours. Matinee keeps trying; check it in System › Indexers."
-    _su51.tag = Some "indexer-${r.0}"
-    notify.send state owners "health" _su51
+    mut updated = notify.Payload.default
+    updated.title = "${r.0} isn't working"
+    updated.body = "It has failed for more than 6 hours. Matinee keeps trying; check it in System › Indexers."
+    updated.tag = Some "indexer-${r.0}"
+    notify.send state owners "health" updated
   out
 
 ## The exit address (and its place) through the VPN proxy: ipinfo.io, or
@@ -546,12 +457,12 @@ def check_containers state:AppState -> (Outcome, Array[ContainerState])
   mut wanted = state.settings.list "health.containers"
   if wanted.is_empty
     return (ok "containers" "Containers" "None watched", [])
-  _fmt58 = _ben_trim_end_matches (state.settings.text "health.docker_url") "/"
-  if _fmt58.is_empty
+  formatted = _ben_trim_end_matches (state.settings.text "health.docker_url") "/"
+  if formatted.is_empty
     if let Some(sys_res) = check_systemd_units wanted
       return sys_res
     return (ok "containers" "Containers" "None watched", [])
-  mut url = "$_fmt58/containers/json?all=1"
+  mut url = "$formatted/containers/json?all=1"
   mut resp = match ((reqwest.Client.new.get url).timeout (5 * 1000)).send
     Ok(r) ->
       match r.error_for_status
@@ -570,16 +481,13 @@ def check_containers state:AppState -> (Outcome, Array[ContainerState])
   mut states: Array[ContainerState] = []
   mut problems: Array[String] = []
   for name in wanted
-    _call60 = found.find fn (c:DockerContainer)
+    mut c = found.find fn (c:DockerContainer)
       c.names.any (fn (n:String) = (_ben_trim_start_matches n "/") == name)
-    mut c = _call60
-    _mv61 = do
-      match c
-        Some(c) ->
-          mut c = c
-          (c.state, c.status)
-        None -> ("missing", "Not found")
-    mut (st, status) = _mv61
+    match_val = match c
+      Some(mut c) ->
+        (c.state, c.status)
+      None -> ("missing", "Not found")
+    mut (st, status) = match_val
     if ((st != "running") or (status.contains "unhealthy")) or (status.contains "Restarting")
       problems.push "$name: $status"
     states.push (ContainerState { name: name, state: st, status: status })
@@ -589,56 +497,40 @@ def check_containers state:AppState -> (Outcome, Array[ContainerState])
 def check_qbit state:AppState vpn_port:Option[u16] -> Array[Outcome]
   mut snap = state.qbit.snapshot
   if not snap.connected
-    _opt62 = snap.error
-    _fmt63 = _opt62 ?? "not connected yet"
-    return [err "qbit" "qBittorrent" "Can't reach it: $_fmt63"]
+    formatted = (snap.error) ?? "not connected yet"
+    return [err "qbit" "qBittorrent" "Can't reach it: $formatted"]
   mut out: Array[Outcome] = []
   mut ss = snap.server_state
   mut version = snap.version ?? ""
-  _mv66 = do
-    _m64 = text ss "connection_status"
-    match _m64
+  match_val = do
+    scrutinee = text ss "connection_status"
+    match scrutinee
       "connected" ->
-        _fmt65 = num ss "dht_nodes"
-        ok "qbit" "qBittorrent" "Connected $version · ${snap.torrents.length} torrents · $_fmt65 DHT nodes"
+        formatted_2 = num ss "dht_nodes"
+        ok "qbit" "qBittorrent" "Connected $version · ${snap.torrents.length} torrents · $formatted_2 DHT nodes"
       "firewalled" -> warn "qbit" "qBittorrent" "Firewalled: peers can't connect in, so downloads are slower. Check the forwarded port."
       _ ->
-        mut other = _m64
+        mut other = scrutinee
         err "qbit" "qBittorrent" "Not connected to the network ($other)"
-  out.push _mv66
+  out.push match_val
   mut prefs = snap.preferences
   if prefs.is_empty
     return out
   mut listen = trunc_u16 (num prefs "listen_port")
-  _mv70 = do
-    _ms67 = vpn_port
-    mut _mf68 = false
-    mut _mres69: Option[Outcome] = None
-    if not _mf68
-      if (_ms67.is_some)
-        mut p = (_ms67.unwrap)
-        if (p == listen)
-          _mf68 = true
-          _mres69 = Some (ok "qbit_port" "qBittorrent port" "Listening on the forwarded port $p")
-    if not _mf68
-      if (_ms67.is_some)
-        mut p = (_ms67.unwrap)
-        _mf68 = true
-        _mres69 = Some (warn "qbit_port" "qBittorrent port" "Listening on $listen, but the VPN forwards $p; the port updater should fix this within a minute")
-    if not _mf68
-      if (_ms67.is_none)
-        _mf68 = true
-        _mres69 = Some (ok "qbit_port" "qBittorrent port" "Listening on $listen")
-    _mres69.unwrap
-  out.push _mv70
+  match_val_2 = match vpn_port
+    Some(mut p) if p == listen -> ok "qbit_port" "qBittorrent port" "Listening on the forwarded port $p"
+    Some(mut p) ->
+      warn "qbit_port" "qBittorrent port" "Listening on $listen, but the VPN forwards $p; the port updater should fix this within a minute"
+    None -> ok "qbit_port" "qBittorrent port" "Listening on $listen"
+  out.push match_val_2
   mut iface = text prefs "current_network_interface"
-  _ifv73 = do
+  branch_val = do
     if iface == "tun0"
       ok "qbit_bind" "qBittorrent VPN binding" "Bound to the VPN interface (tun0)"
     else
-      _fmt72 = if (iface.is_empty) == true then "any interface" else iface
-      err "qbit_bind" "qBittorrent VPN binding" "Bound to $_fmt72; it must be tun0 so a dropped tunnel stops it"
-  out.push _ifv73
+      formatted_3 = if (iface.is_empty) == true then "any interface" else iface
+      err "qbit_bind" "qBittorrent VPN binding" "Bound to $formatted_3; it must be tun0 so a dropped tunnel stops it"
+  out.push branch_val
   mut limits_on = ((((prefs.get "max_ratio_enabled").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false) or (((prefs.get "max_seeding_time_enabled").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)) or (((prefs.get "max_inactive_seeding_time_enabled").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false)
   mut action = trunc_i64 (num prefs "max_ratio_act")
   out.push (if (limits_on and ((action == 1) or (action == 3))) == true then (warn "qbit_share" "qBittorrent seeding limits" "qBittorrent removes torrents itself when a seeding limit is reached; set the action to Stop so only Matinee's cleanup decides") else (ok "qbit_share" "qBittorrent seeding limits" (if (limits_on) == true then "Limits stop torrents; nothing is removed behind Matinee's back" else "No global seeding limits")))
@@ -649,151 +541,66 @@ def check_premiumize state:AppState -> Option[Outcome]
   if key.is_empty
     return None
   mut cached = state.debrid.account.get
-  _mv77 = do
-    _ms74 = cached
-    mut _mf75 = false
-    mut _mres76 = None
-    if not _mf75
-      if (_ms74.is_some)
-        mut at = ((_ms74.unwrap)).0
-        mut r = ((_ms74.unwrap)).1
-        if (((os_monotonic_ms ()) - at) < (600 * 1000))
-          _mf75 = true
-          _mres76 = Some (r)
-    if not _mf75
-      _mf75 = true
+  mut result = match cached
+    Some((mut at, mut r)) if (os_monotonic_ms - at) < (600 * 1000) -> r
+    _ ->
       mut r = (state.debrid.api.account key).map_err (fn (e) = e)
-      state.debrid.account.set (Some (os_monotonic_ms (), r))
-      _mres76 = Some (r)
-    _mres76.unwrap
-  mut result = _mv77
-  _mv82 = do
-    match result
-      Err(e) ->
-        mut e = e
-        err "premiumize" "Premiumize" e
-      Ok(a) ->
-        mut a = a
-        mut days = a.premium_until.map (fn (t) = (t - ((trunc_i64 datetime.Utc.now.timestamp) as f64)) / 86400.0)
-        mut fair = (a.limit_used ?? 0.0) * 100.0
-        _mv81 = do
-          _ms78 = days
-          mut _mf79 = false
-          mut _mres80: Option[Outcome] = None
-          if not _mf79
-            if (_ms78.is_some)
-              mut d = (_ms78.unwrap)
-              if (d < 0.0)
-                _mf79 = true
-                _mres80 = Some (err "premiumize" "Premiumize" "The subscription has run out")
-          if not _mf79
-            if (_ms78.is_some)
-              mut d = (_ms78.unwrap)
-              if (d < 7.0)
-                _mf79 = true
-                _mres80 = Some (warn "premiumize" "Premiumize" "The subscription ends in ${_ben_fmt_float d 0} days")
-          if not _mf79
-            if (fair > 90.0)
-              _mf79 = true
-              _mres80 = Some (warn "premiumize" "Premiumize" "${_ben_fmt_float fair 0}% of the fair-use allowance used")
-          if not _mf79
-            if (_ms78.is_some)
-              mut d = (_ms78.unwrap)
-              _mf79 = true
-              _mres80 = Some (ok "premiumize" "Premiumize" "Premium for ${_ben_fmt_float d 0} more days · ${_ben_fmt_float fair 0}% fair use")
-          if not _mf79
-            if (_ms78.is_none)
-              _mf79 = true
-              _mres80 = Some (ok "premiumize" "Premiumize" "Signed in")
-          _mres80.unwrap
-        _mv81
-  Some _mv82
+      state.debrid.account.set (Some (os_monotonic_ms, r))
+      r
+  match_val = match result
+    Err(mut e) ->
+      err "premiumize" "Premiumize" e
+    Ok(mut a) ->
+      mut days = a.premium_until.map (fn (t) = (t - ((trunc_i64 datetime.Utc.now.timestamp) as f64)) / 86400.0)
+      mut fair = (a.limit_used ?? 0.0) * 100.0
+      match days
+        Some(mut d) if d < 0.0 -> err "premiumize" "Premiumize" "The subscription has run out"
+        Some(mut d) if d < 7.0 ->
+          warn "premiumize" "Premiumize" "The subscription ends in ${_ben_fmt_float d 0} days"
+        _ if fair > 90.0 ->
+          warn "premiumize" "Premiumize" "${_ben_fmt_float fair 0}% of the fair-use allowance used"
+        Some(mut d) ->
+          ok "premiumize" "Premiumize" "Premium for ${_ben_fmt_float d 0} more days · ${_ben_fmt_float fair 0}% fair use"
+        None -> ok "premiumize" "Premiumize" "Signed in"
+  Some match_val
 
 def check_backups state:AppState -> Outcome
-  _mx83 = state.settings.number "backup.every_hours"
-  _mx84 = 1
-  mut every = TimeDelta.hours (if (_mx83 > _mx84) == true then _mx83 else _mx84)
-  _mv90 = do
-    _ms85 = backup.newest state
-    mut _mf86 = false
-    mut _mres87: Option[Outcome] = None
-    if not _mf86
-      if (_ms85.is_some)
-        mut at = (_ms85.unwrap)
-        if ((datetime.Utc.now.sub_duration at) > ((every * 2) + (TimeDelta.hours 1)))
-          _mf86 = true
-          _fmt88 = at.format "%b %-d %H:%M UTC"
-          _mres87 = Some (warn "backups" "Backups" "Last backup was $_fmt88")
-    if not _mf86
-      if (_ms85.is_some)
-        mut at = (_ms85.unwrap)
-        _mf86 = true
-        _fmt89 = at.format "%b %-d %H:%M UTC"
-        _mres87 = Some (ok "backups" "Backups" "Last backup $_fmt89")
-    if not _mf86
-      if (_ms85.is_none)
-        _mf86 = true
-        _mres87 = Some (warn "backups" "Backups" "No backups yet")
-    _mres87.unwrap
-  _mv90
+  max_val = state.settings.number "backup.every_hours"
+  max_val_2 = 1
+  mut every = TimeDelta.hours (if (max_val > max_val_2) == true then max_val else max_val_2)
+  match backup.newest state
+    Some(mut at) if (datetime.Utc.now.signed_duration_since at) > ((every * 2) + (TimeDelta.hours 1)) ->
+      formatted = at.format "%b %-d %H:%M UTC"
+      warn "backups" "Backups" "Last backup was $formatted"
+    Some(mut at) ->
+      formatted_2 = at.format "%b %-d %H:%M UTC"
+      ok "backups" "Backups" "Last backup $formatted_2"
+    None -> warn "backups" "Backups" "No backups yet"
 
 ## The janitor's probe: the clean-up ran, worked, and isn't stuck (3 hours).
 def check_cleanup state:AppState -> Outcome
   if (not (state.settings.bool "cleanup.enabled")) and (not (state.settings.bool "cleanup.emergency"))
     return ok "cleanup" "Clean-up" "Off"
-  _mv100 = do
-    _ms91 = retention.latest state
-    mut _mf92 = false
-    mut _mres93: Option[Outcome] = None
-    if not _mf92
-      if ((_ms91.is_ok) and ((_ms91.unwrap).is_some))
-        mut r = ((_ms91.unwrap).unwrap)
-        if (not r.ok)
-          _mf92 = true
-          _fmt94 = r.error ?? ""
-          _mres93 = Some (err "cleanup" "Clean-up" "Last pass failed: $_fmt94")
-    if not _mf92
-      if ((_ms91.is_ok) and ((_ms91.unwrap).is_some))
-        mut r = ((_ms91.unwrap).unwrap)
-        if (r.short)
-          _mf92 = true
-          _mres93 = Some (err "cleanup" "Clean-up" "The media drive is below its free-space floor and nothing else may be deleted")
-    if not _mf92
-      if ((_ms91.is_ok) and ((_ms91.unwrap).is_some))
-        mut r = ((_ms91.unwrap).unwrap)
-        _mf92 = true
-        mut at = (r.finished_at.and_then (fn (t) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = t.to_utc)
-        _mv99 = do
-          _ms95 = at
-          mut _mf96 = false
-          mut _mres97: Option[Outcome] = None
-          if not _mf96
-            if (_ms95.is_some)
-              mut at = (_ms95.unwrap)
-              if ((datetime.Utc.now.sub_duration at) > (TimeDelta.hours 3))
-                _mf96 = true
-                _fmt98 = at.format "%b %-d %H:%M UTC"
-                _mres97 = Some (warn "cleanup" "Clean-up" "Hasn't run since $_fmt98")
-          if not _mf96
-            _mf96 = true
-            _mres97 = Some (ok "cleanup" "Clean-up" (if (r.dry_run) == true then "Practice run: ${r.queue.length} would go" else "Working; ${r.deleted} deleted last pass"))
-          _mres97.unwrap
-        _mres93 = Some (_mv99)
-    if not _mf92
-      if ((_ms91.is_ok) and ((_ms91.unwrap).is_none))
-        _mf92 = true
-        _mres93 = Some (ok "cleanup" "Clean-up" "Hasn't run yet")
-    if not _mf92
-      match _ms91
-        Err(e) ->
-          _mf92 = true
-          _mres93 = Some (warn "cleanup" "Clean-up" "$e")
-        _ -> ()
-    _mres93.unwrap
-  _mv100
+  match retention.latest state
+    Ok(Some(mut r)) if not r.ok ->
+      formatted = r.error ?? ""
+      err "cleanup" "Clean-up" "Last pass failed: $formatted"
+    Ok(Some(mut r)) if r.short ->
+      err "cleanup" "Clean-up" "The media drive is below its free-space floor and nothing else may be deleted"
+    Ok(Some(mut r)) ->
+      mut at = (r.finished_at.and_then (fn (t) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = t.to_utc)
+      match at
+        Some(mut at) if (datetime.Utc.now.signed_duration_since at) > (TimeDelta.hours 3) ->
+          formatted_2 = at.format "%b %-d %H:%M UTC"
+          warn "cleanup" "Clean-up" "Hasn't run since $formatted_2"
+        _ ->
+          ok "cleanup" "Clean-up" (if (r.dry_run) == true then "Practice run: ${r.queue.length} would go" else "Working; ${r.deleted} deleted last pass")
+    Ok(None) -> ok "cleanup" "Clean-up" "Hasn't run yet"
+    Err(e) -> warn "cleanup" "Clean-up" "$e"
+    _ -> panic "non-exhaustive match"
 
 def check_tasks state:AppState -> Outcome
-  mut failed: Array[String] = (state.scheduler.failures.filter (fn (_cp0) = _cp0.0 != "Check health")).map (fn (_cp0) = "${_cp0.0}: ${_cp0.1}")
+  mut failed: Array[String] = (state.scheduler.failures.filter (fn (pair) = pair.0 != "Check health")).map (fn (pair) = "${pair.0}: ${pair.1}")
   if failed.is_empty
     ok "tasks" "Tasks" "No failures"
   else
@@ -803,83 +610,54 @@ def check_tasks state:AppState -> Outcome
 pub def run state:AppState -> Result[String, String]
   mut outcomes: Array[Outcome] = []
   mut disks = []
-  _mv102 = do
-    _m101 = (sqlx.query "SELECT 1").execute state.db
-    match _m101
-      Ok(_) -> ok "database" "Database" "Working"
-      Err(e) ->
-        mut e = e
-        err "database" "Database" "$e"
-  outcomes.push _mv102
+  match_val = match (sqlx.query "SELECT 1").execute state.db
+    Ok(_) -> ok "database" "Database" "Working"
+    Err(mut e) ->
+      err "database" "Database" "$e"
+  outcomes.push match_val
   outcomes.extend (check_media state disks)
   outcomes.push (check_data_dir state disks)
   mut (vpn_outcomes, vpn) = check_vpn state
   outcomes.extend vpn_outcomes
   mut (proxy, exit_ip) = check_proxy state
   outcomes.push proxy
-  if let Some(_ifb103) = vpn
-    mut v = _ifb103
+  if let Some(mut v) = vpn
     v.exit_ip = exit_ip
   outcomes.extend (check_qbit state (vpn.and_then (fn (v:VpnStatus) = v.port)))
   mut (containers_outcome, containers) = check_containers state
   outcomes.push containers_outcome
   outcomes.extend (check_premiumize state)
-  if let Some(_ifb104) = state.downloads.control.get.guard
-    mut g = _ifb104
+  if let Some(mut g) = state.downloads.control.get.guard
     outcomes.push (err "space_guard" "Downloads" g)
   outcomes.extend (check_indexers state)
-  _mv109 = do
-    _ms105 = notify.LAST_FAILURE.get
-    mut _mf106 = false
-    mut _mres107: Option[Outcome] = None
-    if not _mf106
-      if (_ms105.is_some)
-        mut at = ((_ms105.unwrap)).0
-        mut why = ((_ms105.unwrap)).1
-        if ((datetime.Utc.now.sub_duration at) < (TimeDelta.days 1))
-          _mf106 = true
-          _fmt108 = at.format "%H:%M"
-          _mres107 = Some (warn "notifications" "Notifications" "Sending failed at $_fmt108: $why")
-    if not _mf106
-      _mf106 = true
-      _mres107 = Some (ok "notifications" "Notifications" "Working")
-    _mres107.unwrap
-  outcomes.push _mv109
+  match_val_2 = match notify.LAST_FAILURE.get
+    Some((mut at, mut why)) if (datetime.Utc.now.signed_duration_since at) < (TimeDelta.days 1) ->
+      formatted = at.format "%H:%M"
+      warn "notifications" "Notifications" "Sending failed at $formatted: $why"
+    _ -> ok "notifications" "Notifications" "Working"
+  outcomes.push match_val_2
   outcomes.push (check_backups state)
   outcomes.push (check_cleanup state)
   outcomes.push (check_tasks state)
   mut now = datetime.Utc.now.to_rfc3339
   mut changes = []
-  _blk117 = do
-    _mtx110 = state.health.inner
-    mut inner = _mtx110.raw_lock
-    mut _held111 = true
+  block_val = do
+    lock = state.health.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
     defer
-      if _held111
-        _mtx110.raw_store inner
-        _mtx110.unlock
-    _call116 = outcomes.map fn (o:Outcome)
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    mut checks: Array[HealthCheck] = outcomes.map fn (o:Outcome)
       mut before = inner.checks.find (fn (c) = c.name == o.name)
-      _mv115 = do
-        _ms112 = before
-        mut _mf113 = false
-        mut _mres114 = None
-        if not _mf113
-          if (_ms112.is_some)
-            mut b = (_ms112.unwrap)
-            if (b.level == o.level)
-              _mf113 = true
-              _mres114 = Some (b.since)
-        if not _mf113
-          _mf113 = true
-          _mres114 = Some (now)
-        _mres114.unwrap
-      mut since = _mv115
+      mut since = match before
+        Some(mut b) if b.level == o.level -> b.since
+        _ -> now
       mut first = before.is_none
       if (before.is_some_and (fn (b) = b.level != o.level)) or (first and (o.level > Level.Info))
         changes.push (o.label, before.map (fn (b) = b.level), o.level, o.message, o.name)
       HealthCheck { name: o.name, label: o.label, level: o.level, message: o.message, since: since, checked_at: now }
-    mut checks: Array[HealthCheck] = _call116
     mut worst = (checks.map (fn (c:HealthCheck) = c.level)).max ?? Level.Info
     mut problems = (checks.filter (fn (c:HealthCheck) = c.level > Level.Info)).length
     inner.checks = checks
@@ -887,90 +665,65 @@ pub def run state:AppState -> Result[String, String]
     inner.containers = containers
     inner.vpn = vpn
     (worst, problems)
-  mut (worst, problems) = _blk117
-  for _for118 in changes
-    mut label = _for118.0
-    mut before = _for118.1
-    mut after = _for118.2
-    mut message = _for118.3
-    mut name = _for118.4
-    _mv122 = do
-      _ms119 = (before, after)
-      mut _mf120 = false
-      mut _mres121: Option[String] = None
-      if not _mf120
-        if ((_ms119.1 == Level.Info))
-          _mf120 = true
-          _mres121 = Some ("$label is fine again: $message")
-      if not _mf120
-        _mf120 = true
-        _mres121 = Some ("$label: $message")
-      _mres121.unwrap
-    mut text = _mv122
+  mut (worst, problems) = block_val
+  for (mut label, mut before, mut after, mut message, mut name) in changes
+    mut text = match (before, after)
+      (_, Level.Info) -> "$label is fine again: $message"
+      _ -> "$label: $message"
     if (after >= Level.Error) or ((after == Level.Info) and (before.is_some_and (fn (b) = b >= Level.Error)))
       mut owners: Array[i64] = ((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' AND disabled = 0").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))) ?? []
-      mut _su123 = notify.Payload.default
-      _su123.title = "Matinee: $label"
-      _su123.body = text
-      _su123.tag = Some "health-$name"
-      notify.send state owners "health" _su123
+      mut updated = notify.Payload.default
+      updated.title = "Matinee: $label"
+      updated.body = text
+      updated.tag = Some "health-$name"
+      notify.send state owners "health" updated
     mut from_j = match before
       Some(b) -> json.from_str b.as_str
       None -> json.null_val
     state.events.emit ((EventInput.new "health.changed" (if (after == Level.Info) == true then Level.Info else after) "health" text).data (json.from_entries [("check", json.from_str name), ("from", from_j), ("to", json.from_str after.as_str)]))
-  _mv128 = do
-    _ms124 = (worst, problems)
-    mut _mf125 = false
-    mut _mres126: Option[String] = None
-    if not _mf125
-      if ((_ms124.0 == Level.Info))
-        _mf125 = true
-        _mres126 = Some ("Everything is fine")
-    if not _mf125
-      mut n = _ms124.1
-      _mf125 = true
-      _fmt127 = if (n == 1) == true then "" else "s"
-      _mres126 = Some ("$n problem$_fmt127")
-    _mres126.unwrap
-  Ok _mv128
+  match_val_3 = match (worst, problems)
+    (Level.Info, _) -> "Everything is fine"
+    (_, mut n) ->
+      formatted_2 = if (n == 1) == true then "" else "s"
+      "$n problem$formatted_2"
+    _ -> panic "non-exhaustive match"
+  Ok match_val_3
 
 pub def routes -> Router[AppState]
   ((Router.new.route "/api/health" (get report)).route "/api/health/summary" (get summary)).route "/api/health/vpn" (get torrent_vpn)
 
 ## The full report: the owner, or an access token of the owner's (for the updater).
-def report _arg0:State[AppState] user:User -> AppResult[Json[HealthReport]]
-  mut state = _arg0.inner
+def report arg:State[AppState] user:User -> AppResult[Json[HealthReport]]
+  mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
   Ok (Json state.health.report)
 
 ## Is torrent traffic protected? The VPN's last status (from the health
 ## run) and qBittorrent's side right now. Owner only, like Downloads.
-def torrent_vpn _arg0:State[AppState] user:User -> AppResult[Json[TorrentVpn]]
-  mut state = _arg0.inner
+def torrent_vpn arg:State[AppState] user:User -> AppResult[Json[TorrentVpn]]
+  mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
   Ok (Json (torrent_vpn_now state))
 
 pub def torrent_vpn_now state:AppState -> TorrentVpn
-  _blk131 = do
-    _mtx129 = state.health.inner
-    mut inner = _mtx129.raw_lock
-    mut _held130 = true
+  block_val = do
+    lock = state.health.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
     defer
-      if _held130
-        _mtx129.raw_store inner
-        _mtx129.unlock
-    mut exit = inner.proxy_checked.and_then (fn (_cp0) = _cp0.1.ok)
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    mut exit = inner.proxy_checked.and_then (fn (pair) = pair.1.ok)
     mut checked = (inner.checks.find (fn (c) = c.name == "vpn")).map (fn (c) = c.checked_at)
     (inner.vpn, exit, inner.home_ip, checked)
-  mut (vpn, exit, home, checked_at) = _blk131
+  mut (vpn, exit, home, checked_at) = block_val
   mut vpn = (read_vpn_status (state.settings.text "vpn.status_dir")).or_else (fn () = vpn)
-  _call132 = vpn.is_none_or fn (v:VpnStatus)
+  mut stale = vpn.is_none_or fn (v:VpnStatus)
     (age v.updated_at).is_none_or (fn (a:TimeDelta) = a > VPN_STATUS_STALE)
-  mut stale = _call132
-  _opt133 = vpn.map (fn (v:VpnStatus) = v.state)
-  mut vpn_state = _opt133 ?? "unknown"
+  mut vpn_state = (vpn.map (fn (v:VpnStatus) = v.state)) ?? "unknown"
   mut vpn_up = (not stale) and (vpn_state == "connected")
   mut kill_switch = (vpn.is_some_and (fn (v:VpnStatus) = v.kill_switch_verified_at.is_some)) and vpn_up
   mut forwarded_port = ((vpn.and_then (fn (v:VpnStatus) = v.port)).filter (fn (p) = p > 0)).filter (fn (_) = vpn_up)
@@ -980,31 +733,17 @@ pub def torrent_vpn_now state:AppState -> TorrentVpn
   mut bound_to_vpn = (text snap.preferences "current_network_interface") == "tun0"
   mut port_matches = forwarded_port.is_some and (forwarded_port == listen_port)
   mut connectable = qbit_status == (Some "connected")
-  _mv137 = do
-    _ms134 = (exit, home)
-    mut _mf135 = false
-    mut _mres136: Option[Option[bool]] = None
-    if not _mf135
-      if ((_ms134.0.is_some) and (_ms134.1.is_some))
-        mut e = (_ms134.0.unwrap)
-        mut h = (_ms134.1.unwrap)
-        _mf135 = true
-        _mres136 = Some (Some (e.ip != h))
-    if not _mf135
-      _mf135 = true
-      _mres136 = Some (None)
-    _mres136.unwrap
-  mut ip_differs_from_home = _mv137
-  _call138 = (exit.and_then (fn (e) = e.country)).or_else fn ()
+  mut ip_differs_from_home = match (exit, home)
+    (Some(mut e), Some(mut h)) -> Some (e.ip != h)
+    _ -> None
+  mut place = (exit.and_then (fn (e) = e.country)).or_else fn ()
     vpn.and_then (fn (v:VpnStatus) = v.region)
-  mut place = _call138
-  _ifv148 = do
+  branch_val = do
     if not vpn_up
-      _mv139 = do
-        match vpn_state
-          "connecting" -> "VPN connecting"
-          _ -> "VPN down"
-      (Level.Error, _mv139, "The VPN tunnel isn't up, so the kill switch is holding all torrent traffic back: nothing downloads or uploads until it reconnects (it retries by itself). Your home address is never used.")
+      match_val = match vpn_state
+        "connecting" -> "VPN connecting"
+        _ -> "VPN down"
+      (Level.Error, match_val, "The VPN tunnel isn't up, so the kill switch is holding all torrent traffic back: nothing downloads or uploads until it reconnects (it retries by itself). Your home address is never used.")
     elif ip_differs_from_home == (Some false)
       (Level.Error, "VPN not hiding you", "Torrent traffic is coming out at this home's own internet address. Stop downloads and check the pia-vpn container.")
     elif (not kill_switch) or (not bound_to_vpn)
@@ -1012,26 +751,25 @@ pub def torrent_vpn_now state:AppState -> TorrentVpn
     elif forwarded_port.is_none
       (Level.Warning, "VPN on · no open port", "Downloads are protected by the VPN, but no port is forwarded yet, so other people can't connect to you and torrents may be slower.")
     elif not port_matches
-      _opt140 = listen_port.map (fn (p) = "$p")
-      _fmt141 = _opt140 ?? "an unknown port"
-      _fmt142 = forwarded_port ?? ""
-      (Level.Warning, "VPN on · port mismatch", "Downloads are protected, but qBittorrent listens on $_fmt141 while the VPN forwards $_fmt142. The port updater fixes this within a minute.")
+      formatted = (listen_port.map (fn (p) = "$p")) ?? "an unknown port"
+      formatted_2 = forwarded_port ?? ""
+      (Level.Warning, "VPN on · port mismatch", "Downloads are protected, but qBittorrent listens on $formatted while the VPN forwards $formatted_2. The port updater fixes this within a minute.")
     elif not connectable
-      _fmt143 = forwarded_port ?? ""
-      _fmt144 = qbit_status ?? "not reachable"
-      (Level.Warning, "VPN on · port not reachable", "Downloads are protected and port $_fmt143 is forwarded, but qBittorrent says it's $_fmt144: other people can't reach it yet.")
+      formatted_3 = forwarded_port ?? ""
+      formatted_4 = qbit_status ?? "not reachable"
+      (Level.Warning, "VPN on · port not reachable", "Downloads are protected and port $formatted_3 is forwarded, but qBittorrent says it's $formatted_4: other people can't reach it yet.")
     else
-      _fmt145 = (place.map (fn (p) = " ($p)")) ?? ""
-      _fmt146 = (exit.map (fn (e) = " and the internet sees ${e.ip}, not your home")) ?? ""
-      _fmt147 = forwarded_port ?? ""
-      (Level.Info, "VPN on · port open", "Every torrent goes through the VPN$_fmt145$_fmt146. If the VPN drops, the kill switch stops all torrent traffic. Port $_fmt147 is forwarded, so other people can connect to you for faster downloads.")
-  mut (level, headline, explanation) = _ifv148
+      formatted_5 = (place.map (fn (p) = " ($p)")) ?? ""
+      formatted_6 = (exit.map (fn (e) = " and the internet sees ${e.ip}, not your home")) ?? ""
+      formatted_7 = forwarded_port ?? ""
+      (Level.Info, "VPN on · port open", "Every torrent goes through the VPN$formatted_5$formatted_6. If the VPN drops, the kill switch stops all torrent traffic. Port $formatted_7 is forwarded, so other people can connect to you for faster downloads.")
+  mut (level, headline, explanation) = branch_val
   TorrentVpn { level: level, headline: headline, explanation: explanation, vpn_up: vpn_up, vpn_state: vpn_state, region: vpn.and_then (fn (v:VpnStatus) = v.region), server: vpn.and_then (fn (v:VpnStatus) = v.server), exit_ip: exit.map (fn (e) = e.ip), exit_country: exit.and_then (fn (e) = e.country), exit_city: exit.and_then (fn (e) = e.city), ip_differs_from_home: ip_differs_from_home, kill_switch: kill_switch, kill_switch_checked_at: vpn.and_then (fn (v:VpnStatus) = v.kill_switch_verified_at), forwarded_port: forwarded_port, listen_port: listen_port, port_matches: port_matches, bound_to_vpn: bound_to_vpn, qbit_status: qbit_status, connectable: connectable, checked_at: checked_at }
 
 ## Just the overall level and which checks aren't fine; no details. For
 ## container health checks and the Hearth widget before sign-in.
-def summary _arg0:State[AppState] -> Json[json.Json]
-  mut state = _arg0.inner
+def summary arg:State[AppState] -> Json[json.Json]
+  mut state = arg.inner
   mut r = state.health.report
   Json (Dict { "level": r.level, "problems": (r.checks.filter (fn (c) = c.level > Level.Info)).map (fn (c) = c.name) })
 

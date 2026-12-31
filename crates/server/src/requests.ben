@@ -75,21 +75,19 @@ def approvers state:AppState except:i64 -> AppResult[Array[i64]]
   Ok ((((sqlx.query_scalar "SELECT u.id FROM users u LEFT JOIN user_rules r ON r.user_id = u.id\n         WHERE u.disabled = 0 AND u.id != ? AND (u.role = 'owner' OR (u.role = 'adult' AND COALESCE(r.can_approve, 0) = 1))").bind except).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
 
 def may_approve state:AppState user:User -> AppResult[bool]
-  _mv1 = do
-    _m0 = user.role
-    match _m0
-      Role.Owner -> true
-      Role.Adult -> ((((sqlx.query_scalar "SELECT can_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false
-      _ -> false
-  Ok _mv1
+  match_val = match user.role
+    Role.Owner -> true
+    Role.Adult -> ((((sqlx.query_scalar "SELECT can_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false
+    _ -> false
+  Ok match_val
 
 def row_dto r:SqliteRow -> MediaRequest
   MediaRequest { id: r.get_int_by "id", user_id: r.get_int_by "user_id", user_name: r.get_text_by "user_name", user_avatar: r.get_text_by "user_avatar", title_id: r.get_opt_int_by "title_id", kind: r.get_text_by "kind", name: r.get_text_by "name", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", overview: r.get_text_by "overview", certification: r.get_text_by "certification", seasons: (json.try_parse (r.get_text_by "seasons")) ?? json.null_val, note: r.get_text_by "note", status: r.get_text_by "status", follow: r.get_bool_by "follow", reason: r.get_text_by "reason", decided_by_name: r.get_opt_text_by "decided_by_name", decided_at: r.get_opt_text_by "decided_at", created_at: r.get_text_by "created_at", for_kid: (r.get_text_by "user_role") == "kid" }
 
 const SELECT: String = "SELECT q.*, u.display_name AS user_name, u.avatar AS user_avatar, u.role AS user_role, d.display_name AS decided_by_name\n    FROM requests q JOIN users u ON u.id = q.user_id LEFT JOIN users d ON d.id = q.decided_by"
 def one state:AppState id:i64 -> AppResult[MediaRequest]
-  _opt2 = (((sqlx.query "$SELECT WHERE q.id = ?").bind id).fetch_optional state.db)?
-  mut r = (if (_opt2.is_some) == true then Ok (_opt2.unwrap) else Err AppError.NotFound)?
+  let Some(mut r) = (((sqlx.query "$SELECT WHERE q.id = ?").bind id).fetch_optional state.db)? else
+    return Err AppError.NotFound
   Ok (row_dto r)
 
 @derive(FromJson)
@@ -106,67 +104,43 @@ struct ListQuery
   ## someone's requests (approvers)
   user: Option[i64]
 
-def list _arg0:State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[MediaRequest]]]
-  mut state = _arg0.inner
+def list arg:State[AppState] user:User q:Query[ListQuery] -> AppResult[Json[Array[MediaRequest]]]
+  mut state = arg.inner
   mut approver = (may_approve state user)?
-  _mv8 = do
-    _ms3 = (q.scope, approver)
-    mut _mf4 = false
-    mut _mres5: Option[String] = None
-    if not _mf4
-      if ((_ms3.0 == "pending") and (_ms3.1 == true))
-        _mf4 = true
-        _mres5 = Some ("q.status = 'pending'")
-    if not _mf4
-      if ((_ms3.0 == "all") and (_ms3.1 == true))
-        _mf4 = true
-        _mv7 = do
-          _m6 = q.user
-          match _m6
-            Some(u) ->
-              mut u = u
-              "q.user_id = $u"
-            None -> "1 = 1"
-        _mres5 = Some (_mv7)
-    if not _mf4
-      _mf4 = true
-      _mres5 = Some ("q.user_id = ${user.id}")
-    _mres5.unwrap
-  mut filter = _mv8
-  _ifl9 = q.status
-  if ((_ifl9 == "pending") or (_ifl9 == "approved") or (_ifl9 == "available") or (_ifl9 == "denied") or (_ifl9 == "failed"))
+  mut filter = match (q.scope, approver)
+    ("pending", true) -> "q.status = 'pending'"
+    ("all", true) ->
+      match q.user
+        Some(mut u) ->
+          "q.user_id = $u"
+        None -> "1 = 1"
+    _ -> "q.user_id = ${user.id}"
+  if let "pending" | "approved" | "available" | "denied" | "failed" = q.status
     filter += " AND q.status = '${q.status}'"
-  _ifl10 = q.kind
-  if ((_ifl10 == "movie") or (_ifl10 == "series"))
+  if let "movie" | "series" = q.kind
     filter += " AND q.kind = '${q.kind}'"
   mut rows = ((sqlx.query "$SELECT WHERE $filter ORDER BY q.status = 'pending' DESC, q.created_at DESC LIMIT 300").fetch_all state.db)?
   Ok (Json (rows.map row_dto))
 
 ## The catalog title a lookup result is, if any.
 def catalog_id state:AppState r:NewRequest -> AppResult[Option[i64]]
-  if let Some(_ifb11) = r.title_id
-    mut t = _ifb11
+  if let Some(mut t) = r.title_id
     return Ok (Some t)
-  for _for12 in [("tmdb", r.tmdb_id.map (fn (x) = "$x")), ("tvdb", r.tvdb_id.map (fn (x) = "$x")), ("imdb", r.imdb_id)]
-    mut kind = _for12.0
-    mut v = _for12.1
-    if let Some(_ifb13) = v.filter (fn (v) = (not v.is_empty) and (v != "0"))
-      mut v = _ifb13
-      if let Some(_ifb14) = ((((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ? LIMIT 1").bind kind).bind v).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
-        mut t = _ifb14
+  for (mut kind, mut v) in [("tmdb", r.tmdb_id.map (fn (x) = "$x")), ("tvdb", r.tvdb_id.map (fn (x) = "$x")), ("imdb", r.imdb_id)]
+    if let Some(mut v) = v.filter (fn (v) = (not v.is_empty) and (v != "0"))
+      if let Some(mut t) = ((((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ? LIMIT 1").bind kind).bind v).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
         return Ok (Some t)
   Ok None
 
-def create _arg0:State[AppState] user:User _arg2:Json[NewRequest] -> AppResult[Json[MediaRequest]]
-  mut state = _arg0.inner
-  mut r = _arg2.inner
+def create arg:State[AppState] user:User arg_2:Json[NewRequest] -> AppResult[Json[MediaRequest]]
+  mut state = arg.inner
+  mut r = arg_2.inner
   if user.role == Role.Guest
     return Err AppError.Forbidden
   r.title_id = (catalog_id state r)?
-  if let Some(_ifb15) = r.title_id
-    mut t = _ifb15
-    _opt16 = (((sqlx.query "SELECT kind, title, year, poster, overview, certification FROM titles WHERE id = ?").bind t).fetch_optional state.db)?
-    mut row = (if (_opt16.is_some) == true then Ok (_opt16.unwrap) else Err AppError.NotFound)?
+  if let Some(mut t) = r.title_id
+    let Some(mut row) = (((sqlx.query "SELECT kind, title, year, poster, overview, certification FROM titles WHERE id = ?").bind t).fetch_optional state.db)? else
+      return Err AppError.NotFound
     mut kind: String = row.get_text_by "kind"
     r.kind = if (kind == "movie") == true then "movie" else "series"
     r.name = row.get_text_by "title"
@@ -174,19 +148,17 @@ def create _arg0:State[AppState] user:User _arg2:Json[NewRequest] -> AppResult[J
     r.poster = r.poster.or_else (fn () = (row.get_opt_text_by "poster"))
     r.overview = row.get_text_by "overview"
     r.certification = row.get_text_by "certification"
-  _ms17 = r.kind
-  if (not ((_ms17 == "movie") or (_ms17 == "series"))) or r.name.trim.is_empty
+  scrutinee = r.kind
+  if (not ((scrutinee == "movie") or (scrutinee == "series"))) or r.name.trim.is_empty
     return Err (bad "Say what you'd like.")
   mut note: String = (_ben_arr_take_str (_ben_utf8_chars r.note.trim) (300 as i64)).string.join ""
-  mut dup: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM requests WHERE user_id = ? AND status = 'pending' AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?))").bind user.id).bind r.title_id).bind r.tmdb_id).bind r.tvdb_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-  if let Some(_ifb18) = dup
-    mut id = _ifb18
+  mut dup: Option[i64] = ((((((sqlx.query_scalar "SELECT id FROM requests WHERE user_id = ? AND status = 'pending' AND ((title_id IS NOT NULL AND title_id = ?) OR (tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?))").bind user.id).bind r.title_id).bind r.tmdb_id).bind r.tvdb_id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  if let Some(mut id) = dup
     return Ok (Json ((one state id)?))
   if (lists.is_blocked state r.title_id r.tmdb_id r.imdb_id)?
     return Err (bad "That one can't be requested.")
-  mut quota: Option[i64] = ((((sqlx.query_scalar "SELECT weekly_requests FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?).flatten
-  if let Some(_ifb19) = quota.filter (fn (_) = user.role != Role.Owner)
-    mut q = _ifb19
+  mut quota: Option[i64] = (((sqlx.query_scalar "SELECT weekly_requests FROM user_rules WHERE user_id = ? AND weekly_requests IS NOT NULL").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  if let Some(mut q) = quota.filter (fn (_) = user.role != Role.Owner)
     mut used: i64 = (((sqlx.query_scalar "SELECT COUNT(*) FROM requests WHERE user_id = ? AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')").bind user.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
     if used >= q
       return Err (bad "That's all $q requests for this week. More can be asked for in a few days.")
@@ -203,9 +175,9 @@ def create _arg0:State[AppState] user:User _arg2:Json[NewRequest] -> AppResult[J
   state.events.emit ((EventInput.new "request.created" Level.Info "requests" "$who requested ${r.name}").by user.id)
   mut auto = (user.role == Role.Owner) or ((user.role == Role.Adult) and (((((sqlx.query_scalar "SELECT auto_approve FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_bool 0)))?) ?? false))
   if (auto and true)
-    mut _su20 = Decision.default
-    _su20.follow = true
-    (decide state id user.id true _su20)?
+    mut updated = Decision.default
+    updated.follow = true
+    (decide state id user.id true updated)?
   else
     notify_approvers state id token
   Ok (Json ((one state id)?))
@@ -217,65 +189,59 @@ def rating_line cert:String -> String
     "Rated $cert"
 
 def notify_approvers state:AppState id:i64 token:String -> ()
-  _le21 = one state id
-  if _le21.is_err
+  let Ok(mut q) = one state id else
     return ()
-  mut q = (_le21.unwrap)
-  _le22 = approvers state q.user_id
-  if _le22.is_err
+  let Ok(mut to) = approvers state q.user_id else
     return ()
-  mut to = (_le22.unwrap)
   mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
   mut title = "${q.user_name} wants to watch ${q.name}"
-  _fmt23 = (q.year.map (fn (y) = " ($y)")) ?? ""
-  mut body = "${q.name}$_fmt23 · ${rating_line q.certification}"
+  formatted = (q.year.map (fn (y) = " ($y)")) ?? ""
+  mut body = "${q.name}$formatted · ${rating_line q.certification}"
   if not q.note.is_empty
     body += "\n“${q.note}”"
   mut page = "$base/#requests"
-  _call25 = q.poster.map fn (p)
-    _fmt24 = (form_urlencoded.byte_serialize p.bytes).string.join ""
-    "$base/api/img?src=$_fmt24&w=300"
-  mut poster = _call25
-  _ifv34 = do
+  mut poster = q.poster.map fn (p)
+    formatted_2 = (form_urlencoded.byte_serialize p.bytes).string.join ""
+    "$base/api/img?src=$formatted_2&w=300"
+  branch_val = do
     if q.for_kid
-      _ca30 = do
+      arg_val = do
         mut a: String = "approve"
         "$base/api/requests/act/$id/$token/$a"
-      _ca31 = do
+      arg_val_2 = do
         mut a: String = "deny"
         "$base/api/requests/act/$id/$token/$a"
-      [PayloadAction { title: "Approve", url: _ca30 }, PayloadAction { title: "Deny", url: _ca31 }]
+      [PayloadAction { title: "Approve", url: arg_val }, PayloadAction { title: "Deny", url: arg_val_2 }]
     else
-      _ca32 = do
+      arg_val_3 = do
         mut a: String = "follow"
         "$base/api/requests/act/$id/$token/$a"
-      _ca33 = do
+      arg_val_4 = do
         mut a: String = "deny"
         "$base/api/requests/act/$id/$token/$a"
-      [PayloadAction { title: "Approve", url: _ca32 }, PayloadAction { title: "Deny", url: _ca33 }]
-  mut payload = Payload { title: title, body: body, url: page, tag: Some "request-$id", image: poster, actions: _ifv34 }
+      [PayloadAction { title: "Approve", url: arg_val_3 }, PayloadAction { title: "Deny", url: arg_val_4 }]
+  mut payload = Payload { title: title, body: body, url: page, tag: Some "request-$id", image: poster, actions: branch_val }
   notify.send state to "request_pending" payload
-  _ifv45 = do
+  mut actions = do
     if q.for_kid
-      _ca40 = do
+      arg_val_5 = do
         mut a: String = "approve"
         "req:$id:$token:$a"
-      _ca41 = do
+      arg_val_6 = do
         mut a: String = "day"
         "req:$id:$token:$a"
-      _ca42 = do
+      arg_val_7 = do
         mut a: String = "deny"
         "req:$id:$token:$a"
-      [("Approve", _ca40), ("For 24 h", _ca41), ("Deny", _ca42)]
+      [("Approve", arg_val_5), ("For 24 h", arg_val_6), ("Deny", arg_val_7)]
     else
-      _ca43 = do
+      arg_val_8 = do
         mut a: String = "follow"
         "req:$id:$token:$a"
-      _ca44 = do
+      arg_val_9 = do
         mut a: String = "deny"
         "req:$id:$token:$a"
-      [("Approve", _ca43), ("Deny", _ca44)]
-  mut actions = _ifv45
+      [("Approve", arg_val_8), ("Deny", arg_val_9)]
   notify.ntfy state title body (Some page) actions "high"
 
 ## Approve or deny. Approving a kid's request allows it for them (optionally
@@ -289,92 +255,73 @@ pub def decide state:AppState id:i64 by:i64 approve:bool d:Decision -> AppResult
     ((((((sqlx.query "UPDATE requests SET status = 'denied', reason = ?, decided_by = ?, decided_at = ? WHERE id = ?").bind d.reason.trim).bind by).bind now).bind id).execute state.db)?
   else
     if q.for_kid
-      if let Some(_ifb46) = q.title_id
-        mut t = _ifb46
+      if let Some(mut t) = q.title_id
         mut seasons = if (q.seasons.is_empty) == true then [None] else (q.seasons.map (fn (s) = Some s))
         for s in seasons
           (family.grant state by (Some q.user_id) t s d.hours (Some id))?
-    _mv48 = do
-      _m47 = q.title_id
-      match _m47
-        Some(t) ->
-          mut t = t
-          (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM media_files WHERE title_id = ? AND present = 1)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
-        None -> false
-    mut on_drive: bool = _mv48
+    mut on_drive: bool = match q.title_id
+      Some(mut t) ->
+        (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM media_files WHERE title_id = ? AND present = 1)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
+      None -> false
     mut follow = d.follow or (not on_drive)
     mut status = "approved"
     mut reason = ""
     if (follow and true)
-      if let Err(_ifb49) = acquire state q
-        mut e = _ifb49
+      if let Err(mut e) = acquire state q
         log.warn "request $id: couldn't start the download: $e"
         reason = "Couldn't start the download: $e"
         if (not q.for_kid) or q.title_id.is_none
           status = "failed"
-        if let Ok(_ifb50) = approvers state -1
-          mut to = _ifb50
+        if let Ok(mut to) = approvers state -1
           mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
-          mut _su51 = Payload.default
-          _su51.title = "${q.name}: download didn't start"
-          _su51.body = reason
-          _su51.url = "$base/#requests"
-          notify.send state to "request_failed" _su51
+          mut updated = Payload.default
+          updated.title = "${q.name}: download didn't start"
+          updated.body = reason
+          updated.url = "$base/#requests"
+          notify.send state to "request_failed" updated
     elif (on_drive and true)
       status = "available"
     ((((((((sqlx.query "UPDATE requests SET status = ?, follow = ?, reason = ?, decided_by = ?, decided_at = ? WHERE id = ?").bind status).bind follow).bind reason).bind by).bind now).bind id).execute state.db)?
   mut after = (one state id)?
   mut who: String = (((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind by).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
-  _fmt52 = if (approve) == true then "approved" else "denied"
-  state.events.emit ((EventInput.new "request.decided" Level.Info "requests" "$who $_fmt52 ${after.user_name}'s request for ${after.name}").by by)
+  formatted = if (approve) == true then "approved" else "denied"
+  state.events.emit ((EventInput.new "request.decided" Level.Info "requests" "$who $formatted ${after.user_name}'s request for ${after.name}").by by)
   if after.user_id != by
-    _mv56 = do
-      _ms53 = (approve, after.status)
-      mut _mf54 = false
-      mut _mres55: Option[String] = None
-      if not _mf54
-        if ((_ms53.0 == false))
-          _mf54 = true
-          _mres55 = Some (if (after.reason.is_empty) == true then "Not this time." else after.reason)
-      if not _mf54
-        if ((_ms53.0 == true) and (_ms53.1 == "available"))
-          _mf54 = true
-          _mres55 = Some ("It's ready to watch.")
-      if not _mf54
-        if ((_ms53.0 == true))
-          _mf54 = true
-          _mres55 = Some ("It's on its way; you'll get another message when it's ready.")
-      _mres55.unwrap
-    mut body = _mv56
+    mut body = match (approve, after.status)
+      (false, _) ->
+        if (after.reason.is_empty) == true then "Not this time." else after.reason
+      (true, "available") -> "It's ready to watch."
+      (true, _) -> "It's on its way; you'll get another message when it's ready."
+      _ -> panic "non-exhaustive match"
     mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
-    mut _su57 = Payload.default
-    _fmt58 = if (approve) == true then "yes!" else "no"
-    _su57.title = "${after.name}: $_fmt58"
-    _su57.body = body
-    _su57.url = "$base/#requests"
-    _su57.tag = Some "request-$id"
-    notify.send state [after.user_id] (if (approve) == true then "request_approved" else "request_denied") _su57
+    mut updated_2 = Payload.default
+    formatted_2 = if (approve) == true then "yes!" else "no"
+    updated_2.title = "${after.name}: $formatted_2"
+    updated_2.body = body
+    updated_2.url = "$base/#requests"
+    updated_2.tag = Some "request-$id"
+    notify.send state [after.user_id] (if (approve) == true then "request_approved" else "request_denied") updated_2
   Ok after
 
-def approve _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Decision] -> AppResult[Json[MediaRequest]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
-  mut d = _arg3.inner
+def approve arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Decision] -> AppResult[Json[MediaRequest]]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  mut d = arg_3.inner
   if not ((may_approve state user)?)
     return Err AppError.Forbidden
   Ok (Json ((decide state id user.id true d)?))
 
-def deny _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] _arg3:Json[Decision] -> AppResult[Json[MediaRequest]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
-  mut d = _arg3.inner
+def deny arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Decision] -> AppResult[Json[MediaRequest]]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  mut d = arg_3.inner
   if not ((may_approve state user)?)
     return Err AppError.Forbidden
   Ok (Json ((decide state id user.id false d)?))
 
-def cancel _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[()]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def cancel arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[()]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   mut n = (((((sqlx.query "DELETE FROM requests WHERE id = ? AND user_id = ? AND status = 'pending'").bind id).bind user.id).execute state.db)?).rows_affected
   if n == 0
     return Err (bad "Only a waiting request can be taken back.")
@@ -387,42 +334,37 @@ pub def act_with_token state:AppState id:i64 token:String action:String -> AppRe
   if not ok
     return Err AppError.NotFound
   mut owner: i64 = ((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
-  _mv61 = do
-    match action
-      "approve" -> (true, Decision.default_val)
-      "follow" ->
-        mut _su59 = Decision.default
-        _su59.follow = true
-        (true, _su59)
-      "day" ->
-        mut _su60 = Decision.default
-        _su60.hours = Some 24
-        (true, _su60)
-      "deny" -> (false, Decision.default_val)
-      _ -> return Err AppError.NotFound
-  mut (approve, d) = _mv61
+  match_val = match action
+    "approve" -> (true, Decision.default_val)
+    "follow" ->
+      mut updated = Decision.default
+      updated.follow = true
+      (true, updated)
+    "day" ->
+      mut updated_2 = Decision.default
+      updated_2.hours = Some 24
+      (true, updated_2)
+    "deny" -> (false, Decision.default_val)
+    _ -> return Err AppError.NotFound
+  mut (approve, d) = match_val
   mut q = (decide state id owner approve d)?
-  _fmt62 = if (approve) == true then "Approved" else "Denied"
-  Ok "$_fmt62 ${q.user_name}'s request for ${q.name}"
+  formatted = if (approve) == true then "Approved" else "Denied"
+  Ok "$formatted ${q.user_name}'s request for ${q.name}"
 
-def act _arg0:State[AppState] _arg1:axum.AxumPath[(i64, String, String)] -> AppResult[Json[String]]
-  mut state = _arg0.inner
-  mut id = (_arg1.inner).0
-  mut token = (_arg1.inner).1
-  mut action = (_arg1.inner).2
+def act arg:State[AppState] arg_2:axum.AxumPath[(i64, String, String)] -> AppResult[Json[String]]
+  mut state = arg.inner
+  mut id = (arg_2.inner).0
+  mut token = (arg_2.inner).1
+  mut action = (arg_2.inner).2
   Ok (Json ((act_with_token state id token action)?))
 
 def acquire state:AppState q:MediaRequest -> Result[(), String]
   if (q.kind == "movie") and ((acquire.app_sync.mode state "movie") == "matinee")
     mut from_request: Option[i64] = (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-    _mv64 = do
-      _m63 = q.title_id
-      match _m63
-        Some(t) ->
-          mut t = t
-          (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-        None -> None
-    mut from_title: Option[i64] = _mv64
+    mut from_title: Option[i64] = match q.title_id
+      Some(mut t) ->
+        (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      None -> None
     mut tmdb_opt = (from_title.or_else (fn () = from_request)).filter (fn (x) = x > 0)
     if tmdb_opt.is_none
       mut imdb_req: Option[String] = (((sqlx.query_scalar "SELECT imdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
@@ -435,30 +377,26 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
       if let Some(resolved_tmdb) = tmdb_opt
         ((((sqlx.query "UPDATE requests SET tmdb_id = COALESCE(tmdb_id, ?) WHERE id = ?").bind resolved_tmdb).bind q.id).execute state.db)?
     mut tmdb = (if (tmdb_opt.is_some) == true then Ok (tmdb_opt.unwrap) else Err "no TMDB id for ${q.name}")?
-    mut _su66 = acquire.movies.AddMovie.default
-    _su66.tmdb = tmdb
-    _su66.monitored = Some true
-    _su66.search = true
-    mut id = (acquire.movies.add_movie state _su66)?
+    mut updated = acquire.movies.AddMovie.default
+    updated.tmdb = tmdb
+    updated.monitored = Some true
+    updated.search = true
+    mut id = (acquire.movies.add_movie state updated)?
     ((((sqlx.query "UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind id).bind q.id).execute state.db)?
     return Ok ()
   if (q.kind == "series") and ((acquire.app_sync.mode state "series") == "matinee")
     mut from_request: Option[i64] = (((sqlx.query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-    _mv68 = do
-      _m67 = q.title_id
-      match _m67
-        Some(t) ->
-          mut t = t
-          (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-        None -> None
-    mut from_title: Option[i64] = _mv68
+    mut from_title: Option[i64] = match q.title_id
+      Some(mut t) ->
+        (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      None -> None
     mut tvdb_opt = (from_title.or_else (fn () = from_request)).filter (fn (x) = x > 0)
     if tvdb_opt.is_none
       mut tmdb_req: Option[i64] = (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
       mut imdb_req: Option[String] = (((sqlx.query_scalar "SELECT imdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
       mut tmdb_title: Option[i64] = match q.title_id
         Some(t) ->
-          (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb' LIMIT 1").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+          (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb' LIMIT 1").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
         None -> None
       mut imdb_title: Option[String] = match q.title_id
         Some(t) ->
@@ -470,35 +408,27 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
       if let Some(resolved_tvdb) = tvdb_opt
         ((((sqlx.query "UPDATE requests SET tvdb_id = COALESCE(tvdb_id, ?) WHERE id = ?").bind resolved_tvdb).bind q.id).execute state.db)?
     mut tvdb = (if (tvdb_opt.is_some) == true then Ok (tvdb_opt.unwrap) else Err "no TVDB id for ${q.name}")?
-    mut _su70 = acquire.series.AddSeries.default
-    _su70.tvdb = tvdb
-    _su70.monitored = Some true
-    _su70.seasons = q.seasons
-    _su70.search = true
-    mut id = (acquire.series.add_series state _su70)?
+    mut updated_2 = acquire.series.AddSeries.default
+    updated_2.tvdb = tvdb
+    updated_2.monitored = Some true
+    updated_2.seasons = q.seasons
+    updated_2.search = true
+    mut id = (acquire.series.add_series state updated_2)?
     ((((sqlx.query "UPDATE requests SET title_id = COALESCE(title_id, ?) WHERE id = ?").bind id).bind q.id).execute state.db)?
     return Ok ()
   mut app = if (q.kind == "movie") == true then "radarr" else "sonarr"
-  _opt71 = (Arr.new state app)?
-  mut arr = (if (_opt71.is_some) == true then Ok (_opt71.unwrap) else Err "$app isn't set up")?
-  _mv73 = do
-    _m72 = q.title_id
-    match _m72
-      Some(t) ->
-        mut t = t
-        (((sqlx.query_as "SELECT source, source_id FROM titles WHERE id = ?").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1)))?
-      None -> None
-  mut source: Option[(String, i64)] = _mv73
-  _ifl74 = source.filter (fn (_cp0) = _cp0.0 == app)
-  if (_ifl74.is_some)
-    mut src = ((_ifl74.unwrap)).0
-    mut sid = ((_ifl74.unwrap)).1
+  let Some(mut arr) = (Arr.new state app)? else
+    return Err "$app isn't set up"
+  mut source: Option[(String, i64)] = match q.title_id
+    Some(mut t) ->
+      (((sqlx.query_as "SELECT source, source_id FROM titles WHERE id = ?").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1)))?
+    None -> None
+  if let Some((mut src, mut sid)) = source.filter (fn (pair) = pair.0 == app)
     mut path = if (app == "radarr") == true then "movie/$sid" else "series/$sid"
     mut item = (arr.get path)?
     item["monitored"] = true
     if app == "sonarr"
-      if let Some(_ifb75) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
-        mut seasons = _ifb75
+      if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
         for _s in seasons
           mut s = _s
           mut n = ((s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
@@ -509,71 +439,53 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
     (arr.post "command" cmd)?
     src
     return Ok ()
-  _mv79 = do
-    _ms76 = (q.kind, (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?, (((sqlx.query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
-    mut _mf77 = false
-    mut _mres78: Option[String] = None
-    if not _mf77
-      if ((_ms76.0 == "movie") and (_ms76.1.is_some))
-        mut tmdb = (_ms76.1.unwrap)
-        _mf77 = true
-        _mres78 = Some ("tmdb:$tmdb")
-    if not _mf77
-      if ((_ms76.0 == "series") and (_ms76.2.is_some))
-        mut tvdb = (_ms76.2.unwrap)
-        _mf77 = true
-        _mres78 = Some ("tvdb:$tvdb")
-    if not _mf77
-      _mf77 = true
-      _mres78 = Some (q.name)
-    _mres78.unwrap
-  mut term = _mv79
-  _fmt80 = if (app == "radarr") == true then "movie" else "series"
-  _fmt81 = (form_urlencoded.byte_serialize term.bytes).string.join ""
-  mut found = (arr.get "$_fmt80/lookup?term=$_fmt81")?
-  _opt82 = found.as_array.and_then (fn (a:Array[json.Json]) = a.first)
-  mut item = (if (_opt82.is_some) == true then Ok (_opt82.unwrap) else Err "$app couldn't find ${q.name}")?
+  mut term = match (q.kind, (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?, (((sqlx.query_scalar "SELECT tvdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?)
+    ("movie", Some(mut tmdb), _) -> "tmdb:$tmdb"
+    ("series", _, Some(mut tvdb)) -> "tvdb:$tvdb"
+    _ -> q.name
+  formatted = if (app == "radarr") == true then "movie" else "series"
+  formatted_2 = (form_urlencoded.byte_serialize term.bytes).string.join ""
+  mut found = (arr.get "$formatted/lookup?term=$formatted_2")?
+  let Some(mut item) = found.as_array.and_then (fn (a:Array[json.Json]) = a.first) else
+    return Err "$app couldn't find ${q.name}"
   mut profiles = (arr.get "qualityprofile")?
   mut roots = (arr.get "rootfolder")?
   mut want_profile = state.settings.text "requests.${app}_profile"
   mut want_root = state.settings.text "requests.${app}_root"
-  _ca83 = do
+  arg_val = do
     mut v: json.Json = profiles
     v.as_array ?? []
-  _call84 = _ca83.find fn (p:json.Json)
+  call_res = arg_val.find fn (p:json.Json)
     (not want_profile.is_empty) and (((p.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)).is_some_and (fn (n:String) = n.eq_ignore_ascii_case want_profile))
-  _ca85 = do
+  arg_val_2 = do
     mut v: json.Json = profiles
     v.as_array ?? []
-  _opt86 = (_call84.or_else (fn () = _ca85.first)).and_then (fn (p:json.Json) = p.get_opt "id")
-  mut profile = (if (_opt86.is_some) == true then Ok (_opt86.unwrap) else Err "$app has no quality profile")?
-  _ca87 = do
+  let Some(mut profile) = (call_res.or_else (fn () = arg_val_2.first)).and_then (fn (p:json.Json) = p.get_opt "id") else
+    return Err "$app has no quality profile"
+  arg_val_3 = do
     mut v: json.Json = roots
     v.as_array ?? []
-  _call88 = _ca87.find fn (r:json.Json)
+  call_res_2 = arg_val_3.find fn (r:json.Json)
     (not want_root.is_empty) and (((r.get_opt "path").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some want_root))
-  _ca89 = do
+  arg_val_4 = do
     mut v: json.Json = roots
     v.as_array ?? []
-  _opt90 = (_call88.or_else (fn () = _ca89.first)).and_then (fn (r:json.Json) = r.get_opt "path")
-  mut root = (if (_opt90.is_some) == true then Ok (_opt90.unwrap) else Err "$app has no root folder")?
+  let Some(mut root) = (call_res_2.or_else (fn () = arg_val_4.first)).and_then (fn (r:json.Json) = r.get_opt "path") else
+    return Err "$app has no root folder"
   if state.settings.bool "requests.tag_requests"
     mut who: String = (((sqlx.query_scalar "SELECT username FROM users WHERE id = ?").bind q.user_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
     mut label = "matinee-${who.to_lower}"
     mut tags = (arr.get "tag")?
-    _mv94 = do
-      _ca91 = do
+    mut id = do
+      arg_val_5 = do
         mut v: json.Json = tags
         v.as_array ?? []
-      _call92 = _ca91.find fn (t:json.Json)
+      call_res_3 = arg_val_5.find fn (t:json.Json)
         ((t.get_opt "label").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some label)
-      _m93 = _call92.and_then (fn (t:json.Json) = t.get_opt "id")
-      match _m93
-        Some(id) ->
-          mut id = id
+      match call_res_3.and_then (fn (t:json.Json) = t.get_opt "id")
+        Some(mut id) ->
           id
         None -> (((arr.post "tag" (Dict { "label": label }))?).get "id") ?? json.null_val
-    mut id = _mv94
     if not id.is_null
       item["tags"] = [id]
   item["qualityProfileId"] = profile
@@ -585,8 +497,7 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
     item["minimumAvailability"] = if (min.is_empty) == true then "released" else min
   else
     item["seasonFolder"] = true
-    if let Some(_ifb95) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
-      mut seasons = _ifb95
+    if let Some(mut seasons) = (item.get_mut "seasons").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
       for _s in seasons
         mut s = _s
         mut n = ((s.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
@@ -612,140 +523,116 @@ pub def follow_up state:AppState -> Result[String, String]
     mut q = row_dto r
     mut title = q.title_id
     if title.is_none
-      mut _su96 = NewRequest.default
-      _su96.tmdb_id = r.get_opt_int_by "tmdb_id"
-      _su96.tvdb_id = r.get_opt_int_by "tvdb_id"
-      _su96.imdb_id = r.get_opt_text_by "imdb_id"
-      mut nr = _su96
+      mut updated = NewRequest.default
+      updated.tmdb_id = r.get_opt_int_by "tmdb_id"
+      updated.tvdb_id = r.get_opt_int_by "tvdb_id"
+      updated.imdb_id = r.get_opt_text_by "imdb_id"
+      mut nr = updated
       title = (catalog_id state nr).ok.flatten
-      if let Some(_ifb97) = title
-        mut t = _ifb97
+      if let Some(mut t) = title
         ((((sqlx.query "UPDATE requests SET title_id = ? WHERE id = ?").bind t).bind q.id).execute state.db)?
         if q.for_kid
           mut by: i64 = (r.get_opt_int_by "decided_by") ?? q.user_id
           ((family.grant state by (Some q.user_id) t None None (Some q.id)).map_err (fn (e) = "$e"))?
-    _le98 = title
-    if _le98.is_none
+    let Some(mut t) = title else
       continue
-    mut t = (_le98.unwrap)
     mut has: bool = (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM media_files WHERE title_id = ? AND present = 1)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
     if (has and true)
       (((sqlx.query "UPDATE requests SET status = 'available' WHERE id = ?").bind q.id).execute state.db)?
       ready += 1
       mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
-      mut _su99 = Payload.default
-      _su99.title = "${q.name} is ready"
-      _su99.body = "It's ready to watch."
-      _su99.url = "$base/#title/$t"
-      _su99.tag = Some "request-${q.id}"
-      notify.send state [q.user_id] "request_available" _su99
+      mut updated_2 = Payload.default
+      updated_2.title = "${q.name} is ready"
+      updated_2.body = "It's ready to watch."
+      updated_2.url = "$base/#title/$t"
+      updated_2.tag = Some "request-${q.id}"
+      notify.send state [q.user_id] "request_available" updated_2
   Ok "$ready requests became available"
 
 @derive(FromJson)
 struct LookupQuery
   q: String
 
-def lookup _arg0:State[AppState] user:User q:Query[LookupQuery] -> AppResult[Json[Array[LookupResult]]]
-  mut state = _arg0.inner
+def lookup arg:State[AppState] user:User q:Query[LookupQuery] -> AppResult[Json[Array[LookupResult]]]
+  mut state = arg.inner
   if user.role == Role.Guest
     return Err AppError.Forbidden
   mut term = q.q.trim
   if term.length < 2
     return Ok (Json [])
   mut out: Array[LookupResult] = []
-  for _for100 in [("radarr", "movie"), ("sonarr", "series")]
-    mut app = _for100.0
-    mut kind = _for100.1
-    _le101 = Arr.new state app
-    if not (((_le101.is_ok) and ((_le101.unwrap).is_some)))
-      _le102 = acquire.metadata.search_titles state kind term
-      if _le102.is_err
+  for (mut app, mut kind) in [("radarr", "movie"), ("sonarr", "series")]
+    let Ok(Some(mut arr)) = Arr.new state app else
+      let Ok(mut found) = acquire.metadata.search_titles state kind term else
         continue
-      mut found = (_le102.unwrap)
       for m in found.take 12
-        mut _su103 = LookupResult.default
-        _su103.kind = kind
-        _su103.name = m.title
-        _su103.year = m.year
-        _su103.overview = m.overview
-        _su103.poster = m.poster
-        _su103.certification = m.certification
-        _su103.tmdb_id = m.tmdb_id
-        _su103.tvdb_id = m.tvdb_id
-        _su103.imdb_id = m.imdb_id
-        _su103.seasons = m.seasons.filter (fn (n) = n > 0)
-        out.push _su103
+        mut updated = LookupResult.default
+        updated.kind = kind
+        updated.name = m.title
+        updated.year = m.year
+        updated.overview = m.overview
+        updated.poster = m.poster
+        updated.certification = m.certification
+        updated.tmdb_id = m.tmdb_id
+        updated.tvdb_id = m.tvdb_id
+        updated.imdb_id = m.imdb_id
+        updated.seasons = m.seasons.filter (fn (n) = n > 0)
+        out.push updated
       continue
-    mut arr = ((_le101.unwrap).unwrap)
-    _fmt104 = if (kind == "movie") == true then "movie" else "series"
-    _fmt105 = (form_urlencoded.byte_serialize term.bytes).string.join ""
-    mut path = "$_fmt104/lookup?term=$_fmt105"
-    _le106 = arr.get path
-    if _le106.is_err
+    formatted = if (kind == "movie") == true then "movie" else "series"
+    formatted_2 = (form_urlencoded.byte_serialize term.bytes).string.join ""
+    mut path = "$formatted/lookup?term=$formatted_2"
+    let Ok(mut found) = arr.get path else
       continue
-    mut found = (_le106.unwrap)
     for v in found.as_array.flatten.take 12
-      _tmp107 = fn (k:String)
+      helper = fn (k:String)
         ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      _call108 = ((v.get_opt "images").and_then (fn (_jv:json.Json) = _jv.as_array)).and_then fn (a:Array[json.Json])
+      call_res = ((v.get_opt "images").and_then (fn (_jv:json.Json) = _jv.as_array)).and_then fn (a:Array[json.Json])
         a.find fn (i:json.Json)
           ((i.get_opt "coverType").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some "poster")
-      _call109 = _call108.and_then fn (i:json.Json)
+      call_res_2 = call_res.and_then fn (i:json.Json)
         (i.get_opt "remoteUrl").and_then (fn (_jv:json.Json) = _jv.as_str)
-      mut poster = _call109.map (fn (_s) = "$_s")
-      mut _su110 = LookupResult.default
-      _su110.kind = kind
-      _ca111 = do
+      mut poster = call_res_2.map (fn (_s) = "$_s")
+      mut updated_2 = LookupResult.default
+      updated_2.kind = kind
+      arg_val = do
         mut k: String = "title"
         ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      _su110.name = _ca111
-      _su110.year = ((v.get_opt "year").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (y) = y > 0)
-      _ca112 = do
+      updated_2.name = arg_val
+      updated_2.year = ((v.get_opt "year").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (y) = y > 0)
+      arg_val_2 = do
         mut k: String = "overview"
         ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      _su110.overview = _ca112
-      _su110.poster = poster
-      _ca113 = do
+      updated_2.overview = arg_val_2
+      updated_2.poster = poster
+      arg_val_3 = do
         mut k: String = "certification"
         ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      _su110.certification = _ca113
-      _su110.tmdb_id = ((v.get_opt "tmdbId").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (x) = x > 0)
-      _su110.tvdb_id = ((v.get_opt "tvdbId").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (x) = x > 0)
-      _su110.imdb_id = (((v.get_opt "imdbId").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (x:String) = not x.is_empty)).map (fn (_s) = "$_s")
-      _call115 = ((v.get_opt "seasons").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
-        _call114 = a.filter_map fn (x:json.Json)
+      updated_2.certification = arg_val_3
+      updated_2.tmdb_id = ((v.get_opt "tmdbId").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (x) = x > 0)
+      updated_2.tvdb_id = ((v.get_opt "tvdbId").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (x) = x > 0)
+      updated_2.imdb_id = (((v.get_opt "imdbId").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (x:String) = not x.is_empty)).map (fn (_s) = "$_s")
+      call_res_3 = ((v.get_opt "seasons").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+        call_res_4 = a.filter_map fn (x:json.Json)
           (x.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)
-        _call114.filter (fn (n) = n > 0)
-      _su110.seasons = _call115 ?? []
-      out.push _su110
+        call_res_4.filter (fn (n) = n > 0)
+      updated_2.seasons = call_res_3 ?? []
+      out.push updated_2
   mut viewer = (family.viewer state user)?
   for _r in out
     mut r = _r
-    mut _su116 = NewRequest.default
-    _su116.tmdb_id = r.tmdb_id
-    _su116.tvdb_id = r.tvdb_id
-    _su116.imdb_id = r.imdb_id
-    mut nr = _su116
+    mut updated_3 = NewRequest.default
+    updated_3.tmdb_id = r.tmdb_id
+    updated_3.tvdb_id = r.tvdb_id
+    updated_3.imdb_id = r.imdb_id
+    mut nr = updated_3
     r.title_id = (catalog_id state nr)?
-    _mv120 = do
-      _ms117 = (viewer.filter, r.title_id)
-      mut _mf118 = false
-      mut _mres119: Option[bool] = None
-      if not _mf118
-        if ((_ms117.0.is_none) and (_ms117.1.is_some))
-          _mf118 = true
-          _mres119 = Some (true)
-      if not _mf118
-        if ((_ms117.0.is_some) and (_ms117.1.is_some))
-          mut f = (_ms117.0.unwrap)
-          mut t = (_ms117.1.unwrap)
-          _mf118 = true
-          _mres119 = Some ((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
-      if not _mf118
-        _mf118 = true
-        _mres119 = Some (false)
-      _mres119.unwrap
-    r.allowed = _mv120
+    match_val = match (viewer.filter, r.title_id)
+      (None, Some(_)) -> true
+      (Some(mut f), Some(mut t)) ->
+        (((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      _ -> false
+    r.allowed = match_val
     r.pending = ((((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM requests WHERE user_id = ? AND status IN ('pending', 'approved') AND ((tmdb_id IS NOT NULL AND tmdb_id = ?) OR (tvdb_id IS NOT NULL AND tvdb_id = ?) OR (title_id IS NOT NULL AND title_id = ?)))").bind user.id).bind r.tmdb_id).bind r.tvdb_id).bind r.title_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   Ok (Json out)
 
@@ -760,86 +647,80 @@ test "rating_text"
 ## Someone's limits and what they've used (Seerr-style: per so many days).
 pub def quota_for state:AppState user:User -> AppResult[Quota]
   mut r = (((sqlx.query "SELECT movie_limit, season_limit, quota_days FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional state.db)?
-  _tmp121 = fn (k:String)
+  helper = fn (k:String)
     r.and_then (fn (r) = r.get_opt_int_by k)
-  _tmp122 = fn (k:String)
+  helper_2 = fn (k:String)
     (Some (state.settings.number k)).filter (fn (n) = n > 0)
-  _ca123 = do
+  arg_val = do
     mut k: String = "movie_limit"
     r.and_then (fn (r) = r.get_opt_int_by k)
-  _ca124 = do
+  arg_val_2 = do
     mut k: String = "requests.movie_limit"
     (Some (state.settings.number k)).filter (fn (n) = n > 0)
-  mut movie_limit = _ca123.or_else (fn () = _ca124)
-  _ca125 = do
+  mut movie_limit = arg_val.or_else (fn () = arg_val_2)
+  arg_val_3 = do
     mut k: String = "season_limit"
     r.and_then (fn (r) = r.get_opt_int_by k)
-  _ca126 = do
+  arg_val_4 = do
     mut k: String = "requests.season_limit"
     (Some (state.settings.number k)).filter (fn (n) = n > 0)
-  mut season_limit = _ca125.or_else (fn () = _ca126)
-  _ca127 = do
+  mut season_limit = arg_val_3.or_else (fn () = arg_val_4)
+  arg_val_5 = do
     mut k: String = "quota_days"
     r.and_then (fn (r) = r.get_opt_int_by k)
-  _ca128 = do
+  arg_val_6 = do
     mut k: String = "requests.quota_days"
     (Some (state.settings.number k)).filter (fn (n) = n > 0)
-  _mx129 = (_ca127.or_else (fn () = _ca128)) ?? 7
-  _mx130 = 1
-  mut days = if (_mx129 > _mx130) == true then _mx129 else _mx130
+  max_val = (arg_val_5.or_else (fn () = arg_val_6)) ?? 7
+  max_val_2 = 1
+  mut days = if (max_val > max_val_2) == true then max_val else max_val_2
   mut since = "-$days days"
   mut movies_used: i64 = ((((sqlx.query_scalar "SELECT COUNT(*) FROM requests WHERE user_id = ? AND kind = 'movie' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)").bind user.id).bind since).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   mut seasons_used: i64 = ((((sqlx.query_scalar "SELECT COALESCE(SUM(MAX(1, json_array_length(seasons))), 0) FROM requests WHERE user_id = ? AND kind = 'series' AND status != 'denied' AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)").bind user.id).bind since).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   mut unlimited = (user.role == Role.Owner) or (movie_limit.is_none and season_limit.is_none)
   Ok (Quota { days: days, movies_used: movies_used, movie_limit: movie_limit, seasons_used: seasons_used, season_limit: season_limit, unlimited: unlimited })
 
-def quota _arg0:State[AppState] user:User -> AppResult[Json[Quota]]
-  mut state = _arg0.inner
+def quota arg:State[AppState] user:User -> AppResult[Json[Quota]]
+  mut state = arg.inner
   Ok (Json ((quota_for state user)?))
 
 ## Waiting requests and open problem reports (for the sidebar).
-def badges _arg0:State[AppState] user:User -> AppResult[Json[Badges]]
-  mut state = _arg0.inner
+def badges arg:State[AppState] user:User -> AppResult[Json[Badges]]
+  mut state = arg.inner
   mut manager = (may_approve state user)?
   mut pending: i64 = if (manager) == true then (((sqlx.query_scalar "SELECT COUNT(*) FROM requests WHERE status = 'pending'").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) else 0
   mut issues: i64 = if (manager) == true then (((sqlx.query_scalar "SELECT COUNT(*) FROM issues WHERE status = 'open'").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) else 0
   Ok (Json (Badges { pending_requests: pending, open_issues: issues }))
 
-def delete_request _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[()]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def delete_request arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[()]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
   (((sqlx.query "DELETE FROM requests WHERE id = ?").bind id).execute state.db)?
   Ok (Json ())
 
 ## Send an approved or failed request to the download again.
-def retry _arg0:State[AppState] user:User _arg2:axum.AxumPath[i64] -> AppResult[Json[MediaRequest]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def retry arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[MediaRequest]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   if not ((may_approve state user)?)
     return Err AppError.Forbidden
   mut q = (one state id)?
-  _ms131 = q.status
-  if not ((_ms131 == "failed") or (_ms131 == "approved"))
+  scrutinee = q.status
+  if not ((scrutinee == "failed") or (scrutinee == "approved"))
     return Err (bad "Only approved or failed requests can be tried again.")
-  _m132 = acquire state q
-  mut _mf133 = false
-  if not _mf133
-    if ((_m132.is_ok) and ((_m132.unwrap) == ()))
-      _mf133 = true
+  match acquire state q
+    Ok(()) ->
       (((sqlx.query "UPDATE requests SET status = 'approved', reason = '', attempts = 0 WHERE id = ?").bind id).execute state.db)?
-  if not _mf133
-    match _m132
-      Err(e) ->
-        _mf133 = true
-        ((((sqlx.query "UPDATE requests SET status = 'failed', reason = ? WHERE id = ?").bind "Couldn't start the download: $e").bind id).execute state.db)?
-      _ -> ()
+    Err(e) ->
+      ((((sqlx.query "UPDATE requests SET status = 'failed', reason = ? WHERE id = ?").bind "Couldn't start the download: $e").bind id).execute state.db)?
+    _ -> ()
   Ok (Json ((one state id)?))
 
 ## Brings Seerr's requests and watchlist across, as the owner's.
-def import_seerr _arg0:State[AppState] user:User -> AppResult[Json[String]]
-  mut state = _arg0.inner
+def import_seerr arg:State[AppState] user:User -> AppResult[Json[String]]
+  mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
   mut path = (Path (state.settings.text "requests.seerr_dir")).join "db/db.sqlite3"
@@ -857,62 +738,39 @@ def import_seerr _arg0:State[AppState] user:User -> AppResult[Json[String]]
     if (exists and true)
       skipped += 1
       continue
-    mut _su134 = NewRequest.default
-    _su134.tmdb_id = tmdb
-    _su134.tvdb_id = tvdb
-    _su134.imdb_id = imdb
-    mut nr = _su134
+    mut updated = NewRequest.default
+    updated.tmdb_id = tmdb
+    updated.tvdb_id = tvdb
+    updated.imdb_id = imdb
+    mut nr = updated
     mut title_id = (catalog_id state nr)?
-    _mv135 = do
-      match title_id
-        Some(t) ->
-          mut t = t
-          (((sqlx.query_as "SELECT title, year, poster FROM titles WHERE id = ?").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_opt_int 1, _row.get_opt_text 2)))?
-        None -> ("TMDB ${tmdb ?? 0}", None, None)
-    mut (name, year, poster) = _mv135
+    match_val = match title_id
+      Some(mut t) ->
+        (((sqlx.query_as "SELECT title, year, poster FROM titles WHERE id = ?").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_opt_int 1, _row.get_opt_text 2)))?
+      None -> ("TMDB ${tmdb ?? 0}", None, None)
+    mut (name, year, poster) = match_val
     mut media: i64 = r.get_int_by "media_status"
-    _mv139 = do
-      _ms136 = (r.get_int_by "status", media)
-      mut _mf137 = false
-      mut _mres138: Option[String] = None
-      if not _mf137
-        if ((_ms136.0 == 3))
-          _mf137 = true
-          _mres138 = Some ("denied")
-      if not _mf137
-        if ((_ms136.1 == 5))
-          _mf137 = true
-          _mres138 = Some ("available")
-      if not _mf137
-        if ((_ms136.1 == 4))
-          _mf137 = true
-          _mres138 = Some ("available")
-      if not _mf137
-        if ((_ms136.0 == 1))
-          _mf137 = true
-          _mres138 = Some ("pending")
-      if not _mf137
-        _mf137 = true
-        _mres138 = Some ("approved")
-      _mres138.unwrap
-    mut status = _mv139
-    _call141 = (((r.get_opt_text_by "seasons") ?? "").split ",").filter_map fn (x)
-      _prs140 = x.parse[i64]
-      (if (_prs140.is_some) == true then Ok (_prs140.unwrap) else Err "parse error").ok
-    mut seasons: Array[i64] = _call141
-    _opt142 = r.get_opt_text_by "createdAt"
-    (((((((((((((((sqlx.query "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, seasons, status, follow, created_at, action_token, source)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'seerr')").bind user.id).bind title_id).bind kind).bind tmdb).bind tvdb).bind imdb).bind name).bind year).bind poster).bind (((Ok (seasons.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).bind status).bind (if (_opt142.is_some) == true then _opt142.unwrap else (family.now_text ()))).bind auth.new_token[:24]).execute state.db)?
+    mut status = match (r.get_int_by "status", media)
+      (3, _) -> "denied"
+      (_, 5) | (_, 4) -> "available"
+      (1, _) -> "pending"
+      _ -> "approved"
+    mut seasons: Array[i64] = (((r.get_opt_text_by "seasons") ?? "").split ",").filter_map fn (x)
+      parsed = x.parse[i64]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+    opt_val = r.get_opt_text_by "createdAt"
+    (((((((((((((((sqlx.query "INSERT INTO requests (user_id, title_id, kind, tmdb_id, tvdb_id, imdb_id, name, year, poster, seasons, status, follow, created_at, action_token, source)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'seerr')").bind user.id).bind title_id).bind kind).bind tmdb).bind tvdb).bind imdb).bind name).bind year).bind poster).bind (((Ok (seasons.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).bind status).bind (if (opt_val.is_some) == true then opt_val.unwrap else family.now_text)).bind auth.new_token[:24]).execute state.db)?
     added += 1
   mut watched = 0
   for w in watch
     mut kind = if ((w.get_text_by "mediaType") == "movie") == true then "movie" else "series"
     mut tmdb: Option[i64] = w.get_opt_int_by "tmdbId"
-    mut _su143 = NewRequest.default
-    _su143.tmdb_id = tmdb
-    mut nr = _su143
+    mut updated_2 = NewRequest.default
+    updated_2.tmdb_id = tmdb
+    mut nr = updated_2
     mut title_id = (catalog_id state nr)?
-    _opt144 = w.get_opt_text_by "createdAt"
-    mut n = (((((((((sqlx.query "INSERT OR IGNORE INTO watchlist (user_id, title_id, kind, tmdb_id, name, added_at) VALUES (?, ?, ?, ?, ?, ?)").bind user.id).bind title_id).bind kind).bind tmdb).bind ((w.get_opt_text_by "title") ?? "")).bind (if (_opt144.is_some) == true then _opt144.unwrap else (family.now_text ()))).execute state.db)?).rows_affected
+    opt_val_2 = w.get_opt_text_by "createdAt"
+    mut n = (((((((((sqlx.query "INSERT OR IGNORE INTO watchlist (user_id, title_id, kind, tmdb_id, name, added_at) VALUES (?, ?, ?, ?, ?, ?)").bind user.id).bind title_id).bind kind).bind tmdb).bind ((w.get_opt_text_by "title") ?? "")).bind (if (opt_val_2.is_some) == true then opt_val_2.unwrap else family.now_text)).execute state.db)?).rows_affected
     watched += n
   Ok (Json "Imported $added requests ($skipped already here) and $watched watchlist titles from Seerr")
 

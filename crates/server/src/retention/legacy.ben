@@ -61,11 +61,8 @@ def debrid_client name:String -> bool
 def rdtclient state:AppState dir:Path -> Result[Dict[String, Link], String]
   mut out = Dict {}
   for provider in ["premiumize", "alldebrid"]
-    _le0 = (open_copy state (((dir.join "rdtclient").join provider).join "rdtclient.db"))?
-    if _le0.is_none
+    let Some((mut db, mut _tmp)) = (open_copy state (((dir.join "rdtclient").join provider).join "rdtclient.db"))? else
       continue
-    mut db = ((_le0.unwrap)).0
-    mut _tmp = ((_le0.unwrap)).1
     mut rows = ((sqlx.query "SELECT Hash, Category, RdName, Added FROM Torrents").fetch_all db)?
     for r in rows
       mut hash: String = ((r.get_opt_text_by "Hash") ?? "").to_lower
@@ -83,16 +80,14 @@ def rdtclient state:AppState dir:Path -> Result[Dict[String, Link], String]
 def dropped_root state:AppState dropped:String -> Option[String]
   mut parts: Array[String] = dropped.split "/"
   mut i = (parts.position (fn (p) = p.starts_with "debrid-"))?
-  _tv1 = if ((parts.length > (i + 2))) == true then Some (map_path state (parts[:i + 3].join "/")) else None
-  _tv1
+  if ((parts.length > (i + 2))) == true then Some (map_path state (parts[:i + 3].join "/")) else None
 
 def link_for state:AppState rdt:Dict[String, Link] hash:String client_name:String category:String dropped:Option[String] -> Link
   mut hash = hash.to_lower
   if debrid_client client_name
-    _tmp2 = fn ()
+    helper = fn ()
       Link { hash: hash, client: "rdtclient", category: category, content_path: dropped.and_then (fn (d:String) = dropped_root state d), added_at: None, release: "" }
-    _opt3 = rdt.get hash
-    return _opt3 ?? (Link { hash: hash, client: "rdtclient", category: category, content_path: dropped.and_then (fn (d:String) = dropped_root state d), added_at: None, release: "" })
+    return (rdt.get hash) ?? (Link { hash: hash, client: "rdtclient", category: category, content_path: dropped.and_then (fn (d:String) = dropped_root state d), added_at: None, release: "" })
   Link { hash: hash, client: "qbittorrent", category: category, content_path: None, added_at: None, release: "" }
 
 ## Sonarr or Radarr: the newest import of each library path.
@@ -101,10 +96,8 @@ def arr_history state:AppState db:SqlitePool category:String rdt:Dict[String, Li
   mut out = Dict {}
   for r in rows
     mut data: json.Json = (json.try_parse (r.get_text_by "Data")) ?? json.null_val
-    _le4 = ((data.get_opt "importedPath").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (p:String) = not p.is_empty)
-    if _le4.is_none
+    let Some(mut imported) = ((data.get_opt "importedPath").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (p:String) = not p.is_empty) else
       continue
-    mut imported = (_le4.unwrap)
     mut client = ((data.get_opt "downloadClientName").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
     mut link = link_for state rdt (r.get_text_by "DownloadId") client category ((data.get_opt "droppedPath").and_then (fn (_jv:json.Json) = _jv.as_str))
     link.release = r.get_text_by "SourceTitle"
@@ -123,10 +116,8 @@ def sportarr_history state:AppState db:SqlitePool rdt:Dict[String, Link] -> Resu
   for i in imports
     mut (event, at, part) = (i.get_int_by "EventId", i.get_text_by "ImportedAt", i.get_text_by "Part")
     mut grab = ((grabs.filter (fn (g) = ((g.get_int_by "EventId") == event) and ((g.get_text_by "GrabbedAt") <= at))).filter (fn (g) = (part.is_empty or (g.get_text_by "PartName").is_empty) or ((g.get_text_by "PartName") == part))).next_back
-    _le5 = grab
-    if _le5.is_none
+    let Some(mut g) = grab else
       continue
-    mut g = (_le5.unwrap)
     mut client = ((g.get_opt_int_by "DownloadClientId").and_then (fn (id) = clients.get id)) ?? ""
     mut link = link_for state rdt (g.get_text_by "DownloadId") client "sportarr" None
     link.release = g.get_text_by "Title"
@@ -144,12 +135,10 @@ def keep_tagged state:AppState db:SqlitePool app:String table:String -> Result[A
     return Ok []
   mut rows: Array[(i64, Option[String])] = ((sqlx.query_as "SELECT Id, Tags FROM $table").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_opt_text 1)))?
   mut out = []
-  for _for6 in rows
-    mut id = _for6.0
-    mut tags = _for6.1
+  for (mut id, mut tags) in rows
     mut ids: Array[i64] = (json.try_parse (tags ?? "[]")) ?? []
     if ids.any (fn (t) = keep.contains t)
-      mut title: Option[i64] = ((((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ?").bind app).bind "$id").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+      mut title: Option[i64] = ((((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = ? AND value = ?").bind app).bind "$id").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
       out.extend title
   Ok out
 
@@ -161,17 +150,11 @@ pub def r_import state:AppState -> Result[String, String]
   mut links: Array[(String, Link, String)] = []
   mut keep: Array[i64] = []
   mut apps = []
-  for _for7 in [("sonarr", "sonarr", "Series"), ("radarr", "radarr", "Movies"), ("sportarr", "sportarr", "Leagues")]
-    mut app = _for7.0
-    mut category = _for7.1
-    mut table = _for7.2
-    _le8 = (open_copy state ((dir.join app).join "$app.db"))?
-    if _le8.is_none
+  for (mut app, mut category, mut table) in [("sonarr", "sonarr", "Series"), ("radarr", "radarr", "Movies"), ("sportarr", "sportarr", "Leagues")]
+    let Some((mut db, mut _tmp)) = (open_copy state ((dir.join app).join "$app.db"))? else
       continue
-    mut db = ((_le8.unwrap)).0
-    mut _tmp = ((_le8.unwrap)).1
     mut found = if (app == "sportarr") == true then ((sportarr_history state db rdt)?) else ((arr_history state db category rdt)?)
-    links.extend (found.map (fn (_cp0) = (_cp0.0, _cp0.1, app)))
+    links.extend (found.map (fn ((a, b)) = (a, b, app)))
     keep.extend ((keep_tagged state db app table)?)
     db.close
     apps.push app
@@ -188,10 +171,7 @@ pub def r_import state:AppState -> Result[String, String]
   mut now = datetime.Utc.now.to_rfc3339
   mut tx = state.db.begin?
   mut n = 0
-  for _for9 in links
-    mut path = _for9.0
-    mut l = _for9.1
-    mut app = _for9.2
+  for (mut path, mut l, mut app) in links
     if (not (present.contains path)) or (ours.contains path)
       continue
     (((sqlx.query "DELETE FROM file_downloads WHERE path = ? AND source != 'matinee'").bind path).execute tx)?
@@ -200,8 +180,8 @@ pub def r_import state:AppState -> Result[String, String]
   for t in keep
     (((sqlx.query "UPDATE titles SET keep = 1 WHERE id = ?").bind t).execute tx)?
   tx.commit?
-  _fmt10 = apps.join ", "
-  mut msg = "Read $_fmt10: $n of ${present.length} library files linked to their downloads, ${keep.length} titles kept"
+  formatted = apps.join ", "
+  mut msg = "Read $formatted: $n of ${present.length} library files linked to their downloads, ${keep.length} titles kept"
   state.events.emit ((EventInput.new "cleanup.legacy" matinee_core.Level.Info "cleanup" msg).data (json.from_entries [("links", json.from_i64 n), ("keep", json.from_i64 keep.length)]))
   Ok msg
 

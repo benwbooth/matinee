@@ -72,113 +72,105 @@ def main -> ()
 def run -> Result[(), String]
   mut logs = Logs.init
   mut args: Array[String] = env.args.skip 1
-  _mv9 = do
-    _ms0 = (args.map (fn (_s:String) = _s)).as_slice
-    mut _mf1 = false
-    mut _mres2: Option[Result[(), String]] = None
-    if not _mf1
-      if ((_ms0.length == 0))
-        _mf1 = true
-        _mres2 = Some (serve logs)
-    if not _mf1
-      if ((_ms0.length == 1) and (_ms0[0] == "serve"))
-        _mf1 = true
-        _mres2 = Some (serve logs)
-    if not _mf1
-      if ((_ms0.length == 2) and (_ms0[0] == "reset-password"))
-        mut user = _ms0[1]
-        _mf1 = true
-        _ifv5 = do
-          if fs.stdin.is_terminal
-            mut p = (rpassword.prompt_password "New password: ")?
-            if p != ((rpassword.prompt_password "Again: ")?)
-              return (Err "passwords don't match")
-            p
-          else
-            _ctx4 = (fs.stdin.with_lock (fn (_mg3) = _mg3.lines)).next
-            ((if (_ctx4.is_some) == true then Ok (_ctx4.unwrap) else Err "no password on stdin")?)?
-        mut password = _ifv5
-        mut pool = (open_db Config.from_env.db_url)?
-        (accounts.reset_password pool user password)?
-        print "$user: password set; their devices are signed out"
-        _mres2 = Some (Ok ())
-    if not _mf1
-      if ((_ms0.length >= 3) and (_ms0[0] == "indexer-test"))
-        mut r_def = _ms0[1]
-        mut query = _ms0[2]
-        mut rest = _ms0[3:]
-        _mf1 = true
-        _mres2 = Some (indexer_test r_def query rest)
-    if not _mf1
-      if ((_ms0.length == 2) and (_ms0[0] == "indexers"))
-        mut action = _ms0[1]
-        _mf1 = true
-        _mres2 = Some (indexers_cli logs action)
-    if not _mf1
-      if ((_ms0.length == 2) and (_ms0[0] == "cleanup") and ((_ms0[1] == "import-legacy") or (_ms0[1] == "run")))
-        mut which = _ms0[1]
-        _mf1 = true
-        mut config = Config.from_env
-        mut pool = (open_db config.db_url)?
-        mut state = (AppState.new pool config logs)?
-        mut done = if (which == "run") == true then ((matinee_server.retention.run state)?) else ((matinee_server.retention.legacy.r_import state)?)
-        print "$done"
-        _mres2 = Some (Ok ())
-    if not _mf1
-      if ((_ms0.length == 2) and (_ms0[0] == "acquire") and ((_ms0[1] == "takeover-radarr") or (_ms0[1] == "takeover-sonarr") or (_ms0[1] == "takeover-sportarr")))
-        mut which = _ms0[1]
-        _mf1 = true
-        mut config = Config.from_env
-        mut pool = (open_db config.db_url)?
-        mut state = (AppState.new pool config logs)?
-        _mv6 = do
-          match which
-            "takeover-radarr" -> (matinee_server.acquire.movies.takeover_radarr state)?
-            "takeover-sonarr" -> (matinee_server.acquire.series.takeover_sonarr state)?
-            _ -> (matinee_server.acquire.leagues.takeover_sportarr state)?
-        mut done = _mv6
-        print "$done"
-        print "Restart Matinee so the running server picks up the change."
-        _mres2 = Some (Ok ())
-    if not _mf1
-      if ((_ms0.length == 2) and (_ms0[0] == "check-definitions"))
-        mut dir = _ms0[1]
-        _mf1 = true
-        mut (ok, bad) = (0, 0)
-        for e in (fs.read_dir dir)?
-          mut path = (e?).path
-          _pext7 = path.extension
-          if (if (_pext7.is_empty) == true then None else Some _pext7).is_some_and (fn (x:String) = x == "yml")
-            _m8 = matinee_server.indexers.definition.Definition.parse ((fs.read_text path)?)
-            match _m8
-              Ok(_) ->
-                ok += 1
-              Err(e) ->
-                mut e = e
-                bad += 1
-                print "${path.display}: $e"
-        print "$ok parsed, $bad failed"
-        _mres2 = Some (Ok ())
-    if not _mf1
-      _mf1 = true
-      eprint "$USAGE"
-      process.exit 2
-      _mres2 = Some ()
-    _mres2.unwrap
-  _mv9
+  scrutinee = (args.map (fn (_s:String) = _s)).as_slice
+  mut matched = false
+  mut match_result: Option[Result[(), String]] = None
+  if not matched
+    if ((scrutinee.length == 0))
+      matched = true
+      match_result = Some (serve logs)
+  if not matched
+    if ((scrutinee.length == 1) and (scrutinee[0] == "serve"))
+      matched = true
+      match_result = Some (serve logs)
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "reset-password"))
+      mut user = scrutinee[1]
+      matched = true
+      mut password = do
+        if fs.stdin.is_terminal
+          mut p = (rpassword.prompt_password "New password: ")?
+          if p != ((rpassword.prompt_password "Again: ")?)
+            return (Err "passwords don't match")
+          p
+        else
+          ctx = (fs.stdin.with_lock (fn (guard) = guard.lines)).next
+          ((if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "no password on stdin")?)?
+      mut pool = (open_db Config.from_env.db_url)?
+      (accounts.reset_password pool user password)?
+      print "$user: password set; their devices are signed out"
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length >= 3) and (scrutinee[0] == "indexer-test"))
+      mut r_def = scrutinee[1]
+      mut query = scrutinee[2]
+      mut rest = scrutinee[3:]
+      matched = true
+      match_result = Some (indexer_test r_def query rest)
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "indexers"))
+      mut action = scrutinee[1]
+      matched = true
+      match_result = Some (indexers_cli logs action)
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "cleanup") and ((scrutinee[1] == "import-legacy") or (scrutinee[1] == "run")))
+      mut which = scrutinee[1]
+      matched = true
+      mut config = Config.from_env
+      mut pool = (open_db config.db_url)?
+      mut state = (AppState.new pool config logs)?
+      mut done = if (which == "run") == true then ((matinee_server.retention.run state)?) else ((matinee_server.retention.legacy.r_import state)?)
+      print "$done"
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "acquire") and ((scrutinee[1] == "takeover-radarr") or (scrutinee[1] == "takeover-sonarr") or (scrutinee[1] == "takeover-sportarr")))
+      mut which = scrutinee[1]
+      matched = true
+      mut config = Config.from_env
+      mut pool = (open_db config.db_url)?
+      mut state = (AppState.new pool config logs)?
+      mut done = match which
+        "takeover-radarr" -> (matinee_server.acquire.movies.takeover_radarr state)?
+        "takeover-sonarr" -> (matinee_server.acquire.series.takeover_sonarr state)?
+        _ -> (matinee_server.acquire.leagues.takeover_sportarr state)?
+      print "$done"
+      print "Restart Matinee so the running server picks up the change."
+      match_result = Some (Ok ())
+  if not matched
+    if ((scrutinee.length == 2) and (scrutinee[0] == "check-definitions"))
+      mut dir = scrutinee[1]
+      matched = true
+      mut (ok, bad) = (0, 0)
+      for e in (fs.read_dir dir)?
+        mut path = (e?).path
+        ext = path.extension
+        if (if (ext.is_empty) == true then None else Some ext).is_some_and (fn (x:String) = x == "yml")
+          match matinee_server.indexers.definition.Definition.parse ((fs.read_text path)?)
+            Ok(_) ->
+              ok += 1
+            Err(mut e) ->
+              bad += 1
+              print "${path.display}: $e"
+      print "$ok parsed, $bad failed"
+      match_result = Some (Ok ())
+  if not matched
+    matched = true
+    eprint "$USAGE"
+    process.exit 2
+    match_result = Some ()
+  match_result.unwrap
 
 def serve logs:Logs -> Result[(), String]
   mut config = Config.from_env
-  if let Some(_ifb10) = config.db_file config.db_url
-    mut file = _ifb10
+  if let Some(mut file) = config.db_file config.db_url
     (fs.mkdir_p config.data_dir).ok
     (backup.apply_pending_restore config.data_dir file)?
-  _ctx11 = (open_db config.db_url)
-  mut pool = match _ctx11
+  ctx = (open_db config.db_url)
+  mut pool = match ctx
     Ok(p) -> p
     Err(e) -> return Err "opening ${config.db_url}: $e"
-  _ctx12 = (net.TcpListener.bind config.listen)
-  mut listener = match _ctx12
+  ctx_2 = (net.TcpListener.bind config.listen)
+  mut listener = match ctx_2
     Ok(l) -> l
     Err(e) -> return Err "listening on ${config.listen}: $e"
   log.info "matinee listening on http://${config.listen}"
@@ -207,16 +199,13 @@ def indexers_cli logs:Logs action:String -> Result[(), String]
   mut state = (AppState.new pool config logs)?
   state.indexers.load state
   indexers.seal_existing state
-  _tmp15 = fn (list:Array[matinee_core.ArrSwitch])
+  helper = fn (list:Array[matinee_core.ArrSwitch])
     for a in list
       print "${a.app}:"
-      for _for13 in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
-        mut label = _for13.0
-        mut items = _for13.1
+      for (mut label, mut items) in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
         for i in items
           print "$label: $i"
-      if let Some(_ifb14) = a.error
-        mut e = _ifb14
+      if let Some(mut e) = a.error
         print "  ERROR: $e"
     ()
   match action
@@ -226,62 +215,45 @@ def indexers_cli logs:Logs action:String -> Result[(), String]
       print "${(indexers.import_prowlarr state)?}"
     "test-all" ->
       mut ids: Array[(i64, String)] = ((sqlx.query_as "SELECT id, name FROM indexers WHERE enabled = 1 ORDER BY name").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
-      for _for16 in ids
-        mut id = _for16.0
-        mut name = _for16.1
-        _m17 = indexers.test_one state id
-        match _m17
-          Ok(m) ->
-            mut m = m
+      for (mut id, mut name) in ids
+        match indexers.test_one state id
+          Ok(mut m) ->
             print "ok   $name: $m"
-          Err(e) ->
-            mut e = e
+          Err(mut e) ->
             print "FAIL $name: $e"
     "preview-arrs" ->
-      _ca20 = do
+      do
         mut list: Array[matinee_core.ArrSwitch] = arrs.switch_over state false None
         for a in list
           print "${a.app}:"
-          for _for18 in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
-            mut label = _for18.0
-            mut items = _for18.1
+          for (mut label, mut items) in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
             for i in items
               print "$label: $i"
-          if let Some(_ifb19) = a.error
-            mut e = _ifb19
+          if let Some(mut e) = a.error
             print "  ERROR: $e"
         ()
-      _ca20
     "switch-arrs" ->
-      _ca23 = do
+      do
         mut list: Array[matinee_core.ArrSwitch] = arrs.switch_over state true None
         for a in list
           print "${a.app}:"
-          for _for21 in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
-            mut label = _for21.0
-            mut items = _for21.1
+          for (mut label, mut items) in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
             for i in items
               print "$label: $i"
-          if let Some(_ifb22) = a.error
-            mut e = _ifb22
+          if let Some(mut e) = a.error
             print "  ERROR: $e"
         ()
-      _ca23
     "switch-back" ->
-      _ca26 = do
+      do
         mut list: Array[matinee_core.ArrSwitch] = ((arrs.switch_back_all state None).map_err (fn (e) = "$e"))?
         for a in list
           print "${a.app}:"
-          for _for24 in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
-            mut label = _for24.0
-            mut items = _for24.1
+          for (mut label, mut items) in [("  moves", a.changed), ("  adds", a.added), ("  leaves", a.left)]
             for i in items
               print "$label: $i"
-          if let Some(_ifb25) = a.error
-            mut e = _ifb25
+          if let Some(mut e) = a.error
             print "  ERROR: $e"
         ()
-      _ca26
     _ ->
       return (Err "unknown action $action\n$USAGE")
   Ok ()
@@ -291,49 +263,44 @@ def indexer_test r_def:String query:String rest:Array[String] -> Result[(), Stri
   mut settings = r_def.defaults
   mut ix = engine.Indexer { id: 0, name: r_def.name, r_def: r_def, settings: settings, session: None, pace: None, debug: true, flare: None, clearance: () }
   mut b = (reqwest.Client.builder.timeout (30 * 1000)).user_agent matinee_server.indexers.USER_AGENT
-  if let Ok(_ifb27) = env.var "MATINEE_TEST_PROXY"
-    mut p = _ifb27
+  if let Ok(mut p) = env.var "MATINEE_TEST_PROXY"
     b = b.proxy ((reqwest.all p)?)
   mut http = b.build?
-  mut _su28 = engine.Query.default
-  _su28.keywords = query
-  _su28.mode = "search"
-  mut q = _su28
-  mut _mf29 = false
-  if not _mf29
+  mut updated = engine.Query.default
+  updated.keywords = query
+  updated.mode = "search"
+  mut q = updated
+  mut matched = false
+  if not matched
     if ((rest.length >= 1) and (rest[0] == "movie"))
-      _mf29 = true
+      matched = true
       q.mode = "movie-search"
       q.categories = [2000]
-  if not _mf29
+  if not matched
     if ((rest.length >= 3) and (rest[0] == "tv"))
       mut s = rest[1]
       mut e = rest[2]
-      _mf29 = true
+      matched = true
       q.mode = "tv-search"
       q.categories = [5000]
-      _prs30 = s.parse[i64]
-      q.season = (if (_prs30.is_some) == true then Ok (_prs30.unwrap) else Err "parse error").ok
-      _prs31 = e.parse[i64]
-      q.episode = (if (_prs31.is_some) == true then Ok (_prs31.unwrap) else Err "parse error").ok
-  if not _mf29
-    _mf29 = true
+      parsed = s.parse[i64]
+      q.season = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+      parsed_2 = e.parse[i64]
+      q.episode = (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+  if not matched
+    matched = true
     ()
-  mut t = os_monotonic_ms ()
+  mut t = os_monotonic_ms
   mut rows = (engine.search http ix q)?
-  print "${rows.length} results in ${(os_monotonic_ms ()) - t}"
+  print "${rows.length} results in ${os_monotonic_ms - t}"
   for r in rows.take 8
     print "  ${r.title} | ${r.size} B | S${r.seeders} | hash ${r.infohash} | cats ${r.categories} | dl ${r.download} | resolve ${r.needs_resolve}"
-  if let Some(_ifb32) = rows.find (fn (r) = r.needs_resolve)
-    mut r = _ifb32
-    _m33 = engine.resolve http ix r
-    match _m33
-      Ok(x) ->
-        mut x = x
-        _fmt34 = x.magnet.map (fn (m) = (_ben_arr_take_str (_ben_utf8_chars m) (70 as i64)).string.join "")
-        print "resolved: magnet $_fmt34 download ${x.download}"
-      Err(e) ->
-        mut e = e
+  if let Some(mut r) = rows.find (fn (r) = r.needs_resolve)
+    match engine.resolve http ix r
+      Ok(mut x) ->
+        formatted = x.magnet.map (fn (m) = (_ben_arr_take_str (_ben_utf8_chars m) (70 as i64)).string.join "")
+        print "resolved: magnet $formatted download ${x.download}"
+      Err(mut e) ->
         print "resolve failed: $e"
   Ok ()
 

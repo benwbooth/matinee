@@ -154,6 +154,17 @@ test "live_images_subtitles_stream_backup_torznab_etag_and_logout"
   assert_eq r_img2.status.code 200
   assert_eq r_img2.bytes.unwrap.length img_bytes.length
 
+  ## 0-byte cached resized file is treated as a cache miss and regenerated (never served empty)
+  assert (fs.write_bytes cached_path []).is_ok
+  assert_eq (fs.file_size cached_path) 0
+  r_img_rec = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode tmdb_url}&w=92").r_header "cookie" cookie).send.unwrap
+  assert_eq r_img_rec.status.code 200
+  rec_bytes = r_img_rec.bytes.unwrap
+  assert_eq rec_bytes.length img_bytes.length
+  assert_eq rec_bytes[0] 255
+  assert_eq rec_bytes[1] 216
+  assert_eq (fs.file_size cached_path) img_bytes.length
+
   ## Allowed TVDB host & jf:Items/ path work too
   for ok_url in [tvdb_url, jf_url]
     r_ok = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode ok_url}&w=185").r_header "cookie" cookie).send.unwrap

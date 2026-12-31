@@ -24,13 +24,18 @@ import url
 struct MatineeState
   tx: Channel[String]
   rx: Channel[String]
+  img_tx: Channel[String]
+  img_rx: Channel[String]
 
 static mut M_OBJS: Array[i64] = []
 static mut M_STATES: Array[MatineeState] = []
-static mut M_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
-static mut M_IMG_IN_FLIGHT: Dict[String, bool] = Dict.new ()
-static mut M_IMG_REGISTERED: Dict[String, bool] = Dict.new ()
+static mut M_OBJ_TO_IDX: Dict[i64, i64] = Dict.new
+static mut M_IMG_IN_FLIGHT: Dict[String, bool] = Dict.new
+static mut M_IMG_REGISTERED: Dict[String, bool] = Dict.new
+static mut M_IMG_FAIL_COUNT: Dict[String, i64] = Dict.new
+static mut M_IMG_RETRY_AFTER: Dict[String, i64] = Dict.new
 static mut M_IMG_WORK_TX: Array[Channel[String]] = []
+static mut M_CACHE_IMG_DIR_STR: String = ""
 
 static mut P_OBJS: Array[i64] = []
 static mut P_PLAYERS: Array[mpv.MpvPlayer] = []
@@ -41,7 +46,7 @@ static mut P_PHYS_W: Array[i64] = []
 static mut P_PHYS_H: Array[i64] = []
 static mut P_LAST_POS: Array[f64] = []
 static mut P_LAST_INFO_MS: Array[i64] = []
-static mut P_OBJ_TO_IDX: Dict[i64, i64] = Dict.new ()
+static mut P_OBJ_TO_IDX: Dict[i64, i64] = Dict.new
 
 static mut G_IDLE_WANT: bool = false
 static mut G_IDLE_TX: Array[Channel[String]] = []
@@ -77,13 +82,20 @@ def _host_name -> String
       return n
   "Linux"
 
+def _cache_img_dir_str -> String
+  if M_CACHE_IMG_DIR_STR.is_empty
+    p = _cache_img_dir
+    M_CACHE_IMG_DIR_STR = p.str
+  M_CACHE_IMG_DIR_STR
+
 def _ensure_matinee obj:i64 -> i64
   if M_OBJ_TO_IDX.contains obj
     return M_OBJ_TO_IDX[obj]
   idx = M_OBJS.length
   ch = channel
+  img_ch = channel
   M_OBJS.push obj
-  M_STATES.push (MatineeState { tx: ch.0, rx: ch.1 })
+  M_STATES.push (MatineeState { tx: ch.0, rx: ch.1, img_tx: img_ch.0, img_rx: img_ch.1 })
   M_OBJ_TO_IDX[obj] = idx
   idx
 
@@ -106,6 +118,10 @@ def _set_session obj:i64 server:String token:String me_json:String -> ()
 
 def _send_msg tx:Channel[String] entries:Array[(String, json.Json)] -> ()
   _ = tx.send (json.stringify (json.from_entries entries))
+
+def _send_ui_msg tx:Channel[String] entries:Array[(String, json.Json)] -> ()
+  _ = tx.send (json.stringify (json.from_entries entries))
+  ui.ui_wake_ui
 
 def _init_matinee obj:i64 -> ()
   _ = _ensure_matinee obj
@@ -138,7 +154,7 @@ def m_start r:ui_js.HostReq -> ui_js.Val
         Ok(t) -> t
         Err(_) -> ""
     if tok.is_empty
-      _send_msg tx [
+      _send_ui_msg tx [
         ("kind", json.from_str "start_done"),
         ("server", json.from_str srv_copy),
         ("token", json.from_str ""),
@@ -150,7 +166,7 @@ def m_start r:ui_js.HostReq -> ui_js.Val
     rep = api.call_as "GET" "/api/me" None srv_copy tok
     err_str = if rep.ok or rep.status == 401 then "" else rep.error
     me_str = if rep.ok then (json.stringify rep.data) else ""
-    _send_msg tx [
+    _send_ui_msg tx [
       ("kind", json.from_str "start_done"),
       ("server", json.from_str srv_copy),
       ("token", json.from_str tok),
@@ -166,7 +182,7 @@ def m_probe r:ui_js.HostReq -> ui_js.Val
   tx = M_STATES[idx].tx
   _ = spawn fn () -> ()
     rep = api.call_as "GET" "/api/setup" None srv ""
-    _send_msg tx [
+    _send_ui_msg tx [
       ("kind", json.from_str "async_reply"),
       ("key", json.from_str key),
       ("json", json.from_str rep.to_json)
@@ -217,7 +233,7 @@ def m_sign_in r:ui_js.HostReq -> ui_js.Val
     if final_rep.ok and tok.is_empty
       final_rep = api.Reply { status: 500, data: json.null_val, error: "The server didn't start a session.", cookie: None }
     me_str = if final_rep.ok and (not tok.is_empty) then (json.stringify final_rep.data) else ""
-    _send_msg tx [
+    _send_ui_msg tx [
       ("kind", json.from_str "signin_done"),
       ("key", json.from_str key),
       ("server", json.from_str srv),
@@ -259,7 +275,7 @@ def m_request r:ui_js.HostReq -> ui_js.Val
     rep = api.call method req_path body_opt None
     if not is_long_poll
       api.dec_in_flight
-    _send_msg tx [
+    _send_ui_msg tx [
       ("kind", json.from_str "request_done"),
       ("key", json.from_str key),
       ("status", json.from_i64 rep.status),
@@ -278,7 +294,7 @@ def m_post_form r:ui_js.HostReq -> ui_js.Val
     fields = (json.try_parse fields_raw) ?? json.empty_obj
     rep = api.call_form req_path fields
     api.dec_in_flight
-    _send_msg tx [
+    _send_ui_msg tx [
       ("kind", json.from_str "async_reply"),
       ("key", json.from_str key),
       ("json", json.from_str rep.to_json)
@@ -303,11 +319,11 @@ def _ensure_img_workers idx:i64 -> Channel[String]
   ch = channel
   M_IMG_WORK_TX.push ch.0
   rx = ch.1
-  tx_ui = M_STATES[idx].tx
+  tx_img = M_STATES[idx].img_tx
   mut w: i64 = 0
   while w < 8
     w_rx = rx
-    w_ui = tx_ui
+    w_img = tx_img
     _ = spawn fn () -> ()
       cache_dir = _cache_img_dir
       _ = fs.mkdir_p cache_dir
@@ -318,6 +334,13 @@ def _ensure_img_workers idx:i64 -> Channel[String]
               remote_url = (jv.get "url").to_str
               uri = (jv.get "uri").to_str
               cache_file = (jv.get "path").to_str
+              if (Path cache_file).exists and (fs.file_size cache_file) > 0
+                _send_ui_msg w_img [
+                  ("kind", json.from_str "img_ready"),
+                  ("uri", json.from_str uri),
+                  ("path", json.from_str cache_file)
+                ]
+                continue
               tok = api.get_auth.token
               mut hdrs: Array[String] = []
               if not tok.is_empty
@@ -325,15 +348,27 @@ def _ensure_img_workers idx:i64 -> Channel[String]
               mut opts = http_client.default_options 30000
               opts.connect_timeout_ms = 8000
               resp = http_client.request_with_options "GET" remote_url "" hdrs opts
-              if resp.status >= 200 and resp.status < 300 and (not resp.body.is_empty)
-                tmp = "$cache_file.new"
-                if let Ok(_) = fs.write_text tmp resp.body
-                  _ = fs.rename (Path tmp) (Path cache_file)
-                  _send_msg w_ui [
-                    ("kind", json.from_str "img_ready"),
-                    ("uri", json.from_str uri),
-                    ("path", json.from_str cache_file)
-                  ]
+              mut saved_ok = false
+              if resp.status >= 200 and resp.status < 300 and (not resp.body_bytes.is_empty)
+                tmp = "$cache_file.tmp.${os_monotonic_ms}"
+                if let Ok(_) = fs.write_bytes tmp resp.body_bytes
+                  if let Ok(_) = fs.rename tmp cache_file
+                    saved_ok = true
+                    _send_ui_msg w_img [
+                      ("kind", json.from_str "img_ready"),
+                      ("uri", json.from_str uri),
+                      ("path", json.from_str cache_file)
+                    ]
+                  else
+                    _ = fs.remove_file tmp
+                else
+                  _ = fs.remove_file tmp
+              if not saved_ok
+                _send_ui_msg w_img [
+                  ("kind", json.from_str "img_failed"),
+                  ("uri", json.from_str uri),
+                  ("status", json.from_i64 resp.status)
+                ]
           None ->
             break
     w += 1
@@ -355,14 +390,15 @@ def m_img r:ui_js.HostReq -> ui_js.Val
   remote_url = "$srv/api/img?src=$enc&w=$w"
   h = _hash64 remote_url
   uri = "image://matinee/$h"
-  cache_dir = _cache_img_dir
-  cache_file = (cache_dir.join "$h.img").str
-  if (Path cache_file).exists
-    if not (M_IMG_REGISTERED.contains uri)
-      M_IMG_REGISTERED[uri] = true
-      ui_canvas.register_image_alias uri cache_file
+  if M_IMG_REGISTERED.contains uri
     return ui_js.str uri
-  if not (M_IMG_IN_FLIGHT.contains uri)
+  in_flight = (M_IMG_IN_FLIGHT.contains uri) and M_IMG_IN_FLIGHT[uri]
+  fail_count = if M_IMG_FAIL_COUNT.contains uri then M_IMG_FAIL_COUNT[uri] else 0
+  retry_after = if M_IMG_RETRY_AFTER.contains uri then M_IMG_RETRY_AFTER[uri] else 0
+  now_ms = os_monotonic_ms
+  if (not in_flight) and fail_count < 8 and (retry_after == 0 or now_ms >= retry_after)
+    cache_dir_str = _cache_img_dir_str
+    cache_file = "$cache_dir_str/$h.img"
     M_IMG_IN_FLIGHT[uri] = true
     wtx = _ensure_img_workers idx
     _send_msg wtx [
@@ -396,14 +432,14 @@ def m_set_icon_theme r:ui_js.HostReq -> ui_js.Val
       low == "dark" or low == "breeze-dark" or low == "true" or low == "1"
     _ -> ui_js.truthy arg0
   if ui_canvas.set_icon_theme_dark is_dark
-    ui_core.mark_dirty ()
+    ui_core.mark_dirty
   ui_js.Val.Undef
 
 def m_grab_windows r:ui_js.HostReq -> ui_js.Val
   out_path = ui_js.to_str (ui_js.arg r.args 0)
   if out_path.is_empty
     return ui_js.Val.Undef
-  wins = ui_scene.visible_windows ()
+  wins = ui_scene.visible_windows
   mut w: i64 = -1
   if wins.length > 0
     w = wins[0]
@@ -468,7 +504,7 @@ def m_inhibit_idle r:ui_js.HostReq -> ui_js.Val
     if (not on) and (not G_IDLE_TX.is_empty)
       _ = G_IDLE_TX[0].send "0"
     return ui_js.Val.Undef
-  tx = _ensure_idle_worker ()
+  tx = _ensure_idle_worker
   _ = tx.send (if on then "1" else "0")
   ui_js.Val.Undef
 
@@ -498,7 +534,7 @@ def m_sync_stream_sub r:ui_js.HostReq -> ui_js.Val
   _ = spawn fn () -> ()
     match sub_sync.sync_stream video_url sub_url embedded_sub_idx audio_idx pos_sec duration_sec tok
       Ok(delay_sec) ->
-        _send_msg tx [
+        _send_ui_msg tx [
           ("kind", json.from_str "stream_sync_done"),
           ("req_id", json.from_str req_id),
           ("ok", json.from_bool true),
@@ -506,7 +542,7 @@ def m_sync_stream_sub r:ui_js.HostReq -> ui_js.Val
           ("message", json.from_str (_fmt_sync_msg delay_sec))
         ]
       Err(err_msg) ->
-        _send_msg tx [
+        _send_ui_msg tx [
           ("kind", json.from_str "stream_sync_done"),
           ("req_id", json.from_str req_id),
           ("ok", json.from_bool false),
@@ -779,12 +815,6 @@ pub def pump -> ()
                 key = (v.get "key").to_str
                 rep_json = (v.get "json").to_str
                 ui_core.emit obj "asyncReply" [(ui_js.str key), (ui_js.str rep_json)]
-              elif kind == "img_ready"
-                uri = (v.get "uri").to_str
-                fpath = (v.get "path").to_str
-                M_IMG_REGISTERED[uri] = true
-                ui_canvas.register_image_alias uri fpath
-                ui_core.mark_dirty ()
               elif kind == "stream_sync_done"
                 req_id = (v.get "req_id").to_str
                 ok_b = (v.get "ok").as_bool ?? false
@@ -793,6 +823,46 @@ pub def pump -> ()
                 ui_core.emit obj "streamSyncDone" [(ui_js.str req_id), (ui_js.bool ok_b), (ui_js.num delay_sec), (ui_js.str msg)]
           None ->
             break
+      img_rx = M_STATES[idx].img_rx
+      mut img_ready_count: i64 = 0
+      mut img_guard: i64 = 0
+      while img_guard < 32 and img_ready_count < 5
+        img_guard += 1
+        match img_rx.try_recv
+          Some(raw) ->
+            if let Ok(v) = json.try_parse raw
+              kind = (v.get "kind").to_str
+              if kind == "img_ready"
+                uri = (v.get "uri").to_str
+                fpath = (v.get "path").to_str
+                M_IMG_IN_FLIGHT[uri] = false
+                M_IMG_FAIL_COUNT[uri] = 0
+                M_IMG_RETRY_AFTER[uri] = 0
+                M_IMG_REGISTERED[uri] = true
+                ui_canvas.register_image_alias uri fpath
+                img_ready_count += 1
+              elif kind == "img_failed"
+                uri = (v.get "uri").to_str
+                st = (v.get "status").as_i64 ?? 0
+                M_IMG_IN_FLIGHT[uri] = false
+                prev_fc = if M_IMG_FAIL_COUNT.contains uri then M_IMG_FAIL_COUNT[uri] else 0
+                fc = prev_fc + 1
+                M_IMG_FAIL_COUNT[uri] = fc
+                mut cooldown_ms: i64 = 3000
+                if st == 404 or st == 400 or st == 403
+                  cooldown_ms = 60000
+                else
+                  mut shift: i64 = fc - 1
+                  if shift > 4
+                    shift = 4
+                  cooldown_ms = 3000 << shift
+                M_IMG_RETRY_AFTER[uri] = os_monotonic_ms + cooldown_ms
+          None ->
+            break
+      if img_ready_count > 0
+        ui_core.mark_dirty
+      if img_ready_count >= 5
+        ui.ui_wake_ui
     idx += 1
 
   mut pi: i64 = 0
@@ -803,7 +873,7 @@ pub def pump -> ()
       changed = mpv.drain p
       mut info_flushed = false
       if p.info_dirty
-        now_ms = os_monotonic_ms ()
+        now_ms = os_monotonic_ms
         if P_LAST_INFO_MS[pi] == 0 or (now_ms - P_LAST_INFO_MS[pi]) >= 500
           if mpv.flush_info p
             P_LAST_INFO_MS[pi] = now_ms
@@ -819,9 +889,9 @@ pub def pump -> ()
         _sync_mpv_props obj p pi
       if got_frame
         P_FRAME_GEN[pi] = P_FRAME_GEN[pi] + 1
-        ui_core.mark_dirty ()
+        ui_core.mark_dirty
         if ((env.get "MATINEE_BENCH_STATS") ?? "") == "1"
-          now_b = os_monotonic_ms ()
+          now_b = os_monotonic_ms
           eprintln "MATINEE_BENCH ms=$now_b gl_mode=${p.gl_mode} frame=${p.frame_w}x${p.frame_h} phys=${P_PHYS_W[pi]}x${P_PHYS_H[pi]} gen=${P_FRAME_GEN[pi]} pos=${p.position}"
       for ev in evts
         if ev.kind == "mpv_event"

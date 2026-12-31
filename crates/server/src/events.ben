@@ -36,15 +36,15 @@ impl EventInput
     EventInput { kind: kind, level: level, source: source, message: message, user_id: None, data: json.null_val }
 
   ## The account that did it (or that it happened to).
-  pub def by self_in:EventInput user_id:i64 -> EventInput
-    mut self = self_in
-    self.user_id = Some user_id
-    self
+  pub def by self user_id:i64 -> EventInput
+    mut ev = self
+    ev.user_id = Some user_id
+    ev
 
-  pub def data self_in:EventInput data:json.Json -> EventInput
-    mut self = self_in
-    self.data = data
-    self
+  pub def data self data:json.Json -> EventInput
+    mut ev = self
+    ev.data = data
+    ev
 
   pub def kind self -> String
     self.kind
@@ -56,8 +56,8 @@ pub struct Events
 
 impl Events
   pub def new db:SqlitePool -> Events
-    _ch0 = make_chan[i64] 0
-    Events { db: db, live: (_ch0, _ch0).0 }
+    chan = make_chan[i64] 0
+    Events { db: db, live: (chan, chan).0 }
 
   ## Store and broadcast. A failure to store is logged, never passed on:
   ## reporting something must not make the thing itself fail.
@@ -69,26 +69,17 @@ impl Events
     mut msg_s = input.message
     mut data_s = json.stringify input.data
     mut stored = ((((((((sqlx.query "INSERT INTO events (at, kind, level, source, message, user_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)").bind "$at").bind "$kind_s").bind "$level_s").bind "$source_s").bind "$msg_s").bind input.user_id).bind "$data_s").execute self.db
-    _mv1 = do
-      match stored
-        Ok(r) ->
-          mut r = r
-          r.last_insert_rowid
-        Err(e) ->
-          mut e = e
-          log.error "couldn't record event $kind_s: $e"
-          0
-    mut id = _mv1
-    _mv3 = do
-      _m2 = input.user_id
-      match _m2
-        Some(uid) ->
-          mut uid = uid
-          (((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind uid).fetch_optional_as self.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).ok.flatten
-        None -> None
-    mut user_name = _mv3
-    _m4 = input.level
-    match _m4
+    mut id = match stored
+      Ok(mut r) ->
+        r.last_insert_rowid
+      Err(mut e) ->
+        log.error "couldn't record event $kind_s: $e"
+        0
+    mut user_name = match input.user_id
+      Some(mut uid) ->
+        (((sqlx.query_scalar "SELECT display_name FROM users WHERE id = ?").bind uid).fetch_optional_as self.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).ok.flatten
+      None -> None
+    match input.level
       Level.Error ->
         log.error "kind=$kind_s $msg_s"
       Level.Warning ->
@@ -137,16 +128,16 @@ impl EventRow
   pub def from_row r:sqlite.Row -> Result[EventRow, String]
     Ok (EventRow { id: r.get_int_by "id", at: r.get_text_by "at", kind: r.get_text_by "kind", level: r.get_text_by "level", source: r.get_text_by "source", message: r.get_text_by "message", user_id: r.get_opt_int_by "user_id", user_name: r.get_opt_text_by "user_name", data: r.get_text_by "data" })
 
-def history _arg0:State[AppState] _owner:Owner _arg2:Query[HistoryQuery] -> AppResult[Json[HistoryPage]]
-  mut state = _arg0.inner
-  mut q = _arg2.inner
-  _cl5 = q.limit ?? 100
-  mut limit = if (_cl5 < 1) == true then 1 else (if (_cl5 > 500) == true then 500 else _cl5)
+def history arg:State[AppState] _owner:Owner arg_2:Query[HistoryQuery] -> AppResult[Json[HistoryPage]]
+  mut state = arg.inner
+  mut q = arg_2.inner
+  clamped_in = q.limit ?? 100
+  mut limit = if (clamped_in < 1) == true then 1 else (if (clamped_in > 500) == true then 500 else clamped_in)
   mut min_level = (q.level.and_then Level.parse) ?? Level.Info
   mut levels: Array[String] = ([Level.Info, Level.Warning, Level.Error].filter (fn (l) = l >= min_level)).map Level.as_str
   mut sql = "SELECT e.id, e.at, e.kind, e.level, e.source, e.message, e.user_id, u.display_name AS user_name, e.data\n         FROM events e LEFT JOIN users u ON u.id = e.user_id WHERE e.id < ?"
-  _fmt6 = ["?"; levels.length].join ", "
-  sql += " AND e.level IN ($_fmt6)"
+  formatted = ["?"; levels.length].join ", "
+  sql += " AND e.level IN ($formatted)"
   if q.kind.is_some
     sql += " AND e.kind LIKE ? ESCAPE '\\'"
   if q.source.is_some
@@ -154,35 +145,32 @@ def history _arg0:State[AppState] _owner:Owner _arg2:Query[HistoryQuery] -> AppR
   if q.q.is_some
     sql += " AND e.message LIKE ? ESCAPE '\\'"
   sql += " ORDER BY e.id DESC LIMIT ?"
-  _tmp7 = fn (s_in:String)
+  helper = fn (s_in:String)
     mut s = s_in
     ((s.replace "\\" "\\\\").replace "%" "\\%").replace "_" "\\_"
   mut query = (sqlx.query_as sql).bind (q.before ?? 9223372036854775807)
   for l in levels
     query = query.bind l
-  if let Some(_ifb8) = q.kind
-    mut k = _ifb8
-    _ca9 = do
+  if let Some(mut k) = q.kind
+    arg_val = do
       mut s: String = k
       ((s.replace "\\" "\\\\").replace "%" "\\%").replace "_" "\\_"
-    query = query.bind "$_ca9%"
-  if let Some(_ifb10) = q.source
-    mut s = _ifb10
+    query = query.bind "$arg_val%"
+  if let Some(mut s) = q.source
     query = query.bind s
-  if let Some(_ifb11) = q.q
-    mut t = _ifb11
-    _ca12 = do
+  if let Some(mut t) = q.q
+    arg_val_2 = do
       mut s: String = t
       ((s.replace "\\" "\\\\").replace "%" "\\%").replace "_" "\\_"
-    query = query.bind "%$_ca12%"
+    query = query.bind "%$arg_val_2%"
   mut rows = ((query.bind (limit + 1)).fetch_all_as state.db EventRow.from_row)?
   mut more = (trunc_i64 rows.length) > limit
   rows.truncate (trunc_i64 limit)
   Ok (Json (HistoryPage { events: rows.map (fn (r) = Event { id: r.id, at: r.at, kind: r.kind, level: (Level.parse r.level) ?? Level.Info, source: r.source, message: r.message, user_id: r.user_id, user_name: r.user_name, data: (json.try_parse r.data) ?? json.null_val }), more: more }))
 
 ## Live events for the owner's open pages.
-def live _arg0:State[AppState] _owner:Owner ws:WebSocketUpgrade -> Response
-  mut state = _arg0.inner
+def live arg:State[AppState] _owner:Owner ws:WebSocketUpgrade -> Response
+  mut state = arg.inner
   mut rx = state.events.subscribe
   ws.on_upgrade (fn (socket) = forward socket rx)
 
@@ -190,30 +178,28 @@ def forward socket:WebSocket rx_in:Channel[Event] -> ()
   mut rx = rx_in
   mut (tx, incoming) = socket.split
   while true
-    _rcv13 = rx.recv
-    mut event = if (_rcv13.is_some) == true then Ok (_rcv13.unwrap) else Err "closed"
-    mut _mf14 = false
-    if not _mf14
+    received = rx.recv
+    mut event = if (received.is_some) == true then Ok (received.unwrap) else Err "closed"
+    mut matched = false
+    if not matched
       if (event.is_ok)
         mut event = (event.unwrap)
-        _mf14 = true
-        _le15 = Ok (event.to_json)
-        if _le15.is_err
+        matched = true
+        let Ok(mut text) = Ok (event.to_json) else
           continue
-        mut text = (_le15.unwrap)
         if (tx.send (Message.Text text)).is_err
           break
-    if not _mf14
+    if not matched
       match event
-        Err(_vp16) ->
-          _mf14 = true
+        Err(inner) ->
+          matched = true
           if (tx.send (Message.Text "{\"lagged\":true}")).is_err
             break
         _ -> ()
-    if not _mf14
+    if not matched
       match event
-        Err(_vp17) ->
-          _mf14 = true
+        Err(inner_2) ->
+          matched = true
           break
         _ -> ()
   socket_close tx

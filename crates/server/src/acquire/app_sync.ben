@@ -54,12 +54,10 @@ struct Hit
 pub static mut LAST_RSS: Mutex[Option[String]] = Mutex.new None
 ## off, shadow or matinee, for a kind of title.
 pub def mode state:AppState kind:String -> String
-  _mv0 = do
-    match kind
-      "movie" -> "acquire.movie_mode"
-      "sports" -> "acquire.sports_mode"
-      _ -> "acquire.series_mode"
-  mut key = _mv0
+  mut key = match kind
+    "movie" -> "acquire.movie_mode"
+    "sports" -> "acquire.sports_mode"
+    _ -> "acquire.series_mode"
   state.settings.text key
 
 def any_on state:AppState -> bool
@@ -79,20 +77,15 @@ struct Pick
 def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
   mut hits: Array[Hit] = []
   for r in releases
-    _le1 = cat.match_release r.title
-    if _le1.is_none
+    let Some((mut tid, mut eps)) = cat.match_release r.title else
       continue
-    mut tid = ((_le1.unwrap)).0
-    mut eps = ((_le1.unwrap)).1
     if queue.blocklisted state tid r
       continue
-    _le2 = cat.titles.get tid
-    if _le2.is_none
+    let Some(mut t) = cat.titles.get tid else
       continue
-    mut t = (_le2.unwrap)
     if (mode state t.kind) == "off"
       continue
-    _ifv3 = do
+    mut wants: Array[Option[Want]] = do
       if eps.is_empty
         [cat.movie_want t]
       elif t.kind == "sports"
@@ -100,7 +93,6 @@ def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
         (eps.filter_map (fn (e) = cat.episodes.get e)).map (fn (e) = cat.sports_want e part true)
       else
         (eps.filter_map (fn (e) = cat.episodes.get e)).map (fn (e) = cat.episode_want e)
-    mut wants: Array[Option[Want]] = _ifv3
     if not (wants.any Option.is_some)
       continue
     mut existing: Array[ReleaseDecision] = []
@@ -108,21 +100,20 @@ def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
       mut covered: Array[catalog.Episode] = (eps.filter_map (fn (e) = cat.episodes.get e)).filter (fn (e) = e.aired and (e.season > 0))
       if covered.any (fn (e:catalog.Episode) = not e.monitored)
         continue
-      _call4 = (eps.zip wants).filter fn (_cp0)
-        mut e = _cp0.0
+      call_res = (eps.zip wants).filter fn (pair)
+        mut e = pair.0
         (cat.episodes.get e).is_some_and (fn (x) = x.aired and x.monitored)
-      mut aired: Array[Option[Want]] = _call4.map (fn (_cp0) = _cp0.1)
+      mut aired: Array[Option[Want]] = call_res.map (fn (pair) = pair.1)
       if aired.any (fn (w:Option[Want]) = w.is_none)
         continue
       existing = covered.filter_map (fn (e:catalog.Episode) = cat.episode_file_decision e)
     else
-      _call5 = wants.flatten.filter_map fn (w:Want)
+      call_res_2 = wants.flatten.filter_map fn (w:Want)
         match w
-          Want.Upgrade(d) ->
-            mut d = d
+          Want.Upgrade(mut d) ->
             Some d
           Want.Missing -> None
-      existing.extend _call5
+      existing.extend call_res_2
     mut missing = wants.flatten.any (fn (w:Want) = w == Want.Missing)
     hits.push (Hit { release: r, title_id: tid, episode_ids: eps, existing: existing, reason: if (missing) == true then "missing" else "upgrade" })
   if hits.is_empty
@@ -131,25 +122,21 @@ def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
   indexers.mark_cached state sources
   mut best: Dict[(i64, Array[i64]), (Pick, Candidate)] = Dict {}
   mut counts: Dict[(i64, Array[i64]), i64] = Dict {}
-  for _for6 in hits.zip sources
-    mut h = _for6.0
-    mut s = _for6.1
+  for (mut h, mut s) in hits.zip sources
     mut t = cat.titles[h.title_id]
-    _le7 = cat.profile t
-    if _le7.is_none
+    let Some(mut profile) = cat.profile t else
       continue
-    mut profile = (_le7.unwrap)
     mut runtime = ((h.episode_ids.first.and_then (fn (e) = cat.episodes.get e)).and_then (fn (e) = e.runtime)).or_else (fn () = t.runtime)
-    mut _su8 = Candidate.default
-    _su8.title = h.release.title
-    _su8.size = h.release.size
-    _su8.kind = if (t.kind == "movie") == true then "movie" else "series"
-    _su8.runtime = runtime
-    _su8.episodes = if ((not h.episode_ids.is_empty)) == true then Some (trunc_i64 h.episode_ids.length) else None
-    _su8.cached = s.cached
-    _su8.seeders = h.release.seeders
-    _su8.min_seeders = Some 1
-    mut c = _su8
+    mut updated = Candidate.default
+    updated.title = h.release.title
+    updated.size = h.release.size
+    updated.kind = if (t.kind == "movie") == true then "movie" else "series"
+    updated.runtime = runtime
+    updated.episodes = if ((not h.episode_ids.is_empty)) == true then Some (trunc_i64 h.episode_ids.length) else None
+    updated.cached = s.cached
+    updated.seeders = h.release.seeders
+    updated.min_seeders = Some 1
+    mut c = updated
     mut d = engine.decide cat.rules profile c None
     for ex in h.existing
       mut one = engine.decide cat.rules profile c (Some ex)
@@ -161,36 +148,23 @@ def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
     (counts.entry key).or_default += 1
     if not d.accepted
       continue
-    _mv12 = do
-      _ms9 = best.get key
-      mut _mf10 = false
-      mut _mres11: Option[bool] = None
-      if not _mf10
-        if (_ms9.is_some)
-          mut old = ((_ms9.unwrap)).0
-          mut oc = ((_ms9.unwrap)).1
-          _mf10 = true
-          _mres11 = Some ((engine.better (d, c) (old.decision, oc)) == 1)
-      if not _mf10
-        if (_ms9.is_none)
-          _mf10 = true
-          _mres11 = Some (true)
-      _mres11.unwrap
-    mut better = _mv12
+    mut better = match best.get key
+      Some((mut old, mut oc)) -> (engine.better (d, c) (old.decision, oc)) == 1
+      None -> true
+      _ -> panic "non-exhaustive match"
     if (better and true)
       best.insert key (Pick { title_id: h.title_id, episode_ids: h.episode_ids, reason: h.reason, release: h.release, decision: d, cached: s.cached, candidates: 0 }, c)
-  _call13 = best.map fn (_cp0)
-    mut k = _cp0.0
-    mut p = (_cp0.1).0
-    mut c = (_cp0.1).1
+  mut all: Array[(Pick, Candidate)] = best.map fn (pair)
+    mut k = pair.0
+    mut p = (pair.1).0
+    mut c = (pair.1).1
     p.candidates = (counts.get k) ?? 0
     (p, c)
-  mut all: Array[(Pick, Candidate)] = _call13
   all.sort_by (fn (a, b) = engine.better (b.0.decision, b.1) (a.0.decision, a.1))
   mut taken: Set[(i64, i64)] = Set {}
   mut out = []
-  for _for14 in all
-    mut p = _for14.0
+  for entry_2 in all
+    mut p = entry_2.0
     mut keys: Array[(i64, i64)] = if (p.episode_ids.is_empty) == true then [(p.title_id, 0)] else (p.episode_ids.map (fn (e) = (p.title_id, e)))
     if keys.any (fn (k:(i64, i64)) = taken.contains k)
       continue
@@ -204,8 +178,7 @@ def act state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64)
   mut (recorded, grabbed) = (0, 0)
   mut since = (datetime.Utc.now.sub_duration (TimeDelta.days 3)).to_rfc3339
   for p in picks
-    _opt15 = Ok (p.episode_ids.to_json)
-    mut eps = _opt15 ?? "[]"
+    mut eps = (Ok (p.episode_ids.to_json)) ?? "[]"
     mut best_before: Option[i64] = (((((sqlx.query_scalar "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ?\n             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))").bind p.title_id).bind eps).bind since).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
     if best_before.is_some_and (fn (b) = b >= p.decision.score)
       continue
@@ -218,29 +191,23 @@ def act state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64)
       log.info "not downloading ${p.release.title}: it would go below the free-space floor"
       continue
     mut grab_info = None
-    _ifv17 = do
+    branch_val = do
       if (live and true)
-        _m16 = grab state link p.cached kind
-        match _m16
-          Ok(g) ->
-            mut g = g
+        match grab state link p.cached kind
+          Ok(mut g) ->
             grabbed += 1
             mut m = g.message
             grab_info = Some g
             ("grabbed", Some m)
-          Err(e) ->
-            mut e = e
+          Err(mut e) ->
             ("failed", Some "$e")
       else
         ("shadow", None)
-    mut (action, message) = _ifv17
+    mut (action, message) = branch_val
     mut r = ((((((((((((((((((sqlx.query_scalar "INSERT OR IGNORE INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind datetime.Utc.now.to_rfc3339).bind p.title_id).bind eps).bind via).bind action).bind p.reason).bind p.release.title).bind p.release.indexer_id).bind p.release.indexer).bind p.decision.quality).bind p.decision.score).bind p.cached).bind (trunc_i64 p.release.size)).bind p.release.seeders).bind ((Ok (link.to_json)) ?? "")).bind p.candidates).bind message).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))
-    _ifl18 = r
-    if ((_ifl18.is_ok) and ((_ifl18.unwrap).is_some))
-      mut decision_id = ((_ifl18.unwrap).unwrap)
+    if let Ok(Some(mut decision_id)) = r
       recorded += 1
-      if let Some(_ifb19) = grab_info
-        mut g = _ifb19
+      if let Some(mut g) = grab_info
         queue.track state decision_id p.title_id p.episode_ids p.release.title p.release.indexer_id p.decision.quality g
   (recorded, grabbed)
 
@@ -255,61 +222,27 @@ pub struct Grab
 ## so) or qBittorrent (also when Premiumize refuses it).
 pub def grab state:AppState src:SourceRef cached:bool kind:String -> Result[Grab, String]
   mut (magnet, file, hash) = (indexers.fetch_release state src "matinee")?
-  _mv20 = do
-    match kind
-      "movie" -> "matinee-movies"
-      "sports" -> "matinee-sports"
-      _ -> "matinee-tv"
-  mut category = _mv20
+  mut category = match kind
+    "movie" -> "matinee-movies"
+    "sports" -> "matinee-sports"
+    _ -> "matinee-tv"
   mut premiumize = cached or ((state.settings.text "acquire.uncached_route") != "qbittorrent")
   if (premiumize and true)
     if not (debrid.key state).is_empty
-      _call21 = magnet.or_else fn ()
+      call_res = magnet.or_else fn ()
         hash.map (fn (h) = "magnet:?xt=urn:btih:$h")
-      _ifl22 = _call21
-      if (_ifl22.is_some)
-        mut link = (_ifl22.unwrap)
-        mut owner: i64 = (((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?) ?? 0
-        _m23 = downloads.add_debrid state owner link hash category false false
-        mut _mf24 = false
-        if not _mf24
-          if (_m23.is_ok)
-            mut message = (_m23.unwrap)
-            _mf24 = true
-            return Ok (Grab { message: message, route: "premiumize", hash: hash })
-        if not _mf24
-          match _m23
-            Err(e) ->
-              if (cached)
-                _mf24 = true
-                return Err e
-            _ -> ()
-        if not _mf24
-          match _m23
-            Err(e) ->
-              _mf24 = true
-              log.warn "Premiumize refused $link: $e; sending it to qBittorrent"
-            _ -> ()
-  _mv28 = do
-    _ms25 = (file, magnet)
-    mut _mf26 = false
-    mut _mres27: Option[String] = None
-    if not _mf26
-      if ((_ms25.0.is_some))
-        mut bytes = (_ms25.0.unwrap)
-        _mf26 = true
-        (torrent_stream.add_torrent_file state bytes [("category", category)])?
-        _mres27 = Some ("Added to qBittorrent")
-    if not _mf26
-      if ((_ms25.0.is_none) and (_ms25.1.is_some))
-        mut m = (_ms25.1.unwrap)
-        _mf26 = true
-        _mres27 = Some ((downloads.add_qbit state m category)?)
-    if not _mf26
-      _mf26 = true
-      return (Err "that release has no link")
-    _mres27.unwrap
-  mut message = _mv28
+      if let Some(mut link) = call_res
+        mut owner: i64 = (((sqlx.query_scalar "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) ?? 0
+        match downloads.add_debrid state owner link hash category false false
+          Ok(mut message) -> return Ok (Grab { message: message, route: "premiumize", hash: hash })
+          Err(e) if cached -> return Err e
+          Err(e) -> log.warn "Premiumize refused $link: $e; sending it to qBittorrent"
+  mut message = match (file, magnet)
+    (Some(mut bytes), _) ->
+      (torrent_stream.add_torrent_file state bytes [("category", category)])?
+      "Added to qBittorrent"
+    (None, Some(mut m)) -> (downloads.add_qbit state m category)?
+    _ -> return (Err "that release has no link")
   Ok (Grab { message: message, route: "qbittorrent", hash: hash })
 
 ## The RSS check: every indexer's newest releases, judged against what's wanted.
@@ -319,83 +252,80 @@ pub def rss state:AppState -> Result[String, String]
   mut cat = (catalog.load state)?
   mut queries: Array[Query] = []
   if ((mode state "series") != "off") or ((mode state "sports") != "off")
-    mut _su29 = Query.default
-    _su29.mode = "tv-search"
-    _su29.categories = [5000]
-    queries.push _su29
+    mut updated = Query.default
+    updated.mode = "tv-search"
+    updated.categories = [5000]
+    queries.push updated
   if (mode state "movie") != "off"
-    mut _su30 = Query.default
-    _su30.mode = "movie-search"
-    _su30.categories = [2000]
-    queries.push _su30
+    mut updated_2 = Query.default
+    updated_2.mode = "movie-search"
+    updated_2.categories = [2000]
+    queries.push updated_2
   mut (found, errors, searched) = indexers.search_with state queries (SearchOpts { purpose: Purpose.Rss, source: "matinee", only: None })
   mut n = found.length
   mut picks = consider state cat found
   mut (recorded, grabbed) = act state cat picks "rss"
   LAST_RSS.set (Some datetime.Utc.now.to_rfc3339)
-  _fmt31 = if (errors.is_empty) == true then "" else " (${errors.length} failed)"
-  _fmt32 = if (grabbed > 0) == true then ", $grabbed downloading" else ""
-  Ok "$n new releases from ${searched.length} indexers$_fmt31; $recorded picks$_fmt32"
+  formatted = if (errors.is_empty) == true then "" else " (${errors.length} failed)"
+  formatted_2 = if (grabbed > 0) == true then ", $grabbed downloading" else ""
+  Ok "$n new releases from ${searched.length} indexers$formatted; $recorded picks$formatted_2"
 
 def queries_for cat:Catalog t:catalog.Title eps:Array[catalog.Episode] season_pack:bool -> Array[Query]
   mut words = search_words t.title
   if t.kind == "movie"
-    mut _su33 = Query.default
-    _su33.keywords = (t.year.map (fn (y) = "$words $y")) ?? words
-    _su33.mode = "movie-search"
-    _su33.imdb = t.imdb
-    _su33.tmdb = t.tmdb
-    _su33.year = t.year
-    _su33.categories = [2000]
-    return [_su33]
+    mut updated = Query.default
+    updated.keywords = (t.year.map (fn (y) = "$words $y")) ?? words
+    updated.mode = "movie-search"
+    updated.imdb = t.imdb
+    updated.tmdb = t.tmdb
+    updated.year = t.year
+    updated.categories = [2000]
+    return [updated]
   if t.kind == "sports"
     mut out: Array[Query] = []
     for e in eps.take 3
       for term in sports.search_terms e.name
-        mut _su34 = Query.default
-        _su34.keywords = term
-        _su34.mode = "search"
-        _su34.categories = [5060, 5000]
-        out.push _su34
+        mut updated_2 = Query.default
+        updated_2.keywords = term
+        updated_2.mode = "search"
+        updated_2.categories = [5060, 5000]
+        out.push updated_2
     return out
   mut anime = t.series_type == "anime"
-  mut _su35 = Query.default
-  _su35.keywords = words
-  _su35.mode = "tv-search"
-  _su35.imdb = t.imdb
-  _su35.tvdb = t.tvdb
-  _su35.categories = (if (anime) == true then [5000, 5070] else [5000])
-  mut base = _su35
+  mut updated_3 = Query.default
+  updated_3.keywords = words
+  updated_3.mode = "tv-search"
+  updated_3.imdb = t.imdb
+  updated_3.tvdb = t.tvdb
+  updated_3.categories = (if (anime) == true then [5000, 5070] else [5000])
+  mut base = updated_3
   mut out: Array[Query] = []
   if (season_pack and true)
-    if let Some(_ifb36) = eps.first
-      mut e = _ifb36
-      mut _su37 = base
-      _su37.season = Some e.season
-      out.push _su37
+    if let Some(mut e) = eps.first
+      mut updated_4 = base
+      updated_4.season = Some e.season
+      out.push updated_4
   for e in eps.take 3
     if (anime and true)
-      if let Some(_ifb38) = e.absolute
-        mut a = _ifb38
-        mut _su39 = Query.default
-        _su39.keywords = "$words ${_ben_fmt_dec (a as i64) 2}"
-        _su39.mode = "search"
-        _su39.categories = [5070, 5000]
-        out.push _su39
+      if let Some(mut a) = e.absolute
+        mut updated_5 = Query.default
+        updated_5.keywords = "$words ${_ben_fmt_dec (a as i64) 2}"
+        updated_5.mode = "search"
+        updated_5.categories = [5070, 5000]
+        out.push updated_5
     if t.series_type == "daily"
-      if let Some(_ifb40) = e.air_date
-        mut d = _ifb40
-        mut _su41 = Query.default
-        _fmt42 = d.replace "-" " "
-        _su41.keywords = "$words $_fmt42"
-        _su41.mode = "search"
-        _su41.categories = [5000]
-        out.push _su41
+      if let Some(mut d) = e.air_date
+        mut updated_6 = Query.default
+        formatted = d.replace "-" " "
+        updated_6.keywords = "$words $formatted"
+        updated_6.mode = "search"
+        updated_6.categories = [5000]
+        out.push updated_6
         continue
-    mut _su43 = base
-    _su43.season = Some e.season
-    _su43.episode = Some e.number
-    out.push _su43
+    mut updated_7 = base
+    updated_7.season = Some e.season
+    updated_7.episode = Some e.number
+    out.push updated_7
   cat
   out
 
@@ -405,8 +335,8 @@ def queries_for cat:Catalog t:catalog.Title eps:Array[catalog.Episode] season_pa
 pub def search state:AppState -> Result[String, String]
   if not (any_on state)
     return Ok "Off"
-  _cl44 = state.settings.number "acquire.searches_per_hour"
-  mut budget = trunc_i64 (if (_cl44 < 0) == true then 0 else (if (_cl44 > 200) == true then 200 else _cl44))
+  clamped_in = state.settings.number "acquire.searches_per_hour"
+  mut budget = trunc_i64 (if (clamped_in < 0) == true then 0 else (if (clamped_in > 200) == true then 200 else clamped_in))
   if budget == 0
     return Ok "Searching is set to 0 an hour"
   mut cat = (catalog.load state)?
@@ -415,97 +345,81 @@ pub def search state:AppState -> Result[String, String]
   for _sr in searched_rows
     searched.insert (_sr.get_text 0) (_sr.get_text 1)
   mut now = datetime.Utc.now
-  _tmp48 = fn (key:String, missing:bool, early:bool)
-    _mv47 = do
-      _m45 = (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
-      match _m45
-        Some(t) ->
-          mut t = t
-          _ifv46 = do
-            if (early and true)
-              TimeDelta.hours 1
-            elif (missing and true)
-              TimeDelta.hours 24
-            else
-              TimeDelta.days 7
-          (now.sub_duration t.to_utc) > _ifv46
-        None -> true
-    _mv47
+  helper = fn (key:String, missing:bool, early:bool)
+    match (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+      Some(mut t) ->
+        branch_val = do
+          if (early and true)
+            TimeDelta.hours 1
+          elif (missing and true)
+            TimeDelta.hours 24
+          else
+            TimeDelta.days 7
+        (now.signed_duration_since t.to_utc) > branch_val
+      None -> true
   mut groups: Array[(bool, String, i64, Array[i64])] = []
   mut seasons: Dict[(i64, i64), (bool, Array[i64])] = Dict {}
-  for _for49 in cat.wanted
-    mut t = _for49.0
-    mut e = _for49.1
-    mut w = _for49.2
+  for (mut t, mut e, mut w) in cat.wanted
     if (mode state t.kind) == "off"
       continue
     mut missing = w == Want.Missing
     match e
       None ->
         mut key = "t:${t.id}"
-        _ca53 = do
+        arg_val = do
           mut key: String = key
           mut missing: bool = missing
           mut early: bool = false
-          _mv52 = do
-            _m50 = (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
-            match _m50
-              Some(t) ->
-                mut t = t
-                _ifv51 = do
-                  if (early and true)
-                    TimeDelta.hours 1
-                  elif (missing and true)
-                    TimeDelta.hours 24
-                  else
-                    TimeDelta.days 7
-                (now.sub_duration t.to_utc) > _ifv51
-              None -> true
-          _mv52
-        if (_ca53 and true)
+          match (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+            Some(mut t) ->
+              branch_val_2 = do
+                if (early and true)
+                  TimeDelta.hours 1
+                elif (missing and true)
+                  TimeDelta.hours 24
+                else
+                  TimeDelta.days 7
+              (now.signed_duration_since t.to_utc) > branch_val_2
+            None -> true
+        if (arg_val and true)
           groups.push (missing, key, t.id, [])
-      Some(e) ->
-        mut e = e
-        _ca57 = do
+      Some(mut e) ->
+        arg_val_2 = do
           mut key: String = "e:${e.id}"
           mut missing: bool = missing
           mut early: bool = not e.aired
-          _mv56 = do
-            _m54 = (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
-            match _m54
-              Some(t) ->
-                mut t = t
-                _ifv55 = do
-                  if (early and true)
-                    TimeDelta.hours 1
-                  elif (missing and true)
-                    TimeDelta.hours 24
-                  else
-                    TimeDelta.days 7
-                (now.sub_duration t.to_utc) > _ifv55
-              None -> true
-          _mv56
-        if (_ca57 and true)
+          match (searched.get key).and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+            Some(mut t) ->
+              branch_val_3 = do
+                if (early and true)
+                  TimeDelta.hours 1
+                elif (missing and true)
+                  TimeDelta.hours 24
+                else
+                  TimeDelta.days 7
+              (now.signed_duration_since t.to_utc) > branch_val_3
+            None -> true
+        if (arg_val_2 and true)
           mut s = (seasons.entry (t.id, e.season)).or_insert (true, [])
           s.0 = (s.0 & missing)
           s.1.push e.id
-  _dmap58 = seasons
-  for _dk59 in _dmap58.keys
-    mut tid = _dk59.0
-    mut missing = _dmap58[_dk59].0
-    mut eps = _dmap58[_dk59].1
+  entries = seasons
+  for key_2 in entries.keys
+    mut tid = key_2.0
+    mut missing = entries[key_2].0
+    mut eps = entries[key_2].1
     groups.push (missing, "e:${eps[0]}", tid, eps)
   groups.sort_by_key (fn (g) = (not g.0, searched.contains_key g.1))
   mut (done, recorded, grabbed) = (0, 0, 0)
-  for _for60 in groups.take budget
-    mut tid = _for60.2
-    mut eps = _for60.3
+  for entry_2 in groups.take budget
+    mut tid = entry_2.2
+    mut eps = entry_2.3
     mut (r, g) = (search_one state cat tid eps)?
     recorded += r
     grabbed += g
     done += 1
-  _fmt61 = if (grabbed > 0) == true then ", $grabbed downloading" else ""
-  Ok "Searched $done; $recorded picks$_fmt61"
+  formatted = if (grabbed > 0) == true then ", $grabbed downloading" else ""
+  Ok "Searched $done; $recorded picks$formatted"
 
 ## Searches for one title's episodes (or a movie), judges what's found and
 ## records or grabs the pick. Used by the steady search and for re-searches.
@@ -514,47 +428,24 @@ def torrentio_for state:AppState queries:Array[Query] -> Array[Release]
   mut asked = Set {}
   mut out = []
   for q in queries
-    _le62 = q.imdb.filter (fn (i) = i.starts_with "tt")
-    if _le62.is_none
+    let Some(mut imdb) = q.imdb.filter (fn (i) = i.starts_with "tt") else
       continue
-    mut imdb = (_le62.unwrap)
-    _mv66 = do
-      _ms63 = (q.season, q.episode)
-      mut _mf64 = false
-      mut _mres65 = None
-      if not _mf64
-        if ((_ms63.0.is_some) and (_ms63.1.is_some))
-          mut s = (_ms63.0.unwrap)
-          mut e = (_ms63.1.unwrap)
-          _mf64 = true
-          _mres65 = Some (Some (s, e))
-      if not _mf64
-        if ((_ms63.0.is_some) and (_ms63.1.is_none))
-          mut s = (_ms63.0.unwrap)
-          _mf64 = true
-          _mres65 = Some (Some (s, 1))
-      if not _mf64
-        _mf64 = true
-        _mres65 = Some (None)
-      _mres65.unwrap
-    mut ep = _mv66
+    mut ep = match (q.season, q.episode)
+      (Some(mut s), Some(mut e)) -> Some (s, e)
+      (Some(mut s), None) -> Some (s, 1)
+      _ -> None
     if not (asked.insert (imdb, ep))
       continue
-    _m67 = indexers.torrentio.search state imdb ep
-    match _m67
-      Ok(r) ->
-        mut r = r
+    match indexers.torrentio.search state imdb ep
+      Ok(mut r) ->
         out.extend r
-      Err(e) ->
-        mut e = e
+      Err(mut e) ->
         log.info "torrentio for $imdb: $e"
   out
 
 pub def search_one state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(i64, i64), String]
-  _le68 = cat.titles.get tid
-  if _le68.is_none
+  let Some(mut t) = cat.titles.get tid else
     return Ok (0, 0)
-  mut t = (_le68.unwrap)
   mut ep_refs: Array[catalog.Episode] = eps.filter_map (fn (e) = cat.episodes.get e)
   mut whole_season = ep_refs.length > 1
   mut queries = queries_for cat t ep_refs whole_season
@@ -571,14 +462,10 @@ pub def search_one state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(
 ## judged against the file on the drive (best first): (title, score,
 ## accepted, rejections), and the file's own score.
 pub def explain state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(Option[i64], Array[(String, i64, bool, Array[String])]), String]
-  _le69 = cat.titles.get tid
-  if _le69.is_none
+  let Some(mut t) = cat.titles.get tid else
     return Ok (None, [])
-  mut t = (_le69.unwrap)
-  _le70 = cat.profile t
-  if _le70.is_none
+  let Some(mut profile) = cat.profile t else
     return Ok (None, [])
-  mut profile = (_le70.unwrap)
   mut ep_refs: Array[catalog.Episode] = eps.filter_map (fn (e) = cat.episodes.get e)
   mut queries = queries_for cat t ep_refs (ep_refs.length > 1)
   mut (found, _, _) = indexers.search_with state queries (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
@@ -589,26 +476,21 @@ pub def explain state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(Opt
   mut runtime = (ep_refs.first.and_then (fn (e:catalog.Episode) = e.runtime)).or_else (fn () = t.runtime)
   mut out = []
   mut seen = Set {}
-  for _for71 in found.zip sources
-    mut r = _for71.0
-    mut s = _for71.1
-    _le72 = cat.match_release r.title
-    if _le72.is_none
+  for (mut r, mut s) in found.zip sources
+    let Some((mut rt, mut reps)) = cat.match_release r.title else
       continue
-    mut rt = ((_le72.unwrap)).0
-    mut reps = ((_le72.unwrap)).1
     if ((rt != tid) or (not (eps.all (fn (e) = reps.contains e)))) or (not (seen.insert r.title))
       continue
-    mut _su73 = Candidate.default
-    _su73.title = r.title
-    _su73.size = r.size
-    _su73.kind = if (t.kind == "movie") == true then "movie" else "series"
-    _su73.runtime = runtime
-    _su73.episodes = Some (trunc_i64 reps.length)
-    _su73.cached = s.cached
-    _su73.seeders = r.seeders
-    _su73.min_seeders = Some 1
-    mut c = _su73
+    mut updated = Candidate.default
+    updated.title = r.title
+    updated.size = r.size
+    updated.kind = if (t.kind == "movie") == true then "movie" else "series"
+    updated.runtime = runtime
+    updated.episodes = Some (trunc_i64 reps.length)
+    updated.cached = s.cached
+    updated.seeders = r.seeders
+    updated.min_seeders = Some 1
+    mut c = updated
     mut d = engine.decide cat.rules profile c existing
     if queue.blocklisted state tid r
       d.rejections.push "blocklisted"
@@ -620,20 +502,14 @@ pub def explain state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(Opt
 ## Reads what the apps grabbed and sets it next to Matinee's picks.
 pub def compare state:AppState -> Result[String, String]
   mut since: Option[String] = ((sqlx.query_scalar "SELECT MIN(at) FROM acquire_decisions").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
-  _le74 = since
-  if _le74.is_none
+  let Some(mut since) = since else
     return Ok "No picks yet to compare with"
-  mut since = (_le74.unwrap)
   mut added = 0
   for app in ["sonarr", "radarr", "sportarr"]
-    _le75 = Arr.new state app
-    if not (((_le75.is_ok) and ((_le75.unwrap).is_some)))
+    let Ok(Some(mut arr)) = Arr.new state app else
       continue
-    mut arr = ((_le75.unwrap).unwrap)
-    _le76 = arr.get "history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=1"
-    if _le76.is_err
+    let Ok(mut v) = arr.get "history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=1" else
       continue
-    mut v = (_le76.unwrap)
     mut records = ((v.get_opt "records").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
     for r in records
       mut id = ((r.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
@@ -644,36 +520,18 @@ pub def compare state:AppState -> Result[String, String]
       if (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "") < since
         continue
       mut pid = ((r.get_opt parent).and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (p) = p > 0)
-      _mv80 = do
-        _ms77 = (pid, ep)
-        mut _mf78 = false
-        mut _mres79: Option[Option[i64]] = None
-        if not _mf78
-          if ((_ms77.0.is_some))
-            mut pid = (_ms77.0.unwrap)
-            _mf78 = true
-            _mres79 = Some (((((sqlx.query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind pid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?)
-        if not _mf78
-          if ((_ms77.0.is_none) and (_ms77.1.is_some))
-            mut e = (_ms77.1.unwrap)
-            _mf78 = true
-            _mres79 = Some (((((sqlx.query_scalar "SELECT t.id FROM episodes x JOIN titles t ON t.id = x.title_id WHERE t.source = ? AND x.source_id = ?").bind app).bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?)
-        if not _mf78
-          _mf78 = true
-          _mres79 = Some (None)
-        _mres79.unwrap
-      mut title_id: Option[i64] = _mv80
-      _le81 = title_id
-      if _le81.is_none
+      mut title_id: Option[i64] = match (pid, ep)
+        (Some(mut pid), _) ->
+          ((((sqlx.query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind pid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+        (None, Some(mut e)) ->
+          ((((sqlx.query_scalar "SELECT t.id FROM episodes x JOIN titles t ON t.id = x.title_id WHERE t.source = ? AND x.source_id = ?").bind app).bind e).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+        _ -> None
+      let Some(mut title_id) = title_id else
         continue
-      mut title_id = (_le81.unwrap)
-      _mv82 = do
-        match ep
-          Some(e) ->
-            mut e = e
-            ((((sqlx.query_scalar "SELECT id FROM episodes WHERE title_id = ? AND source_id = ?").bind title_id).bind e).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
-          None -> []
-      mut episode_ids: Array[i64] = _mv82
+      mut episode_ids: Array[i64] = match ep
+        Some(mut e) ->
+          ((((sqlx.query_scalar "SELECT id FROM episodes WHERE title_id = ? AND source_id = ?").bind title_id).bind e).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+        None -> []
       mut quality = ((r.pointer "/quality/quality/name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
       mut score = (r.get_opt "customFormatScore").and_then (fn (_jv:json.Json) = _jv.as_i64)
       mut n = ((((((((((((sqlx.query "INSERT OR IGNORE INTO arr_grabs (app, history_id, at, title_id, episode_ids, release_title, quality, score, indexer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind app).bind id).bind (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).bind title_id).bind ((Ok (episode_ids.to_json)) ?? "")).bind source_title).bind (quality.from_app_name quality)).bind score).bind (((r.pointer "/data/indexer").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).execute state.db)?).rows_affected
@@ -682,52 +540,26 @@ pub def compare state:AppState -> Result[String, String]
   mut linked = 0
   for g in grabs
     mut at: String = g.get_text_by "at"
-    _opt83 = (datetime.DateTime.parse_from_rfc3339 at).map (fn (t) = t.to_utc)
-    mut t = _opt83 ?? datetime.Utc.now
+    mut t = ((datetime.DateTime.parse_from_rfc3339 at).map (fn (t) = t.to_utc)) ?? datetime.Utc.now
     mut eps: Array[i64] = (json.try_parse (g.get_text_by "episode_ids")) ?? []
     mut rows = (((((sqlx.query "SELECT id, episode_ids, release_title, score FROM acquire_decisions WHERE title_id = ? AND at BETWEEN ? AND ? ORDER BY at DESC").bind (g.get_int_by "title_id")).bind (t - (TimeDelta.days 3)).to_rfc3339).bind (t + (TimeDelta.days 1)).to_rfc3339).fetch_all state.db)?
-    _call84 = rows.find fn (d)
+    mut hit = rows.find fn (d)
       mut de: Array[i64] = (json.try_parse (d.get_text_by "episode_ids")) ?? []
       (de.is_empty and eps.is_empty) or (de.any (fn (e) = eps.contains e))
-    mut hit = _call84
-    _le85 = hit
-    if _le85.is_none
+    let Some(mut d) = hit else
       continue
-    mut d = (_le85.unwrap)
     mut (ours, our_score) = (d.get_text_by "release_title", d.get_int_by "score")
     mut theirs: String = g.get_text_by "release_title"
     mut their_score: Option[i64] = g.get_opt_int_by "score"
-    _ifv90 = do
+    mut verdict = do
       if (indexers.release.normalize ours) == (indexers.release.normalize theirs)
         "same"
       else
-        _mv89 = do
-          _ms86 = their_score
-          mut _mf87 = false
-          mut _mres88: Option[Result[String, String]] = None
-          if not _mf87
-            if (_ms86.is_some)
-              mut s = (_ms86.unwrap)
-              if (our_score > s)
-                _mf87 = true
-                _mres88 = Some ("better")
-          if not _mf87
-            if (_ms86.is_some)
-              mut s = (_ms86.unwrap)
-              if (our_score < s)
-                _mf87 = true
-                _mres88 = Some ("worse")
-          if not _mf87
-            if (_ms86.is_some)
-              _mf87 = true
-              _mres88 = Some ("equal")
-          if not _mf87
-            if (_ms86.is_none)
-              _mf87 = true
-              _mres88 = Some ("different")
-          _mres88.unwrap
-        _mv89
-    mut verdict = _ifv90
+        match their_score
+          Some(mut s) if our_score > s -> "better"
+          Some(mut s) if our_score < s -> "worse"
+          Some(_) -> "equal"
+          None -> "different"
     mut did: i64 = d.get_int_by "id"
     ((((((((sqlx.query "UPDATE acquire_decisions SET arr_title = ?, arr_quality = ?, arr_score = ?, arr_at = ?, verdict = ? WHERE id = ?").bind theirs).bind (g.get_text_by "quality")).bind their_score).bind at).bind verdict).bind did).execute state.db)?
     ((((sqlx.query "UPDATE arr_grabs SET decision_id = ? WHERE id = ?").bind did).bind (g.get_int_by "id")).execute state.db)?

@@ -93,27 +93,23 @@ impl Rules
 impl Rules
   pub def new qualities:Array[QualityDef] formats:Array[CustomFormat] release_profiles:Array[ReleaseProfile] -> Rules
     mut regex = Dict {}
-    _tmp0 = fn (p:String)
+    helper = fn (p:String)
       (regex.entry p).or_insert_with (fn () = (Regex.new (if (p.starts_with "(?") == true then p else "(?i)$p")).ok)
       ()
     for f in formats
       for c in f.conditions
-        _ifl1 = c.kind
-        if ((_ifl1 == "title") or (_ifl1 == "group"))
-          _ca2 = do
+        if let "title" | "group" = c.kind
+          do
             mut p: String = c.value
             (regex.entry p).or_insert_with (fn () = (Regex.new (if (p.starts_with "(?") == true then p else "(?i)$p")).ok)
             ()
-          _ca2
     for p in release_profiles
       for t in p.required.chain p.ignored
-        if let Some(_ifb3) = term_regex t
-          mut r = _ifb3
-          _ca4 = do
+        if let Some(mut r) = term_regex t
+          do
             mut p: String = r
             (regex.entry p).or_insert_with (fn () = (Regex.new (if (p.starts_with "(?") == true then p else "(?i)$p")).ok)
             ()
-          _ca4
     Rules { qualities: qualities, formats: formats, release_profiles: release_profiles, regex: regex }
 
   def re self p:String -> Option[Regex]
@@ -123,16 +119,15 @@ impl Rules
 ## "/regex/" (Sonarr's form for a release-profile regex term).
 def term_regex t:String -> Option[String]
   mut t = t.trim
-  mut _sc6 = ((t.length > 2) and (t.starts_with "/"))
-  if _sc6
-    _rfi5 = str_rfind t "/"
-    _sc6 = ((if _rfi5 >= 0 then Some _rfi5 else None).is_some_and (fn (i) = i > 0))
-  _tmp8 = fn ()
-    _rfi7 = str_rfind t "/"
-    t[1:(if _rfi7 >= 0 then Some _rfi7 else None).unwrap]
-  _rfi9 = str_rfind t "/"
-  _tv10 = if (_sc6) == true then Some t[1:(if _rfi9 >= 0 then Some _rfi9 else None).unwrap] else None
-  _tv10
+  mut cond = ((t.length > 2) and (t.starts_with "/"))
+  if cond
+    found_idx = str_rfind t "/"
+    cond = ((if found_idx >= 0 then Some found_idx else None).is_some_and (fn (i) = i > 0))
+  helper = fn ()
+    found_idx_2 = str_rfind t "/"
+    t[1:(if found_idx_2 >= 0 then Some found_idx_2 else None).unwrap]
+  found_idx_3 = str_rfind t "/"
+  if (cond) == true then Some t[1:(if found_idx_3 >= 0 then Some found_idx_3 else None).unwrap] else None
 
 ## What's read from the title once.
 struct Facts
@@ -142,44 +137,40 @@ struct Facts
 
 def facts c:Candidate -> Facts
   mut rel = release.parse c.title
-  _ifv11 = do
+  mut release_type = do
     if rel.pack or rel.season_to.is_some
       "pack"
     elif rel.episodes.length > 1
       "multi"
     else
       "single"
-  mut release_type = _ifv11
   Facts { quality: quality.parse_for c.title c.kind, rel: rel, release_type: release_type }
 
 def condition_matches rules:Rules cond:FormatCondition c:Candidate f:Facts -> bool
   mut v = cond.value.trim
-  _mv14 = do
-    _m12 = cond.kind
-    match _m12
-      "title" -> (rules.re v).is_some_and (fn (r) = r.is_match c.title)
-      "group" -> (rules.re v).is_some_and (fn (r) = r.is_match f.rel.group)
-      "language" ->
-        mut langs = f.rel.languages
-        if langs.is_empty
-          v.eq_ignore_ascii_case "english"
-        else
-          langs.any (fn (l) = l.eq_ignore_ascii_case v)
-      "source" -> f.quality.source.eq_ignore_ascii_case v
-      "resolution" ->
-        _prs13 = (_ben_trim_end_matches v ["p", "P"]).parse[u32]
-        (if (_prs13.is_some) == true then Ok (_prs13.unwrap) else Err "parse error").is_ok_and (fn (r) = r == (if ((f.quality.title_resolution > 0) and (f.quality.modifier != "brdisk")) == true then f.quality.title_resolution else f.quality.resolution))
-      "modifier" -> f.quality.modifier.eq_ignore_ascii_case v
-      "size" ->
-        mut gb = ((trunc_i64 c.size) as f64) / 1073741824.0
-        (cond.min.is_none_or (fn (m) = gb > m)) and (cond.max.is_none_or (fn (m) = gb <= m))
-      "release_type" -> f.release_type.eq_ignore_ascii_case v
-      "flag" -> c.flags.any (fn (x:String) = x.eq_ignore_ascii_case v)
-      "cached" -> c.cached
-      "library" -> c.in_library
-      "kind" -> c.kind.eq_ignore_ascii_case v
-      _ -> false
-  mut hit = _mv14
+  mut hit = match cond.kind
+    "title" -> (rules.re v).is_some_and (fn (r) = r.is_match c.title)
+    "group" -> (rules.re v).is_some_and (fn (r) = r.is_match f.rel.group)
+    "language" ->
+      mut langs = f.rel.languages
+      if langs.is_empty
+        v.eq_ignore_ascii_case "english"
+      else
+        langs.any (fn (l) = l.eq_ignore_ascii_case v)
+    "source" -> f.quality.source.eq_ignore_ascii_case v
+    "resolution" ->
+      parsed = (_ben_trim_end_matches v ["p", "P"]).parse[u32]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").is_ok_and (fn (r) = r == (if ((f.quality.title_resolution > 0) and (f.quality.modifier != "brdisk")) == true then f.quality.title_resolution else f.quality.resolution))
+    "modifier" -> f.quality.modifier.eq_ignore_ascii_case v
+    "size" ->
+      mut gb = ((trunc_i64 c.size) as f64) / 1073741824.0
+      (cond.min.is_none_or (fn (m) = gb > m)) and (cond.max.is_none_or (fn (m) = gb <= m))
+    "release_type" -> f.release_type.eq_ignore_ascii_case v
+    "flag" -> c.flags.any (fn (x:String) = x.eq_ignore_ascii_case v)
+    "cached" -> c.cached
+    "library" -> c.in_library
+    "kind" -> c.kind.eq_ignore_ascii_case v
+    _ -> false
   hit != cond.negate
 
 ## Does a custom format match? (Sonarr's rule, per kind of condition.)
@@ -193,22 +184,22 @@ def format_matches_facts rules:Rules format:CustomFormat c:Candidate f:Facts -> 
   for cond in format.conditions
     (groups.entry cond.kind).or_default.push (cond.required, condition_matches rules cond c f)
   groups.values.all fn (g)
-    not ((g.any (fn (_cp0) = _cp0.0 and (not _cp0.1))) or (g.all (fn (_cp0) = not _cp0.1)))
+    not ((g.any (fn ((a, b)) = a and (not b))) or (g.all (fn (pair) = not pair.1)))
 
 ## The profile rung a quality sits on (-1: not allowed).
 pub def rank profile:QualityProfile quality:String -> i64
-  _tmp15 = fn (i)
+  helper = fn (i)
     i.allowed and ((i.name == quality) or (i.qualities.any (fn (q) = q == quality)))
-  _call16 = profile.items.position fn (i)
+  call_res = profile.items.position fn (i)
     i.allowed and ((i.name == quality) or (i.qualities.any (fn (q) = q == quality)))
-  (_call16.map (fn (p) = trunc_i64 p)) ?? -1
+  (call_res.map (fn (p) = trunc_i64 p)) ?? -1
 
 pub def cutoff_rank profile:QualityProfile -> i64
-  _tmp17 = fn (i)
+  helper = fn (i)
     (i.name == profile.cutoff) or (i.qualities.any (fn (q) = q == profile.cutoff))
-  _call18 = profile.items.position fn (i)
+  call_res = profile.items.position fn (i)
     (i.name == profile.cutoff) or (i.qualities.any (fn (q) = q == profile.cutoff))
-  (_call18.map (fn (p) = trunc_i64 p)) ?? 9223372036854775807
+  (call_res.map (fn (p) = trunc_i64 p)) ?? 9223372036854775807
 
 ## Good enough: no upgrade wanted after this.
 pub def meets_cutoff profile:QualityProfile d:ReleaseDecision -> bool
@@ -220,14 +211,14 @@ def mb bytes:u64 -> f64
 ## Decides about one release. `existing`: the file on disk, if any (upgrade check).
 pub def decide rules:Rules profile:QualityProfile c:Candidate existing:Option[ReleaseDecision] -> ReleaseDecision
   mut f = facts c
-  mut _su19 = ReleaseDecision.default
-  _su19.quality = f.quality.name
-  _su19.resolution = f.quality.resolution
-  _su19.source = f.quality.source
-  _su19.languages = f.rel.languages
-  _su19.group = f.rel.group
-  _su19.release_type = f.release_type
-  mut d = _su19
+  mut updated = ReleaseDecision.default
+  updated.quality = f.quality.name
+  updated.resolution = f.quality.resolution
+  updated.source = f.quality.source
+  updated.languages = f.rel.languages
+  updated.group = f.rel.group
+  updated.release_type = f.release_type
+  mut d = updated
   mut scores: Dict[i64, i64] = Dict {}
   for _sc in profile.scores
     scores.insert _sc.0 _sc.1
@@ -244,102 +235,63 @@ pub def decide rules:Rules profile:QualityProfile c:Candidate existing:Option[Re
     r.push "${d.quality} isn't wanted by ${profile.name}"
   if d.score < profile.min_format_score
     r.push "Custom format score ${d.score} is below the minimum ${profile.min_format_score}"
-  _ifl20 = (c.runtime.filter (fn (r) = r > 0), rules.qualities.find (fn (q:QualityDef) = q.name == d.quality))
-  mut _ifm21 = false
-  if not _ifm21
-    if ((_ifl20.0.is_some) and (_ifl20.1.is_some))
-      mut runtime = (_ifl20.0.unwrap)
-      mut r_def = (_ifl20.1.unwrap)
-      if (c.size > 0)
-        _ifm21 = true
-        _mx22 = c.episodes ?? 1
-        _mx23 = 1
-        mut minutes = ((trunc_i64 runtime) as f64) * ((trunc_i64 (if (_mx22 > _mx23) == true then _mx22 else _mx23)) as f64)
-        mut per_min = (mb c.size) / minutes
-        if (r_def.min_mb_min > 0.0) and (per_min < r_def.min_mb_min)
-          r.push "${_ben_fmt_float (mb c.size) 0} MB is too small for ${d.quality} (${_ben_fmt_float per_min 1} MB/min, at least ${r_def.min_mb_min} wanted)"
-        _ifl24 = r_def.max_mb_min.filter (fn (m) = m > 0.0)
-        mut _ifm25 = false
-        if not _ifm25
-          if (_ifl24.is_some)
-            mut max = (_ifl24.unwrap)
-            if (per_min > max)
-              _ifm25 = true
-              r.push "${_ben_fmt_float (mb c.size) 0} MB is too big for ${d.quality} (${_ben_fmt_float per_min 1} MB/min, at most $max)"
+  if let (Some(mut runtime), Some(mut r_def)) = (c.runtime.filter (fn (r) = r > 0), rules.qualities.find (fn (q:QualityDef) = q.name == d.quality)) and c.size > 0
+    max_val = c.episodes ?? 1
+    max_val_2 = 1
+    mut minutes = ((trunc_i64 runtime) as f64) * ((trunc_i64 (if (max_val > max_val_2) == true then max_val else max_val_2)) as f64)
+    mut per_min = (mb c.size) / minutes
+    if (r_def.min_mb_min > 0.0) and (per_min < r_def.min_mb_min)
+      r.push "${_ben_fmt_float (mb c.size) 0} MB is too small for ${d.quality} (${_ben_fmt_float per_min 1} MB/min, at least ${r_def.min_mb_min} wanted)"
+    if let Some(mut max) = r_def.max_mb_min.filter (fn (m) = m > 0.0) and per_min > max
+      r.push "${_ben_fmt_float (mb c.size) 0} MB is too big for ${d.quality} (${_ben_fmt_float per_min 1} MB/min, at most $max)"
   mut title_l = c.title.to_lower
-  _tmp28 = fn (t:String)
-    _mv27 = do
-      _m26 = term_regex t
-      match _m26
-        Some(p) ->
-          mut p = p
-          (rules.re p).is_some_and (fn (re) = re.is_match c.title)
-        None -> title_l.contains t.trim.to_lower
-    _mv27
+  helper = fn (t:String)
+    match term_regex t
+      Some(mut p) ->
+        (rules.re p).is_some_and (fn (re) = re.is_match c.title)
+      None -> title_l.contains t.trim.to_lower
   for p in rules.release_profiles.filter (fn (p:ReleaseProfile) = p.enabled)
-    mut _sc33 = (not p.required.is_empty)
-    if _sc33
-      _call32 = p.required.any fn (t)
-        _ca31 = do
+    mut cond = (not p.required.is_empty)
+    if cond
+      call_res = p.required.any fn (t)
+        do
           mut t: String = t
-          _mv30 = do
-            _m29 = term_regex t
-            match _m29
-              Some(p) ->
-                mut p = p
-                (rules.re p).is_some_and (fn (re) = re.is_match c.title)
-              None -> title_l.contains t.trim.to_lower
-          _mv30
-        _ca31
-      _sc33 = (not _call32)
-    if (_sc33 and true)
-      r.push "Doesn't contain a term ${p.name} requires"
-    _call37 = p.ignored.find fn (t)
-      _ca36 = do
-        mut t: String = t
-        _mv35 = do
-          _m34 = term_regex t
-          match _m34
-            Some(p) ->
-              mut p = p
+          match term_regex t
+            Some(mut p) ->
               (rules.re p).is_some_and (fn (re) = re.is_match c.title)
             None -> title_l.contains t.trim.to_lower
-        _mv35
-      _ca36
-    _ifl38 = _call37
-    if (_ifl38.is_some)
-      mut t = (_ifl38.unwrap)
-      _mv40 = do
-        _m39 = term_regex t
-        match _m39
-          Some(_) -> "Refused by the rule ${p.name}"
-          None -> "Contains \"${t.trim}\", which ${p.name} refuses"
-      r.push _mv40
-  _ifl41 = (c.seeders, c.min_seeders)
-  mut _ifm42 = false
-  if not _ifm42
-    if ((_ifl41.0.is_some) and (_ifl41.1.is_some))
-      mut s = (_ifl41.0.unwrap)
-      mut min = (_ifl41.1.unwrap)
-      if (s < min)
-        _ifm42 = true
-        r.push "$s seeders, $min wanted"
-  if let Some(_ifb43) = existing
-    mut ex = _ifb43
+      cond = (not call_res)
+    if (cond and true)
+      r.push "Doesn't contain a term ${p.name} requires"
+    call_res_2 = p.ignored.find fn (t)
+      do
+        mut t: String = t
+        match term_regex t
+          Some(mut p) ->
+            (rules.re p).is_some_and (fn (re) = re.is_match c.title)
+          None -> title_l.contains t.trim.to_lower
+    if let Some(mut t) = call_res_2
+      match_val = match term_regex t
+        Some(_) -> "Refused by the rule ${p.name}"
+        None -> "Contains \"${t.trim}\", which ${p.name} refuses"
+      r.push match_val
+  if let (Some(mut s), Some(mut min)) = (c.seeders, c.min_seeders) and s < min
+    r.push "$s seeders, $min wanted"
+  if let Some(mut ex) = existing
     if not profile.upgrade_allowed
       r.push "Already have it, and upgrades are off"
     elif ex.meets_cutoff
       r.push "The file on disk already meets the cutoff"
     else
-      mut _sc47 = (d.rank > ex.rank)
-      if not _sc47
-        mut _sc46 = (d.rank == ex.rank)
-        if _sc46
-          _mx44 = profile.min_upgrade_format_score
-          _mx45 = 1
-          _sc46 = (d.score >= (ex.score + (if (_mx44 > _mx45) == true then _mx44 else _mx45)))
-        _sc47 = _sc46
-      if not _sc47
+      mut cond_2 = (d.rank > ex.rank)
+      if not cond_2
+        mut cond_3 = (d.rank == ex.rank)
+        if cond_3
+          max_val_3 = profile.min_upgrade_format_score
+          max_val_4 = 1
+          cond_3 = (d.score >= (ex.score + (if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4)))
+        cond_2 = cond_3
+      if not cond_2
         r.push "Not an upgrade for the file on disk"
   d.accepted = d.rejections.is_empty
   d
@@ -347,13 +299,12 @@ pub def decide rules:Rules profile:QualityProfile c:Candidate existing:Option[Re
 ## Which of two accepted releases to take: better quality rung, then custom
 ## format score, then more seeders, then the smaller download.
 pub def better a:(ReleaseDecision, Candidate) b:(ReleaseDecision, Candidate) -> Ordering
-  _ord48 = if (a.0.rank < b.0.rank) == true then -1 else (if (a.0.rank > b.0.rank) == true then 1 else 0)
-  _mn49 = a.1.seeders ?? 0
-  _mn50 = 100
-  _mn51 = b.1.seeders ?? 0
-  _mn52 = 100
-  _ord53 = if (_ord48 != 0) == true then _ord48 else (if (a.0.score < b.0.score) == true then -1 else (if (a.0.score > b.0.score) == true then 1 else 0))
-  _ord54 = if (_ord53 != 0) == true then _ord53 else (if ((if (_mn49 < _mn50) == true then _mn49 else _mn50) < (if (_mn51 < _mn52) == true then _mn51 else _mn52)) == true then -1 else (if ((if (_mn49 < _mn50) == true then _mn49 else _mn50) > (if (_mn51 < _mn52) == true then _mn51 else _mn52)) == true then 1 else 0))
-  _tv55 = if (_ord54 != 0) == true then _ord54 else (if (b.1.size < a.1.size) == true then -1 else (if (b.1.size > a.1.size) == true then 1 else 0))
-  _tv55
+  cmp_ord = if (a.0.rank < b.0.rank) == true then -1 else (if (a.0.rank > b.0.rank) == true then 1 else 0)
+  min_val = a.1.seeders ?? 0
+  min_val_2 = 100
+  min_val_3 = b.1.seeders ?? 0
+  min_val_4 = 100
+  cmp_ord_2 = if (cmp_ord != 0) == true then cmp_ord else (if (a.0.score < b.0.score) == true then -1 else (if (a.0.score > b.0.score) == true then 1 else 0))
+  cmp_ord_3 = if (cmp_ord_2 != 0) == true then cmp_ord_2 else (if ((if (min_val < min_val_2) == true then min_val else min_val_2) < (if (min_val_3 < min_val_4) == true then min_val_3 else min_val_4)) == true then -1 else (if ((if (min_val < min_val_2) == true then min_val else min_val_2) > (if (min_val_3 < min_val_4) == true then min_val_3 else min_val_4)) == true then 1 else 0))
+  if (cmp_ord_3 != 0) == true then cmp_ord_3 else (if (b.1.size < a.1.size) == true then -1 else (if (b.1.size > a.1.size) == true then 1 else 0))
 

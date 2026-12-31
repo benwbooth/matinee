@@ -40,11 +40,11 @@ pub def dir state:AppState -> Path
 
 ## `matinee-<kind>-<YYYYmmdd-HHMMSS>.db` → (kind, time).
 def parse_name name:String -> Option[(String, datetime.DateTime)]
-  _sp0 = name
-  _pfx1 = "matinee-"
-  _ss2 = (if (_sp0.starts_with _pfx1) == true then Some _sp0[_pfx1.length:] else None)?
-  _sfx3 = ".db"
-  mut rest = (if (_ss2.ends_with _sfx3) == true then Some _ss2[0:(_ss2.length - _sfx3.length)] else None)?
+  text = name
+  prefix_str = "matinee-"
+  lhs_val = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None)?
+  suffix_str = ".db"
+  mut rest = (if (lhs_val.ends_with suffix_str) == true then Some lhs_val[0:(lhs_val.length - suffix_str.length)] else None)?
   mut kind_opt: Option[String] = None
   for k in KINDS
     if rest.starts_with "$k-"
@@ -56,11 +56,10 @@ def parse_name name:String -> Option[(String, datetime.DateTime)]
   Some (kind, t.and_utc)
 
 def list_dir dir:Path -> Array[BackupFile]
-  _call4 = (fs.read_dir dir).flatten.flatten.filter_map fn (e)
-    mut name = e.file_name
+  mut files: Array[BackupFile] = (fs.read_dir dir).flatten.flatten.filter_map fn (e:fs.DirEntry)
+    mut name: String = e.file_name
     mut (kind, at) = (parse_name name)?
     Some (BackupFile { size_bytes: (e.metadata.ok?).length, created_at: at.to_rfc3339, kind: kind, name: name })
-  mut files: Array[BackupFile] = _call4
   files.sort_by (fn (a, b) = if (b.created_at < a.created_at) == true then -1 else (if (b.created_at > a.created_at) == true then 1 else 0))
   files
 
@@ -75,27 +74,27 @@ pub def create state:AppState kind:String -> Result[BackupFile, String]
   mut now = datetime.Utc.now
   mut path = Path ""
   while true
-    _fmt5 = now.format "%Y%m%d-%H%M%S"
-    path = dir.join "matinee-$kind-$_fmt5.db"
+    formatted = now.format "%Y%m%d-%H%M%S"
+    path = dir.join "matinee-$kind-$formatted.db"
     if not path.exists
       break
     now = now.add_duration (datetime.TimeDelta.seconds 1)
-  (((sqlx.query "VACUUM INTO ?").bind path).execute state.db)?
+  (((sqlx.query "VACUUM INTO ?").bind path.raw).execute state.db)?
   mut size = ((fs.metadata path)?).length
   Ok (BackupFile { name: path.file_name.unwrap, size_bytes: size, created_at: now.to_rfc3339, kind: kind })
 
 ## The scheduled task: back up, then keep only the newest scheduled copies.
 pub def scheduled state:AppState -> Result[String, String]
   mut made = (create state "scheduled")?
-  _mx6 = state.settings.number "backup.keep"
-  _mx7 = 1
-  mut keep = trunc_i64 (if (_mx6 > _mx7) == true then _mx6 else _mx7)
+  max_val = state.settings.number "backup.keep"
+  max_val_2 = 1
+  mut keep = trunc_i64 (if (max_val > max_val_2) == true then max_val else max_val_2)
   mut removed = 0
   for old in ((list_dir (dir state)).filter (fn (b:BackupFile) = b.kind == "scheduled")).skip keep
     if (fs.remove_file ((dir state).join old.name)).is_ok
       removed += 1
-  _fmt8 = if (removed > 0) == true then ", removed $removed old" else ""
-  Ok "Saved ${made.name} (${health.human_bytes made.size_bytes})$_fmt8"
+  formatted = if (removed > 0) == true then ", removed $removed old" else ""
+  Ok "Saved ${made.name} (${health.human_bytes made.size_bytes})$formatted"
 
 ## Checks a file is a Matinee database that can be restored.
 def validate path:Path -> Result[(), String]
@@ -114,18 +113,16 @@ def validate path:Path -> Result[(), String]
 ## one in its place.
 pub def apply_pending_restore data_dir:Path db_file:Path -> Result[(), String]
   mut marker = data_dir.join RESTORE_MARKER
-  _le9 = fs.read_text marker
-  if _le9.is_err
+  let Ok(mut name) = fs.read_text marker else
     return Ok ()
-  mut name = (_le9.unwrap)
   mut name = name.trim
   mut source = (data_dir.join "backups").join name
   if (parse_name name).is_none or (not source.is_file)
     (fs.remove_file marker)?
     return (Err "restore of $name skipped: the backup is gone")
   if db_file.exists
-    _fmt10 = datetime.Utc.now.format "%Y%m%d-%H%M%S"
-    mut keep = (data_dir.join "backups").join "matinee-before-restore-$_fmt10.db"
+    formatted = datetime.Utc.now.format "%Y%m%d-%H%M%S"
+    mut keep = (data_dir.join "backups").join "matinee-before-restore-$formatted.db"
     (fs.copy db_file keep)?
   for suffix in ["-wal", "-shm"]
     fs.remove_file "${db_file.display}$suffix"
@@ -138,68 +135,67 @@ pub def routes -> Router[AppState]
   (((Router.new.route "/api/backups" ((get list).post backup_now)).route "/api/backups/upload" ((post upload).layer (DefaultBodyLimit.max ((512 * 1024) * 1024)))).route "/api/backups/{name}" ((delete remove).get download)).route "/api/backups/{name}/restore" (post restore)
 
 def checked_name name:String -> AppResult[String]
-  _opt11 = (parse_name name).map (fn (_) = name)
-  _tv12 = if (_opt11.is_some) == true then Ok (_opt11.unwrap) else Err AppError.NotFound
-  _tv12
+  match (parse_name name).map (fn (_) = name)
+    Some(val) -> Ok val
+    None -> Err AppError.NotFound
 
-def list _arg0:State[AppState] _owner:Owner -> Json[Array[BackupFile]]
-  mut state = _arg0.inner
+def list arg:State[AppState] _owner:Owner -> Json[Array[BackupFile]]
+  mut state = arg.inner
   Json (list_dir (dir state))
 
-def backup_now _arg0:State[AppState] _arg1:Owner -> AppResult[Json[BackupFile]]
-  mut state = _arg0.inner
-  mut owner = _arg1._0
+def backup_now arg:State[AppState] arg_2:Owner -> AppResult[Json[BackupFile]]
+  mut state = arg.inner
+  mut owner = arg_2._0
   mut made = (create state "manual")?
   state.events.emit ((EventInput.new "backup.created" Level.Info "backups" "Backed up to ${made.name}").by owner.id)
   Ok (Json made)
 
-def download _arg0:State[AppState] _owner:Owner _arg2:UrlPath[String] -> AppResult[Response]
-  mut state = _arg0.inner
-  mut name = _arg2.inner
+def download arg:State[AppState] _owner:Owner arg_2:UrlPath[String] -> AppResult[Response]
+  mut state = arg.inner
+  mut name = arg_2.inner
   mut name = (checked_name name)?
   mut bytes = ((fs.read_bytes ((dir state).join name)).map_err (fn (_) = AppError.NotFound))?
   mut resp = (((axum.Response.builder.status StatusCode.OK).header "content-type" "application/vnd.sqlite3").header "content-disposition" "attachment; filename=\"$name\"").body (axum.Body.from_bytes bytes)
   Ok resp.unwrap
 
-def remove _arg0:State[AppState] _arg1:Owner _arg2:UrlPath[String] -> AppResult[StatusCode]
-  mut state = _arg0.inner
-  mut owner = _arg1._0
-  mut name = _arg2.inner
+def remove arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
+  mut state = arg.inner
+  mut owner = arg_2._0
+  mut name = arg_3.inner
   mut name = (checked_name name)?
   ((fs.remove_file ((dir state).join name)).map_err (fn (_) = AppError.NotFound))?
   state.events.emit ((EventInput.new "backup.deleted" Level.Info "backups" "Deleted backup $name").by owner.id)
   Ok StatusCode.NO_CONTENT
 
-def upload _arg0:State[AppState] _arg1:Owner body:Bytes -> AppResult[Json[BackupFile]]
-  mut state = _arg0.inner
-  mut owner = _arg1._0
+def upload arg:State[AppState] arg_2:Owner body:Bytes -> AppResult[Json[BackupFile]]
+  mut state = arg.inner
+  mut owner = arg_2._0
   mut dir = dir state
   (fs.mkdir_p dir)?
-  _fmt13 = datetime.Utc.now.format "%Y%m%d-%H%M%S"
-  mut name = "matinee-uploaded-$_fmt13.db"
+  formatted = datetime.Utc.now.format "%Y%m%d-%H%M%S"
+  mut name = "matinee-uploaded-$formatted.db"
   mut path = dir.join name
   (fs.write_bytes path body)?
-  if let Err(_ifb14) = validate path
-    mut e = _ifb14
+  if let Err(mut e) = validate path
     fs.remove_file path
     return Err (bad "Can't use that file: $e.")
   state.events.emit ((EventInput.new "backup.uploaded" Level.Info "backups" "Uploaded backup $name").by owner.id)
   Ok (Json (BackupFile { name: name, size_bytes: trunc_u64 body.length, created_at: datetime.Utc.now.to_rfc3339, kind: "uploaded" }))
 
 ## Checks the backup, records it for the next start, and restarts.
-def restore _arg0:State[AppState] _arg1:Owner _arg2:UrlPath[String] -> AppResult[StatusCode]
-  mut state = _arg0.inner
-  mut owner = _arg1._0
-  mut name = _arg2.inner
+def restore arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
+  mut state = arg.inner
+  mut owner = arg_2._0
+  mut name = arg_3.inner
   mut name = (checked_name name)?
   ((validate ((dir state).join name)).map_err (fn (e) = bad "Can't restore it: $e."))?
   (fs.write (state.config.data_dir.join RESTORE_MARKER) name)?
   state.events.emit (((EventInput.new "backup.restoring" Level.Warning "backups" "Restoring $name; Matinee restarts").by owner.id).data (json.from_entries [("backup", json.from_str name)]))
-  _sp15 = fn ()
+  task = fn ()
     sync.sleep_ms 500
     process.exit 0
     ()
-  spawn _sp15
+  spawn task
   Ok StatusCode.ACCEPTED
 
 @test

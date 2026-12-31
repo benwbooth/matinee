@@ -82,8 +82,8 @@ pub def lang3 code:String -> Option[String]
   mut c = code.trim.to_lower
   if c.is_empty
     return None
-  _call0 = (LANGS.find (fn (_cp0) = ((_cp0.0 == c) or (_cp0.1 == c)) or (_cp0.2 == c))).map fn (_cp0)
-    mut a3 = _cp0.0
+  call_res = (LANGS.find (fn (pair) = ((pair.0 == c) or (pair.1 == c)) or (pair.2 == c))).map fn (pair)
+    mut a3 = pair.0
     match a3
       "fra" -> "fre"
       "deu" -> "ger"
@@ -95,34 +95,32 @@ pub def lang3 code:String -> Option[String]
       _ ->
         mut other = a3
         other
-  _call0.or_else fn ()
-    mut _sc3 = (c.length == 3)
-    if _sc3
-      _call2 = (_ben_utf8_chars c).all fn (ch:String)
-        _asc1 = ch
-        ((if (_asc1.is_empty) == true then -1 else (str_byte_at _asc1 0)) >= 97) and ((if (_asc1.is_empty) == true then -1 else (str_byte_at _asc1 0)) <= 122)
-      _sc3 = _call2
-    if (_sc3) == true then Some c else None
+  call_res.or_else fn ()
+    mut cond = (c.length == 3)
+    if cond
+      cond = (_ben_utf8_chars c).all fn (ch:String)
+        ch_2 = ch
+        ((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) >= 97) and ((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) <= 122)
+    if (cond) == true then Some c else None
 
 pub def lang2 code3:String -> String
-  _opt4 = (LANGS.find (fn (_cp0) = _cp0.0 == code3)).map (fn (_cp0) = _cp0.1)
-  _opt4 ?? code3
+  ((LANGS.find (fn (pair) = pair.0 == code3)).map (fn (pair) = pair.1)) ?? code3
 
 ## What a subtitle file next to a video says about itself in its name:
 ## "Show - S01E01.en.hi.srt" → (eng, hi, not forced).
 pub def parse_sidecar video:Path sub:Path -> Option[(String, bool, bool)]
-  _pfs5 = video.file_stem
-  mut vstem = (Some ((if (_pfs5.is_empty) == true then None else Some _pfs5)?))?
+  stem = video.file_stem
+  mut vstem = (Some ((if (stem.is_empty) == true then None else Some stem)?))?
   mut name = (sub.file_name?).to_str?
-  _pext6 = sub.extension
-  mut ext = ((Some ((if (_pext6.is_empty) == true then None else Some _pext6)?))?).to_lower
+  ext_2 = sub.extension
+  mut ext = ((Some ((if (ext_2.is_empty) == true then None else Some ext_2)?))?).to_lower
   if (not (SUB_EXTS.contains ext)) or (not (name.starts_with vstem))
     return None
   mut middle = name[vstem.length:(name.length - ext.length) - 1]
   mut (lang, hi, forced) = (None, false, false)
   for part in (middle.split [".", "_", "-", " "]).filter (fn (p) = not p.is_empty)
-    _m7 = part.to_lower
-    match _m7
+    scrutinee = part.to_lower
+    match scrutinee
       "hi" ->
         hi = true
       "sdh" ->
@@ -136,17 +134,16 @@ pub def parse_sidecar video:Path sub:Path -> Option[(String, bool, bool)]
       "default" ->
         ()
       _ ->
-        mut p = _m7
+        mut p = scrutinee
         if lang.is_none
-          _call8 = (lang3 p).filter fn (l:String)
-            (LANGS.any (fn (_cp0) = _cp0.0 == l)) or (p.length == 3)
-          lang = _call8
+          lang = (lang3 p).filter fn (l:String)
+            (LANGS.any (fn (pair) = pair.0 == l)) or (p.length == 3)
   Some (lang ?? "und", hi, forced)
 
 ## The name Matinee saves a subtitle under (Bazarr's naming).
 pub def sidecar_name video:Path lang3:String hi:bool forced:bool ext:String -> Path
-  _pfs9 = video.file_stem
-  mut stem = ((if (_pfs9.is_empty) == true then None else Some _pfs9).map (fn (s:String) = s)) ?? ""
+  stem_2 = video.file_stem
+  mut stem = ((if (stem_2.is_empty) == true then None else Some stem_2).map (fn (s:String) = s)) ?? ""
   mut name = "$stem.${lang2 lang3}"
   if (hi and true)
     name += ".hi"
@@ -199,11 +196,10 @@ impl Profile
 impl Profile
   pub def r_from state:AppState -> Profile
     mut s = state.settings
-    Profile { languages: (s.list "subtitles.languages").filter_map (fn (l) = lang3 l), hearing_impaired: s.text "subtitles.hearing_impaired", forced: s.text "subtitles.forced", embedded: s.text "subtitles.embedded", skip_audio: s.bool "subtitles.skip_audio" }
+    Profile { languages: (s.list "subtitles.languages").filter_map (fn (l:String) = lang3 l), hearing_impaired: s.text "subtitles.hearing_impaired", forced: s.text "subtitles.forced", embedded: s.text "subtitles.embedded", skip_audio: s.bool "subtitles.skip_audio" }
 
   def hi_ok self hi:bool -> bool
-    _m10 = self.hearing_impaired
-    match _m10
+    match self.hearing_impaired
       "required" ->
         hi
       "never" ->
@@ -223,29 +219,21 @@ impl Profile
 
   ## Which wanted (language, forced) a video is missing.
   pub def missing self have:Array[Have] audio:Array[String] -> Array[(String, bool)]
-    _call11 = self.wanted.filter fn (_cp0)
-      mut lang = _cp0.0
-      mut forced = _cp0.1
+    call_res = self.wanted.filter fn ((mut lang, mut forced))
       not ((self.skip_audio and (not forced)) and (audio.any (fn (a:String) = a == lang)))
-    _call17 = _call11.filter fn (_cp0)
-      mut lang = _cp0.0
-      mut forced = _cp0.1
-      _call16 = have.any fn (h:Have)
-        mut _sc15 = (((h.language == lang) and (h.forced == forced)) and (self.hi_ok h.hi))
-        if _sc15
-          mut _sc14 = (not h.embedded)
-          if not _sc14
-            _mv13 = do
-              _m12 = self.embedded
-              match _m12
-                "any" -> true
-                "text" -> not h.image
-                _ -> false
-            _sc14 = _mv13
-          _sc15 = _sc14
-        _sc15
-      not _call16
-    _call17
+    call_res.filter fn ((mut lang, mut forced))
+      call_res_2 = have.any fn (h:Have)
+        mut cond = (((h.language == lang) and (h.forced == forced)) and (self.hi_ok h.hi))
+        if cond
+          mut cond_2 = (not h.embedded)
+          if not cond_2
+            cond_2 = match self.embedded
+              "any" -> true
+              "text" -> not h.image
+              _ -> false
+          cond = cond_2
+        cond
+      not call_res_2
 
 
 ## A video on the drive with what's known about it.
@@ -286,102 +274,66 @@ impl Video
     if p.group.is_empty
       p.group = self.group
     if p.episodes.is_empty
-      _ifl18 = self.episode
-      if (_ifl18.is_some)
-        mut s = ((_ifl18.unwrap)).0
-        mut e = ((_ifl18.unwrap)).1
+      if let Some((mut s, mut e)) = self.episode
         p.season = Some s
         p.episodes = [e]
     p
 
 
 pub def videos state:AppState only:Option[i64] -> Result[Array[Video], String]
-  _fmt19 = if (only.is_some) == true then "AND f.id = ?" else ""
-  mut q = sqlx.query "SELECT f.id, f.title_id, f.path, f.size, f.release_group, t.kind, t.title, e.season, e.number, e.name,\n                (SELECT value FROM external_ids x WHERE x.title_id = t.id AND x.kind = 'imdb' LIMIT 1) AS imdb,\n                (SELECT release FROM file_downloads d WHERE d.path = f.path AND d.release != '' LIMIT 1) AS release\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 AND t.kind IN ('movie', 'series') $_fmt19 ORDER BY t.sort_title, e.season, e.number"
+  formatted = if (only.is_some) == true then "AND f.id = ?" else ""
+  mut q = sqlx.query "SELECT f.id, f.title_id, f.path, f.size, f.release_group, t.kind, t.title, e.season, e.number, e.name,\n                (SELECT value FROM external_ids x WHERE x.title_id = t.id AND x.kind = 'imdb' LIMIT 1) AS imdb,\n                (SELECT release FROM file_downloads d WHERE d.path = f.path AND d.release != '' LIMIT 1) AS release\n         FROM media_files f JOIN titles t ON t.id = f.title_id LEFT JOIN episodes e ON e.id = f.episode_id\n         WHERE f.present = 1 AND t.kind IN ('movie', 'series') $formatted ORDER BY t.sort_title, e.season, e.number"
   if let Some(id) = only
     q = q.bind id
   mut rows = (q.fetch_all state.db)?
-  _call25 = rows.map fn (r)
+  call_res = rows.map fn (r)
     mut path: String = r.get_text_by "path"
-    _mv23 = do
-      _ms20 = (r.get_opt_int_by "season", r.get_opt_int_by "number")
-      mut _mf21 = false
-      mut _mres22 = None
-      if not _mf21
-        if ((_ms20.0.is_some) and (_ms20.1.is_some))
-          mut s = (_ms20.0.unwrap)
-          mut n = (_ms20.1.unwrap)
-          _mf21 = true
-          _mres22 = Some (Some (s, n))
-      if not _mf21
-        _mf21 = true
-        _mres22 = Some (None)
-      _mres22.unwrap
-    mut episode = _mv23
-    _pfs24 = (Path path).file_stem
-    mut file = ((if (_pfs24.is_empty) == true then None else Some _pfs24).map (fn (s:String) = s)) ?? ""
-    Video { file_id: r.get_int_by "id", title_id: r.get_int_by "title_id", kind: r.get_text_by "kind", title: r.get_text_by "title", label: (episode.map (fn (_cp0) = "S${_ben_fmt_dec (_cp0.0 as i64) 2}E${_ben_fmt_dec (_cp0.1 as i64) 2}")) ?? "", path: path, size: r.get_int_by "size", episode: episode, imdb: r.get_opt_text_by "imdb", release: (r.get_opt_text_by "release") ?? file, group: r.get_text_by "release_group" }
-  Ok _call25
+    mut episode = match (r.get_opt_int_by "season", r.get_opt_int_by "number")
+      (Some(mut s), Some(mut n)) -> Some (s, n)
+      _ -> None
+    stem = (Path path).file_stem
+    mut file = ((if (stem.is_empty) == true then None else Some stem).map (fn (s:String) = s)) ?? ""
+    Video { file_id: r.get_int_by "id", title_id: r.get_int_by "title_id", kind: r.get_text_by "kind", title: r.get_text_by "title", label: (episode.map (fn ((a, b)) = "S${_ben_fmt_dec (a as i64) 2}E${_ben_fmt_dec (b as i64) 2}")) ?? "", path: path, size: r.get_int_by "size", episode: episode, imdb: r.get_opt_text_by "imdb", release: (r.get_opt_text_by "release") ?? file, group: r.get_text_by "release_group" }
+  Ok call_res
 
 ## The subtitle tracks inside a video, and its audio languages (probes it once).
 def embedded state:AppState v:Video -> (Array[Have], Array[String])
-  _le26 = stream.probe state v.file_id v.path
-  if _le26.is_err
+  let Ok(mut p) = stream.probe state v.file_id v.path else
     return ([], [])
-  mut p = (_le26.unwrap)
   mut unknown = lang3 (state.settings.text "subtitles.unknown_language")
-  _call27 = p.subs.filter_map fn (_cp0)
-    mut s = _cp0.1
+  mut subs = p.subs.filter_map fn (pair)
+    mut s = pair.1
     mut tag = stream.tag s "language"
     mut lang = (((lang3 tag).filter (fn (l:String) = l != "und")).or_else (fn () = unknown))?
     mut title = (stream.tag s "title").to_lower
     Some (Have { language: lang, hi: (stream.disposition s "hearing_impaired") or (title.contains "sdh"), forced: (stream.disposition s "forced") or (title.contains "forced"), embedded: true, image: stream.is_image_sub (stream.sv s "codec_name") })
-  mut subs = _call27
-  mut audio = (p.audio.filter_map (fn (_cp0) = lang3 (stream.tag _cp0.1 "language"))).string.join ""
+  mut audio = (p.audio.filter_map (fn (pair) = lang3 (stream.tag pair.1 "language"))).string.join ""
   (subs, audio)
 
 ## Finds subtitle files next to a video and records them; forgets vanished ones.
 pub def index_one state:AppState v:Video -> Result[Array[Have], String]
   mut video = Path v.path
   mut found = Set {}
-  _pfs28 = video.file_stem
-  _ifl29 = (Some (video.parent), (if (_pfs28.is_empty) == true then None else Some _pfs28).and_then (fn (s:String) = Some s))
-  if ((_ifl29.0.is_some) and (_ifl29.1.is_some))
-    mut dir = (_ifl29.0.unwrap)
-    mut stem = (_ifl29.1.unwrap)
-    _mv31 = do
-      _m30 = fs.read_dir dir
-      match _m30
-        Ok(rd) ->
-          mut rd = rd
-          Some rd
-        Err(_) -> None
-    mut rd = _mv31
+  stem_2 = video.file_stem
+  if let (Some(mut dir), Some(mut stem)) = (Some (video.parent), (if (stem_2.is_empty) == true then None else Some stem_2).and_then (fn (s:String) = Some s))
+    mut rd = match fs.read_dir dir
+      Ok(mut rd) ->
+        Some rd
+      Err(_) -> None
     while let Some(rd2) = rd
-      _le32 = rd2.next_entry
-      if not (((_le32.is_ok) and ((_le32.unwrap).is_some)))
+      let Ok(Some(mut e)) = rd2.next_entry else
         break
-      mut e = ((_le32.unwrap).unwrap)
       mut p = e.path
       if not ((p.file_name.and_then (fn (n) = n.to_str)).is_some_and (fn (n:String) = n.starts_with stem))
         continue
-      _le33 = parse_sidecar video p
-      if _le33.is_none
+      let Some((mut lang, mut hi, mut forced)) = parse_sidecar video p else
         continue
-      mut lang = ((_le33.unwrap)).0
-      mut hi = ((_le33.unwrap)).1
-      mut forced = ((_le33.unwrap)).2
       mut ps = p
       found.insert ps
       ((((((((sqlx.query "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, added_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET media_file_id = excluded.media_file_id").bind v.file_id).bind ps).bind lang).bind hi).bind forced).bind datetime.Utc.now.to_rfc3339).execute state.db)?
   mut known: Array[(i64, String, String, bool, bool)] = (((sqlx.query_as "SELECT id, path, language, hi, forced FROM subtitle_files WHERE media_file_id = ?").bind v.file_id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2, _row.get_bool 3, _row.get_bool 4)))?
   mut have: Array[Have] = []
-  for _for34 in known
-    mut id = _for34.0
-    mut p = _for34.1
-    mut lang = _for34.2
-    mut hi = _for34.3
-    mut forced = _for34.4
+  for (mut id, mut p, mut lang, mut hi, mut forced) in known
     if not (found.contains p)
       (((sqlx.query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db)?
       continue
@@ -429,73 +381,55 @@ def addon_name base:String -> String
 
 ## A Stremio subtitles add-on (OpenSubtitles v3 by default).
 def search_addon state:AppState base:String v:Video hash:Option[(String, u64)] langs:Array[String] -> Result[Array[Offer], String]
-  _le35 = v.imdb
-  if _le35.is_none
+  let Some(mut imdb) = v.imdb else
     return Ok []
-  mut imdb = (_le35.unwrap)
-  _mv39 = do
-    _ms36 = v.episode
-    mut _mf37 = false
-    mut _mres38: Option[(String, String)] = None
-    if not _mf37
-      if (_ms36.is_some)
-        mut s = ((_ms36.unwrap)).0
-        mut e = ((_ms36.unwrap)).1
-        _mf37 = true
-        _mres38 = Some (("series", "$imdb:$s:$e"))
-    if not _mf37
-      if (_ms36.is_none)
-        _mf37 = true
-        _mres38 = Some (("movie", imdb))
-    _mres38.unwrap
-  mut (kind, id) = _mv39
+  match_val = match v.episode
+    Some((mut s, mut e)) -> ("series", "$imdb:$s:$e")
+    None -> ("movie", imdb)
+    _ -> panic "non-exhaustive match"
+  mut (kind, id) = match_val
   mut extra: Array[String] = []
-  _ifl40 = hash
-  if (_ifl40.is_some)
-    mut h = ((_ifl40.unwrap)).0
-    mut size = ((_ifl40.unwrap)).1
+  if let Some((mut h, mut size)) = hash
     extra.push "videoHash=$h"
     extra.push "videoSize=$size"
   mut fname = ((Path v.path).file_name.map (fn (f) = f)) ?? ""
-  _fmt41 = (form_urlencoded.byte_serialize fname.bytes).string.join ""
-  extra.push "filename=$_fmt41"
-  _fmt42 = _ben_trim_end_matches base "/"
-  _fmt43 = extra.join "&"
-  mut url = "$_fmt42/subtitles/$kind/$id/$_fmt43.json"
+  formatted = (form_urlencoded.byte_serialize fname.bytes).string.join ""
+  extra.push "filename=$formatted"
+  formatted_2 = _ben_trim_end_matches base "/"
+  formatted_3 = extra.join "&"
+  mut url = "$formatted_2/subtitles/$kind/$id/$formatted_3.json"
   mut reply: json.Json = (((((http state)?).get url).send?).error_for_status?).json?
   mut name = addon_name base
-  _call52 = ((reply.get_opt "subtitles").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map fn (s:json.Json)
-    _tmp44 = fn (k:String)
+  call_res = ((reply.get_opt "subtitles").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map fn (s:json.Json)
+    helper = fn (k:String)
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ca45 = do
+    arg_val = do
       mut k: String = "lang"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    mut lang = (lang3 _ca45)?
-    _ca46 = do
+    mut lang = (lang3 arg_val)?
+    mut link = do
       mut k: String = "url"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    mut link = _ca46
-    mut _sc48 = ((not (langs.contains lang)) or (not (link.starts_with "http")))
-    if not _sc48
-      _ca47 = do
+    mut cond = ((not (langs.contains lang)) or (not (link.starts_with "http")))
+    if not cond
+      arg_val_2 = do
         mut k: String = "id"
         ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      _sc48 = _ca47.is_empty
-    if (_sc48 and true)
+      cond = arg_val_2.is_empty
+    if (cond and true)
       return None
-    _ca49 = do
+    mut release = do
       mut k: String = "movieReleaseName"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    mut release = _ca49
     mut low = release.to_lower
-    _ca50 = do
+    arg_val_3 = do
       mut k: String = "id"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ca51 = do
+    arg_val_4 = do
       mut k: String = "m"
       ((s.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    Some (Offer { provider: name, id: _ca50, language: lang, release: release, hi: ((low.contains "sdh") or (low.contains ".hi.")) or (low.contains "hearing"), forced: low.contains "forced", hash: _ca51 == "h", link: link, uploader: "", matches: Matches.default_val, score: 0 })
-  Ok _call52
+    Some (Offer { provider: name, id: arg_val_3, language: lang, release: release, hi: ((low.contains "sdh") or (low.contains ".hi.")) or (low.contains "hearing"), forced: low.contains "forced", hash: arg_val_4 == "h", link: link, uploader: "", matches: Matches.default_val, score: 0 })
+  Ok call_res
 
 const OS_API: String = "https://api.opensubtitles.com/api/v1"
 def os_headers state:AppState rb:RequestBuilder -> RequestBuilder
@@ -503,82 +437,69 @@ def os_headers state:AppState rb:RequestBuilder -> RequestBuilder
 
 ## OpenSubtitles.com's own API (needs a free API key).
 def search_opensubtitles state:AppState v:Video hash:Option[(String, u64)] langs:Array[String] -> Result[Array[Offer], String]
-  _le53 = v.imdb.map (fn (i:String) = _ben_trim_start_matches (_ben_trim_start_matches i "tt") "0")
-  if _le53.is_none
+  let Some(mut imdb) = v.imdb.map (fn (i:String) = _ben_trim_start_matches (_ben_trim_start_matches i "tt") "0") else
     return Ok []
-  mut imdb = (_le53.unwrap)
   mut languages: Array[String] = langs.map (fn (l:String) = lang2 l)
   mut q: Array[(String, String)] = [("languages", languages.join ",")]
-  _m54 = v.episode
-  mut _mf55 = false
-  if not _mf55
-    if (_m54.is_some)
-      mut s = ((_m54.unwrap)).0
-      mut e = ((_m54.unwrap)).1
-      _mf55 = true
+  match v.episode
+    Some((mut s, mut e)) ->
       q.push ("parent_imdb_id", imdb)
       q.push ("season_number", "$s")
       q.push ("episode_number", "$e")
-  if not _mf55
-    if (_m54.is_none)
-      _mf55 = true
-      q.push ("imdb_id", imdb)
-  _ifl56 = hash
-  if (_ifl56.is_some)
-    mut h = ((_ifl56.unwrap)).0
+    None -> q.push ("imdb_id", imdb)
+    _ -> ()
+  if let Some(entry) = hash
+    mut h = entry.0
     q.push ("moviehash", h)
   mut machine = state.settings.bool "subtitles.machine_translated"
   mut reply: json.Json = (((os_headers state ((((http state)?).get "$OS_API/subtitles").query q)).send?).error_for_status?).json?
-  _call65 = ((reply.get_opt "data").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map fn (d:json.Json)
+  call_res = ((reply.get_opt "data").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map fn (d:json.Json)
     mut a = (d.get_opt "attributes")?
-    _tmp57 = fn (k:String)
+    helper = fn (k:String)
       ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-    mut _sc61 = (not machine)
-    if _sc61
-      _ca58 = do
+    mut cond = (not machine)
+    if cond
+      mut cond_2 = do
         mut k: String = "machine_translated"
         ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-      mut _sc60 = _ca58
-      if not _sc60
-        _ca59 = do
+      if not cond_2
+        cond_2 = do
           mut k: String = "ai_translated"
           ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-        _sc60 = _ca59
-      _sc61 = _sc60
-    if (_sc61 and true)
+      cond = cond_2
+    if (cond and true)
       return None
     mut file = ((a.pointer "/files/0/file_id")?).as_i64?
-    _ca62 = do
+    arg_val = do
       mut k: String = "hearing_impaired"
       ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-    _ca63 = do
+    arg_val_2 = do
       mut k: String = "foreign_parts_only"
       ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-    _ca64 = do
+    arg_val_3 = do
       mut k: String = "moviehash_match"
       ((a.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
-    Some (Offer { provider: "opensubtitles.com", id: "$file", language: (lang3 (((a.get_opt "language").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""))?, release: ((a.get_opt "release").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", hi: _ca62, forced: _ca63, hash: _ca64, link: "$file", uploader: ((a.pointer "/uploader/name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", matches: Matches.default_val, score: 0 })
-  Ok _call65
+    Some (Offer { provider: "opensubtitles.com", id: "$file", language: (lang3 (((a.get_opt "language").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""))?, release: ((a.get_opt "release").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", hi: arg_val, forced: arg_val_2, hash: arg_val_3, link: "$file", uploader: ((a.pointer "/uploader/name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", matches: Matches.default_val, score: 0 })
+  Ok call_res
 
 static mut OS_TOKEN: Mutex[Option[String]] = Mutex.new None
 def fetch_opensubtitles state:AppState file_id:String -> Result[Array[u8], String]
   mut http = (http state)?
   mut user = state.settings.text "subtitles.opensubtitles_username"
-  if (not user.is_empty) and (OS_TOKEN.with_lock (fn (_mg66) = _mg66.is_none))
+  if (not user.is_empty) and (OS_TOKEN.with_lock (fn (guard) = guard.is_none))
     mut r: json.Json = ((((os_headers state (http.post "$OS_API/login")).json (Dict { "username": user, "password": state.settings.text "subtitles.opensubtitles_password" })).send?).error_for_status?).json?
     OS_TOKEN.set (((r.get_opt "token").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s"))
-  _prs67 = file_id.parse[i64]
-  mut rb = (os_headers state (http.post "$OS_API/download")).json (Dict { "file_id": (if (_prs67.is_some) == true then Ok (_prs67.unwrap) else Err "parse error") ?? 0 })
-  if let Some(_ifb68) = OS_TOKEN.get
-    mut t = _ifb68
+  parsed = file_id.parse[i64]
+  mut rb = (os_headers state (http.post "$OS_API/download")).json (Dict { "file_id": (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0 })
+  if let Some(mut t) = OS_TOKEN.get
     rb = rb.bearer_auth t
   mut r: json.Json = ((rb.send?).error_for_status?).json?
-  _tmp70 = fn ()
-    _fmt69 = ((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "quota?"
-    "OpenSubtitles.com gave no download link ($_fmt69)"
-  _opt71 = (r.get_opt "link").and_then (fn (_jv:json.Json) = _jv.as_str)
-  _fmt72 = ((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "quota?"
-  mut link = (if (_opt71.is_some) == true then Ok (_opt71.unwrap) else Err "OpenSubtitles.com gave no download link ($_fmt72)")?
+  helper = fn ()
+    formatted = ((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "quota?"
+    "OpenSubtitles.com gave no download link ($formatted)"
+  opt_val = (r.get_opt "link").and_then (fn (_jv:json.Json) = _jv.as_str)
+  formatted_2 = ((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "quota?"
+  mut link = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err "OpenSubtitles.com gave no download link ($formatted_2)")?
   Ok ((((http.get link).send?).error_for_status?).bytes?).to_vec
 
 def fetch state:AppState o:Offer -> Result[Array[u8], String]
@@ -601,45 +522,28 @@ pub def search state:AppState v:Video langs:Array[String] all:bool -> Result[Arr
     v_cap = v
     hash_cap = hash
     langs_cap = langs.to_vec
-    _sp73 = fn ()
+    task = fn ()
       (search_addon state_cap base v_cap hash_cap langs_cap).map_err (fn (e) = "${addon_name base}: $e")
-    jobs.push (spawn _sp73)
+    jobs.push (spawn task)
   if not (state.settings.text "subtitles.opensubtitles_key").is_empty
     state_cap2 = state
     v_cap2 = v
     hash_cap2 = hash
     langs_cap2 = langs.to_vec
-    _sp74 = fn ()
+    task_2 = fn ()
       (search_opensubtitles state_cap2 v_cap2 hash_cap2 langs_cap2).map_err (fn (e) = "OpenSubtitles.com: $e")
-    jobs.push (spawn _sp74)
+    jobs.push (spawn task_2)
   mut offers = []
   mut errors: Array[String] = []
   for j in jobs
-    _m75 = Ok (j.join)
-    mut _mf76 = false
-    if not _mf76
-      if ((_m75.is_ok) and ((_m75.unwrap).is_ok))
-        mut o = ((_m75.unwrap).unwrap)
-        _mf76 = true
-        offers.extend o
-    if not _mf76
-      match _m75
-        Ok(_vp77) ->
-          match _vp77
-            Err(e) ->
-              _mf76 = true
-              errors.push e
-            _ -> ()
-        _ -> ()
-    if not _mf76
-      match _m75
-        Err(e) ->
-          _mf76 = true
-          errors.push "$e"
-        _ -> ()
+    match Ok (j.join)
+      Ok(Ok(mut o)) -> offers.extend o
+      Ok(Err(e)) -> errors.push e
+      Err(e) -> errors.push "$e"
+      _ -> ()
   if offers.is_empty and (not errors.is_empty)
-    _fmt78 = errors.join "; "
-    return (Err "$_fmt78")
+    formatted = errors.join "; "
+    return (Err "$formatted")
   mut blocked_rows: Array[(String, String)] = ((sqlx.query_as "SELECT provider, provider_id FROM subtitle_blacklist").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
   mut blocked: Set[(String, String)] = Set {}
   for _br in blocked_rows
@@ -649,23 +553,22 @@ pub def search state:AppState v:Video langs:Array[String] all:bool -> Result[Arr
   mut episode = v.episode.is_some
   mut min = state.settings.number (if (episode) == true then "subtitles.min_score_episodes" else "subtitles.min_score_movies")
   mut want_hi = profile.hearing_impaired == "required"
-  _call79 = ((offers.filter (fn (o) = not (blocked.contains (o.provider, o.id)))).filter (fn (o) = all or (profile.hi_ok o.hi))).map fn (o_in)
+  call_res = ((offers.filter (fn (o:Offer) = not (blocked.contains (o.provider, o.id)))).filter (fn (o:Offer) = all or (profile.hi_ok o.hi))).map fn (o_in:Offer)
     mut o = o_in
     o.matches = score.matches parsed o.release o.hash true want_hi o.hi
     o.score = score.percent o.matches episode
     o
-  mut out: Array[Offer] = _call79.filter (fn (o) = all or (o.score >= min))
+  mut out: Array[Offer] = call_res.filter (fn (o) = all or (o.score >= min))
   out.sort_by fn (a, b)
-    _ord80 = if (b.score < a.score) == true then -1 else (if (b.score > a.score) == true then 1 else 0)
-    if (_ord80 != 0) == true then _ord80 else (if ((score.points b.matches episode) < (score.points a.matches episode)) == true then -1 else (if ((score.points b.matches episode) > (score.points a.matches episode)) == true then 1 else 0))
+    cmp_ord = if (b.score < a.score) == true then -1 else (if (b.score > a.score) == true then 1 else 0)
+    if (cmp_ord != 0) == true then cmp_ord else (if ((score.points b.matches episode) < (score.points a.matches episode)) == true then -1 else (if ((score.points b.matches episode) > (score.points a.matches episode)) == true then 1 else 0))
   mut seen = Set {}
   out.retain (fn (o) = seen.insert (o.provider, o.id))
   Ok out
 
 def clean state:AppState raw:Array[u8] -> (String, String)
   mut t = text.decode raw
-  _m81 = text.format_of t
-  match _m81
+  match text.format_of t
     "ass" ->
       (t, "ass")
     _ ->
@@ -702,29 +605,24 @@ def store state:AppState v:Video o:Offer body:String ext:String forced:bool manu
   mut dest = sidecar_name video o.language hi forced ext
   mut old: Array[(i64, String)] = (((((sqlx.query_as "SELECT id, path FROM subtitle_files WHERE media_file_id = ? AND language = ? AND forced = ? AND provider != 'disk'").bind v.file_id).bind o.language).bind forced).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
   mut upgrade = not old.is_empty
-  for _for82 in old
-    mut id = _for82.0
-    mut p = _for82.1
+  for (mut id, mut p) in old
     if p != dest
       fs.remove_file p
     (((sqlx.query "DELETE FROM subtitle_files WHERE id = ?").bind id).execute state.db)?
   mut tmp = dest.with_extension "$ext.part"
   (fs.write_bytes tmp body.bytes)?
   (fs.rename tmp dest)?
-  mut ps = dest
+  mut ps = dest.raw
   mut id: i64 = (((((((((((((sqlx.query_scalar "INSERT INTO subtitle_files (media_file_id, path, language, hi, forced, provider, provider_id, score, release, manual, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (path) DO UPDATE SET language = excluded.language, hi = excluded.hi, forced = excluded.forced, provider = excluded.provider, provider_id = excluded.provider_id,\n            score = excluded.score, release = excluded.release, manual = excluded.manual, synced = 0, added_at = excluded.added_at RETURNING id").bind v.file_id).bind ps).bind o.language).bind hi).bind forced).bind o.provider).bind o.id).bind o.score).bind o.release).bind manual).bind datetime.Utc.now.to_rfc3339).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   (((((sqlx.query "DELETE FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = ?").bind v.file_id).bind o.language).bind forced).execute state.db)?
   mut episode = v.episode.is_some
   mut below = state.settings.number (if (episode) == true then "subtitles.sync_below_episodes" else "subtitles.sync_below_movies")
   mut synced = ""
   if (((state.settings.bool "subtitles.sync") and (not o.hash)) and (o.score < below)) and (not forced)
-    _m83 = app_sync.sync_file state v id
-    match _m83
-      Ok(m) ->
-        mut m = m
+    match app_sync.sync_file state v id
+      Ok(mut m) ->
         synced = "; $m"
-      Err(e) ->
-        mut e = e
+      Err(mut e) ->
         synced = "; not synced: $e"
   mut what = if (v.label.is_empty) == true then v.title else "${v.title} ${v.label}"
   mut verb = if (upgrade) == true then "Upgraded" else "Downloaded"
@@ -732,21 +630,17 @@ def store state:AppState v:Video o:Offer body:String ext:String forced:bool manu
   Ok id
 
 def due attempts:i64 last:String now:datetime.DateTime every:TimeDelta -> bool
-  _le84 = datetime.DateTime.parse_from_rfc3339 last
-  if _le84.is_err
+  let Ok(mut last) = datetime.DateTime.parse_from_rfc3339 last else
     return true
-  mut last = (_le84.unwrap)
-  _ifv87 = do
+  mut wait = do
     if attempts < 3
       every
     elif attempts < 8
-      _mx85 = TimeDelta.days 1
-      _tv86 = if (_mx85 > every) == true then _mx85 else every
-      _tv86
+      max_val = TimeDelta.days 1
+      if (max_val > every) == true then max_val else every
     else
       TimeDelta.days 7
-  mut wait = _ifv87
-  (now.sub_duration last.to_utc) >= (wait - (TimeDelta.minutes 5))
+  (now.signed_duration_since last.to_utc) >= (wait - (TimeDelta.minutes 5))
 
 ## What a video has and is missing (indexes the drive and probes it first).
 pub def state_of state:AppState v:Video profile:Profile -> Result[(Array[Have], Array[(String, bool)]), String]
@@ -760,45 +654,35 @@ pub def state_of state:AppState v:Video profile:Profile -> Result[(Array[Have], 
 pub def fill state:AppState v:Video missing:Array[(String, bool)] -> Result[i64, String]
   if missing.is_empty
     return Ok 0
-  mut langs: Array[String] = missing.map (fn (_cp0) = _cp0.0)
+  mut langs: Array[String] = missing.map (fn (pair) = pair.0)
   mut offers = search state v langs false
   mut now = datetime.Utc.now.to_rfc3339
-  for _for88 in missing
-    mut l = _for88.0
-    mut f = _for88.1
+  for (mut l, mut f) in missing
     ((((((sqlx.query "INSERT INTO subtitle_searches (media_file_id, language, forced, attempts, last_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET attempts = attempts + 1, last_at = excluded.last_at").bind v.file_id).bind l).bind f).bind now).execute state.db)?
   mut offers = offers?
   mut saved = 0
-  for _for89 in missing
-    mut lang = _for89.0
-    mut forced = _for89.1
+  for (mut lang, mut forced) in missing
     mut pick = offers.find (fn (o:Offer) = (o.language == lang) and (o.forced == forced))
-    if let Some(_ifb90) = pick
-      mut o = _ifb90
-      _m91 = save state v o forced false
-      match _m91
+    if let Some(mut o) = pick
+      match save state v o forced false
         Ok(_) ->
           saved += 1
-        Err(e) ->
-          mut e = e
+        Err(mut e) ->
           log.warn "subtitles for ${v.path}: $e"
       continue
     if (forced or (not (state.settings.bool "subtitles.whisper_fallback"))) or (whisper.model state).is_none
       continue
-    mut attempts: i64 = (((((sqlx.query_scalar "SELECT attempts FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = 0").bind v.file_id).bind lang).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?) ?? 0
+    mut attempts: i64 = (((((sqlx.query_scalar "SELECT attempts FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = 0").bind v.file_id).bind lang).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?) ?? 0
     if attempts < 3
       continue
-    _call92 = (stream.probe state v.file_id v.path).ok.and_then fn (p)
-      p.audio.first.and_then (fn (_cp0) = lang3 (stream.tag _cp0.1 "language"))
-    mut audio = _call92
+    mut audio = (stream.probe state v.file_id v.path).ok.and_then fn (p)
+      p.audio.first.and_then (fn (pair) = lang3 (stream.tag pair.1 "language"))
     if (audio != (Some lang)) and (lang != "eng")
       continue
-    _m93 = write_from_speech state v lang audio
-    match _m93
+    match write_from_speech state v lang audio
       Ok(_) ->
         saved += 1
-      Err(e) ->
-        mut e = e
+      Err(mut e) ->
         log.info "Whisper subtitles for ${v.path}: $e"
   Ok saved
 
@@ -808,37 +692,27 @@ def upgrades state:AppState inout budget:i64 -> Result[i64, String]
     return Ok 0
   mut since = (datetime.Utc.now.sub_duration (TimeDelta.days (state.settings.number "subtitles.upgrade_days"))).to_rfc3339
   mut manual = state.settings.bool "subtitles.upgrade_manual"
-  _fmt94 = if (manual) == true then "" else "AND manual = 0"
-  mut rows: Array[(i64, String, bool, i64, String)] = (((sqlx.query_as "SELECT media_file_id, language, forced, COALESCE(score, 0), provider FROM subtitle_files WHERE provider NOT IN ('disk', 'extracted', 'upload') AND COALESCE(score, 0) < 100 AND (added_at >= ? OR provider = 'whisper') $_fmt94").bind since).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_int 3, _row.get_text 4)))?
+  formatted = if (manual) == true then "" else "AND manual = 0"
+  mut rows: Array[(i64, String, bool, i64, String)] = (((sqlx.query_as "SELECT media_file_id, language, forced, COALESCE(score, 0), provider FROM subtitle_files WHERE provider NOT IN ('disk', 'extracted', 'upload') AND COALESCE(score, 0) < 100 AND (added_at >= ? OR provider = 'whisper') $formatted").bind since).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_int 3, _row.get_text 4)))?
   mut n = 0
-  _mx95 = state.settings.number "subtitles.every_hours"
-  _mx96 = 1
-  mut every = TimeDelta.hours (if (_mx95 > _mx96) == true then _mx95 else _mx96)
+  max_val = state.settings.number "subtitles.every_hours"
+  max_val_2 = 1
+  mut every = TimeDelta.hours (if (max_val > max_val_2) == true then max_val else max_val_2)
   mut now = datetime.Utc.now
-  for _for97 in rows
-    mut file = _for97.0
-    mut lang = _for97.1
-    mut forced = _for97.2
-    mut score = _for97.3
-    mut provider = _for97.4
+  for (mut file, mut lang, mut forced, mut score, mut provider) in rows
     if budget <= 0
       break
     if provider == "whisper"
       mut last: Option[(i64, String)] = (((((sqlx.query_as "SELECT attempts, last_at FROM subtitle_searches WHERE media_file_id = ? AND language = ? AND forced = ?").bind file).bind lang).bind forced).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
-      if last.is_some_and (fn (_cp0) = not (due _cp0.0 _cp0.1 now every))
+      if last.is_some_and (fn ((a, b)) = not (due a b now every))
         continue
       ((((((sqlx.query "INSERT INTO subtitle_searches (media_file_id, language, forced, attempts, last_at) VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET attempts = attempts + 1, last_at = excluded.last_at").bind file).bind lang).bind forced).bind now.to_rfc3339).execute state.db)?
-    _le98 = ((videos state (Some file))?).next
-    if _le98.is_none
+    let Some(mut v) = ((videos state (Some file))?).next else
       continue
-    mut v = (_le98.unwrap)
     budget -= 1
-    _le99 = search state v ((fn (_x) = [_x]) lang) false
-    if _le99.is_err
+    let Ok(mut offers) = search state v ((fn (_x) = [_x]) lang) false else
       continue
-    mut offers = (_le99.unwrap)
-    if let Some(_ifb100) = offers.find (fn (o:Offer) = ((o.language == lang) and (o.forced == forced)) and (o.score > score))
-      mut o = _ifb100
+    if let Some(mut o) = offers.find (fn (o:Offer) = ((o.language == lang) and (o.forced == forced)) and (o.score > score))
       if (save state v o forced false).is_ok
         n += 1
   Ok n
@@ -850,12 +724,12 @@ pub def run state:AppState -> Result[String, String]
   mut profile = Profile.r_from state
   if profile.languages.is_empty
     return Ok "No languages chosen"
-  _mx101 = state.settings.number "subtitles.every_hours"
-  _mx102 = 1
-  mut every = TimeDelta.hours (if (_mx101 > _mx102) == true then _mx101 else _mx102)
-  _mx103 = state.settings.number "subtitles.searches_per_pass"
-  _mx104 = 1
-  mut budget = if (_mx103 > _mx104) == true then _mx103 else _mx104
+  max_val = state.settings.number "subtitles.every_hours"
+  max_val_2 = 1
+  mut every = TimeDelta.hours (if (max_val > max_val_2) == true then max_val else max_val_2)
+  max_val_3 = state.settings.number "subtitles.searches_per_pass"
+  max_val_4 = 1
+  mut budget = if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4
   mut searched_rows: Array[(i64, String, bool, i64, String)] = ((sqlx.query_as "SELECT media_file_id, language, forced, attempts, last_at FROM subtitle_searches").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_bool 2, _row.get_int 3, _row.get_text 4)))?
   mut searched: Dict[(i64, String, bool), (i64, String)] = Dict {}
   for _sr in searched_rows
@@ -867,24 +741,18 @@ pub def run state:AppState -> Result[String, String]
     mut (_, missing) = (state_of state v profile)?
     missing_total += missing.length
     if not missing.is_empty
-      mut (attempts, last) = ((missing.filter_map (fn (_cp0) = searched.get (v.file_id, _cp0.0, _cp0.1))).max_by_key (fn (_cp0) = _cp0.0)) ?? (0, "")
-      wanted.push (matinee_core.SubtitleWanted { file_id: v.file_id, title_id: v.title_id, kind: v.kind, title: v.title, label: v.label, missing: (missing.map (fn (_cp0) = if (_cp0.1) == true then "${_cp0.0} (forced)" else _cp0.0)).string.join "", attempts: attempts, last_searched: if ((not last.is_empty)) == true then Some last else None })
-    _call105 = missing.filter fn (_cp0)
-      mut l = _cp0.0
-      mut f = _cp0.1
-      (searched.get (v.file_id, l, f)).is_none_or (fn (_cp0) = due _cp0.0 _cp0.1 now every)
-    mut due_now: Array[(String, bool)] = _call105
+      mut (attempts, last) = ((missing.filter_map (fn ((a, b)) = searched.get (v.file_id, a, b))).max_by_key (fn (pair) = pair.0)) ?? (0, "")
+      wanted.push (matinee_core.SubtitleWanted { file_id: v.file_id, title_id: v.title_id, kind: v.kind, title: v.title, label: v.label, missing: (missing.map (fn ((a, b)) = if (b) == true then "${a} (forced)" else a)).string.join "", attempts: attempts, last_searched: if ((not last.is_empty)) == true then Some last else None })
+    mut due_now: Array[(String, bool)] = missing.filter fn ((mut l, mut f))
+      (searched.get (v.file_id, l, f)).is_none_or (fn ((a, b)) = due a b now every)
     if due_now.is_empty or (budget <= 0)
       continue
     budget -= 1
     looked += 1
-    _m106 = fill state v due_now
-    match _m106
-      Ok(n) ->
-        mut n = n
+    match fill state v due_now
+      Ok(mut n) ->
         saved += n
-      Err(e) ->
-        mut e = e
+      Err(mut e) ->
         log.debug "subtitles for ${v.path}: $e"
   api.WANTED.set wanted
   mut up = (upgrades state budget)?
@@ -897,19 +765,13 @@ pub def after_import state:AppState paths:Array[String] -> ()
   mut profile = Profile.r_from state
   for p in paths
     mut id: Option[i64] = (((sqlx.query_scalar "SELECT id FROM media_files WHERE path = ? AND present = 1").bind p).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
-    _le107 = id
-    if _le107.is_none
+    let Some(mut id) = id else
       continue
-    mut id = (_le107.unwrap)
-    _le108 = (videos state (Some id)).map (fn (v:Array[Video]) = v.next)
-    if not (((_le108.is_ok) and ((_le108.unwrap).is_some)))
+    let Ok(Some(mut v)) = (videos state (Some id)).map (fn (v:Array[Video]) = v.next) else
       continue
-    mut v = ((_le108.unwrap).unwrap)
-    _ifl109 = state_of state v profile
-    if (_ifl109.is_ok)
-      mut missing = ((_ifl109.unwrap)).1
-      if let Err(_ifb110) = fill state v missing
-        mut e = _ifb110
+    if let Ok(entry) = state_of state v profile
+      mut missing = entry.1
+      if let Err(mut e) = fill state v missing
         log.debug "subtitles for $p: $e"
 
 ## The cues of a saved subtitle file (SubRip or WebVTT, or ASS dialogue).

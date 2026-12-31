@@ -84,47 +84,40 @@ def save_details state:AppState id:i64 m:MetaTitle -> Result[(), String]
 
 ## Adds a movie to the library (or updates one already there).
 pub def add_movie state:AppState req:AddMovie -> Result[i64, String]
-  mut existing: Option[i64] = (((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = 'tmdb' AND value = ? LIMIT 1").bind "${req.tmdb}").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
-  _mv3 = do
-    match existing
-      Some(id) ->
-        mut id = id
-        id
-      None ->
-        mut m = (metadata.movie state req.tmdb)?
-        mut n = Naming.from_settings state
-        mut folder = naming.movie_folder n (naming.MovieName { title: m.title, year: m.year, quality_full: "", release_group: "", imdb: m.imdb_id, tmdb: m.tmdb_id, edition: "" })
-        mut root = _ben_trim_end_matches (state.settings.text "naming.movie_root") "/"
-        mut now = datetime.Utc.now.to_rfc3339
-        mut id: i64 = (((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, path, monitored, added_at, updated_at, source, source_id) VALUES ('movie', ?, ?, ?, ?, 1, ?, ?, 'matinee', ?) RETURNING id").bind m.title).bind m.title.to_lower).bind m.year).bind "$root/$folder").bind now).bind now).bind req.tmdb).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
-        for _for0 in [("tmdb", Some "${req.tmdb}"), ("imdb", m.imdb_id)]
-          mut k = _for0.0
-          mut v = _for0.1
-          if let Some(_ifb1) = v
-            mut v = _ifb1
-            (((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, ?, ?)").bind id).bind k).bind v).execute state.db)?
-        (save_details state id m)?
-        _fmt2 = (m.year.map (fn (y) = "$y")) ?? ""
-        state.events.emit (EventInput.new "acquire.added" matinee_core.Level.Info "acquire" "Added ${m.title} ($_fmt2)")
-        id
-  mut id = _mv3
+  mut existing: Option[i64] = (((sqlx.query_scalar "SELECT title_id FROM external_ids WHERE kind = 'tmdb' AND value = ? LIMIT 1").bind "${req.tmdb}").fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  mut id = match existing
+    Some(mut id) ->
+      id
+    None ->
+      mut m = (metadata.movie state req.tmdb)?
+      mut n = Naming.from_settings state
+      mut folder = naming.movie_folder n (naming.MovieName { title: m.title, year: m.year, quality_full: "", release_group: "", imdb: m.imdb_id, tmdb: m.tmdb_id, edition: "" })
+      mut root = _ben_trim_end_matches (state.settings.text "naming.movie_root") "/"
+      mut now = datetime.Utc.now.to_rfc3339
+      mut id: i64 = (((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, path, monitored, added_at, updated_at, source, source_id) VALUES ('movie', ?, ?, ?, ?, 1, ?, ?, 'matinee', ?) RETURNING id").bind m.title).bind m.title.to_lower).bind m.year).bind "$root/$folder").bind now).bind now).bind req.tmdb).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      for (mut k, mut v) in [("tmdb", Some "${req.tmdb}"), ("imdb", m.imdb_id)]
+        if let Some(mut v) = v
+          (((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, ?, ?)").bind id).bind k).bind v).execute state.db)?
+      (save_details state id m)?
+      formatted = (m.year.map (fn (y) = "$y")) ?? ""
+      state.events.emit (EventInput.new "acquire.added" matinee_core.Level.Info "acquire" "Added ${m.title} ($formatted)")
+      id
   ((((((sqlx.query "UPDATE titles SET monitored = COALESCE(?, monitored), quality_profile_id = COALESCE(?, quality_profile_id), min_availability = COALESCE(?, min_availability) WHERE id = ?").bind req.monitored).bind req.profile_id).bind req.min_availability).bind id).execute state.db)?
   if req.search
     state_cap = state
     id_cap = id
-    _sp5 = fn ()
-      if let Ok(_ifb4) = catalog.load state_cap
-        mut cat = _ifb4
+    task = fn ()
+      if let Ok(mut cat) = catalog.load state_cap
         app_sync.search_one state_cap cat id_cap []
         ()
       else
         ()
-    spawn _sp5
+    spawn task
   Ok id
 
-def add_api _arg0:State[AppState] _unused1:Owner _arg2:Json[AddMovie] -> AppResult[Json[i64]]
-  mut state = _arg0.inner
-  mut req = _arg2.inner
+def add_api arg:State[AppState] unused:Owner arg_2:Json[AddMovie] -> AppResult[Json[i64]]
+  mut state = arg.inner
+  mut req = arg_2.inner
   if req.tmdb <= 0
     return Err (bad "Pick a movie.")
   Ok (Json (((add_movie state req).map_err (fn (e) = bad "$e"))?))
@@ -134,35 +127,29 @@ pub def refresh state:AppState -> Result[String, String]
   mut cutoff = (datetime.Utc.now.sub_duration (TimeDelta.hours 12)).to_rfc3339
   mut rows: Array[(i64, String)] = (((sqlx.query_as "SELECT t.id, x.value FROM titles t JOIN external_ids x ON x.title_id = t.id AND x.kind = 'tmdb' WHERE t.kind = 'movie' AND t.source = 'matinee' AND t.updated_at < ? ORDER BY t.updated_at LIMIT 200").bind cutoff).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
   mut (ok, failed) = (0, 0)
-  for _for6 in rows
-    mut id = _for6.0
-    mut tmdb = _for6.1
-    _prs7 = tmdb.parse[i64]
-    _le8 = if (_prs7.is_some) == true then Ok (_prs7.unwrap) else Err "parse error"
-    if _le8.is_err
+  for (mut id, mut tmdb) in rows
+    parsed = tmdb.parse[i64]
+    let Ok(mut tmdb) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error" else
       continue
-    mut tmdb = (_le8.unwrap)
-    _m9 = metadata.movie state tmdb
-    match _m9
-      Ok(m) ->
-        mut m = m
+    match metadata.movie state tmdb
+      Ok(mut m) ->
         (save_details state id m)?
         ok += 1
       Err(_) ->
         failed += 1
-  _fmt10 = if (failed > 0) == true then ", $failed failed" else ""
-  Ok "$ok movies refreshed$_fmt10"
+  formatted = if (failed > 0) == true then ", $failed failed" else ""
+  Ok "$ok movies refreshed$formatted"
 
-def get_title _arg0:State[AppState] _unused1:Owner _arg2:axum.AxumPath[i64] -> AppResult[Json[TitleAcquire]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def get_title arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[TitleAcquire]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   Ok (Json ((title_acquire state id)?))
 
 pub def title_acquire state:AppState id:i64 -> AppResult[TitleAcquire]
-  _opt11 = (((sqlx.query "SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types, keep, delete_after_days FROM titles WHERE id = ?").bind id).fetch_optional state.db)?
-  mut r = (if (_opt11.is_some) == true then Ok (_opt11.unwrap) else Err AppError.NotFound)?
+  let Some(mut r) = (((sqlx.query "SELECT kind, monitored, quality_profile_id, min_availability, source, monitor_new, series_type, COALESCE(monitored_parts, '') AS monitored_parts, COALESCE(event_types, '') AS event_types, keep, delete_after_days FROM titles WHERE id = ?").bind id).fetch_optional state.db)? else
+    return Err AppError.NotFound
   mut kind: String = r.get_text_by "kind"
-  Ok (TitleAcquire { monitored: r.get_bool_by "monitored", profile_id: r.get_opt_int_by "quality_profile_id", min_availability: r.get_text_by "min_availability", managed: (app_sync.mode state kind) == "matinee", mode: app_sync.mode state kind, monitor_new: r.get_text_by "monitor_new", series_type: r.get_text_by "series_type", monitored_parts: r.get_text_by "monitored_parts", event_types: r.get_text_by "event_types", keep: (r.get_int_by "keep") != 0, delete_after_days: r.get_int_by "delete_after_days", seasons: ((((sqlx.query_as "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_int 2, _row.get_int 3)))?).map (fn (_cp0) = matinee_core.SeasonMonitor { season: _cp0.0, episodes: _cp0.1, monitored: _cp0.2, have: _cp0.3 }) })
+  Ok (TitleAcquire { monitored: r.get_bool_by "monitored", profile_id: r.get_opt_int_by "quality_profile_id", min_availability: r.get_text_by "min_availability", managed: (app_sync.mode state kind) == "matinee", mode: app_sync.mode state kind, monitor_new: r.get_text_by "monitor_new", series_type: r.get_text_by "series_type", monitored_parts: r.get_text_by "monitored_parts", event_types: r.get_text_by "event_types", keep: (r.get_int_by "keep") != 0, delete_after_days: r.get_int_by "delete_after_days", seasons: ((((sqlx.query_as "SELECT season, COUNT(*), SUM(monitored), SUM(file_path IS NOT NULL OR EXISTS (SELECT 1 FROM media_files f WHERE f.episode_id = episodes.id AND f.present = 1)) FROM episodes WHERE title_id = ? GROUP BY season ORDER BY season").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_int 2, _row.get_int 3)))?).map (fn (pair) = matinee_core.SeasonMonitor { season: pair.0, episodes: pair.1, monitored: pair.2, have: pair.3 }) })
 
 @derive(FromJson, Default)
 @serde(default)
@@ -199,77 +186,54 @@ impl TitleUpdate
   pub def default_val -> TitleUpdate = TitleUpdate.default
 
 ## Monitoring, profile and (movies) when it counts as out.
-def update_title _arg0:State[AppState] _unused1:Owner _arg2:axum.AxumPath[i64] _arg3:Json[TitleUpdate] -> AppResult[Json[TitleAcquire]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
-  mut u = _arg3.inner
-  _ifl12 = u.min_availability
-  mut _ifm13 = false
-  if not _ifm13
-    if (_ifl12.is_some)
-      mut m = (_ifl12.unwrap)
-      if (not ((m == "announced") or (m == "inCinemas") or (m == "released")))
-        _ifm13 = true
-        return Err (bad "When it counts as out: announced, in cinemas or released.")
+def update_title arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[TitleUpdate] -> AppResult[Json[TitleAcquire]]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  mut u = arg_3.inner
+  if let Some(mut m) = u.min_availability and not ((m == "announced") or (m == "inCinemas") or (m == "released"))
+    return Err (bad "When it counts as out: announced, in cinemas or released.")
   if u.monitor_new.is_some_and (fn (m) = not ((m == "all") or (m == "none")))
     return Err (bad "New seasons: all or none.")
   if u.series_type.is_some_and (fn (m) = not ((m == "standard") or (m == "daily") or (m == "anime")))
     return Err (bad "Kind of show: standard, daily or anime.")
   (((((((sqlx.query "UPDATE titles SET monitored = COALESCE(?, monitored), min_availability = COALESCE(?, min_availability), monitor_new = COALESCE(?, monitor_new), series_type = COALESCE(?, series_type) WHERE id = ?").bind u.monitored).bind u.min_availability).bind u.monitor_new).bind u.series_type).bind id).execute state.db)?
-  if let Some(_ifb14) = u.monitored_parts
-    mut parts = _ifb14
-    _ts15 = datetime.Utc.now.format "%Y-%m-%d"
-    mut today = "$_ts15"
+  if let Some(mut parts) = u.monitored_parts
+    ts_val = datetime.Utc.now.format "%Y-%m-%d"
+    mut today = "$ts_val"
     ((((sqlx.query "UPDATE titles SET monitored_parts = ? WHERE id = ?").bind parts).bind id).execute state.db)?
     (((((sqlx.query "UPDATE episodes SET monitored_parts = ? WHERE title_id = ? AND (air_date IS NULL OR air_date >= ?)").bind parts).bind id).bind today).execute state.db)?
-  if let Some(_ifb16) = u.event_types
-    mut types = _ifb16
+  if let Some(mut types) = u.event_types
     ((((sqlx.query "UPDATE titles SET event_types = ? WHERE id = ?").bind types).bind id).execute state.db)?
   if u.delete_after_days.is_some_and (fn (d) = not ((d >= 0) and (d <= 3650)))
     return Err (bad "Delete after: between 0 and 3650 days.")
   (((((sqlx.query "UPDATE titles SET keep = COALESCE(?, keep), delete_after_days = COALESCE(?, delete_after_days) WHERE id = ?").bind u.keep).bind u.delete_after_days).bind id).execute state.db)?
-  if let Some(_ifb17) = u.profile_id
-    mut p = _ifb17
+  if let Some(mut p) = u.profile_id
     ((((sqlx.query "UPDATE titles SET quality_profile_id = ? WHERE id = ?").bind (if ((p > 0)) == true then Some p else None)).bind id).execute state.db)?
   Ok (Json ((title_acquire state id)?))
 
 ## Searches now for everything wanted of a title.
-def search_title _arg0:State[AppState] _unused1:Owner _arg2:axum.AxumPath[i64] -> AppResult[Json[String]]
-  mut state = _arg0.inner
-  mut id = _arg2.inner
+def search_title arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
+  mut state = arg.inner
+  mut id = arg_2.inner
   mut cat = (catalog.load state)?
-  _opt18 = cat.titles.get id
-  mut t = (if (_opt18.is_some) == true then Ok (_opt18.unwrap) else Err AppError.NotFound)?
+  let Some(mut t) = cat.titles.get id else
+    return Err AppError.NotFound
   mut eps: Array[i64] = if (t.kind == "movie") == true then [] else (((cat.episodes_of id).filter (fn (e) = (cat.episode_want e).is_some)).map (fn (e) = e.id))
   if (t.kind != "movie") and eps.is_empty
     return Ok (Json "Nothing of it is wanted right now")
   mut (picks, grabbed) = ((app_sync.search_one state cat id eps).map_err (fn (e) = bad "$e"))?
-  _mv22 = do
-    _ms19 = (picks, grabbed)
-    mut _mf20 = false
-    mut _mres21: Option[String] = None
-    if not _mf20
-      mut g = _ms19.1
-      if (g > 0)
-        _mf20 = true
-        _mres21 = Some ("Downloading $g")
-    if not _mf20
-      mut p = _ms19.0
-      if (p > 0)
-        _mf20 = true
-        _mres21 = Some ("Found $p (shadow mode: written down, not downloaded)")
-    if not _mf20
-      _mf20 = true
-      _mres21 = Some ("Nothing better found")
-    _mres21.unwrap
-  Ok (Json _mv22)
+  match_val = match (picks, grabbed)
+    (_, mut g) if g > 0 -> "Downloading $g"
+    (mut p, _) if p > 0 -> "Found $p (shadow mode: written down, not downloaded)"
+    _ -> "Nothing better found"
+  Ok (Json match_val)
 
 ## Takes over from Radarr: its movies become Matinee's own, its blocklist and
 ## recent history come across, and Matinee starts downloading movies itself.
 ## Refuses while Radarr still has something downloading.
 pub def takeover_radarr state:AppState -> Result[String, String]
-  _opt23 = (Arr.new state "radarr")?
-  mut arr = (if (_opt23.is_some) == true then Ok (_opt23.unwrap) else Err "Radarr isn't set up in Matinee (or was already taken over)")?
+  let Some(mut arr) = (Arr.new state "radarr")? else
+    return Err "Radarr isn't set up in Matinee (or was already taken over)"
   mut queue = (arr.get "queue?pageSize=100")?
   mut waiting = ((queue.get_opt "totalRecords").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
   if waiting > 0
@@ -277,10 +241,8 @@ pub def takeover_radarr state:AppState -> Result[String, String]
   (library.app_import.run state).ok
   mut (blocked, history) = (take_extras state arr "radarr")?
   mut rows: Array[(i64, i64)] = ((sqlx.query_as "SELECT id, source_id FROM titles WHERE source = 'radarr'").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1)))?
-  for _for24 in rows
-    mut id = _for24.0
-    mut rid = _for24.1
-    mut tmdb: Option[i64] = (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+  for (mut id, mut rid) in rows
+    mut tmdb: Option[i64] = (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
     ((((sqlx.query "INSERT OR IGNORE INTO external_ids (title_id, kind, value) VALUES (?, 'radarr', ?)").bind id).bind "$rid").execute state.db)?
     ((((sqlx.query "UPDATE titles SET source = 'matinee', source_id = ? WHERE id = ?").bind (tmdb ?? (-id))).bind id).execute state.db)?
   mut set = matinee_core.SettingsUpdate.new
@@ -293,55 +255,44 @@ pub def takeover_radarr state:AppState -> Result[String, String]
 ## Brings an app's blocklist and recent history (grabs, imports, failures)
 ## across into Matinee. Run before the app's titles are converted.
 pub def take_extras state:AppState arr:Arr app:String -> Result[(i64, i64), String]
-  _mv25 = do
-    match app
-      "radarr" -> ("movieId", "Radarr")
-      "sportarr" -> ("seriesId", "Sportarr")
-      _ -> ("seriesId", "Sonarr")
-  mut (parent, name) = _mv25
-  _tmp26 = fn (rid:i64)
+  match_val = match app
+    "radarr" -> ("movieId", "Radarr")
+    "sportarr" -> ("seriesId", "Sportarr")
+    _ -> ("seriesId", "Sonarr")
+  mut (parent, name) = match_val
+  helper = fn (rid:i64)
     ((((sqlx.query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind rid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
   mut blocked = 0
   mut bl = (arr.get "blocklist?pageSize=1000") ?? json.null_val
   for r in ((bl.get_opt "records").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
-    _le27 = (r.get_opt "sourceTitle").and_then (fn (_jv:json.Json) = _jv.as_str)
-    if _le27.is_none
+    let Some(mut title) = (r.get_opt "sourceTitle").and_then (fn (_jv:json.Json) = _jv.as_str) else
       continue
-    mut title = (_le27.unwrap)
-    _mv30 = do
-      _m28 = (r.get_opt parent).and_then (fn (_jv:json.Json) = _jv.as_i64)
-      match _m28
-        Some(m) ->
-          mut m = m
-          _ca29 = do
-            mut rid: i64 = m
-            ((((sqlx.query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind rid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
-          _ca29
-        None -> None
-    mut tid = _mv30
-    _fmt31 = (((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (m:String) = ": $m")) ?? ""
-    (((((((sqlx.query "INSERT INTO release_blocklist (title_id, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?)").bind tid).bind title).bind (indexers.release.normalize title)).bind "From $name's blocklist$_fmt31").bind (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).execute state.db)?
+    mut tid = match (r.get_opt parent).and_then (fn (_jv:json.Json) = _jv.as_i64)
+      Some(mut m) ->
+        do
+          mut rid: i64 = m
+          ((((sqlx.query_scalar "SELECT id FROM titles WHERE source = ? AND source_id = ?").bind app).bind rid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
+      None -> None
+    formatted = (((r.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (m:String) = ": $m")) ?? ""
+    (((((((sqlx.query "INSERT INTO release_blocklist (title_id, release_title, norm, reason, at) VALUES (?, ?, ?, ?, ?)").bind tid).bind title).bind (indexers.release.normalize title)).bind "From $name's blocklist$formatted").bind (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).execute state.db)?
     blocked += 1
   mut history = 0
   mut h = (arr.get "history?pageSize=500&sortKey=date&sortDirection=descending") ?? json.null_val
   for r in ((h.get_opt "records").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
-    _mv33 = do
-      _m32 = ((r.get_opt "eventType").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-      match _m32
-        "grabbed" -> "Grabbed"
-        "downloadFolderImported" -> "Imported"
-        "movieFileImported" -> "Imported"
-        "seriesFolderImported" -> "Imported"
-        "downloadFailed" -> "Download failed"
-        "movieFileDeleted" -> "Deleted"
-        "episodeFileDeleted" -> "Deleted"
-        "movieFileRenamed" -> "Renamed"
-        "episodeFileRenamed" -> "Renamed"
-        _ -> continue
-    mut what = _mv33
+    mut what = match ((r.get_opt "eventType").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+      "grabbed" -> "Grabbed"
+      "downloadFolderImported" -> "Imported"
+      "movieFileImported" -> "Imported"
+      "seriesFolderImported" -> "Imported"
+      "downloadFailed" -> "Download failed"
+      "movieFileDeleted" -> "Deleted"
+      "episodeFileDeleted" -> "Deleted"
+      "movieFileRenamed" -> "Renamed"
+      "episodeFileRenamed" -> "Renamed"
+      _ -> continue
     mut title = ((r.get_opt "sourceTitle").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
-    _ts34 = Dict { "parent": r.get_opt parent, "episodeId": r.get_opt "episodeId", "quality": r.pointer "/quality/quality/name" }
-    ((((((sqlx.query "INSERT INTO events (at, kind, level, source, message, data) VALUES (?, ?, 'info', 'acquire', ?, ?)").bind (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).bind "$app.history").bind "$name: $what $title").bind "$_ts34").execute state.db)?
+    ts_val = Dict { "parent": r.get_opt parent, "episodeId": r.get_opt "episodeId", "quality": r.pointer "/quality/quality/name" }
+    ((((((sqlx.query "INSERT INTO events (at, kind, level, source, message, data) VALUES (?, ?, 'info', 'acquire', ?, ?)").bind (((r.get_opt "date").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).bind "$app.history").bind "$name: $what $title").bind "$ts_val").execute state.db)?
     history += 1
   Ok (blocked, history)
 

@@ -57,8 +57,8 @@ def _collect_visible_text item:i64 inout out:Array[String] -> ()
       _collect_visible_text k out
 
 def _pump_tick pump_timer:i64 -> ui_js.Val
-  bridge.pump ()
-  want_iv = if bridge.is_playing () then 2.0 else 50.0
+  bridge.pump
+  want_iv = if bridge.is_playing then 2.0 else 50.0
   if (ui_core.peek_num pump_timer "interval") != want_iv
     ui_core.write_raw pump_timer "interval" (ui_js.num want_iv)
   ui_js.Val.Undef
@@ -118,17 +118,17 @@ def main -> ()
         if app.is_object
           env.set_var "MATINEE_HEARTH" (json.stringify app)
 
-  ui_controls_basic.init ()
-  qapp = ui_items.qt_application_obj ()
+  ui_controls_basic.init
+  qapp = ui_items.qt_application_obj
   if qapp >= 0 and ui_core.alive qapp
     ui_core.write_raw qapp "organization" (ui_js.str "matinee")
     ui_core.write_raw qapp "name" (ui_js.str "matinee-desktop")
-  bridge.register_matinee ()
-  ui.qml_registry.register_all ()
+  bridge.register_matinee
+  ui.qml_registry.register_all
 
-  win = ui_core.create "Main" (ui_core.root_ctx ()) -1
+  win = ui_core.create "Main" ui_core.root_ctx -1
   ui_items.polish_all
-  bridge.pump ()
+  bridge.pump
   ui_items.polish_all
 
   if headless
@@ -137,7 +137,7 @@ def main -> ()
     mut quiet: i64 = 0
     while ticks < 40
       sync.sleep_ms 50
-      bridge.pump ()
+      bridge.pump
       ui_items.polish_all
       if ticks >= 4 and api.in_flight_count == 0
         quiet += 1
@@ -159,7 +159,7 @@ def main -> ()
         mut cquiet: i64 = 0
         while ct < 30
           sync.sleep_ms 40
-          bridge.pump ()
+          bridge.pump
           ui_items.polish_all
           if ct >= 2 and api.in_flight_count == 0
             cquiet += 1
@@ -173,14 +173,15 @@ def main -> ()
     print (lines.string.join "\n")
     process.exit 0
 
-  pump_timer = ui_core.create "Timer" (ui_core.root_ctx ()) win
+  pump_timer = ui_core.create "Timer" ui_core.root_ctx win
   ui_core.write_raw pump_timer "interval" (ui_js.num 50.0)
   ui_core.write_raw pump_timer "repeat" (ui_js.bool true)
   ui_core.write_raw pump_timer "running" (ui_js.bool true)
   _ = ui_core.connect pump_timer "triggered" (fn (_a:Array[ui_js.Val]) -> ui_js.Val = _pump_tick pump_timer) false
+  ui_scene.add_wake_hook (fn () -> () = bridge.pump)
 
   ui_scene.set_app_id "matinee"
   code = ui_scene.run win
-  bridge.shutdown ()
+  bridge.shutdown
   if code != 0
     process.exit (code as i64)

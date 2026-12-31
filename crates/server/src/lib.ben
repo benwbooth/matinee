@@ -86,8 +86,7 @@ impl AppState
     (crypt.init config.data_dir)?
     mut settings = (Settings.load db)?
     Logs.set_level (settings.text "logs.level")
-    _opt0 = env.var "MATINEE_PREMIUMIZE_URL"
-    Ok (AppState { events: Events.new db, db: db, config: config, throttle: Arc.default_val, settings: settings, scheduler: Scheduler.default_val, health: Health.default_val, logs: logs, qbit: Qbit.new, debrid: Debrid.new (_opt0 ?? "https://www.premiumize.me/api"), downloads: Downloads.default_val, sessions: Sessions.default_val, indexers: Indexers.default_val, watch: WatchFeed.default_val })
+    Ok (AppState { events: Events.new db, db: db, config: config, throttle: Arc.default_val, settings: settings, scheduler: Scheduler.default_val, health: Health.default_val, logs: logs, qbit: Qbit.new, debrid: Debrid.new ((env.var "MATINEE_PREMIUMIZE_URL") ?? "https://www.premiumize.me/api"), downloads: Downloads.default_val, sessions: Sessions.default_val, indexers: Indexers.default_val, watch: WatchFeed.default_val })
 
   ## Settings that take effect right away.
   pub def on_settings_changed self keys:Array[String] -> ()
@@ -117,15 +116,14 @@ pub const UI_VERSION_HEADER: String = "x-matinee-ui"
 const CSP: String = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 pub def router state:AppState -> Router
   mut web_dir = state.config.web_dir
-  _call1 = axum.get fn ()
+  call_res = axum.get fn ()
     "ok"
-  _call2 = axum.any fn ()
+  call_res_2 = axum.any fn ()
     error.AppError.NotFound
-  mut app = (((((((((((((((((((((((((((Router.new.route "/healthz" _call1).merge accounts.routes).merge settings.routes).merge events.routes).merge tasks.routes).merge health.routes).merge backup.routes).merge logs.routes).merge tags.routes).merge qbit.routes).merge downloads.routes).merge library.routes).merge stream.routes).merge indexers.routes).merge acquire.routes).merge subtitles.routes).merge family.routes).merge requests.routes).merge notify.routes).merge discover.routes).merge about.routes).merge lists.routes).merge issues.routes).merge retention.routes).merge calendar.routes).merge watch.routes).route "/api/{*rest}" _call2).with_state state
+  mut app = (((((((((((((((((((((((((((Router.new.route "/healthz" call_res).merge accounts.routes).merge settings.routes).merge events.routes).merge tasks.routes).merge health.routes).merge backup.routes).merge logs.routes).merge tags.routes).merge qbit.routes).merge downloads.routes).merge library.routes).merge stream.routes).merge indexers.routes).merge acquire.routes).merge subtitles.routes).merge family.routes).merge requests.routes).merge notify.routes).merge discover.routes).merge about.routes).merge lists.routes).merge issues.routes).merge retention.routes).merge calendar.routes).merge watch.routes).route "/api/{*rest}" call_res_2).with_state state
   mut ui_version = None
   match web_dir
-    Some(dir) ->
-      mut dir = dir
+    Some(mut dir) ->
       mut index = tower_http.ServeFile.new (dir.join "index.html")
       mut etag = web_etag dir
       ui_version = Some etag
@@ -133,38 +131,37 @@ pub def router state:AppState -> Router
       app = app.fallback_service ((tower.ServiceBuilder.new.layer (axum.from_fn (fn (req, next) = revalidate etag req next))).service files)
     None ->
       log.warn "no web UI found; set MATINEE_WEB_DIR to serve it"
-  _tmp3 = fn (name:HeaderName, value:String)
+  helper = fn (name:HeaderName, value:String)
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  if let Some(_ifb4) = ui_version
-    mut v = _ifb4
+  if let Some(mut v) = ui_version
     app = app.layer (SetResponseHeaderLayer.overriding (HeaderName.from_static UI_VERSION_HEADER) v)
-  _ca5 = do
+  arg_val = do
     mut name: HeaderName = "content-security-policy"
     mut value: String = CSP
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca6 = do
+  arg_val_2 = do
     mut name: HeaderName = "x-content-type-options"
     mut value: String = "nosniff"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca7 = do
+  arg_val_3 = do
     mut name: HeaderName = "referrer-policy"
     mut value: String = "no-referrer"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  _ca8 = do
+  arg_val_4 = do
     mut name: HeaderName = "cache-control"
     mut value: String = "no-cache"
     SetResponseHeaderLayer.if_not_present name (HeaderValue.from_static value)
-  ((((app.layer _ca5).layer _ca6).layer _ca7).layer _ca8).layer tower_http.CompressionLayer.new
+  ((((app.layer arg_val).layer arg_val_2).layer arg_val_3).layer arg_val_4).layer tower_http.CompressionLayer.new
 
 ## One tag for the whole web UI, from its files' contents (nix store files all
 ## date from 1970, so dates can't tell versions apart).
 def web_etag dir:Path -> HeaderValue
-  mut paths = (fs.read_dir dir).flatten.flatten.map (fn (e) = e.path)
+  mut paths: Array[Path] = (fs.read_dir dir).flatten.flatten.map (fn (e:fs.DirEntry) = e.path)
   paths.sort
   mut hash = crypto.Sha256.new
   for path in paths
     hash.update (path.file_name ?? "").as_encoded_bytes
-    hash.update ((fs.read_bytes path) ?? [])
+    hash.update ((fs.read_bytes path.raw) ?? [])
   (HeaderValue.from_str "\"${(crypto.hex_encode hash.finalize)[:16]}\"").expect "hex is a valid header"
 
 def revalidate etag:HeaderValue req_in:Request next:Next -> Response
@@ -216,23 +213,19 @@ pub def resolve_migrations_dir -> Result[String, String]
 ## Open (creating if needed) the database and bring its schema up to date.
 pub def open_db url:String -> Result[SqlitePool, String]
   mut options = ((((((SqliteConnectOptions.from_str url)?).create_if_missing true).foreign_keys true).journal_mode SqliteJournalMode.Wal).synchronous SqliteSynchronous.Normal).busy_timeout (30 * 1000)
-  _tmp10 = fn (conn, _)
-    _blk9 = do
-      while (sqlx.SqliteTransactionManager.get_transaction_depth conn) > 0
-        log.warn "a database connection came back with a transaction open; rolling it back"
-        if (sqlx.SqliteTransactionManager.rollback conn).is_err
-          return Ok false
-      Ok true
-    _blk9
-  _call11 = SqlitePoolOptions.new.after_release fn (conn, _)
-    _blk9 = do
-      while (sqlx.SqliteTransactionManager.get_transaction_depth conn) > 0
-        log.warn "a database connection came back with a transaction open; rolling it back"
-        if (sqlx.SqliteTransactionManager.rollback conn).is_err
-          return Ok false
-      Ok true
-    _blk9
-  mut pool = (_call11.connect_with options)?
+  helper = fn (conn, _)
+    while (sqlx.SqliteTransactionManager.get_transaction_depth conn) > 0
+      log.warn "a database connection came back with a transaction open; rolling it back"
+      if (sqlx.SqliteTransactionManager.rollback conn).is_err
+        return Ok false
+    Ok true
+  call_res = SqlitePoolOptions.new.after_release fn (conn, _)
+    while (sqlx.SqliteTransactionManager.get_transaction_depth conn) > 0
+      log.warn "a database connection came back with a transaction open; rolling it back"
+      if (sqlx.SqliteTransactionManager.rollback conn).is_err
+        return Ok false
+    Ok true
+  mut pool = (call_res.connect_with options)?
   mut mig_dir = resolve_migrations_dir?
   ((sqlx.Migrator.new mig_dir).run pool)?
   Ok pool
