@@ -14,7 +14,6 @@ from app_error import bad
 from events import EventInput
 from axum import State
 from axum import get
-from axum import Json
 from axum import Router
 from datetime import Utc
 from matinee_core import Level
@@ -157,11 +156,6 @@ impl Settings
       (result.map_err (fn (e) = "saving ${d.label}: $e"))?
       lock = self.overrides
       mut map = lock.raw_lock
-      mut lock_held = true
-      defer
-        if lock_held
-          lock.raw_store map
-          lock.unlock
       mut matched = false
       if not matched
         if (value.is_some)
@@ -172,6 +166,8 @@ impl Settings
       if not matched
         matched = true
         _ = map.remove d.key
+      lock.raw_store map
+      lock.unlock
       if (self.get d.key) != before
         changed.push d.key
     Ok changed
@@ -180,11 +176,11 @@ impl Settings
 pub def routes -> Router[AppState]
   Router.new.route "/api/settings" ((get list).patch update)
 
-def list arg:State[AppState] _owner:Owner -> Json[Array[Setting]]
+def list arg:State[AppState] _owner:Owner -> axum.Json[Array[Setting]]
   mut state = arg.inner
-  Json state.settings.all
+  axum.Json state.settings.all
 
-def update arg:State[AppState] arg_2:Owner arg_3:Json[SettingsUpdate] -> AppResult[Json[Array[Setting]]]
+def update arg:State[AppState] arg_2:Owner arg_3:axum.Json[SettingsUpdate] -> AppResult[axum.Json[Array[Setting]]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut update = arg_3.inner
@@ -194,7 +190,7 @@ def update arg:State[AppState] arg_2:Owner arg_3:Json[SettingsUpdate] -> AppResu
     formatted = labels.join ", "
     state.events.emit (((EventInput.new "settings.changed" Level.Info "settings" "Changed $formatted").by owner.id).data (json.from_entries [("keys", json_list changed)]))
     state.on_settings_changed changed
-  Ok (Json state.settings.all)
+  Ok (axum.Json state.settings.all)
 
 @test
 def test_every_default_is_valid -> ()
