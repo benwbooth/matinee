@@ -1,0 +1,255 @@
+## End-to-end regression tests for `/api/img` (artwork host filter, Lanczos3 resize,
+## JPEG encoding, disk caching, binary Response) and fixed HTTP response endpoints
+## (`/api/backups/{name}`, `/torznab/{id}/api`, `/api/subtitles/online/{id}`,
+## `/api/subtitles/saved/{id}/vtt`, `/api/subtitles/saved/{id}/text`,
+## `/api/stream/file/{id}/sub/{n}`, `revalidate` 304 ETag, and `/api/logout`)
+## against an isolated `matinee-server` instance (never touches `/srv/matinee/data`).
+import crypto
+import env
+import fs
+import image
+import json
+import net
+import path
+import process
+import reqwest
+import sqlite
+import sqlx
+import sync
+import url
+
+def _server_bin -> String
+  if let Ok(p) = env.var "MATINEE_SERVER_BIN"
+    if not p.is_empty
+      return p
+  home = (env.var "HOME") ?? "/home/ben"
+  "$home/.local/state/ben-dev/matinee/bin/matinee-server"
+
+def _wait_for_server port:i64 timeout_ms:i64 -> bool
+  client = (reqwest.Client.builder.timeout 2000).build.unwrap
+  mut elapsed: i64 = 0
+  while elapsed < timeout_ms
+    match (client.get "http://127.0.0.1:$port/healthz").send
+      Ok(r) ->
+        if r.status.code == 200 and (r.text ?? "") == "ok"
+          return true
+      Err(_) -> ()
+    sync.sleep_ms 100
+    elapsed += 100
+  false
+
+def _make_jpeg w:i64 h:i64 -> Array[u8]
+  mut pixels: Array[u8] = []
+  mut y: i64 = 0
+  while y < h
+    mut x: i64 = 0
+    while x < w
+      pixels.push ((x * 255) / w)
+      pixels.push ((y * 255) / h)
+      pixels.push 128
+      x += 1
+    y += 1
+  src_img = image.DynamicImage { width_val: w, height_val: h, pixels: pixels }
+  mut cur = fs.Cursor.new []
+  mut enc = image.JpegEncoder.new_with_quality cur 90
+  assert (enc.encode_image src_img.to_rgb8).is_ok
+  enc.out_buf
+
+def _seed_orig data_dir:String src_url:String raw:Array[u8] -> (String, String)
+  h = crypto.hex_encode (crypto.sha256_bytes src_url.bytes)
+  dir = "$data_dir/images/${h[:2]}"
+  assert (fs.mkdir_p dir).is_ok
+  orig = "$dir/$h-orig"
+  assert (fs.write_bytes orig raw).is_ok
+  (dir, h)
+
+def _extract_session_cookie resp:reqwest.Response -> String
+  if let Some(v) = resp.headers.get "set-cookie"
+    raw = v.to_str ?? ""
+    semi = str_index_of raw ";"
+    return if semi >= 0 then raw[0:semi] else raw
+  ""
+
+test "live_images_subtitles_stream_backup_torznab_etag_and_logout"
+  bin = _server_bin
+  assert (fs.path_exists bin)
+  port: i64 = 19137
+  base = "/tmp/mat-img-test-${process.id}"
+  short_ram = "/tmp/mi${process.id}"
+  _ = fs.remove_dir_all base
+  _ = fs.mkdir_p "$base/data"
+  _ = fs.mkdir_p "$base/web"
+  _ = fs.mkdir_p short_ram
+  assert (fs.write_text "$base/web/index.html" "<!doctype html><title>Matinee Test</title>").is_ok
+  db_path = "$base/data/matinee.db"
+  pid_file = "$base/server.pid"
+  start_cmd = "(cd /tmp && exec env BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$base/crash' MATINEE_LISTEN=127.0.0.1:$port MATINEE_DB=sqlite://$db_path MATINEE_DATA_DIR='$base/data' MATINEE_WEB_DIR='$base/web' MATINEE_RAM_DIR='$short_ram' MATINEE_MIGRATIONS_DIR=/home/ben/src/matinee/migrations '$bin' serve) </dev/null >'$base/out.log' 2>'$base/err.log' & echo \$! > '$pid_file'"
+  _ = process.spawn_detached "/bin/sh" ["-c", start_cmd]
+  ready = _wait_for_server port 10000
+  pid_s = ((fs.read_text pid_file) ?? "").trim
+  pid_i = pid_s.parse[i64] ?? 0
+  defer
+    if pid_i > 0
+      _ = process.kill_pid pid_i 15
+      mut w: i64 = 0
+      while w < 2000
+        if (process.kill_pid pid_i 0) != 0
+          break
+        sync.sleep_ms 50
+        w += 50
+    _ = fs.remove_dir_all base
+    _ = fs.remove_dir_all short_ram
+  assert ready
+  assert (pid_i > 0)
+
+  client = (reqwest.Client.builder.timeout 10000).build.unwrap
+
+  ## Create ephemeral owner with high-entropy random password
+  pw_hex = crypto.hex_encode ((crypto.random_bytes 16) ?? [])
+  setup_body = "{\"username\":\"imgowner\",\"display_name\":\"Img Owner\",\"password\":\"$pw_hex\"}"
+  r_su = (((client.post "http://127.0.0.1:$port/api/setup").r_header "content-type" "application/json").body setup_body).send.unwrap
+  assert_eq r_su.status.code 200
+  cookie = _extract_session_cookie r_su
+  assert (cookie.starts_with "matinee_session=")
+
+  ## 1. Seed a real 200x100 JPEG for all 3 allowed artwork URL forms from test_only_artwork_hosts
+  src_jpg = _make_jpeg 200 100
+  assert (src_jpg.length > 0)
+  assert_eq src_jpg[0] 255
+  assert_eq src_jpg[1] 216
+
+  tmdb_url = "https://image.tmdb.org/t/p/original/test_poster.jpg"
+  (tmdb_dir, tmdb_hash) = _seed_orig "$base/data" tmdb_url src_jpg
+
+  tvdb_url = "https://artworks.thetvdb.com/banners/posters/1.jpg"
+  _ = _seed_orig "$base/data" tvdb_url src_jpg
+
+  jf_url = "jf:Items/abc123/Images/Primary"
+  _ = _seed_orig "$base/data" jf_url src_jpg
+
+  ## 2. GET /api/img for allowed TMDB host with w=92 -> 200, image/jpeg, cache-control, 92x46 JPEG
+  r_img = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode tmdb_url}&w=92").r_header "cookie" cookie).send.unwrap
+  assert_eq r_img.status.code 200
+  ct = (r_img.headers.get "content-type").map (fn (v) = v.to_str ?? "")
+  cc = (r_img.headers.get "cache-control").map (fn (v) = v.to_str ?? "")
+  assert_eq ct (Some "image/jpeg")
+  assert_eq cc (Some "private, max-age=2592000, immutable")
+  img_bytes = r_img.bytes.unwrap
+  assert (img_bytes.length > 0)
+  assert_eq img_bytes[0] 255
+  assert_eq img_bytes[1] 216
+  dec = (image.load_from_memory img_bytes).unwrap
+  assert_eq dec.width 92
+  assert_eq dec.height 46
+
+  ## Verify cached resized file was written cleanly via fs.write_bytes
+  cached_path = "$tmdb_dir/$tmdb_hash-92.jpg"
+  cached_bytes = (fs.read_bytes cached_path).unwrap
+  assert_eq cached_bytes.length img_bytes.length
+  assert_eq cached_bytes[0] 255
+  assert_eq cached_bytes[1] 216
+
+  ## Second request serves directly from cache
+  r_img2 = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode tmdb_url}&w=92").r_header "cookie" cookie).send.unwrap
+  assert_eq r_img2.status.code 200
+  assert_eq r_img2.bytes.unwrap.length img_bytes.length
+
+  ## Allowed TVDB host & jf:Items/ path work too
+  for ok_url in [tvdb_url, jf_url]
+    r_ok = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode ok_url}&w=185").r_header "cookie" cookie).send.unwrap
+    assert_eq r_ok.status.code 200
+    b_ok = r_ok.bytes.unwrap
+    assert (b_ok.length > 0)
+    assert_eq b_ok[0] 255
+    assert_eq b_ok[1] 216
+
+  ## 3. All 4 disallowed hosts from test_only_artwork_hosts must return 404
+  bad_urls: Array[String] = [
+    "http://pia-vpn:8080/api/v2/app/preferences",
+    "https://image.tmdb.org.evil.com/x",
+    "jf:Items/../../Users",
+    "file:///etc/passwd"
+  ]
+  for bu in bad_urls
+    r_bad = ((client.get "http://127.0.0.1:$port/api/img?src=${url.percent_encode bu}&w=92").r_header "cookie" cookie).send.unwrap
+    assert_eq r_bad.status.code 404
+
+  ## 4. lib.ben revalidate: GET / returns etag, If-None-Match returns 304 Not Modified + etag
+  r_web = (client.get "http://127.0.0.1:$port/").send.unwrap
+  assert_eq r_web.status.code 200
+  etag_opt = (r_web.headers.get "etag").map (fn (v) = v.to_str ?? "")
+  assert etag_opt.is_some
+  etag = etag_opt.unwrap
+  assert (not etag.is_empty)
+  r_304 = ((client.get "http://127.0.0.1:$port/").r_header "if-none-match" etag).send.unwrap
+  assert_eq r_304.status.code 304
+  assert_eq ((r_304.headers.get "etag").map (fn (v) = v.to_str ?? "")) (Some etag)
+
+  ## 5. subtitles/mod.ben online VTT returns text/vtt with non-empty WebVTT body
+  assert (fs.mkdir_p "$base/data/subtitles/online").is_ok
+  assert (fs.write_text "$base/data/subtitles/online/test-sub.vtt" "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello from online subtitle\n").is_ok
+  r_onl = ((client.get "http://127.0.0.1:$port/api/subtitles/online/test-sub.vtt").r_header "cookie" cookie).send.unwrap
+  assert_eq r_onl.status.code 200
+  assert_eq ((r_onl.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "text/vtt; charset=utf-8")
+  onl_body = r_onl.text.unwrap
+  assert (onl_body.contains "WEBVTT")
+  assert (onl_body.contains "Hello from online subtitle")
+
+  ## 6. Seed title + media_file + subtitle_file for stream.ben vtt_response and subtitles/api.ben vtt & preview
+  pool = (sqlx.connect "sqlite://$db_path").unwrap
+  title_id: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, added_at, updated_at, source, source_id) VALUES ('movie', 'Sub Movie', 'sub movie', 2025, 'Test.', 'PG', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 99001) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  file_id: i64 = (((sqlx.query_scalar "INSERT INTO media_files (title_id, path, size, added_at, present) VALUES (?, '/tmp/fake.mkv', 1234, '2026-01-01T00:00:00Z', 1) RETURNING id").bind title_id).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+  srt_path = "$base/data/test_saved.srt"
+  assert (fs.write_text srt_path "1\r\n00:00:01,500 --> 00:00:03,000\r\nSaved subtitle line\r\n").is_ok
+  sub_id: i64 = ((((sqlx.query_scalar "INSERT INTO subtitle_files (media_file_id, path, language, added_at) VALUES (?, ?, 'eng', '2026-01-01T00:00:00Z') RETURNING id").bind file_id).bind srt_path).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+
+  ## subtitles/api.ben vtt -> 200 text/vtt with converted WebVTT cue
+  r_svtt = ((client.get "http://127.0.0.1:$port/api/subtitles/saved/$sub_id/vtt").r_header "cookie" cookie).send.unwrap
+  assert_eq r_svtt.status.code 200
+  assert_eq ((r_svtt.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "text/vtt; charset=utf-8")
+  svtt_body = r_svtt.text.unwrap
+  assert (svtt_body.contains "WEBVTT")
+  assert (svtt_body.contains "Saved subtitle line")
+
+  ## subtitles/api.ben preview -> 200 text/plain with decoded SRT text
+  r_stxt = ((client.get "http://127.0.0.1:$port/api/subtitles/saved/$sub_id/text").r_header "cookie" cookie).send.unwrap
+  assert_eq r_stxt.status.code 200
+  assert_eq ((r_stxt.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "text/plain; charset=utf-8")
+  assert ((r_stxt.text.unwrap).contains "Saved subtitle line")
+
+  ## stream.ben vtt_response -> 200 text/vtt with cached WebVTT body
+  assert (fs.write_text "$base/data/subtitles/$file_id-0.vtt" "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nHello from stream vtt\n").is_ok
+  r_strvtt = ((client.get "http://127.0.0.1:$port/api/stream/file/$file_id/sub/0.vtt").r_header "cookie" cookie).send.unwrap
+  assert_eq r_strvtt.status.code 200
+  assert_eq ((r_strvtt.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "text/vtt; charset=utf-8")
+  assert ((r_strvtt.text.unwrap).contains "Hello from stream vtt")
+
+  ## 7. Torznab feed XML response returns application/rss+xml with real XML body (not empty)
+  r_xml = (client.get "http://127.0.0.1:$port/torznab/1/api?t=caps&apikey=wrong").send.unwrap
+  assert_eq r_xml.status.code 200
+  assert_eq ((r_xml.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "application/rss+xml; charset=utf-8")
+  assert ((r_xml.text.unwrap).contains "<error code=\"100\"")
+
+  ## 8. Backup create + download returns real SQLite bytes & headers (not empty)
+  r_bk = ((client.post "http://127.0.0.1:$port/api/backups").r_header "cookie" cookie).send.unwrap
+  assert_eq r_bk.status.code 200
+  bk_json = r_bk.json.unwrap
+  bk_name = bk_json["name"].as_str ?? ""
+  assert (bk_name.starts_with "matinee-manual-")
+  r_dl = ((client.get "http://127.0.0.1:$port/api/backups/$bk_name").r_header "cookie" cookie).send.unwrap
+  assert_eq r_dl.status.code 200
+  assert_eq ((r_dl.headers.get "content-type").map (fn (v) = v.to_str ?? "")) (Some "application/vnd.sqlite3")
+  assert_eq ((r_dl.headers.get "content-disposition").map (fn (v) = v.to_str ?? "")) (Some "attachment; filename=\"$bk_name\"")
+  dl_bytes = r_dl.bytes.unwrap
+  assert (dl_bytes.length >= 16)
+  assert_eq dl_bytes[0] 83
+  assert_eq dl_bytes[1] 81
+  assert_eq dl_bytes[2] 76
+  assert_eq dl_bytes[3] 105
+  assert_eq dl_bytes[4] 116
+  assert_eq dl_bytes[5] 101
+
+  ## 9. Logout returns 204 No Content with set-cookie clearing header
+  r_lo = ((client.post "http://127.0.0.1:$port/api/logout").r_header "cookie" cookie).send.unwrap
+  assert_eq r_lo.status.code 204
+  assert (r_lo.headers.get "set-cookie").is_some

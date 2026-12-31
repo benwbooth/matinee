@@ -1,0 +1,172 @@
+## End-to-end regression tests for POST /api/requests (Add show/movie) against
+## an isolated `matinee-server` instance (never touches `/srv/matinee/data`).
+import crypto
+import env
+import fs
+import json
+import net
+import path
+import process
+import sqlite
+import sqlx
+import string
+import sync
+
+def _server_bin -> String
+  if let Ok(p) = env.var "MATINEE_SERVER_BIN"
+    if not p.is_empty
+      return p
+  home = (env.var "HOME") ?? "/home/ben"
+  "$home/.local/state/ben-dev/matinee/bin/matinee-server"
+
+def _http_raw port:i64 method:String req_path:String cookie:String body:String -> Result[(i64, String, String), String]
+  stream = match net.TcpStream.connect "127.0.0.1:$port"
+    Ok(s) -> s
+    Err(e) -> return Err "$e"
+  fd = stream.fd
+  mut req = "$method $req_path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n"
+  if not cookie.is_empty
+    req += "Cookie: $cookie\r\n"
+  if not body.is_empty
+    req += "Content-Type: application/json\r\nContent-Length: ${body.length}\r\n"
+  req += "\r\n$body"
+  _ = net.net_write fd req
+  mut chunks: Array[String] = []
+  while true
+    part = net.net_read fd 65536
+    if part.is_empty
+      break
+    chunks.push part
+  net.net_close fd
+  raw = chunks.join ""
+  if raw.is_empty
+    return Err "empty HTTP response"
+  sep = str_index_of raw "\r\n\r\n"
+  if sep < 0
+    return Err "malformed HTTP response: $raw"
+  head = raw[0:sep]
+  resp_body = raw[(sep + 4):]
+  first_nl = str_index_of head "\r\n"
+  status_line = if first_nl >= 0 then head[0:first_nl] else head
+  parts = status_line.split " "
+  mut code: i64 = 0
+  if parts.length >= 2
+    code = parts[1].parse[i64] ?? 0
+  Ok (code, head, resp_body)
+
+def _extract_set_cookie head:String -> String
+  for line in head.split "\r\n"
+    if line.to_ascii_lower.starts_with "set-cookie:"
+      val = line[11:].trim
+      semi = str_index_of val ";"
+      return if semi >= 0 then val[0:semi] else val
+  ""
+
+def _wait_for_server port:i64 timeout_ms:i64 -> bool
+  mut elapsed: i64 = 0
+  while elapsed < timeout_ms
+    match _http_raw port "GET" "/healthz" "" ""
+      Ok(r) ->
+        if r.0 == 200 and r.2 == "ok"
+          return true
+      Err(_) -> ()
+    sync.sleep_ms 100
+    elapsed += 100
+  false
+
+test "path_as_os_str_borrow_in_option_filter_does_not_uaf"
+  ## Regression test for the compiler bug where `p.as_os_str.is_empty` inside
+  ## `Option[Path].filter` prematurely freed the borrowed Path string.
+  mut base = Some (path.Path "/srv/matinee/data/matinee.db")
+  p_opt = base.and_then (fn (f:path.Path) = (Some f.parent).map (fn (d:path.Path) = d))
+  filtered = p_opt.filter (fn (p:path.Path) = not p.as_os_str.is_empty)
+  mut churn: Array[String] = []
+  mut i: i64 = 0
+  while i < 64
+    churn.push "churn-$i-0123456789abcdef"
+    i += 1
+  assert filtered.is_some
+  assert_eq filtered.unwrap.as_str "/srv/matinee/data"
+
+test "requests_add_show_payloads_and_validation"
+  bin = _server_bin
+  assert (fs.path_exists bin)
+  port: i64 = 19129
+  base = "/tmp/mat-req-test-${process.id}"
+  short_ram = "/tmp/mr"
+  _ = fs.remove_dir_all base
+  _ = fs.mkdir_p "$base/data"
+  _ = fs.mkdir_p short_ram
+  db_path = "$base/data/matinee.db"
+  pid_file = "$base/server.pid"
+  start_cmd = "(cd /tmp && exec env BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$base/crash' MATINEE_LISTEN=127.0.0.1:$port MATINEE_DB=sqlite://$db_path MATINEE_DATA_DIR='$base/data' MATINEE_RAM_DIR='$short_ram' MATINEE_MIGRATIONS_DIR=/home/ben/src/matinee/migrations '$bin' serve) </dev/null >'$base/out.log' 2>'$base/err.log' & echo \$! > '$pid_file'"
+  _ = process.spawn_detached "/bin/sh" ["-c", start_cmd]
+  ready = _wait_for_server port 10000
+  pid_s = ((fs.read_text pid_file) ?? "").trim
+  pid_i = pid_s.parse[i64] ?? 0
+  defer
+    if pid_i > 0
+      _ = process.kill_pid pid_i 15
+      mut w: i64 = 0
+      while w < 2000
+        if (process.kill_pid pid_i 0) != 0
+          break
+        sync.sleep_ms 50
+        w += 50
+    _ = fs.remove_dir_all base
+    _ = fs.remove_dir_all short_ram
+  assert ready
+  assert (pid_i > 0)
+
+  ## Create ephemeral owner with high-entropy random password
+  pw_hex = crypto.hex_encode ((crypto.random_bytes 16) ?? [])
+  setup_body = "{\"username\":\"reqowner\",\"display_name\":\"Req Owner\",\"password\":\"$pw_hex\"}"
+  (c_su, h_su, _) = (_http_raw port "POST" "/api/setup" "" setup_body).unwrap
+  assert_eq c_su 200
+  cookie = _extract_set_cookie h_su
+  assert (cookie.starts_with "matinee_session=")
+
+  ## Seed a catalog series title (as created when opening a show from Discover)
+  pool = (sqlx.connect "sqlite://$db_path").unwrap
+  series_id: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, overview, certification, added_at, updated_at, source, source_id) VALUES ('series', 'Test Series', 'test series', 2025, 'A seeded test show.', 'TV-14', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'matinee', 424242) RETURNING id").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  assert (series_id > 0)
+
+  ## 1. Exact TitleView payload: {"title_id": <series_id>} -> HTTP 200, creates request, NOT "Say what you'd like."
+  (c1, _, b1) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":$series_id}").unwrap
+  assert_eq c1 200
+  assert (not (b1.contains "Say what you'd like."))
+  j1 = (json.try_parse b1).unwrap
+  assert_eq (j1["kind"].as_str ?? "") "series"
+  assert_eq (j1["name"].as_str ?? "") "Test Series"
+  assert_eq (j1["title_id"].as_i64 ?? 0) series_id
+
+  ## 2. Exact DiscoverView payload (omitting certification, seasons, note; explicit nulls) -> HTTP 200
+  disc_body = "{\"title_id\":null,\"kind\":\"series\",\"tmdb_id\":123456,\"tvdb_id\":654321,\"imdb_id\":null,\"name\":\"Discover Show\",\"year\":2025,\"poster\":null,\"overview\":\"A discover show.\"}"
+  (c2, _, b2) = (_http_raw port "POST" "/api/requests" cookie disc_body).unwrap
+  assert_eq c2 200
+  j2 = (json.try_parse b2).unwrap
+  assert_eq (j2["kind"].as_str ?? "") "series"
+  assert_eq (j2["name"].as_str ?? "") "Discover Show"
+  assert_eq (j2["year"].as_i64 ?? 0) 2025
+  assert_eq (j2["overview"].as_str ?? "") "A discover show."
+
+  ## 3. Empty JSON object {} -> HTTP 400 "Say what you'd like."
+  (c3, _, b3) = (_http_raw port "POST" "/api/requests" cookie "{}").unwrap
+  assert_eq c3 400
+  assert (b3.contains "Say what you'd like.")
+
+  ## 4. Invalid field type {"title_id": "not-an-int"} -> HTTP 422
+  (c4, _, _) = (_http_raw port "POST" "/api/requests" cookie "{\"title_id\":\"not-an-int\"}").unwrap
+  assert_eq c4 422
+
+  ## 5. Discover TV card direct + Add (title_id=null, tvdb_id=null, tmdb_id set) -> HTTP 200 & tmdb_id persisted
+  disc_tmdb_only = "{\"title_id\":null,\"kind\":\"series\",\"tmdb_id\":987654,\"tvdb_id\":null,\"imdb_id\":null,\"name\":\"Discover TMDB Show\",\"year\":2026,\"poster\":null,\"overview\":\"A TMDB-only discover show.\"}"
+  (c5, _, b5) = (_http_raw port "POST" "/api/requests" cookie disc_tmdb_only).unwrap
+  assert_eq c5 200
+  j5 = (json.try_parse b5).unwrap
+  assert_eq (j5["kind"].as_str ?? "") "series"
+  assert_eq (j5["name"].as_str ?? "") "Discover TMDB Show"
+  req5_id = j5["id"].as_i64 ?? 0
+  assert (req5_id > 0)
+  stored_tmdb: i64 = ((((sqlx.query_scalar "SELECT COALESCE(tmdb_id, 0) FROM requests WHERE id = ?").bind req5_id).fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))).unwrap
+  assert_eq stored_tmdb 987654

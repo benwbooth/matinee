@@ -113,6 +113,34 @@ def open _arg0:State[AppState] user:User _arg2:Json[OpenRequest] -> AppResult[Js
     (((sqlx.query "UPDATE titles SET in_library = 0 WHERE id = ? AND monitored = 0").bind id).execute state.db)?
   Ok (Json id)
 
+## Resolve a movie's TMDB id from an explicit TMDB id or IMDB fallback.
+pub def resolve_movie_tmdb state:AppState tmdb_in:Option[i64] imdb_in:Option[String] -> Result[Option[i64], String]
+  if let Some(t) = tmdb_in.filter (fn (x) = x > 0)
+    return Ok (Some t)
+  if let Some(imdb) = imdb_in.filter (fn (x) = not x.is_empty)
+    found = (acquire.metadata.search_titles state "movie" "imdb:$imdb")?
+    return Ok (found.first.and_then (fn (m) = m.tmdb_id.filter (fn (x) = x > 0)))
+  Ok None
+
+## Resolve a series' TVDB id from TVDB, TMDB external_ids, or IMDB fallback.
+pub def resolve_series_tvdb state:AppState tvdb_in:Option[i64] tmdb_in:Option[i64] imdb_in:Option[String] -> Result[Option[i64], String]
+  mut tvdb_id = tvdb_in.filter (fn (x) = x > 0)
+  mut imdb_id = imdb_in.filter (fn (x) = not x.is_empty)
+  if tvdb_id.is_none
+    if let Some(t) = tmdb_in.filter (fn (x) = x > 0)
+      key = tmdb_key state
+      if not key.is_empty
+        if let Ok(v) = fetch state "$TMDB/tv/$t/external_ids?api_key=$key"
+          tvdb_id = ((v.get_opt "tvdb_id").and_then (fn (_jv:json.Json) = _jv.as_i64)).filter (fn (x) = x > 0)
+          if imdb_id.is_none
+            imdb_id = (((v.get_opt "imdb_id").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (x:String) = not x.is_empty)).map (fn (_s) = "$_s")
+  if tvdb_id.is_some
+    return Ok tvdb_id
+  if let Some(imdb) = imdb_id
+    found = (acquire.metadata.search_titles state "series" "imdb:$imdb")?
+    return Ok (found.first.and_then (fn (m) = m.tvdb_id.filter (fn (x) = x > 0)))
+  Ok None
+
 const CINEMETA: String = "https://v3-cinemeta.strem.io"
 const TMDB: String = "https://api.themoviedb.org/3"
 const TMDB_IMG: String = "https://image.tmdb.org/t/p"
@@ -307,13 +335,12 @@ def from_cinemeta v:json.Json -> DiscoverItem
   _su43.overview = s v "description"
   _su43.poster = (Some (s v "poster")).filter (fn (p:String) = not p.is_empty)
   _su43.backdrop = (Some (s v "background")).filter (fn (p:String) = not p.is_empty)
-  _prs44 = (s v "imdbRating").parse[i64]
-  _su43.rating = (if (_prs44.is_some) == true then Ok (_prs44.unwrap) else Err "parse error").ok
+  _su43.rating = string.try_parse_f64 (s v "imdbRating")
   _call46 = (((v.get_opt "genres").or_else (fn () = (v.get_opt "genre"))).and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
     _call45 = a.filter_map fn (g:json.Json)
       g.as_str.map (fn (_s) = "$_s")
     _call45
-  _su43.genres = _call46 ?? ""
+  _su43.genres = _call46 ?? []
   _call47 = ((Some (s v "imdb_id")).filter (fn (i:String) = not i.is_empty)).or_else fn ()
     (Some (s v "id")).filter (fn (i:String) = i.starts_with "tt")
   _su43.imdb_id = _call47
@@ -351,7 +378,7 @@ def from_tmdb v:json.Json default_kind:String -> Option[DiscoverItem]
     _call54 = a.filter_map fn (g:json.Json)
       g.as_i64.and_then fn (g)
         (TMDB_GENRES.get g).map (fn (n:String) = n)
-    _call54.string.join ""
+    _call54
   _su51.genres = _call55 ?? []
   _su51.tmdb_id = (v.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_i64)
   _su51.release_date = (date.get 0..10).map (fn (_s) = "$_s")
@@ -429,7 +456,7 @@ def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters 
     _mx64 = page - 1
     _mx65 = 0
     mut skip = (if (_mx64 > _mx65) == true then _mx64 else _mx65) * 50
-    mut enc: String = form_urlencoded.byte_serialize cinemeta.bytes
+    mut enc: String = (form_urlencoded.byte_serialize cinemeta.bytes).join ""
     mut extra = if (skip > 0) == true then "genre=$enc&skip=$skip" else "genre=$enc"
     mut v = (fetch state "$CINEMETA/catalog/$kind/top/$extra.json")?
     return Ok ((((v.get_opt "metas").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.map from_cinemeta).take 50)
@@ -496,7 +523,7 @@ def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters 
   mut extra: Array[String] = []
   if let Some(_ifb78) = genre
     mut g = _ifb78
-    _fmt79 = (form_urlencoded.byte_serialize g.bytes).string.join ""
+    _fmt79 = (form_urlencoded.byte_serialize g.bytes).join ""
     extra.push "genre=$_fmt79"
   elif catalog == "year"
     _fmt80 = datetime.Utc.now.format "%Y"
@@ -534,10 +561,21 @@ def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters 
 
 ## Library status, requests and blocklist for each item; kids lose blocked ones.
 def annotate state:AppState user:User items:Array[DiscoverItem] -> AppResult[Array[DiscoverItem]]
+  annotate_with_wait state user items (3 * 1000)
+
+def annotate_with_wait state:AppState user:User items:Array[DiscoverItem] video_wait_ms:i64 -> AppResult[Array[DiscoverItem]]
   mut viewer = (family.viewer state user)?
-  mut blocked_genres: Array[String] = if (viewer.kid) == true then ((((((sqlx.query_scalar "SELECT blocked_genres FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?).and_then (fn (g:String) = (json.try_parse g).ok)) ?? []) else []
+  mut blocked_genres: Array[String] = []
+  if viewer.kid
+    mut bg_opt: Option[String] = (((sqlx.query_scalar "SELECT blocked_genres FROM user_rules WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+    if let Some(bg_raw) = bg_opt
+      if let Ok(bg_json) = json.try_parse bg_raw
+        if let Some(bg_arr) = bg_json.as_array
+          for g_el in bg_arr
+            if let Some(g_str) = g_el.as_str
+              blocked_genres.push g_str
   mut movies: Array[i64] = (items.filter (fn (i:DiscoverItem) = i.kind == "movie")).filter_map (fn (i:DiscoverItem) = i.tmdb_id)
-  mut video = video_dates state movies (3 * 1000)
+  mut video = video_dates state movies video_wait_ms
   _ts91 = datetime.Utc.now.format "%Y-%m-%d"
   mut today = "$_ts91"
   mut out = []
@@ -611,16 +649,25 @@ def annotate state:AppState user:User items:Array[DiscoverItem] -> AppResult[Arr
           mut f = (_ms101.0.unwrap)
           mut t = (_ms101.1.unwrap)
           _mf102 = true
-          _mres103 = Some ((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?)
+          _mres103 = Some ((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM titles t WHERE t.id = ? AND $f)").bind t).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?)
       if not _mf102
         if ((_ms101.0.is_some) and (_ms101.1.is_none))
           _mf102 = true
           _mres103 = Some (false)
       _mres103.unwrap
     it.allowed = _mv104
-    it.on_watchlist = (((((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM watchlist w WHERE w.user_id = ? AND ((w.title_id IS NOT NULL AND w.title_id = ?) OR (w.tmdb_id IS NOT NULL AND w.tmdb_id = ? AND w.kind = ?) OR (w.imdb_id IS NOT NULL AND w.imdb_id = ?)))").bind user.id).bind title).bind it.tmdb_id).bind it.kind).bind it.imdb_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    it.on_watchlist = (((((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM watchlist w WHERE w.user_id = ? AND ((w.title_id IS NOT NULL AND w.title_id = ?) OR (w.tmdb_id IS NOT NULL AND w.tmdb_id = ? AND w.kind = ?) OR (w.imdb_id IS NOT NULL AND w.imdb_id = ?)))").bind user.id).bind title).bind it.tmdb_id).bind it.kind).bind it.imdb_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0)))?
     out.push it
   Ok out
+
+struct RowOutcome
+  key: String
+  title: String
+  items: Result[Array[DiscoverItem], String]
+
+struct RowBatch
+  done: i64
+  by_idx: Dict[i64, RowOutcome]
 
 ## The rows the owner turned on, first page each (plus the person's watchlist).
 def rows _arg0:State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[Array[DiscoverRow]]]
@@ -633,50 +680,69 @@ def rows _arg0:State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[
     mut items = filtered state ((annotate state user wl)?) f
     if not items.is_empty
       out.push (DiscoverRow { key: "watchlist", title: "Your watchlist", items: items })
-  _call106 = (shown_rows state (incognito user)).map fn (_cp0)
+  mut wanted = shown_rows state (incognito user)
+  mut total = wanted.length
+  mut batch_mtx: Mutex[RowBatch] = Mutex.new (RowBatch { done: 0, by_idx: Dict {} })
+  mut batch_cv = Condvar.new
+  mut idx: i64 = 0
+  for _cp0 in wanted
+    i_cap = idx
     k = "${_cp0.0}"
     t = "${_cp0.1}"
     state_cap = state
     f_cap = f
+    mtx_cap = batch_mtx
+    cv_cap = batch_cv
     _sp105 = fn ()
-      (k, t, row_items state_cap k 1 None f_cap)
-    spawn _sp105
-  mut jobs = _call106
+      res = row_items state_cap k 1 None f_cap
+      mut b = mtx_cap.raw_lock
+      b.by_idx.insert i_cap (RowOutcome { key: k, title: t, items: res })
+      b.done += 1
+      mtx_cap.raw_store b
+      cv_cap.notify_one
+      mtx_cap.unlock
+      ()
+    _ = spawn _sp105
+    idx += 1
   mut deadline = (os_monotonic_ms ()) + (4 * 1000)
-  mut ready: Array[Result[(String, String, Result[Array[DiscoverItem], String]), String]] = []
-  for j in jobs
-    if let Ok(_ifb107) = Ok (Ok (j.join))
-      mut r = _ifb107
-      ready.push r
-  mut ids: Array[i64] = ((((ready.filter_map (fn (r:Result[(String, String, Result[Array[DiscoverItem], String]), String]) = r.ok)).filter_map (fn (_cp0) = _cp0.2.ok)).flat_map (fn (items:(String, String, Result[Array[DiscoverItem], String])) = items.take 20)).filter (fn (i) = i.kind == "movie")).filter_map (fn (i) = i.tmdb_id)
-  video_dates state ids (3 * 1000)
+  while true
+    b = batch_mtx.raw_lock
+    if b.done >= total
+      batch_mtx.unlock
+      break
+    rem = deadline - (os_monotonic_ms ())
+    if rem <= 0
+      batch_mtx.unlock
+      break
+    _ = batch_cv.wait_timeout batch_mtx rem
+    batch_mtx.unlock
+  mut ready: Array[RowOutcome] = []
+  do
+    b = batch_mtx.raw_lock
+    for i in 0..total
+      if let Some(outcome) = b.by_idx.get i
+        ready.push outcome
+    batch_mtx.unlock
+  mut ids: Array[i64] = []
   for res in ready
-    mut _mf108 = false
-    if not _mf108
-      if ((res.is_ok) and ((((res.unwrap)).2.is_ok)))
-        mut key = ((res.unwrap)).0
-        mut title = ((res.unwrap)).1
-        mut items = (((res.unwrap)).2.unwrap)
-        _mf108 = true
-        mut items = filtered state ((annotate state user (items.take 20))?) f
-        if not items.is_empty
-          out.push (DiscoverRow { key: key, title: title, items: items })
-    if not _mf108
-      match res
-        Ok(_vp109) ->
-          mut key = _vp109.0
-          match _vp109.2
-            Err(e) ->
-              _mf108 = true
-              log.warn "discover row $key: $e"
-            _ -> ()
-        _ -> ()
-    if not _mf108
-      match res
-        Err(_) ->
-          _mf108 = true
-          ()
-        _ -> ()
+    if let Ok(items) = res.items
+      mut taken: i64 = 0
+      for item in items
+        if taken >= 20
+          break
+        taken += 1
+        if item.kind == "movie"
+          if let Some(tid) = item.tmdb_id
+            ids.push tid
+  _ = video_dates state ids (3 * 1000)
+  for res in ready
+    match res.items
+      Ok(items) ->
+        mut items_ann = filtered state ((annotate_with_wait state user (items.take 20) 0)?) f
+        if not items_ann.is_empty
+          out.push (DiscoverRow { key: res.key, title: res.title, items: items_ann })
+      Err(e) ->
+        log.warn "discover row ${res.key}: $e"
   Ok (Json out)
 
 @derive(FromJson)
@@ -724,6 +790,10 @@ def filtered state:AppState items_in:Array[DiscoverItem] f:Filters -> Array[Disc
 ## Lookups of TMDB release dates running now, and how many at once.
 static mut VIDEO_LOOKUPS: Mutex[Set[i64]] = Mutex.new (Set {})
 static mut VIDEO_PERMITS: Semaphore = sync.Semaphore.new 8
+struct VideoBatch
+  done: i64
+  found: Dict[i64, String]
+
 ## When these movies first came out on digital or disc (tmdb id → date,
 ## possibly a future one), from the cache and else TMDB. A movie with none
 ## known (or only a future date) is asked again after a day; one that's out
@@ -750,35 +820,60 @@ def video_dates state:AppState ids:Array[i64] wait:i64 -> Dict[i64, String]
       out.insert id d
     if fresh or (released.is_some_and (fn (d) = d <= today))
       missing.retain (fn (m) = m != id)
-  mut jobs = []
+  if missing.is_empty
+    return out
+  mut batch_mtx: Mutex[VideoBatch] = Mutex.new (VideoBatch { done: 0, found: Dict {} })
+  mut batch_cv = Condvar.new
+  mut spawned: i64 = 0
   for id in missing
     if not (VIDEO_LOOKUPS.with_lock (fn (_mg116) = _mg116.insert id))
       continue
+    spawned += 1
+    id_cap = id
     state_cap = state
     tk_cap = tk
+    mtx_cap = batch_mtx
+    cv_cap = batch_cv
     _sp118 = fn ()
-      mut res = video_lookup state_cap tk_cap id
-      VIDEO_LOOKUPS.with_lock (fn (_mg117) = _mg117.remove id)
+      mut res = video_lookup state_cap tk_cap id_cap
+      VIDEO_LOOKUPS.with_lock (fn (_mg117) = _mg117.remove id_cap)
+      mut b = mtx_cap.raw_lock
       match res
-        Ok(d) ->
-          mut d = d
-          d.map (fn (d) = (id, d))
+        Ok(d_opt) ->
+          if let Some(d) = d_opt
+            b.found.insert id_cap d
         Err(e) ->
-          mut e = e
-          log.debug "discover: release dates of tmdb $id: $e"
-          None
-    jobs.push (spawn _sp118)
-  mut deadline = (os_monotonic_ms ()) + wait
-  for j in jobs
-    if let Some(_unw119) = j.join
-      mut id = _unw119.0
-      mut d = _unw119.1
-      out.insert id d
+          log.debug "discover: release dates of tmdb $id_cap: $e"
+      b.done += 1
+      mtx_cap.raw_store b
+      cv_cap.notify_one
+      mtx_cap.unlock
+      ()
+    _ = spawn _sp118
+  if wait > 0 and spawned > 0
+    mut deadline = (os_monotonic_ms ()) + wait
+    while true
+      b = batch_mtx.raw_lock
+      if b.done >= spawned
+        batch_mtx.unlock
+        break
+      rem = deadline - (os_monotonic_ms ())
+      if rem <= 0
+        batch_mtx.unlock
+        break
+      _ = batch_cv.wait_timeout batch_mtx rem
+      batch_mtx.unlock
+    b = batch_mtx.raw_lock
+    for k in b.found.keys
+      if let Some(d) = b.found.get k
+        out.insert k d
+    batch_mtx.unlock
   out
 
 ## One movie's earliest digital (4) or physical (5) release in any country.
 def video_lookup state:AppState tk:String id:i64 -> Result[Option[String], String]
   mut _permit = VIDEO_PERMITS.acquire?
+  defer _permit.drop_permit
   mut v: json.Json = ((((DIRECT.get "$TMDB/movie/$id/release_dates?api_key=$tk").timeout (20 * 1000)).send?).error_for_status?).json?
   _call120 = ((v.get_opt "results").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.flat_map fn (c:json.Json)
     ((c.get_opt "release_dates").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
@@ -839,7 +934,7 @@ def search _arg0:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Jso
   mut term = q.q.trim
   if term.length < 2
     return Ok (Json [])
-  mut enc: String = form_urlencoded.byte_serialize term.bytes
+  mut enc: String = (form_urlencoded.byte_serialize term.bytes).join ""
   mut tk = tmdb_key state
   mut items = []
   if not tk.is_empty

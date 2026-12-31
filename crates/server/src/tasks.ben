@@ -146,26 +146,20 @@ impl Scheduler
         rt.last_message = row.4
         rt.last_duration_ms = row.5
       mut interval = d.interval state
-      mut delay = if (d.name == "library_scan") == true then 120 else (5 + (3 * (trunc_i64 i)))
+      mut delay = if (d.name == "library_scan") == true then 120 else (if (d.name == "discover_warm") == true then 3 else (5 + (3 * (trunc_i64 i))))
       mut soon = now.add_duration (TimeDelta.seconds delay)
-      _tmp21 = fn ()
-        mut last = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
-        match last
-          Some(t) ->
-            mut t = t
-            _mx20 = t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
-            if (_mx20 > soon) == true then _mx20 else soon
-          None ->
-            soon
       _blk23 = do
-        mut last = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
-        match last
-          Some(t) ->
-            mut t = t
-            _mx22 = t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
-            if (_mx22 > soon) == true then _mx22 else soon
-          None ->
-            soon
+        if d.name == "discover_warm"
+          soon
+        else
+          mut last = rt.last_finished.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
+          match last
+            Some(t) ->
+              mut t = t
+              _mx22 = t.to_utc + (TimeDelta.seconds (trunc_i64 interval))
+              if (_mx22 > soon) == true then _mx22 else soon
+            None ->
+              soon
       rt.next_run = if ((interval > 0)) == true then Some _blk23 else None
       tasks.insert d.name rt
     if (env.get "MATINEE_NO_TASKS").is_some
@@ -213,7 +207,7 @@ impl Scheduler
                   min_ms = if diff_ms < 250 then 250 else diff_ms
         min_ms
       mut sleep = _blk34
-      sync.sleep_ms sleep
+      _ = self.wake.notified_timeout sleep
 
   def spawn self d:TaskDef state:AppState -> ()
     started = datetime.Utc.now

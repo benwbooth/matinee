@@ -2029,7 +2029,8 @@ pub def vtt_response input:String n:i64 cache:Path offset:f64 hls:bool -> AppRes
   mut body = (fs.read_to_string cache)?
   mut body = if (offset > 0.0) == true then (shift_vtt body offset) else body
   mut body = if (hls) == true then (hls_vtt body) else body
-  Ok (axum.response_text "" 200)
+  mut resp = ((axum.Response.builder.status axum.StatusCode.OK).header "content-type" "text/vtt; charset=utf-8").body (axum.Body.from body)
+  Ok resp.unwrap
 
 def vtt_time t:String -> Option[f64]
   mut secs = 0.0
@@ -2100,17 +2101,11 @@ pub def hls_file_of s:Session name:String -> AppResult[Response]
   s.touch
   if let Some(_ifb336) = s.vod
     mut v = _ifb336
-    mut m3u8 = fn (body:String) = axum.response_text "" 200
+    mut m3u8 = fn (body:String) -> Response = ((((axum.Response.builder.status axum.StatusCode.OK).header "content-type" "application/vnd.apple.mpegurl").header "cache-control" "no-cache").body (axum.Body.from body)).unwrap
     if name == "index.m3u8"
-      _ca337 = do
-        mut body: String = v.playlist
-        axum.response_text "" 200
-      return Ok _ca337
+      return Ok (m3u8 v.playlist)
     if name == "master.m3u8"
-      _ca338 = do
-        mut body: String = v.master s.dir
-        axum.response_text "" 200
-      return Ok _ca338
+      return Ok (m3u8 (v.master s.dir))
     _sp339 = name
     _pfx340 = "sub"
     _call343 = (if (_sp339.starts_with _pfx340) == true then Some _sp339[_pfx340.length:] else None).and_then fn (x)
@@ -2188,7 +2183,8 @@ pub def hls_file_of s:Session name:String -> AppResult[Response]
           mut n = _ifb374
           s.ram_played n
       mut ctype = if (name.ends_with ".m3u8") == true then "application/vnd.apple.mpegurl" else "video/mp4"
-      return Ok (axum.response_text "" 200)
+      mut resp = (((axum.Response.builder.status axum.StatusCode.OK).header "content-type" ctype).header "cache-control" "no-cache").body (axum.Body.from_bytes bytes)
+      return Ok resp.unwrap
     if (os_monotonic_ms ()) > deadline
       return Err AppError.NotFound
     sync.sleep_ms 200

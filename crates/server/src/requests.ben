@@ -15,6 +15,7 @@ import error
 import family
 import url
 import acquire
+import discover
 from auth import User
 from app_error import bad
 from app_error import AppError
@@ -422,8 +423,18 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
           (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
         None -> None
     mut from_title: Option[i64] = _mv64
-    _opt65 = from_title.or_else (fn () = from_request)
-    mut tmdb = (if (_opt65.is_some) == true then Ok (_opt65.unwrap) else Err "no TMDB id for ${q.name}")?
+    mut tmdb_opt = (from_title.or_else (fn () = from_request)).filter (fn (x) = x > 0)
+    if tmdb_opt.is_none
+      mut imdb_req: Option[String] = (((sqlx.query_scalar "SELECT imdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+      mut imdb_title: Option[String] = match q.title_id
+        Some(t) ->
+          (((sqlx.query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb' LIMIT 1").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+        None -> None
+      imdb_opt = imdb_title.or_else (fn () = imdb_req)
+      tmdb_opt = (discover.resolve_movie_tmdb state None imdb_opt)?
+      if let Some(resolved_tmdb) = tmdb_opt
+        ((((sqlx.query "UPDATE requests SET tmdb_id = COALESCE(tmdb_id, ?) WHERE id = ?").bind resolved_tmdb).bind q.id).execute state.db)?
+    mut tmdb = (if (tmdb_opt.is_some) == true then Ok (tmdb_opt.unwrap) else Err "no TMDB id for ${q.name}")?
     mut _su66 = acquire.movies.AddMovie.default
     _su66.tmdb = tmdb
     _su66.monitored = Some true
@@ -441,8 +452,24 @@ def acquire state:AppState q:MediaRequest -> Result[(), String]
           (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tvdb'").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
         None -> None
     mut from_title: Option[i64] = _mv68
-    _opt69 = from_title.or_else (fn () = from_request)
-    mut tvdb = (if (_opt69.is_some) == true then Ok (_opt69.unwrap) else Err "no TVDB id for ${q.name}")?
+    mut tvdb_opt = (from_title.or_else (fn () = from_request)).filter (fn (x) = x > 0)
+    if tvdb_opt.is_none
+      mut tmdb_req: Option[i64] = (((sqlx.query_scalar "SELECT tmdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+      mut imdb_req: Option[String] = (((sqlx.query_scalar "SELECT imdb_id FROM requests WHERE id = ?").bind q.id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_text 0)))?
+      mut tmdb_title: Option[i64] = match q.title_id
+        Some(t) ->
+          (((sqlx.query_scalar "SELECT CAST(value AS INTEGER) FROM external_ids WHERE title_id = ? AND kind = 'tmdb' LIMIT 1").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0)))?
+        None -> None
+      mut imdb_title: Option[String] = match q.title_id
+        Some(t) ->
+          (((sqlx.query_scalar "SELECT value FROM external_ids WHERE title_id = ? AND kind = 'imdb' LIMIT 1").bind t).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+        None -> None
+      tmdb_opt = tmdb_title.or_else (fn () = tmdb_req)
+      imdb_opt = imdb_title.or_else (fn () = imdb_req)
+      tvdb_opt = (discover.resolve_series_tvdb state None tmdb_opt imdb_opt)?
+      if let Some(resolved_tvdb) = tvdb_opt
+        ((((sqlx.query "UPDATE requests SET tvdb_id = COALESCE(tvdb_id, ?) WHERE id = ?").bind resolved_tvdb).bind q.id).execute state.db)?
+    mut tvdb = (if (tvdb_opt.is_some) == true then Ok (tvdb_opt.unwrap) else Err "no TVDB id for ${q.name}")?
     mut _su70 = acquire.series.AddSeries.default
     _su70.tvdb = tvdb
     _su70.monitored = Some true
@@ -689,7 +716,7 @@ def lookup _arg0:State[AppState] user:User q:Query[LookupQuery] -> AppResult[Jso
         _call114 = a.filter_map fn (x:json.Json)
           (x.get_opt "seasonNumber").and_then (fn (_jv:json.Json) = _jv.as_i64)
         _call114.filter (fn (n) = n > 0)
-      _su110.seasons = _call115 ?? ""
+      _su110.seasons = _call115 ?? []
       out.push _su110
   mut viewer = (family.viewer state user)?
   for _r in out

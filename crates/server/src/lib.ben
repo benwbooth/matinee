@@ -169,13 +169,13 @@ def web_etag dir:Path -> HeaderValue
 
 def revalidate etag:HeaderValue req_in:Request next:Next -> Response
   mut req = req_in
-  if (req.headers.get "if-none-match") == (Some etag)
-    return axum.response_text "" 200
-  req.headers_mut.remove "if-modified-since"
+  if ((req.headers.get "if-none-match").map (fn (v) = v.raw)) == (Some etag.raw)
+    return (axum.Response.builder.status axum.StatusCode.NOT_MODIFIED).header "etag" etag.raw
+  req.parts.headers.remove "if-modified-since"
   mut res = next.run req
-  res.headers_mut.remove "last-modified"
+  res.headers.remove "last-modified"
   if res.status.is_success
-    res.headers_mut.insert "etag" etag
+    res.headers.insert "etag" etag
   res
 
 def _has_sql_migrations dir:String -> bool
