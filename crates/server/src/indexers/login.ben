@@ -1,0 +1,223 @@
+## Auto-ported from login.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import scraper
+import reqwest
+import url
+import engine
+from engine import finish_field
+from engine import select_first
+from engine import text_of
+from engine import Indexer
+from filters import scalar
+from template import render
+from scraper import Html
+from url import ParsedUrl
+from indexers.definition import Definition
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+## Signs in; returns the Cookie header to use for the site.
+pub def login client:Client inout jar:Jar ix:Indexer -> Result[String, String]
+  ctx = ix.r_def.login_block
+  mut l = (if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "this site has no sign-in")?
+  if l.captcha.is_some
+    return (Err "${ix.name} asks for a picture puzzle (captcha) when signing in: sign in with your browser and paste its cookie instead")
+  if l.method == "cookie"
+    return (Err "${ix.name} takes a cookie from your browser (Edit › Cookie)")
+  mut vars = ix.vars "" () []
+  ctx_2 = (ParsedUrl.parse ix.base_url)
+  mut base = (if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err "bad site address")?
+  for c in l.cookies
+    jar.add_cookie_str (render c vars) base
+  ctx_3 = (base.join (_ben_trim_start_matches (render l.path vars) "/"))
+  mut login_url = (if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err "bad sign-in path")?
+  mut headers: Array[(String, String)] = []
+  mut _lhi: i64 = 0
+  while _lhi < l.headers.keys.length and _lhi < l.headers.vals.length
+    headers.push (l.headers.keys[_lhi], render (engine._yaml_scalar_at l.headers.vals _lhi) vars)
+    _lhi += 1
+  helper = fn (req_in:RequestBuilder)
+    mut req = req_in
+    mut req = req
+    for (mut k, mut v) in headers
+      req = req.r_header k v
+    if let Some(mut ua) = (ix.settings.get "useragent").filter (fn (u) = not u.trim.is_empty)
+      req = req.r_header "user-agent" ua.trim
+    req
+  helper_2 = fn ()
+    if let Some(mut p) = ix.pace
+      p.wait
+      ()
+    else
+      ()
+  mut inputs: Array[(String, String)] = []
+  mut _lii: i64 = 0
+  while _lii < l.inputs.keys.length and _lii < l.inputs.vals.length
+    inputs.push (l.inputs.keys[_lii], render (engine._yaml_scalar_at l.inputs.vals _lii) vars)
+    _lii += 1
+  mut needs_landing = ((l.method == "form") or (not l.selectorinputs.is_empty)) or (not l.getselectorinputs.is_empty)
+  mut submit_url = login_url
+  mut method = if (l.method == "get") == true then "get" else "post"
+  mut get_extra: Array[(String, String)] = []
+  if (needs_landing and true)
+    do
+      if let Some(mut p) = ix.pace
+        p.wait
+        ()
+      else
+        ()
+    arg_val = do
+      mut req: RequestBuilder = client.get login_url
+      mut req = req
+      for (mut k, mut v) in headers
+        req = req.r_header k v
+      if let Some(mut ua) = (ix.settings.get "useragent").filter (fn (u) = not u.trim.is_empty)
+        req = req.r_header "user-agent" ua.trim
+      req
+    mut (landed, body) = (engine.fetch_page arg_val ix.r_def.encoding)?
+    mut doc = Html.parse_document body
+    mut root = doc.root_element
+    if l.method == "form"
+      mut form_sel = if (l.form.is_empty) == true then "form" else (render l.form vars)
+      ctx_4 = ((select_first root form_sel)?)
+      mut form = (if (ctx_4.is_some) == true then Ok (ctx_4.unwrap) else Err "couldn't find the sign-in form ($form_sel) on the page")?
+      mut fields: Array[(String, String)] = []
+      for input in form.select (scraper.Selector.parse "input[name], select[name], textarea[name]").unwrap
+        mut v = input.value
+        mut name = (v.attr "name") ?? ""
+        mut kind = ((v.attr "type") ?? "text").to_lower
+        if (((kind == "checkbox") or (kind == "radio")) and (v.attr "checked").is_none) or ((kind == "submit") and (fields.any (fn (pair) = pair.0 == name)))
+          continue
+        mut value = do
+          if v.name == "select"
+            ((input.select (scraper.Selector.parse "option[selected], option").unwrap).next.and_then (fn (o) = o.value.attr "value")) ?? ""
+          elif v.name == "textarea"
+            text_of input
+          else
+            (v.attr "value") ?? ""
+        fields.retain (fn (pair) = pair.0 != name)
+        fields.push (name, value)
+      for (mut k, mut v) in inputs.drain 0..9223372036854775807
+        fields.retain (fn (pair) = pair.0 != k)
+        fields.push (k, v)
+      inputs = fields
+      if let Some(mut action) = (form.value.attr "action").filter (fn (a) = not a.trim.is_empty)
+        submit_url = (landed.join action.trim) ?? submit_url
+      if let Some(mut m) = form.value.attr "method"
+        method = m.to_lower
+    for (mut name, mut f) in l.selectorinputs
+      inputs.retain (fn (pair) = pair.0 != name)
+      inputs.push (name, (read_field root name f vars)?)
+    for (mut name, mut f) in l.getselectorinputs
+      get_extra.push (name, (read_field root name f vars)?)
+  if not l.submitpath.is_empty
+    ctx_5 = (base.join (_ben_trim_start_matches (render l.submitpath vars) "/"))
+    submit_url = (if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err "bad sign-in submit path")?
+  mut qp = submit_url.query_pairs_mut
+  for (mut k, mut v) in get_extra
+    qp.append_pair k v
+  mut req = do
+    if (method == "get") or (l.method == "oneurl")
+      mut u = submit_url
+      mut qp = u.query_pairs_mut
+      for (mut k, mut v) in inputs
+        qp.append_pair k v
+      client.get u
+    else
+      (((client.post submit_url).r_header "content-type" "application/x-www-form-urlencoded").r_header "referer" login_url).body ((url.form_encode_pairs inputs) ?? "")
+  do
+    if let Some(mut p) = ix.pace
+      p.wait
+      ()
+    else
+      ()
+  arg_val_2 = do
+    mut req: RequestBuilder = req
+    mut req = req
+    for (mut k, mut v) in headers
+      req = req.r_header k v
+    if let Some(mut ua) = (ix.settings.get "useragent").filter (fn (u) = not u.trim.is_empty)
+      req = req.r_header "user-agent" ua.trim
+    req
+  mut (_, body) = (engine.fetch_page arg_val_2 ix.r_def.encoding)?
+  mut site_error: Option[String] = do
+    mut doc = Html.parse_document body
+    mut found = None
+    for e in l.error
+      if e.selector.is_empty
+        continue
+      if let Some(mut el) = (select_first doc.root_element (render e.selector vars))?
+        match_val = match e.message
+          Some(mut m) ->
+            match m.selector
+              Some(mut s) ->
+                ((select_first doc.root_element (render s vars))?).map text_of
+              None -> m.text.map (fn (t) = render (scalar t) vars)
+          None -> None
+        mut msg = match_val ?? (text_of el)
+        found = Some msg
+        break
+    found
+  if let Some(mut msg) = site_error
+    formatted = if (msg.trim.is_empty) == true then "check the user name and password" else msg.trim
+    return (Err "${ix.name} wouldn't sign in: $formatted")
+  if not l.test.selector.is_empty
+    mut test_body = do
+      if l.test.path.is_empty
+        body
+      else
+        do
+          if let Some(mut p) = ix.pace
+            p.wait
+            ()
+          else
+            ()
+        mut u = (base.join (_ben_trim_start_matches (render l.test.path vars) "/"))?
+        arg_val_3 = do
+          mut req: RequestBuilder = client.get u
+          mut req = req
+          for (mut k, mut v) in headers
+            req = req.r_header k v
+          if let Some(mut ua) = (ix.settings.get "useragent").filter (fn (u) = not u.trim.is_empty)
+            req = req.r_header "user-agent" ua.trim
+          req
+        ((engine.fetch_page arg_val_3 ix.r_def.encoding)?).1
+    mut missing = ((select_first (Html.parse_document test_body).root_element (render l.test.selector vars))?).is_none
+    if (missing and true)
+      return (Err "${ix.name} didn't let Matinee in: check the user name and password in Edit")
+  call_res = (jar.cookies base).and_then fn (h)
+    h.to_str.ok.map (fn (_s) = "$_s")
+  mut cookies = call_res ?? ""
+  if cookies.is_empty
+    return Err "${ix.name} signed in but gave no cookie to keep"
+  Ok cookies
+
+def read_field root:ElementRef name:String f:Field vars:Vars -> Result[String, String]
+  mut el = match f.selector
+    Some(mut s) ->
+      (select_first root (render s vars))?
+    None -> None
+  mut raw = el.map fn (el)
+    match f.attribute
+      Some(mut a) ->
+        (el.value.attr a) ?? ""
+      None -> text_of el
+  ctx = ((finish_field name f raw vars)?)
+  if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "couldn't read $name from the sign-in page"
+
+@test
+def test_parses_login_blocks -> ()
+  mut d = (Definition.parse "\nid: t\nname: T\nlinks: [https://example.org/]\nsettings: [{name: username, type: text}, {name: password, type: password}]\nlogin:\n  path: login.php\n  form: form#loginform\n  inputs: {username: \"{{ .Config.username }}\", password: \"{{ .Config.password }}\"}\n  selectorinputs: {token: {selector: \"input[name=token]\", attribute: value}}\n  error: [{selector: .warning}]\n  test: {path: index.php, selector: \"a[href^=\\\"logout.php\\\"]\"}\nsearch: {path: x, rows: {selector: tr}, fields: {title: {selector: a}}}\n").unwrap
+  mut l = d.login_block.unwrap
+  assert_eq l.method "form"
+  assert d.signs_in
+  assert_eq l.test.path "index.php"
+  assert (l.selectorinputs.contains_key "token")
+
+test "parses_login_blocks"
+  test_parses_login_blocks
+

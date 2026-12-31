@@ -1,0 +1,282 @@
+## Auto-ported from text.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import regex
+import encoding
+from regex import Regex
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+## Bytes in whatever encoding the uploader used → UTF-8 text.
+pub def decode bytes:Array[u8] -> String
+  text = bytes
+  prefix_str = [239, 187, 191]
+  mut bytes = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None) ?? bytes
+  if (bytes.starts_with [255, 254]) or (bytes.starts_with [254, 255])
+    mut (enc, _) = (encoding.Encoding.for_bom bytes) ?? (encoding.UTF_16LE, 2)
+    return (enc.decode bytes).0
+  if let Ok(mut s) = Ok bytes
+    return s
+  mut det = encoding.EncodingDetector.new encoding.Iso2022JpDetection.Deny
+  det.feed bytes true
+  ((det.guess None encoding.Utf8Detection.Deny).decode bytes).0
+
+@derive(Debug, Eq)
+pub struct Cue
+  start_ms: i64
+  end_ms: i64
+  text: String
+
+## srt, ass/ssa or vtt, from the contents.
+pub def format_of text:String -> String
+  mut t = text.trim_start
+  if t.starts_with "WEBVTT"
+    "vtt"
+  elif (t.starts_with "[Script Info]") or (t.contains "[Events]")
+    "ass"
+  else
+    "srt"
+
+static mut TIME: Regex = (Regex.new r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})").unwrap
+def ms h:String m:String s:String f:String -> i64
+  formatted = _ben_fmt_pad "$f" 3 "0" -1
+  parsed = "$formatted"[:3].parse[i64]
+  mut frac: i64 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0
+  parsed_2 = h.parse[i64]
+  parsed_3 = m.parse[i64]
+  parsed_4 = s.parse[i64]
+  (((((if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error") ?? 0) * 3600000) + (((if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error") ?? 0) * 60000)) + (((if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error") ?? 0) * 1000)) + frac
+
+## SubRip or WebVTT cues.
+pub def parse_srt text:String -> Array[Cue]
+  mut text = (text.replace "\r\n" "\n").replace "\r" "\n"
+  mut out: Array[Cue] = []
+  for block in text.split "\n\n"
+    mut lines: Array[String] = str_lines block
+    let Some(mut i) = lines.position (fn (l) = TIME.is_match l) else
+      continue
+    mut c = (TIME.captures lines[i]).unwrap
+    mut body = (lines[i + 1:].join "\n").trim
+    if body.is_empty
+      continue
+    out.push (Cue { start_ms: ms c[1] c[2] c[3] c[4], end_ms: ms c[5] c[6] c[7] c[8], text: body })
+  out
+
+def stamp ms:i64 sep:String -> String
+  max_val = 0
+  mut ms = if (ms > max_val) == true then ms else max_val
+  "${_ben_fmt_dec ((ms / 3600000) as i64) 2}:${_ben_fmt_dec (((ms / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((ms / 1000) % 60) as i64) 2}$sep${_ben_fmt_dec ((ms % 1000) as i64) 3}"
+
+pub def write_srt cues:Array[Cue] -> String
+  mut out = ""
+  for (mut i, mut c) in cues.enumerate
+    formatted = stamp c.start_ms ","
+    formatted_2 = stamp c.end_ms ","
+    out += "${i + 1}\n$formatted --> $formatted_2\n${c.text}\n\n"
+  out
+
+static mut ASS_TIME: Regex = (Regex.new r"^(Dialogue:\s*[^,]*,)(\d+):(\d{2}):(\d{2})\.(\d{2}),(\d+):(\d{2}):(\d{2})\.(\d{2}),").unwrap
+## Moves every line by `delta_ms` (negative = earlier). Keeps the format.
+pub def shift text:String delta_ms:i64 -> String
+  scrutinee = format_of text
+  match scrutinee
+    "ass" ->
+      call_res = (str_lines text).map fn (l:String)
+        match ASS_TIME.captures l
+          Some(mut c) ->
+            mut a = (ms c[2] c[3] c[4] "${c[5]}0") + delta_ms
+            mut b = (ms c[6] c[7] c[8] "${c[9]}0") + delta_ms
+            helper = fn (v:i64)
+              max_val = 0
+              mut v = if (v > max_val) == true then v else max_val
+              "${v / 3600000}:${_ben_fmt_dec (((v / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((v / 1000) % 60) as i64) 2}.${_ben_fmt_dec (((v % 1000) / 10) as i64) 2}"
+            arg_val = do
+              mut v: i64 = a
+              max_val_2 = 0
+              mut v = if (v > max_val_2) == true then v else max_val_2
+              "${v / 3600000}:${_ben_fmt_dec (((v / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((v / 1000) % 60) as i64) 2}.${_ben_fmt_dec (((v % 1000) / 10) as i64) 2}"
+            arg_val_2 = do
+              mut v: i64 = b
+              max_val_3 = 0
+              mut v = if (v > max_val_3) == true then v else max_val_3
+              "${v / 3600000}:${_ben_fmt_dec (((v / 60000) % 60) as i64) 2}:${_ben_fmt_dec (((v / 1000) % 60) as i64) 2}.${_ben_fmt_dec (((v % 1000) / 10) as i64) 2}"
+            "${c[1]}$arg_val,$arg_val_2,${l[c[0].length:]}"
+          None -> l
+      call_res.join "\n"
+    _ ->
+      mut f = scrutinee
+      mut sep = if (f == "vtt") == true then "." else ","
+      mut out = ""
+      mut last: i64 = 0
+      for c in TIME.captures_all text
+        if let Some(m0) = c.get 0
+          if m0.start >= last
+            out += text[last:m0.start]
+            out += "${stamp ((ms (c.get_str 1) (c.get_str 2) (c.get_str 3) (c.get_str 4)) + delta_ms) sep} --> ${stamp ((ms (c.get_str 5) (c.get_str 6) (c.get_str 7) (c.get_str 8)) + delta_ms) sep}"
+            last = m0.end
+      out += text[last:]
+      out
+
+static mut ASS_TAGS: Regex = (Regex.new r"\{[^}]*\}").unwrap
+## The dialogue lines of an ASS/SSA subtitle as plain cues.
+pub def ass_cues text:String -> Array[Cue]
+  mut fields: Array[String] = []
+  mut out: Array[Cue] = []
+  mut in_events = false
+  for line in str_lines text
+    mut l = line.trim
+    if l.starts_with "["
+      in_events = l.eq_ignore_ascii_case "[events]"
+      continue
+    if not in_events
+      continue
+    text_2 = l
+    prefix_str = "Format:"
+    if let Some(mut f) = if (text_2.starts_with prefix_str) == true then Some text_2[prefix_str.length:] else None
+      fields = (f.split ",").map (fn (x) = x.trim.to_lower)
+      continue
+    text_3 = l
+    prefix_str_2 = "Dialogue:"
+    let Some(mut d) = if (text_3.starts_with prefix_str_2) == true then Some text_3[prefix_str_2.length:] else None else
+      continue
+    if fields.is_empty
+      fields = (["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"].map (fn (s) = "$s"))
+    mut parts: Array[String] = d.splitn fields.length ","
+    helper = fn (name:String)
+      (((fields.position (fn (f) = f == name)).and_then (fn (i) = parts.get i)).map (fn (s:String) = s.trim)) ?? ""
+    helper_2 = fn (s:String)
+      mut p: Array[String] = (s.split [":", "."])
+      if p.length < 4
+        return None
+      Some (ms p[0] p[1] p[2] "${p[3]}0")
+    mut t = helper_2
+    arg_val = do
+      mut name: String = "start"
+      (((fields.position (fn (f) = f == name)).and_then (fn (i) = parts.get i)).map (fn (s:String) = s.trim)) ?? ""
+    arg_val_2 = do
+      mut name: String = "end"
+      (((fields.position (fn (f) = f == name)).and_then (fn (i) = parts.get i)).map (fn (s:String) = s.trim)) ?? ""
+    let (Some(mut a), Some(mut b)) = (t arg_val, t arg_val_2) else
+      continue
+    arg_val_3 = do
+      mut name: String = "text"
+      (((fields.position (fn (f) = f == name)).and_then (fn (i) = parts.get i)).map (fn (s:String) = s.trim)) ?? ""
+    mut body = (((ASS_TAGS.replace_all arg_val_3 "").replace "\\N" "\n").replace "\\n" "\n").replace "\\h" " "
+    if not body.trim.is_empty
+      out.push (Cue { start_ms: a, end_ms: b, text: body.trim })
+  out.sort_by_key (fn (c) = c.start_ms)
+  out
+
+static mut HI_BRACKETS: Regex = (Regex.new r"[\[(][^\])\n]{1,60}[\])]").unwrap
+static mut HI_SPEAKER: Regex = (Regex.new r"(?m)^(-?\s*)[A-Z][A-Z0-9 .'#-]{1,30}:\s*").unwrap
+static mut MUSIC: Regex = (Regex.new r"(?m)^[♪♫#\s]+$").unwrap
+## Bazarr's "remove hearing-impaired tags": [door slams], (laughs), JOHN:.
+pub def remove_hi cues:Array[Cue] -> Array[Cue]
+  cues.filter_map fn (c_in:Cue)
+    mut c = c_in
+    mut t = HI_BRACKETS.replace_all c.text ""
+    mut t = HI_SPEAKER.replace_all t "\$1"
+    mut t = MUSIC.replace_all t ""
+    mut lines: Array[String] = ((str_lines t).map (fn (_s) = _s.trim)).filter (fn (l) = (not l.is_empty) and (l != "-"))
+    if lines.is_empty
+      return None
+    c.text = lines.join "\n"
+    Some c
+
+static mut SPACES: Regex = (Regex.new r"[ \t]{2,}").unwrap
+static mut SPACE_PUNCT: Regex = (Regex.new r" +([,.!?:;])").unwrap
+## Bazarr's "common fixes": stray spaces, empty lines, ads at the edges,
+## overlapping or backwards times.
+pub def common_fixes cues:Array[Cue] -> Array[Cue]
+  helper = fn (t:String)
+    mut l = t.to_lower
+    ["opensubtitles", "subscene", "addic7ed", "sync & corrections", "synced and corrected", "subtitles by", "www.", "advertise your product"].any (fn (a) = l.contains a)
+  mut n = cues.length
+  call_res = cues.enumerate.filter fn ((mut i, mut c))
+    mut cond = ((i < 3) or ((i + 3) >= n))
+    if cond
+      cond = do
+        mut t: String = c.text
+        mut l = t.to_lower
+        ["opensubtitles", "subscene", "addic7ed", "sync & corrections", "synced and corrected", "subtitles by", "www.", "advertise your product"].any (fn (a) = l.contains a)
+    not cond
+  call_res_2 = call_res.map fn (pair)
+    mut c = pair.1
+    mut t = SPACES.replace_all c.text " "
+    mut t = SPACE_PUNCT.replace_all t "\$1"
+    c.text = (((str_lines t).map (fn (_s) = _s.trim)).filter (fn (l) = not l.is_empty)).join "\n"
+    if c.end_ms <= c.start_ms
+      c.end_ms = c.start_ms + 1000
+    c
+  mut out: Array[Cue] = call_res_2.filter (fn (c) = not c.text.is_empty)
+  out.sort_by_key (fn (c) = c.start_ms)
+  out
+
+const SRT: String = "1\r\n00:00:01,000 --> 00:00:02,500\r\n[DOOR SLAMS]\r\nJOHN: Hello  there .\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n(laughs)\r\n\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\nSubtitles by www.example.org\r\n"
+@test
+def test_decodes_legacy_text -> ()
+  assert_eq (decode [99, 97, 102, 233, 32, 97, 117, 32, 108, 97, 105, 116, 44, 32, 116, 114, 232, 115, 32, 98, 105, 101, 110]) "café au lait, très bien"
+  assert_eq (decode "\u{feff}plain".bytes) "plain"
+
+test "decodes_legacy_text"
+  test_decodes_legacy_text
+
+@test
+def test_cleans_and_shifts -> ()
+  mut cues = parse_srt SRT
+  assert_eq cues.length 3
+  mut cleaned = common_fixes (remove_hi cues)
+  assert_eq cleaned.length 1
+  assert_eq cleaned[0].text "Hello there."
+  mut out = write_srt cleaned
+  assert (out.starts_with "1\n00:00:01,000 --> 00:00:02,500\nHello there.\n")
+  assert ((shift out -1500).contains "00:00:00,000 --> 00:00:01,000")
+  mut ass = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Hi"
+  assert_eq ((str_lines (shift ass 1000)).nth 1).unwrap "Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,Hi"
+  mut a = ass_cues "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hi\\Nthere, you"
+  assert_eq a [Cue { start_ms: 1000, end_ms: 2500, text: "Hi\nthere, you" }]
+
+test "cleans_and_shifts"
+  test_cleans_and_shifts
+

@@ -175,9 +175,9 @@ Item {
             id: rowDel
             required property int index
             required property var modelData
-            property bool mounted: index < 4 || (index * 300 <= list.contentY + list.height + 400)
-            onMountedChanged: if (mounted) everMounted = true
             property bool everMounted: index < 4
+            property bool mounted: everMounted || (index * 300 <= list.contentY + list.height + 400)
+            onMountedChanged: if (mounted) { everMounted = true; mounted = true }
             width: list.width
             spacing: 10
             Row {

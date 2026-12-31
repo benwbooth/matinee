@@ -1,0 +1,439 @@
+## Auto-ported from filters.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import datetime
+import regex
+import serde_yaml
+import url
+from template import dotnet_regex
+from template import re_replace
+from template import render
+from template import Vars
+from datetime import DateTime
+from datetime import Duration
+from datetime import NaiveDate
+from datetime import NaiveDateTime
+from datetime import Utc
+from regex import Regex
+from serde_yaml import YamlValue as Y
+from url import FormUrlEncoded, form_urlencoded
+
+def _ben_powi base:f64 exp:i64 -> f64
+  mut res: f64 = 1.0
+  mut e = if exp < 0 then -exp else exp
+  mut i: i64 = 0
+  while i < e
+    res = res * base
+    i += 1
+  if exp < 0
+    return 1.0 / res
+  res
+def _ben_from_str_radix_i64 s:String radix:i64 -> Result[i64, String]
+  if s.is_empty
+    return Err "empty"
+  mut acc: i64 = 0
+  mut i: i64 = 0
+  while i < s.length
+    b = str_byte_at s i
+    mut d: i64 = -1
+    if b >= 48 and b <= 57
+      d = b - 48
+    elif b >= 97 and b <= 122
+      d = (b - 97) + 10
+    elif b >= 65 and b <= 90
+      d = (b - 65) + 10
+    if d < 0 or d >= radix
+      return Err "invalid digit"
+    acc = (acc * radix) + d
+    i += 1
+  Ok acc
+
+def _ben_from_str_radix_u8 s:String radix:i64 -> Result[u8, String]
+  r = _ben_from_str_radix_i64 s radix
+  if r.is_err
+    return Err "invalid"
+  Ok (trunc_u8 r.unwrap)
+
+def _ben_from_str_radix_u32 s:String radix:i64 -> Result[u32, String]
+  r = _ben_from_str_radix_i64 s radix
+  if r.is_err
+    return Err "invalid"
+  Ok (trunc_u32 r.unwrap)
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## The filter's arguments as strings (a single scalar or a list).
+pub def args a:Y -> Array[String]
+  if a.is_sequence
+    return a.seq.map scalar
+  if a.is_null
+    return []
+  [scalar a]
+
+pub def scalar v:Y -> String
+  if v.is_string
+    return v.str_val
+  if v.kind == "int"
+    return "${v.int_val}"
+  if v.kind == "float"
+    return "${v.float_val}"
+  if v.is_bool
+    return if v.bool_val then "true" else "false"
+  ""
+
+## Applies one filter. Returns None for a filter this engine doesn't know.
+pub def apply name:String a:Array[String] s:String vars:Vars -> Option[String]
+  mut a0 = (a.first.map (fn (_s:String) = _s)) ?? ""
+  mut a1 = ((a.get 1).map (fn (_s:String) = _s)) ?? ""
+  match_val = match name
+    "querystring" ->
+      split_src = s
+      delim = "?"
+      split_idx = str_index_of split_src delim
+      mut q = ((if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None).map (fn (pair) = pair.1)) ?? s
+      (((FormUrlEncoded.parse q.bytes).find (fn (pair) = pair.0 == a0)).map (fn (pair) = pair.1)) ?? ""
+    "regexp" ->
+      match Regex.new (dotnet_regex a0)
+        Ok(mut re) ->
+          call_res = (re.captures s).and_then fn (c)
+            (c.get 1).or_else (fn () = c.get 0)
+          (call_res.map (fn (m) = m)) ?? ""
+        Err(_) -> s
+    "re_replace" -> re_replace s a0 (render a1 vars)
+    "replace" -> s.replace a0 a1
+    "split" ->
+      mut parts: Array[String] = s.split a0
+      parsed = a1.parse[i64]
+      mut i: i64 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0
+      mut i = if (i < 0) == true then ((trunc_i64 parts.length) + i) else i
+      max_val = 0
+      (parts.get (trunc_i64 (if (i > max_val) == true then i else max_val))) ?? ""
+    "trim" ->
+      if a0.is_empty
+        s.trim
+      else
+        mut chars = _ben_utf8_chars s
+        mut lo: i64 = 0
+        while lo < chars.length and (a0.contains chars[lo])
+          lo += 1
+        mut hi: i64 = chars.length
+        while hi > lo and (a0.contains chars[hi - 1])
+          hi -= 1
+        mut trimmed = ""
+        mut ti = lo
+        while ti < hi
+          trimmed += chars[ti]
+          ti += 1
+        trimmed
+    "prepend" -> "${render a0 vars}$s"
+    "append" -> "$s${render a0 vars}"
+    "tolower" -> s.to_lower
+    "toupper" -> s.to_upper
+    "urldecode" -> ((FormUrlEncoded.parse "x=$s".bytes).next.map (fn (pair) = pair.1)) ?? ""
+    "urlencode" -> form_urlencoded.byte_serialize s.bytes
+    "htmldecode" -> html_decode s
+    "htmlencode" -> (((s.replace "&" "&amp;").replace "<" "&lt;").replace ">" "&gt;").replace "\"" "&quot;"
+    "diacritics" -> strip_diacritics s
+    "validfilename" -> ((_ben_utf8_chars s).map (fn (c:String) = if ("<>:\"/\\|?*".contains c) == true then "_" else c)).string.join ""
+    "dateparse" ->
+      ((parse_date_fmt s a0).map (fn (d:datetime.DateTime) = d.to_rfc3339)) ?? s
+    "timeparse" ->
+      ((parse_date_fmt s a0).map (fn (d:datetime.DateTime) = d.to_rfc3339)) ?? s
+    "timeago" ->
+      ((relative_date s).map (fn (d:datetime.DateTime) = d.to_rfc3339)) ?? s
+    "reltime" ->
+      ((relative_date s).map (fn (d:datetime.DateTime) = d.to_rfc3339)) ?? s
+    "fuzzytime" ->
+      ((fuzzy_date s).map (fn (d:datetime.DateTime) = d.to_rfc3339)) ?? s
+    "strdump" -> s
+    "hexdump" -> s
+    "validate" ->
+      mut allowed: Array[String] = (a0.split ",").map (fn (x) = x.trim.to_lower)
+      ((s.split (fn (c:String) = (c == ",") or c.is_whitespace)).filter (fn (w) = allowed.contains w.to_lower)).join ", "
+    "jsonjoinarray" -> s
+    "andmatch" -> s
+    _ -> return None
+  Some match_val
+
+def _encode_cp_utf8 cp:i64 -> String
+  if cp <= 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343)
+    return ""
+  if cp <= 127
+    return str_from_byte cp
+  if cp <= 2047
+    return (str_from_byte (192 | ((cp >> 6) & 31))) + (str_from_byte (128 | (cp & 63)))
+  if cp <= 65535
+    return (str_from_byte (224 | ((cp >> 12) & 15))) + (str_from_byte (128 | ((cp >> 6) & 63))) + (str_from_byte (128 | (cp & 63)))
+  (str_from_byte (240 | ((cp >> 18) & 7))) + (str_from_byte (128 | ((cp >> 12) & 63))) + (str_from_byte (128 | ((cp >> 6) & 63))) + (str_from_byte (128 | (cp & 63)))
+
+pub def html_decode s:String -> String
+  mut out = (((((s.replace "&nbsp;" " ").replace "&lt;" "<").replace "&gt;" ">").replace "&quot;" "\"").replace "&#39;" "'").replace "&apos;" "'"
+  mut re = (Regex.new r"&#(x?)([0-9a-fA-F]+);").unwrap
+  mut decoded = ""
+  mut last: i64 = 0
+  for c in re.captures_all out
+    if let Some(m0) = c.get 0
+      if m0.start >= last
+        decoded += out[last:m0.start]
+        is_hex = (c.get_str 1) == "x" or (c.get_str 1) == "X"
+        radix: i64 = if is_hex then 16 else 10
+        if let Ok(cp) = _ben_from_str_radix_i64 (c.get_str 2) radix
+          decoded += _encode_cp_utf8 cp
+        last = m0.end
+  decoded += out[last:]
+  decoded.replace "&amp;" "&"
+
+def strip_diacritics s:String -> String
+  call_res = (_ben_utf8_chars s).map fn (c:String)
+    match c
+      "à" -> "a"
+      "á" -> "a"
+      "â" -> "a"
+      "ã" -> "a"
+      "ä" -> "a"
+      "å" -> "a"
+      "è" -> "e"
+      "é" -> "e"
+      "ê" -> "e"
+      "ë" -> "e"
+      "ì" -> "i"
+      "í" -> "i"
+      "î" -> "i"
+      "ï" -> "i"
+      "ò" -> "o"
+      "ó" -> "o"
+      "ô" -> "o"
+      "õ" -> "o"
+      "ö" -> "o"
+      "ù" -> "u"
+      "ú" -> "u"
+      "û" -> "u"
+      "ü" -> "u"
+      "ç" -> "c"
+      "ñ" -> "n"
+      "ý" -> "y"
+      "ÿ" -> "y"
+      "À" -> "A"
+      "Á" -> "A"
+      "Â" -> "A"
+      "Ã" -> "A"
+      "Ä" -> "A"
+      "Å" -> "A"
+      "È" -> "E"
+      "É" -> "E"
+      "Ê" -> "E"
+      "Ë" -> "E"
+      "Ì" -> "I"
+      "Í" -> "I"
+      "Î" -> "I"
+      "Ï" -> "I"
+      "Ò" -> "O"
+      "Ó" -> "O"
+      "Ô" -> "O"
+      "Õ" -> "O"
+      "Ö" -> "O"
+      "Ù" -> "U"
+      "Ú" -> "U"
+      "Û" -> "U"
+      "Ü" -> "U"
+      "Ç" -> "C"
+      "Ñ" -> "N"
+      _ ->
+        mut c = c
+        c
+  call_res.string.join ""
+
+## A .NET or Go date layout turned into a chrono format string.
+def chrono_format layout:String -> String
+  if (layout.contains "2006") or ((layout.contains "Jan") and (layout.contains "02"))
+    mut f = layout
+    for (mut g, mut c) in [("2006", "%Y"), ("January", "%B"), ("Jan", "%b"), ("Monday", "%A"), ("Mon", "%a"), ("MST", "%Z"), ("-07:00", "%:z"), ("-0700", "%z"), ("15", "%H"), ("01", "%m"), ("02", "%d"), ("03", "%I"), ("04", "%M"), ("05", "%S"), ("PM", "%p"), ("06", "%y"), ("_2", "%e")]
+      f = f.replace g c
+    return f
+  mut out = ""
+  mut chars: Array[String] = _ben_utf8_chars layout
+  mut i = 0
+  while i < chars.length
+    mut c = chars[i]
+    mut n = 1
+    while ((i + n) < chars.length) and (chars[i + n] == c)
+      n += 1
+    mut tok: String = iter.repeat_n c n
+    match_val = match tok
+      "yyyy" -> "%Y"
+      "yy" -> "%y"
+      "MMMM" -> "%B"
+      "MMM" -> "%b"
+      "MM" -> "%m"
+      "M" -> "%m"
+      "dddd" -> "%A"
+      "ddd" -> "%a"
+      "dd" -> "%d"
+      "d" -> "%d"
+      "HH" -> "%H"
+      "H" -> "%H"
+      "hh" -> "%I"
+      "h" -> "%I"
+      "mm" -> "%M"
+      "m" -> "%M"
+      "ss" -> "%S"
+      "s" -> "%S"
+      "tt" -> "%p"
+      "zzz" -> "%:z"
+      "zz" -> "%z"
+      "z" -> "%z"
+      "fff" -> "%3f"
+      "ff" -> "%3f"
+      "f" -> "%3f"
+      _ ->
+        if c == "'"
+          i += n
+          continue
+        out += tok
+        i += n
+        continue
+        ()
+    out += match_val
+    i += n
+  out
+
+pub def parse_date_fmt s:String layout:String -> Option[datetime.DateTime]
+  mut f = chrono_format layout
+  mut s = s.trim
+  if let Ok(mut d) = datetime.DateTime.parse_from_str s f
+    return Some d.to_utc
+  if let Ok(mut d) = datetime.NaiveDateTime.parse_from_str s f
+    return Some (Utc.from_utc_datetime d)
+  if let Ok(mut d) = datetime.NaiveDate.parse_from_str s f
+    return (d.and_hms_opt 0 0 0).map (fn (d) = Utc.from_utc_datetime d)
+  parse_any_date s
+
+## "3 days ago", "1 month ago", "2 hours", "Last Month".
+pub def relative_date s:String -> Option[datetime.DateTime]
+  mut lower = s.to_lower
+  mut re = (Regex.new r"(\d+(?:\.\d+)?)\s*(sec|min|hour|hr|day|week|month|mo|year|yr)").unwrap
+  mut total = Duration.zero
+  mut found = false
+  for c in re.captures_iter lower
+    parsed = c[1].parse[f64]
+    mut n: f64 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok?
+    mut unit = match c[2]
+      "sec" -> 1.0
+      "min" -> 60.0
+      "hour" -> 3600.0
+      "hr" -> 3600.0
+      "day" -> 86400.0
+      "week" -> 604800.0
+      "month" -> 2592000.0
+      "mo" -> 2592000.0
+      _ -> 31536000.0
+    total += datetime.Duration.seconds ((trunc_i32 (n * unit)) as i64)
+    found = true
+  if not found
+    return fuzzy_date s
+  Some (datetime.Utc.now.sub_duration total)
+
+pub def fuzzy_date s:String -> Option[datetime.DateTime]
+  mut lower = s.trim.to_lower
+  mut now = datetime.Utc.now
+  if ((lower.starts_with "today") or (lower.starts_with "now")) or (lower == "just now")
+    return Some now
+  if lower.starts_with "yesterday"
+    return Some (now.sub_duration (datetime.Duration.days 1))
+  if lower.starts_with "last month"
+    return Some (now.sub_duration (datetime.Duration.days 30))
+  if lower.starts_with "last year"
+    return Some (now.sub_duration (datetime.Duration.days 365))
+  if lower.contains "ago"
+    return relative_date (lower.replace "ago" "")
+  parse_any_date s
+
+## Unix seconds, RFC 3339, or the usual date shapes.
+pub def parse_any_date s:String -> Option[datetime.DateTime]
+  mut s = s.trim
+  parsed = s.parse[i64]
+  if let Ok(mut n) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+    return (Utc.timestamp_opt (if (n > 100000000000) == true then (n / 1000) else n) 0).single
+  if let Ok(mut d) = datetime.DateTime.parse_from_rfc3339 s
+    return Some d.to_utc
+  if let Ok(mut d) = datetime.DateTime.parse_from_rfc2822 s
+    return Some d.to_utc
+  for f in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%m/%d/%Y %H:%M:%S", "%Y/%m/%d %H:%M"]
+    if let Ok(mut d) = datetime.NaiveDateTime.parse_from_str s f
+      return Some (Utc.from_utc_datetime d)
+  for f in ["%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y", "%b %d, %Y", "%d-%m-%Y"]
+    if let Ok(mut d) = datetime.NaiveDate.parse_from_str s f
+      return (d.and_hms_opt 0 0 0).map (fn (d) = Utc.from_utc_datetime d)
+  None
+
+## "1.4 GB", "700 MiB", "1,234,567", "2.3G" → bytes.
+pub def parse_size s:String -> u64
+  mut s = (s.trim.replace "," "").replace "\u{a0}" " "
+  mut re = (Regex.new r"(?i)([\d.]+)\s*([kmgtp]?)(i?)(b|o|bytes?)?\b").unwrap
+  let Some(mut c) = re.captures s else
+    return 0
+  parsed = c[1].parse[f64]
+  mut n: f64 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0.0
+  mut mult = match c[2].to_lower
+    "k" -> 1024.0
+    "m" -> _ben_powi (1024.0 as f64) (2 as i64)
+    "g" -> _ben_powi (1024.0 as f64) (3 as i64)
+    "t" -> _ben_powi (1024.0 as f64) (4 as i64)
+    "p" -> _ben_powi (1024.0 as f64) (5 as i64)
+    _ -> 1.0
+  trunc_u64 (trunc_i32 (n * mult))
+
+@test
+def test_text_filters -> ()
+  mut v = Vars.default_val
+  assert_eq (apply "regexp" ["/(.+?)-torrent-\\d+\\.html"] "/Dune-2021-torrent-123.html" v).unwrap "Dune-2021"
+  assert_eq (apply "re_replace" ["-", " "] "Dune-2021" v).unwrap "Dune 2021"
+  assert_eq (apply "split" ["-", "0"] "3 days ago - x" v).unwrap "3 days ago "
+  assert_eq (apply "querystring" ["id"] "/view?id=77&x=1" v).unwrap "77"
+  assert_eq (apply "re_replace" ["(?i)\\bSeason[\\s\\.]+(\\d{1,2})\\b", "S\$1"] "Show Season 12" v).unwrap "Show S12"
+  assert (apply "nosuchfilter" [] "x" v).is_none
+
+test "text_filters"
+  test_text_filters
+
+@test
+def test_sizes_and_dates -> ()
+  assert_eq (parse_size "1.5 GB") 1610612736
+  assert_eq (parse_size "700 MiB") 734003200
+  assert_eq (parse_size "1234") 1234
+  assert (parse_date_fmt "2024-05-01 10:00:00 +08:00" "yyyy-MM-dd HH:mm:ss zzz").is_some
+  assert (relative_date "3 days ago").is_some
+  assert (parse_any_date "1700000000").is_some
+
+test "sizes_and_dates"
+  test_sizes_and_dates
+

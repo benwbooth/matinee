@@ -1,0 +1,105 @@
+## Auto-ported from tags.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import datetime
+import sqlite
+import sqlx
+import axum
+from auth import Owner
+from auth import User
+from app_error import AppError
+from app_error import AppResult
+from app_error import bad
+from events import EventInput
+from axum import AxumPath
+from axum import State
+from axum import StatusCode
+from axum import get
+from axum import patch
+from axum import Json
+from axum import Router
+from datetime import Utc
+from matinee_core import Level
+from matinee_core import Tag
+from matinee_core import TagInput
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def routes -> Router[AppState]
+  (Router.new.route "/api/tags" ((get list).post create)).route "/api/tags/{id}" ((patch rename).delete remove)
+
+def clean input:TagInput -> AppResult[(String, String)]
+  mut name = input.name.trim
+  if name.is_empty or ((_ben_utf8_chars name).length > 40)
+    return Err (bad "A tag name is 1 to 40 characters.")
+  mut color = input.color.trim
+  text = color
+  prefix_str = "#"
+  mut hex = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None) ?? ""
+  mut cond = (not color.is_empty)
+  if cond
+    mut cond_2 = (hex.length == 6)
+    if cond_2
+      cond_2 = (_ben_utf8_chars hex).all fn (c:String)
+        ch = c
+        (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 70)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 102))
+    cond = (not cond_2)
+  if (cond and true)
+    return Err (bad "Colors look like #f2a93b.")
+  Ok (name, color)
+
+def list arg:State[AppState] _user:User -> AppResult[Json[Array[Tag]]]
+  mut state = arg.inner
+  mut rows: Array[(i64, String, String)] = ((sqlx.query_as "SELECT id, name, color FROM tags ORDER BY name COLLATE NOCASE").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2)))?
+  Ok (Json (rows.map (fn (pair) = Tag { id: pair.0, name: pair.1, color: pair.2 })))
+
+def create arg:State[AppState] arg_2:Owner arg_3:Json[TagInput] -> AppResult[Json[Tag]]
+  mut state = arg.inner
+  mut owner = arg_2._0
+  mut input = arg_3.inner
+  mut (name, color) = (clean input)?
+  mut done = (((((sqlx.query "INSERT INTO tags (name, color, created_at) VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING").bind name).bind color).bind datetime.Utc.now.to_rfc3339).execute state.db)?
+  if done.rows_affected == 0
+    return Err (bad "There's already a tag called $name.")
+  state.events.emit ((EventInput.new "tag.created" Level.Info "tags" "Added tag $name").by owner.id)
+  Ok (Json (Tag { id: done.last_insert_rowid, name: name, color: color }))
+
+def rename arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[i64] arg_4:Json[TagInput] -> AppResult[Json[Tag]]
+  mut state = arg.inner
+  mut owner = arg_2._0
+  mut id = arg_3.inner
+  mut input = arg_4.inner
+  mut (name, color) = (clean input)?
+  mut clash: Option[i64] = ((((sqlx.query_scalar "SELECT id FROM tags WHERE name = ? AND id != ?").bind name).bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+  if clash.is_some
+    return Err (bad "There's already a tag called $name.")
+  mut done = (((((sqlx.query "UPDATE tags SET name = ?, color = ? WHERE id = ?").bind name).bind color).bind id).execute state.db)?
+  if done.rows_affected == 0
+    return Err AppError.NotFound
+  state.events.emit ((EventInput.new "tag.changed" Level.Info "tags" "Changed tag $name").by owner.id)
+  Ok (Json (Tag { id: id, name: name, color: color }))
+
+def remove arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[i64] -> AppResult[StatusCode]
+  mut state = arg.inner
+  mut owner = arg_2._0
+  mut id = arg_3.inner
+  mut name: Option[String] = (((sqlx.query_scalar "DELETE FROM tags WHERE id = ? RETURNING name").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut name = (if (name.is_some) == true then Ok (name.unwrap) else Err AppError.NotFound)?
+  state.events.emit ((EventInput.new "tag.deleted" Level.Info "tags" "Deleted tag $name").by owner.id)
+  Ok StatusCode.NO_CONTENT
+

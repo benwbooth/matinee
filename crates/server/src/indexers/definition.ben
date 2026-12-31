@@ -1,0 +1,874 @@
+## Auto-ported from definition.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import path
+import serde_yaml
+import filters
+from serde_yaml import YamlValue as Y
+
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Definition
+  id: String
+  name: String
+  description: String
+  language: String
+  @serde(rename = "type")
+  kind: String
+  encoding: String
+  links: Array[String]
+  legacylinks: Array[String]
+  caps: Caps
+  settings: Array[Setting]
+  login: Option[Y]
+  ## Seconds to wait between requests to the site.
+  @serde(rename = "requestDelay")
+  request_delay: Option[f64]
+  search: Search
+  download: Option[Download]
+
+impl Definition
+  pub def default -> Definition
+    Definition
+      id: ""
+      name: ""
+      description: ""
+      language: ""
+      kind: ""
+      encoding: ""
+      links: []
+      legacylinks: []
+      caps: Caps.default_val
+      settings: []
+      login: None
+      request_delay: None
+      search: Search.default_val
+      download: None
+  pub def default_val -> Definition = Definition.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Caps
+  categorymappings: Array[CategoryMapping]
+  ## Older shape: site id → category name.
+  categories: Dict[String, String]
+  modes: Dict[String, Array[String]]
+
+impl Caps
+  pub def default -> Caps
+    Caps
+      categorymappings: []
+      categories: Dict {}
+      modes: Dict {}
+  pub def default_val -> Caps = Caps.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct CategoryMapping
+  @serde(deserialize_with = "any_string")
+  id: String
+  cat: String
+  desc: String
+
+impl CategoryMapping
+  pub def default -> CategoryMapping
+    CategoryMapping
+      id: ""
+      cat: ""
+      desc: ""
+  pub def default_val -> CategoryMapping = CategoryMapping.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Setting
+  name: String
+  @serde(rename = "type")
+  kind: String
+  label: String
+  default: Y
+  options: Y
+
+impl Setting
+  pub def default -> Setting
+    Setting
+      name: ""
+      kind: ""
+      label: ""
+      default: Y.Null
+      options: Y.Null
+  pub def default_val -> Setting = Setting.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Search
+  path: Option[String]
+  paths: Array[SearchPath]
+  inputs: serde_yaml.Mapping
+  keywordsfilters: Array[Filter]
+  headers: serde_yaml.Mapping
+  rows: Rows
+  fields: serde_yaml.Mapping
+  error: Array[Y]
+
+impl Search
+  pub def default -> Search
+    Search
+      path: None
+      paths: []
+      inputs: serde_yaml.Mapping.default_val
+      keywordsfilters: []
+      headers: serde_yaml.Mapping.default_val
+      rows: Rows.default_val
+      fields: serde_yaml.Mapping.default_val
+      error: []
+  pub def default_val -> Search = Search.default
+
+@derive(Debug, FromJson)
+@serde(default)
+pub struct SearchPath
+  path: String
+  method: String
+  inputs: serde_yaml.Mapping
+  inheritinputs: bool
+  @serde(deserialize_with = "string_list")
+  categories: Array[String]
+  response: Response
+  followredirect: bool
+
+impl SearchPath
+  pub def default -> SearchPath
+    SearchPath { path: "", method: "", inputs: serde_yaml.Mapping.default_val, inheritinputs: true, categories: [], response: Response.default_val, followredirect: false }
+
+  pub def default_val -> SearchPath = SearchPath.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Response
+  @serde(rename = "type")
+  kind: String
+  @serde(rename = "noResultsMessage")
+  no_results_message: String
+
+impl Response
+  pub def default -> Response
+    Response
+      kind: ""
+      no_results_message: ""
+  pub def default_val -> Response = Response.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Rows
+  selector: String
+  after: i64
+  remove: String
+  dateheaders: Option[Y]
+  filters: Array[Filter]
+  attribute: String
+  multiple: bool
+  @serde(rename = "missingAttributeEqualsNoResults")
+  missing_attribute_equals_no_results: bool
+
+impl Rows
+  pub def default -> Rows
+    Rows
+      selector: ""
+      after: 0
+      remove: ""
+      dateheaders: None
+      filters: []
+      attribute: ""
+      multiple: false
+      missing_attribute_equals_no_results: false
+  pub def default_val -> Rows = Rows.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Filter
+  name: String
+  args: Y
+
+impl Filter
+  pub def default -> Filter
+    Filter
+      name: ""
+      args: Y.Null
+  pub def default_val -> Filter = Filter.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Field
+  selector: Option[String]
+  attribute: Option[String]
+  text: Option[Y]
+  filters: Array[Filter]
+  optional: bool
+  default: Option[Y]
+  remove: Option[String]
+  case: Option[serde_yaml.Mapping]
+
+impl Field
+  pub def default -> Field
+    Field
+      selector: None
+      attribute: None
+      text: None
+      filters: []
+      optional: false
+      default: None
+      remove: None
+      case: None
+  pub def default_val -> Field = Field.default
+
+## How to sign in to a site (Cardigann's `login:` block).
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Login
+  path: String
+  submitpath: String
+  ## post, form, get, cookie or oneurl (no method: form).
+  method: String
+  form: String
+  inputs: serde_yaml.Mapping
+  selectorinputs: Dict[String, Field]
+  getselectorinputs: Dict[String, Field]
+  @serde(deserialize_with = "string_list")
+  cookies: Array[String]
+  headers: serde_yaml.Mapping
+  error: Array[LoginError]
+  test: LoginTest
+  captcha: Option[Y]
+
+impl Login
+  pub def default -> Login
+    Login
+      path: ""
+      submitpath: ""
+      method: ""
+      form: ""
+      inputs: serde_yaml.Mapping.default_val
+      selectorinputs: Dict {}
+      getselectorinputs: Dict {}
+      cookies: []
+      headers: serde_yaml.Mapping.default_val
+      error: []
+      test: LoginTest.default_val
+      captcha: None
+  pub def default_val -> Login = Login.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct LoginError
+  selector: String
+  message: Option[Field]
+
+impl LoginError
+  pub def default -> LoginError
+    LoginError
+      selector: ""
+      message: None
+  pub def default_val -> LoginError = LoginError.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct LoginTest
+  path: String
+  selector: String
+
+impl LoginTest
+  pub def default -> LoginTest
+    LoginTest
+      path: ""
+      selector: ""
+  pub def default_val -> LoginTest = LoginTest.default
+
+@derive(Debug, FromJson, Default)
+@serde(default)
+pub struct Download
+  selectors: Array[Field]
+  method: String
+  before: Option[Y]
+  infohash: Option[Y]
+
+impl Download
+  pub def default -> Download
+    Download
+      selectors: []
+      method: ""
+      before: None
+      infohash: None
+  pub def default_val -> Download = Download.default
+
+def _y_str v:Y -> String
+  filters.scalar v
+
+def _y_opt_str v:Y -> Option[String]
+  if v.is_null
+    return None
+  Some (filters.scalar v)
+
+def _y_bool v:Y default_v:bool -> bool
+  if v.is_bool
+    return v.bool_val
+  if v.is_string
+    low = v.str_val.trim.to_lower
+    if low == "true"
+      return true
+    if low == "false"
+      return false
+  default_v
+
+def _y_i64 v:Y default_v:i64 -> i64
+  if let Some(iv) = v.as_i64
+    return iv
+  if v.is_string
+    if let Some(pv) = v.str_val.trim.parse[i64]
+      return pv
+  default_v
+
+def _y_opt_f64 v:Y -> Option[f64]
+  if let Some(fv) = v.as_f64
+    return Some fv
+  if v.is_string
+    return v.str_val.trim.parse[f64]
+  None
+
+def _clone_yaml v:Y -> Y
+  if v.kind == "null"
+    return serde_yaml.yaml_null
+  if v.kind == "bool"
+    return serde_yaml.yaml_bool v.bool_val
+  if v.kind == "int"
+    return serde_yaml.yaml_int v.int_val
+  if v.kind == "float"
+    return serde_yaml.yaml_float v.float_val
+  if v.kind == "str"
+    return serde_yaml.yaml_str "${v.str_val}"
+  if v.kind == "seq"
+    mut xs: Array[Y] = []
+    for item in v.seq
+      xs.push (_clone_yaml item)
+    return serde_yaml.yaml_seq xs
+  if v.kind == "map"
+    mut ks: Array[String] = []
+    mut vs: Array[Y] = []
+    mut i: i64 = 0
+    while i < v.map_keys.length and i < v.map_vals.length
+      ks.push "${v.map_keys[i]}"
+      vs.push (_clone_yaml v.map_vals[i])
+      i += 1
+    return serde_yaml.yaml_map ks vs
+  serde_yaml.yaml_null
+
+def _y_mapping v:Y -> serde_yaml.Mapping
+  mut out = serde_yaml.Mapping.new
+  if v.is_mapping
+    mut i: i64 = 0
+    while i < v.map_keys.length and i < v.map_vals.length
+      out.insert "${v.map_keys[i]}" (_clone_yaml v.map_vals[i])
+      i += 1
+  out
+
+def _y_opt_mapping v:Y -> Option[serde_yaml.Mapping]
+  if not v.is_mapping
+    return None
+  Some (_y_mapping v)
+
+def _y_str_list v:Y -> Array[String]
+  filters.args v
+
+def _parse_filter v:Y -> Filter
+  mut f = Filter.default_val
+  if let Some(nv) = v.get "name"
+    f.name = _y_str nv
+  if let Some(av) = v.get "args"
+    f.args = _clone_yaml av
+  f
+
+def _parse_filters v:Y -> Array[Filter]
+  mut out: Array[Filter] = []
+  if v.is_sequence
+    for item in v.seq
+      if item.is_mapping
+        out.push (_parse_filter item)
+  out
+
+def _parse_field v:Y -> Field
+  mut f = Field.default_val
+  if let Some(sv) = v.get "selector"
+    f.selector = _y_opt_str sv
+  if let Some(av) = v.get "attribute"
+    f.attribute = _y_opt_str av
+  if let Some(tv) = v.get "text"
+    if not tv.is_null
+      f.text = Some (_clone_yaml tv)
+  if let Some(fv) = v.get "filters"
+    f.filters = _parse_filters fv
+  if let Some(ov) = v.get "optional"
+    f.optional = _y_bool ov false
+  if let Some(dv) = v.get "default"
+    if not dv.is_null
+      f.default = Some (_clone_yaml dv)
+  if let Some(rv) = v.get "remove"
+    f.remove = _y_opt_str rv
+  if let Some(cv) = v.get "case"
+    f.case = _y_opt_mapping cv
+  f
+
+def _parse_response v:Y -> Response
+  mut r = Response.default_val
+  if let Some(tv) = v.get "type"
+    r.kind = _y_str tv
+  if let Some(nv) = v.get "noResultsMessage"
+    r.no_results_message = _y_str nv
+  r
+
+def _parse_search_path v:Y -> SearchPath
+  mut sp = SearchPath.default_val
+  if let Some(pv) = v.get "path"
+    sp.path = _y_str pv
+  if let Some(mv) = v.get "method"
+    sp.method = _y_str mv
+  if let Some(iv) = v.get "inputs"
+    sp.inputs = _y_mapping iv
+  if let Some(inh) = v.get "inheritinputs"
+    sp.inheritinputs = _y_bool inh true
+  if let Some(cv) = v.get "categories"
+    sp.categories = _y_str_list cv
+  if let Some(rv) = v.get "response"
+    sp.response = _parse_response rv
+  if let Some(fv) = v.get "followredirect"
+    sp.followredirect = _y_bool fv false
+  sp
+
+def _parse_rows v:Y -> Rows
+  mut r = Rows.default_val
+  if let Some(sv) = v.get "selector"
+    r.selector = _y_str sv
+  if let Some(av) = v.get "after"
+    r.after = _y_i64 av 0
+  if let Some(rv) = v.get "remove"
+    r.remove = _y_str rv
+  if let Some(dv) = v.get "dateheaders"
+    if not dv.is_null
+      r.dateheaders = Some (_clone_yaml dv)
+  if let Some(fv) = v.get "filters"
+    r.filters = _parse_filters fv
+  if let Some(atv) = v.get "attribute"
+    r.attribute = _y_str atv
+  if let Some(mv) = v.get "multiple"
+    r.multiple = _y_bool mv false
+  if let Some(mrv) = v.get "missingAttributeEqualsNoResults"
+    r.missing_attribute_equals_no_results = _y_bool mrv false
+  r
+
+def _parse_search v:Y -> Search
+  mut s = Search.default_val
+  if let Some(pv) = v.get "path"
+    s.path = _y_opt_str pv
+  if let Some(psv) = v.get "paths"
+    if psv.is_sequence
+      for item in psv.seq
+        if item.is_mapping
+          s.paths.push (_parse_search_path item)
+  if let Some(iv) = v.get "inputs"
+    s.inputs = _y_mapping iv
+  if let Some(kfv) = v.get "keywordsfilters"
+    s.keywordsfilters = _parse_filters kfv
+  if let Some(hv) = v.get "headers"
+    s.headers = _y_mapping hv
+  if let Some(rv) = v.get "rows"
+    s.rows = _parse_rows rv
+  if let Some(fv) = v.get "fields"
+    s.fields = _y_mapping fv
+  if let Some(ev) = v.get "error"
+    if ev.is_sequence
+      for item in ev.seq
+        s.error.push (_clone_yaml item)
+  s
+
+def _parse_category_mapping v:Y -> CategoryMapping
+  mut cm = CategoryMapping.default_val
+  if let Some(iv) = v.get "id"
+    cm.id = _y_str iv
+  if let Some(cv) = v.get "cat"
+    cm.cat = _y_str cv
+  if let Some(dv) = v.get "desc"
+    cm.desc = _y_str dv
+  cm
+
+def _clone_mapping_struct m:serde_yaml.Mapping -> serde_yaml.Mapping
+  mut out = serde_yaml.Mapping.new
+  mut i: i64 = 0
+  while i < m.keys.length and i < m.vals.length
+    out.insert "${m.keys[i]}" (_clone_yaml m.vals[i])
+    i += 1
+  out
+
+def _clone_search_path sp:SearchPath -> SearchPath
+  mut cats: Array[String] = []
+  for c in sp.categories
+    cats.push "$c"
+  SearchPath
+    path: "${sp.path}"
+    method: "${sp.method}"
+    inputs: _clone_mapping_struct sp.inputs
+    inheritinputs: sp.inheritinputs
+    categories: cats
+    response: Response { kind: "${sp.response.kind}", no_results_message: "${sp.response.no_results_message}" }
+    followredirect: sp.followredirect
+
+def _parse_caps v:Y -> Caps
+  mut c = Caps.default_val
+  if let Some(cmv) = v.get "categorymappings"
+    if cmv.is_sequence
+      for item in cmv.seq
+        if item.is_mapping
+          c.categorymappings.push (_parse_category_mapping item)
+  if let Some(cv) = v.get "categories"
+    if cv.is_mapping
+      mut i: i64 = 0
+      while i < cv.map_keys.length and i < cv.map_vals.length
+        c.categories.insert "${cv.map_keys[i]}" (_y_str cv.map_vals[i])
+        i += 1
+  if let Some(mv) = v.get "modes"
+    if mv.is_mapping
+      mut i: i64 = 0
+      while i < mv.map_keys.length and i < mv.map_vals.length
+        c.modes.insert "${mv.map_keys[i]}" (_y_str_list mv.map_vals[i])
+        i += 1
+  c
+
+def _parse_setting v:Y -> Setting
+  mut s = Setting.default_val
+  if let Some(nv) = v.get "name"
+    s.name = _y_str nv
+  if let Some(tv) = v.get "type"
+    s.kind = _y_str tv
+  if let Some(lv) = v.get "label"
+    s.label = _y_str lv
+  if let Some(dv) = v.get "default"
+    s.default = _clone_yaml dv
+  if let Some(ov) = v.get "options"
+    s.options = _clone_yaml ov
+  s
+
+def _parse_download v:Y -> Download
+  mut d = Download.default_val
+  if let Some(sv) = v.get "selectors"
+    if sv.is_sequence
+      for item in sv.seq
+        if item.is_mapping
+          d.selectors.push (_parse_field item)
+  if let Some(mv) = v.get "method"
+    d.method = _y_str mv
+  if let Some(bv) = v.get "before"
+    if not bv.is_null
+      d.before = Some (_clone_yaml bv)
+  if let Some(iv) = v.get "infohash"
+    if not iv.is_null
+      d.infohash = Some (_clone_yaml iv)
+  d
+
+def _parse_login_error v:Y -> LoginError
+  mut le = LoginError.default_val
+  if let Some(sv) = v.get "selector"
+    le.selector = _y_str sv
+  if let Some(mv) = v.get "message"
+    if mv.is_mapping
+      le.message = Some (_parse_field mv)
+  le
+
+def _parse_login_test v:Y -> LoginTest
+  mut lt = LoginTest.default_val
+  if let Some(pv) = v.get "path"
+    lt.path = _y_str pv
+  if let Some(sv) = v.get "selector"
+    lt.selector = _y_str sv
+  lt
+
+def _parse_field_dict v:Y -> Dict[String, Field]
+  mut out: Dict[String, Field] = Dict {}
+  if v.is_mapping
+    mut i: i64 = 0
+    while i < v.map_keys.length and i < v.map_vals.length
+      if v.map_vals[i].is_mapping
+        out.insert "${v.map_keys[i]}" (_parse_field v.map_vals[i])
+      i += 1
+  out
+
+def _parse_login v:Y -> Option[Login]
+  if not v.is_mapping
+    return None
+  mut l = Login.default_val
+  if let Some(pv) = v.get "path"
+    l.path = _y_str pv
+  if let Some(spv) = v.get "submitpath"
+    l.submitpath = _y_str spv
+  if let Some(mv) = v.get "method"
+    l.method = _y_str mv
+  if let Some(fv) = v.get "form"
+    l.form = _y_str fv
+  if let Some(iv) = v.get "inputs"
+    l.inputs = _y_mapping iv
+  if let Some(siv) = v.get "selectorinputs"
+    l.selectorinputs = _parse_field_dict siv
+  if let Some(gsiv) = v.get "getselectorinputs"
+    l.getselectorinputs = _parse_field_dict gsiv
+  if let Some(cv) = v.get "cookies"
+    l.cookies = _y_str_list cv
+  if let Some(hv) = v.get "headers"
+    l.headers = _y_mapping hv
+  if let Some(ev) = v.get "error"
+    if ev.is_sequence
+      for item in ev.seq
+        if item.is_mapping
+          l.error.push (_parse_login_error item)
+  if let Some(tv) = v.get "test"
+    if tv.is_mapping
+      l.test = _parse_login_test tv
+  if let Some(cap) = v.get "captcha"
+    if not cap.is_null
+      l.captcha = Some (_clone_yaml cap)
+  Some l
+
+def _parse_definition v:Y -> Result[Definition, String]
+  if not v.is_mapping
+    return Err "expected YAML mapping for definition"
+  mut d = Definition.default_val
+  if let Some(iv) = v.get "id"
+    d.id = _y_str iv
+  if let Some(nv) = v.get "name"
+    d.name = _y_str nv
+  if let Some(dv) = v.get "description"
+    d.description = _y_str dv
+  if let Some(lv) = v.get "language"
+    d.language = _y_str lv
+  if let Some(kv) = v.get "type"
+    d.kind = _y_str kv
+  if let Some(ev) = v.get "encoding"
+    d.encoding = _y_str ev
+  if let Some(lkv) = v.get "links"
+    d.links = _y_str_list lkv
+  if let Some(llkv) = v.get "legacylinks"
+    d.legacylinks = _y_str_list llkv
+  if let Some(cv) = v.get "caps"
+    d.caps = _parse_caps cv
+  if let Some(sv) = v.get "settings"
+    if sv.is_sequence
+      for item in sv.seq
+        if item.is_mapping
+          d.settings.push (_parse_setting item)
+  if let Some(lgv) = v.get "login"
+    if not lgv.is_null
+      d.login = Some (_clone_yaml lgv)
+  if let Some(rdv) = v.get "requestDelay"
+    d.request_delay = _y_opt_f64 rdv
+  if let Some(scv) = v.get "search"
+    d.search = _parse_search scv
+  if let Some(dlv) = v.get "download"
+    if dlv.is_mapping
+      d.download = Some (_parse_download dlv)
+  Ok d
+
+impl Definition
+  pub def parse yaml:String -> Result[Definition, String]
+    raw = (serde_yaml.from_str (_ben_trim_start_matches yaml "\u{feff}"))?
+    _parse_definition raw
+
+  ## The sign-in block, if the site has one.
+  pub def login_block self -> Option[Login]
+    lv = self.login?
+    mut l = (_parse_login lv)?
+    if l.method.is_empty
+      l.method = "form"
+    Some l
+
+  ## Matinee signs in itself (user name and password), rather than taking a pasted cookie.
+  pub def signs_in self -> bool
+    self.login_block.is_some_and (fn (l) = (l.method != "cookie") and l.captcha.is_none)
+
+  ## Top-level Newznab categories the site has (2000, 5000, ...).
+  pub def top_categories self -> Array[u32]
+    mut out: Array[u32] = (self.category_map.filter_map (fn (pair) = newznab_id pair.1)).map (fn (c:u32) = (c / 1000) * 1000)
+    out.sort
+    out.dedup
+    out
+
+  ## Search paths, including the old single `path:` form.
+  pub def paths self -> Array[SearchPath]
+    if not self.search.paths.is_empty
+      mut out: Array[SearchPath] = []
+      for sp in self.search.paths
+        out.push (_clone_search_path sp)
+      return out
+    [SearchPath { path: self.search.path ?? "", method: "", inputs: serde_yaml.Mapping.default_val, inheritinputs: false, categories: [], response: Response.default_val, followredirect: false }]
+
+  ## Fields in file order, with any `|modifier` stripped from the name.
+  pub def fields self -> Array[(String, Field)]
+    fields_of self.search.fields
+
+  ## Site category id → Newznab category names.
+  pub def category_map self -> Array[(String, String)]
+    mut out: Array[(String, String)] = self.caps.categorymappings.map (fn (m:CategoryMapping) = (m.id, m.cat))
+    out.extend (self.caps.categories.map (fn ((a, b)) = (a, b)))
+    out
+
+  ## Whether a search mode takes a parameter ("tv-search", "season").
+  pub def supports self mode:String param:String -> bool
+    (self.caps.modes.get mode).is_some_and fn (p:Array[String])
+      p.any (fn (x:String) = x == param)
+
+  ## Default values of the settings.
+  pub def defaults self -> Dict[String, String]
+    mut out: Dict[String, String] = Dict {}
+    for s in self.settings
+      mut v = ""
+      if s.default.is_null and (s.kind == "checkbox")
+        v = "false"
+      elif s.default.is_null and (s.kind == "select")
+        if s.options.is_mapping and (not s.options.map_keys.is_empty)
+          v = "${s.options.map_keys[0]}"
+      else
+        v = filters.scalar s.default
+      out.insert "${s.name}" v
+    out
+
+
+pub def fields_of m:serde_yaml.Mapping -> Array[(String, Field)]
+  mut out: Array[(String, Field)] = []
+  mut i: i64 = 0
+  while i < m.keys.length and i < m.vals.length
+    raw_name = "${m.keys[i]}"
+    v = m.vals[i]
+    mut name = (raw_name.split "|").first ?? raw_name
+    if v.is_mapping
+      out.push (name, _parse_field v)
+    i += 1
+  out
+
+## Newznab category ids for a category name ("Movies/HD" → 2040).
+pub def newznab_id name:String -> Option[u32]
+  match_val = match name
+    "Console" -> 1000
+    "Movies" -> 2000
+    "Movies/Foreign" -> 2010
+    "Movies/Other" -> 2020
+    "Movies/SD" -> 2030
+    "Movies/HD" -> 2040
+    "Movies/UHD" -> 2045
+    "Movies/BluRay" -> 2050
+    "Movies/3D" -> 2060
+    "Movies/DVD" -> 2070
+    "Movies/WEB-DL" -> 2080
+    "Movies/x265" -> 2090
+    "Audio" -> 3000
+    "PC" -> 4000
+    "TV" -> 5000
+    "TV/WEB-DL" -> 5010
+    "TV/Foreign" -> 5020
+    "TV/SD" -> 5030
+    "TV/HD" -> 5040
+    "TV/UHD" -> 5045
+    "TV/Other" -> 5050
+    "TV/Sport" -> 5060
+    "TV/Anime" -> 5070
+    "TV/Documentary" -> 5080
+    "TV/x265" -> 5090
+    "XXX" -> 6000
+    "Books" -> 7000
+    "Other" -> 8000
+    mut n if n.starts_with "Console" -> 1000
+    mut n if n.starts_with "Audio" -> 3000
+    mut n if n.starts_with "PC" -> 4000
+    mut n if n.starts_with "XXX" -> 6000
+    mut n if n.starts_with "Books" -> 7000
+    mut n if n.starts_with "Other" -> 8000
+    _ -> return None
+  Some match_val
+
+@test
+def test_definition_parse_cardigann_yaml -> ()
+  sample = """
+---
+id: sample-site
+name: Sample Site
+description: "A test indexer"
+language: en-US
+type: public
+encoding: UTF-8
+requestDelay: 2.5
+links:
+  - https://sample.example.org/
+caps:
+  categorymappings:
+    - {id: 42, cat: Movies/HD, desc: "Movies/HD"}
+    - {id: 41, cat: TV/HD, desc: "TV/HD"}
+  modes:
+    search: [q]
+    movie-search: [q]
+settings:
+  - name: sort
+    type: select
+    label: Sort
+    default: time
+    options:
+      time: created
+      seeders: seeders
+  - name: freeleech
+    type: checkbox
+    label: Freeleech
+search:
+  paths:
+    - path: search.php
+  rows:
+    selector: table > tbody > tr
+  fields:
+    title:
+      selector: td.name a
+    download:
+      selector: a.dl
+      attribute: href
+"""
+  d = (Definition.parse sample).unwrap
+  assert_eq d.id "sample-site"
+  assert_eq d.name "Sample Site"
+  assert_eq d.kind "public"
+  assert_eq d.links ["https://sample.example.org/"]
+  assert_eq d.request_delay (Some 2.5)
+  assert_eq d.caps.categorymappings.length 2
+  assert_eq d.caps.categorymappings[0].id "42"
+  assert_eq d.caps.categorymappings[0].cat "Movies/HD"
+  assert (d.supports "movie-search" "q")
+  assert_eq d.paths.length 1
+  assert_eq d.paths[0].path "search.php"
+  assert d.paths[0].inheritinputs
+  assert_eq d.search.rows.selector "table > tbody > tr"
+  fs_list = d.fields
+  assert_eq fs_list.length 2
+  assert_eq fs_list[0].0 "title"
+  assert_eq fs_list[0].1.selector (Some "td.name a")
+  defs = d.defaults
+  assert_eq (defs.get "sort") (Some "time")
+  assert_eq (defs.get "freeleech") (Some "false")
+
+  ## Also verify real Cardigann/Jackett definitions on disk when present
+  for yml_path in ["/srv/matinee/data/definitions/1337x.yml", "/srv/matinee/data/definitions/0dayfiles-api.yml", "/srv/matinee/data/definitions/yts.yml"]
+    if fs.path_exists yml_path
+      txt = (fs.read_text yml_path).unwrap
+      rd = (Definition.parse txt).unwrap
+      assert (not rd.id.is_empty)
+      assert (not rd.name.is_empty)
+      assert (not rd.links.is_empty)
+      assert (not rd.paths.is_empty)
+      assert (not rd.fields.is_empty)
+
+test "definition_parse_cardigann_yaml"
+  test_definition_parse_cardigann_yaml
+

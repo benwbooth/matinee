@@ -27,6 +27,11 @@ struct MatineeState
   img_tx: Channel[String]
   img_rx: Channel[String]
 
+struct ImgRetryReq
+  uri: String
+  url: String
+  path: String
+
 static mut M_OBJS: Array[i64] = []
 static mut M_STATES: Array[MatineeState] = []
 static mut M_OBJ_TO_IDX: Dict[i64, i64] = Dict.new
@@ -34,6 +39,7 @@ static mut M_IMG_IN_FLIGHT: Dict[String, bool] = Dict.new
 static mut M_IMG_REGISTERED: Dict[String, bool] = Dict.new
 static mut M_IMG_FAIL_COUNT: Dict[String, i64] = Dict.new
 static mut M_IMG_RETRY_AFTER: Dict[String, i64] = Dict.new
+static mut M_IMG_RETRY_QUEUE: Array[ImgRetryReq] = []
 static mut M_IMG_WORK_TX: Array[Channel[String]] = []
 static mut M_CACHE_IMG_DIR_STR: String = ""
 
@@ -367,6 +373,8 @@ def _ensure_img_workers idx:i64 -> Channel[String]
                 _send_ui_msg w_img [
                   ("kind", json.from_str "img_failed"),
                   ("uri", json.from_str uri),
+                  ("url", json.from_str remote_url),
+                  ("path", json.from_str cache_file),
                   ("status", json.from_i64 resp.status)
                 ]
           None ->
@@ -843,6 +851,8 @@ pub def pump -> ()
                 img_ready_count += 1
               elif kind == "img_failed"
                 uri = (v.get "uri").to_str
+                rurl = (v.get "url").to_str
+                rpath = (v.get "path").to_str
                 st = (v.get "status").as_i64 ?? 0
                 M_IMG_IN_FLIGHT[uri] = false
                 prev_fc = if M_IMG_FAIL_COUNT.contains uri then M_IMG_FAIL_COUNT[uri] else 0
@@ -857,8 +867,48 @@ pub def pump -> ()
                     shift = 4
                   cooldown_ms = 3000 << shift
                 M_IMG_RETRY_AFTER[uri] = os_monotonic_ms + cooldown_ms
+                if fc < 8 and (not rurl.is_empty) and (not rpath.is_empty) and (not (M_IMG_REGISTERED.contains uri))
+                  mut found_q = false
+                  mut qi: i64 = 0
+                  while qi < M_IMG_RETRY_QUEUE.length
+                    if M_IMG_RETRY_QUEUE[qi].uri == uri
+                      M_IMG_RETRY_QUEUE[qi] = ImgRetryReq { uri: uri, url: rurl, path: rpath }
+                      found_q = true
+                      break
+                    qi += 1
+                  if not found_q
+                    M_IMG_RETRY_QUEUE.push (ImgRetryReq { uri: uri, url: rurl, path: rpath })
           None ->
             break
+      if not M_IMG_RETRY_QUEUE.is_empty
+        now_ms = os_monotonic_ms
+        mut keep: Array[ImgRetryReq] = []
+        mut dispatched: i64 = 0
+        mut ri: i64 = 0
+        while ri < M_IMG_RETRY_QUEUE.length
+          req = M_IMG_RETRY_QUEUE[ri]
+          ri += 1
+          if M_IMG_REGISTERED.contains req.uri
+            continue
+          rfc = if M_IMG_FAIL_COUNT.contains req.uri then M_IMG_FAIL_COUNT[req.uri] else 0
+          if rfc >= 8
+            continue
+          in_fl = (M_IMG_IN_FLIGHT.contains req.uri) and M_IMG_IN_FLIGHT[req.uri]
+          if in_fl
+            continue
+          ra = if M_IMG_RETRY_AFTER.contains req.uri then M_IMG_RETRY_AFTER[req.uri] else 0
+          if (ra == 0 or now_ms >= ra) and dispatched < 8
+            M_IMG_IN_FLIGHT[req.uri] = true
+            wtx = _ensure_img_workers idx
+            _send_msg wtx [
+              ("url", json.from_str req.url),
+              ("uri", json.from_str req.uri),
+              ("path", json.from_str req.path)
+            ]
+            dispatched += 1
+          else
+            keep.push req
+        M_IMG_RETRY_QUEUE = keep
       if img_ready_count > 0
         ui_core.mark_dirty
       if img_ready_count >= 5

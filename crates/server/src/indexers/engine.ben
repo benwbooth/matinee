@@ -1,0 +1,1070 @@
+## Auto-ported from engine.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import sync
+import datetime
+import log
+import serde_yaml
+import regex
+import filters
+import scraper
+import url
+import premiumize
+import encoding
+import reqwest
+from definition import newznab_id
+from definition import Definition
+from definition import Field
+from definition import Filter
+from filters import scalar
+from template import render
+from template import Vars
+from regex import Regex
+from scraper import ElementRef
+from scraper import Html
+from scraper import Selector
+from json import Json as J
+from url import ParsedUrl
+from url import FormUrlEncoded, form_urlencoded
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+## What to look for.
+@derive(Debug, Default, Json, FromJson)
+pub struct Query
+  keywords: String
+  ## "search", "tv-search" or "movie-search".
+  mode: String
+  season: Option[i64]
+  episode: Option[i64]
+  imdb: Option[String]
+  tvdb: Option[i64]
+  tmdb: Option[i64]
+  year: Option[i64]
+  ## Newznab categories (2000 movies, 5000 TV, ...); empty = everything.
+  categories: Array[u32]
+
+impl Query
+  pub def default -> Query
+    Query
+      keywords: ""
+      mode: ""
+      season: None
+      episode: None
+      imdb: None
+      tvdb: None
+      tmdb: None
+      year: None
+      categories: []
+  pub def default_val -> Query = Query.default
+
+## One result, as the indexer gave it.
+@derive(Debug, Default, Json, FromJson, Eq)
+pub struct Release
+  indexer_id: i64
+  indexer: String
+  title: String
+  details: Option[String]
+  ## A .torrent URL (or a page the definition's download block reads).
+  download: Option[String]
+  magnet: Option[String]
+  infohash: Option[String]
+  size: u64
+  seeders: Option[i64]
+  leechers: Option[i64]
+  date: Option[String]
+  categories: Array[u32]
+  imdb: Option[String]
+  ## The download link has to be read from the details page first.
+  @serde(default)
+  needs_resolve: bool
+
+impl Release
+  pub def default -> Release
+    Release
+      indexer_id: 0
+      indexer: ""
+      title: ""
+      details: None
+      download: None
+      magnet: None
+      infohash: None
+      size: 0
+      seeders: None
+      leechers: None
+      date: None
+      categories: []
+      imdb: None
+      needs_resolve: false
+  pub def default_val -> Release = Release.default
+
+## A configured indexer: its definition plus the settings that apply.
+pub struct Indexer
+  id: i64
+  name: String
+  r_def: Definition
+  settings: Dict[String, String]
+  ## Cookies from Matinee's own sign-in.
+  session: Option[String]
+  ## Keeps the site's `requestDelay` between requests.
+  pace: Option[Pacer]
+  ## Log each request and the start of each reply (secrets hidden).
+  debug: bool
+  ## FlareSolverr, when this site may use it.
+  flare: Option[Flare]
+  ## Cloudflare clearance from FlareSolverr (cookies, user agent), shared by this site's searches.
+  clearance: Mutex[Option[(String, String)]]
+
+## Where FlareSolverr runs, and the proxy it browses through (the VPN's).
+@derive(Debug)
+pub struct Flare
+  url: String
+  proxy: String
+  timeout_ms: u64
+
+## An address with its secret-looking values hidden.
+pub def redact url:String -> String
+  let Ok(mut u) = ParsedUrl.parse url else
+    return url
+  helper = fn (k:String)
+    mut k = k.to_lower
+    ["pass", "key", "token", "auth", "sid", "secret", "hash", "uid", "cookie"].any (fn (s) = k.contains s)
+  mut pairs: Array[(String, String)] = u.query_pairs.map fn ((mut k, mut v))
+    arg_val = do
+      mut k: String = k
+      mut k = k.to_lower
+      ["pass", "key", "token", "auth", "sid", "secret", "hash", "uid", "cookie"].any (fn (s) = k.contains s)
+    ("$k", if (arg_val) == true then "***" else "$v")
+  if not pairs.is_empty
+    u.set_query_pairs pairs
+  if u.password.is_some
+    u.set_password (Some "***")
+  "$u"
+
+## The error text for "the site signed us out" (the caller signs in again).
+pub const SIGNED_OUT: String = "signed out of the site"
+## Waits so requests to one site are at least `delay` apart.
+pub struct Pacer
+  delay: i64
+  last: Mutex[Option[i64]]
+
+impl Pacer
+  pub def new delay:i64 -> Pacer
+    Pacer { delay: delay, last: Mutex.new None }
+
+  pub def wait self -> ()
+    mut last = self.last.get
+    if let Some(mut t) = last
+      mut since = os_monotonic_ms - t
+      if since < self.delay
+        sync.sleep_ms (self.delay - since)
+    self.last.set (Some os_monotonic_ms)
+
+
+impl Indexer
+  ## The Cookie header: a pasted cookie and/or the sign-in's cookies.
+  pub def cookie_header self -> Option[String]
+    mut parts: Array[String] = ([self.settings.get "cookie", self.session].flatten.map (fn (c) = _ben_trim_end_matches c.trim ";")).filter (fn (c) = not c.is_empty)
+    if ((not parts.is_empty)) == true then Some (parts.join "; ") else None
+
+  ## Adds cookies and a pasted user agent (or FlareSolverr's) to a request.
+  pub def prepare self req_in:reqwest.RequestBuilder -> reqwest.RequestBuilder
+    mut req = req_in
+    mut clearance = self.clearance.get
+    mut cookie = self.cookie_header
+    if let Some(entry) = clearance
+      mut c = entry.0
+      match_val = match cookie
+        Some(mut x) ->
+          "$x; $c"
+        None -> c
+      cookie = Some match_val
+    if let Some(mut c) = cookie
+      req = req.r_header "cookie" c
+    if let Some(entry) = clearance
+      mut ua = entry.1
+      req = req.r_header "user-agent" ua
+    elif let Some(mut ua) = (self.settings.get "useragent").filter (fn (u:String) = not u.trim.is_empty)
+      req = req.r_header "user-agent" ua.trim
+    req
+
+  ## Sends a request (after the site's delay); the final address and the
+  ## decoded page. Behind a Cloudflare check, asks FlareSolverr (through the
+  ## VPN) for clearance and tries once more.
+  pub def page self req:reqwest.RequestBuilder -> Result[(url.Url, String), String]
+    mut retry = req.try_clone
+    mut r = self.page_once req
+    match (r, retry, self.flare)
+      (Err(e), Some(mut again), Some(mut flare)) if "$e".contains "Cloudflare" ->
+        mut url = ((again.try_clone.and_then (fn (r) = r.build.ok)).map (fn (r) = "${r.url}")) ?? ""
+        ctx = (solve flare url)
+        mut (cookies, ua) = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "$e; FlareSolverr couldn't get past it either")?
+        self.clearance.set (Some (cookies, ua))
+        self.page_once again
+      (mut r, _, _) -> r
+      _ -> panic "non-exhaustive match"
+
+  def page_once self req:reqwest.RequestBuilder -> Result[(url.Url, String), String]
+    if let Some(mut p) = self.pace
+      p.wait
+    mut req = self.prepare req
+    if not self.debug
+      return fetch_page req self.r_def.encoding
+    mut (method, url) = ((req.try_clone.and_then (fn (r) = r.build.ok)).map (fn (r) = ("${r.method}", redact r.url))) ?? ""
+    mut started = os_monotonic_ms
+    mut r = fetch_page req self.r_def.encoding
+    mut matched = false
+    if not matched
+      if (r.is_ok)
+        mut final_url = ((r.unwrap)).0
+        mut body = ((r.unwrap)).1
+        matched = true
+        formatted = if (final_url != url) == true then " (redirected)" else ""
+        formatted_2 = ((_ben_arr_take_str (_ben_utf8_chars body) (1500 as i64)).string.join "").split_whitespace.join " "
+        log.info ("target=${"matinee_server::indexers::debug"} " + "${self.name}: $method $url → ${redact final_url} in ${os_monotonic_ms - started} ms, ${body.length} bytes$formatted: $formatted_2")
+    if not matched
+      match r
+        Err(e) ->
+          matched = true
+          log.info ("target=${"matinee_server::indexers::debug"} " + "${self.name}: $method $url failed after ${os_monotonic_ms - started} ms: $e")
+        _ -> ()
+    r
+
+  ## The page shows we're not signed in (sent to the sign-in page, or the test mark is missing).
+  def signed_out self final_url:url.Url body:String json:bool vars:Vars -> bool
+    let Some(mut l) = self.r_def.login_block.filter (fn (_) = self.r_def.signs_in) else
+      return false
+    mut base = (ParsedUrl.parse self.base_url).ok
+    mut login_path = render l.path vars
+    if not login_path.is_empty
+      if let Some(mut lp) = base.and_then (fn (b:url.Url) = (b.try_join (_ben_trim_start_matches login_path "/")).ok)
+        if (_ben_trim_end_matches lp.path "/") == (_ben_trim_end_matches final_url.path "/")
+          if lp.path != "/"
+            return true
+    if json or l.test.selector.is_empty
+      return false
+    mut doc = Html.parse_document body
+    (select_first doc.root_element (render l.test.selector vars)).ok.flatten.is_none
+
+  pub def base_url self -> String
+    mut s = (((self.settings.get "sitelink").filter (fn (s:String) = not s.is_empty)).or_else (fn () = self.r_def.links.first)) ?? ""
+    if s.ends_with "/"
+      s
+    else
+      "$s/"
+
+  pub def vars self keywords:String q:Query site_cats:Array[String] -> Vars
+    mut config = self.settings
+    config.insert "sitelink" self.base_url
+    mut query = Dict {}
+    helper = fn (k:String, v:Option[String])
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "Q"
+      mut v: Option[String] = Some q.keywords
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "Season"
+      mut v: Option[String] = q.season.map (fn (s) = "$s")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "Ep"
+      mut v: Option[String] = q.episode.map (fn (e) = "$e")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "IMDBID"
+      mut v: Option[String] = q.imdb
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "IMDBIDShort"
+      mut v: Option[String] = q.imdb.map (fn (i:String) = _ben_trim_start_matches i "tt")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "TVDBID"
+      mut v: Option[String] = q.tvdb.map (fn (i) = "$i")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "TMDBID"
+      mut v: Option[String] = q.tmdb.map (fn (i) = "$i")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "Year"
+      mut v: Option[String] = q.year.map (fn (y) = "$y")
+      query.insert k (v ?? "")
+      ()
+    do
+      mut k: String = "Type"
+      mut v: Option[String] = Some q.mode
+      query.insert k (v ?? "")
+      ()
+    mut updated = Vars.default
+    updated.keywords = keywords
+    updated.categories = site_cats.to_vec
+    updated.config = config
+    updated.query = query
+    ts_val = datetime.Utc.now.format "%Y"
+    updated.year = "$ts_val"
+    updated
+
+  ## Site category ids for the wanted Newznab categories (a parent takes its children).
+  def site_categories self wanted:Array[u32] -> Array[String]
+    if wanted.is_empty
+      return []
+    call_res = self.r_def.category_map.filter fn (pair)
+      mut cat = pair.1
+      (newznab_id cat).is_some_and fn (id)
+        wanted.any (fn (w:u32) = (w == id) or (((w % 1000) == 0) and ((id / 1000) == (w / 1000))))
+    mut out: Array[String] = call_res.map (fn (pair) = pair.0)
+    out.sort
+    out.dedup
+    out
+
+  def release_categories self value:String -> Array[u32]
+    mut v = value.trim
+    mut out: Array[u32] = (self.r_def.caps.categorymappings.filter (fn (m) = (m.id == v) or ((not m.desc.is_empty) and (m.desc.eq_ignore_ascii_case v)))).filter_map (fn (m) = newznab_id m.cat)
+    if let Some(mut c) = (self.r_def.caps.categories.get v).and_then (fn (c) = newznab_id c)
+      out.push c
+    out.sort
+    out.dedup
+    out
+
+
+## Keywords as Prowlarr builds them: the term plus S01E02 / S01 for TV.
+pub def keywords_for q:Query -> String
+  mut k = q.keywords.trim
+  if q.mode == "tv-search"
+    match (q.season, q.episode)
+      (Some(mut s), Some(mut e)) -> k = "$k S${_ben_fmt_dec (s as i64) 2}E${_ben_fmt_dec (e as i64) 2}"
+      (Some(mut s), None) -> k = "$k S${_ben_fmt_dec (s as i64) 2}"
+      _ -> ()
+  k.trim
+
+def apply_filters list:Array[Filter] s_in:String vars:Vars -> String
+  mut s = s_in
+  for f in list
+    mut args = filters.args f.args
+    match filters.apply f.name args s vars
+      Some(mut v) ->
+        s = v
+      None ->
+        log.debug ("filter=${f.name} " + "unknown Cardigann filter, skipped")
+  s
+
+pub def _yaml_scalar_at vals:Array[serde_yaml.YamlValue] idx:i64 -> String
+  k = vals[idx].kind
+  if k == "str"
+    return vals[idx].str_val
+  if k == "int"
+    return "${vals[idx].int_val}"
+  if k == "float"
+    return "${vals[idx].float_val}"
+  if k == "bool"
+    return if vals[idx].bool_val then "true" else "false"
+  ""
+
+def _yaml_header_at vals:Array[serde_yaml.YamlValue] idx:i64 -> String
+  if vals[idx].kind == "seq"
+    if vals[idx].seq.is_empty
+      return ""
+    return _yaml_scalar_at vals[idx].seq 0
+  _yaml_scalar_at vals idx
+
+def _yaml_map_find_scalar vals:Array[serde_yaml.YamlValue] idx:i64 key:String -> Option[String]
+  if vals[idx].kind != "map"
+    return None
+  mut j: i64 = 0
+  while j < vals[idx].map_keys.length and j < vals[idx].map_vals.length
+    if vals[idx].map_keys[j] == key
+      return Some (_yaml_scalar_at vals[idx].map_vals j)
+    j += 1
+  None
+
+def _yaml_err_message vals:Array[serde_yaml.YamlValue] idx:i64 -> Option[String]
+  if vals[idx].kind != "map"
+    return None
+  mut j: i64 = 0
+  while j < vals[idx].map_keys.length and j < vals[idx].map_vals.length
+    if vals[idx].map_keys[j] == "message"
+      if let Some(t) = _yaml_map_find_scalar vals[idx].map_vals j "text"
+        return Some t
+      return _yaml_map_find_scalar vals[idx].map_vals j "selector"
+    j += 1
+  None
+
+pub def search http:Client ix:Indexer q:Query -> Result[Array[Release], String]
+  if ix.r_def.login.is_some and ix.cookie_header.is_none
+    if ix.r_def.signs_in
+      return (Err "${SIGNED_OUT}")
+    return (Err "${ix.r_def.name} needs a cookie from your browser (Edit › Cookie): Matinee can't sign in to it by itself")
+  mut raw_keywords = keywords_for q
+  mut site_cats = ix.site_categories q.categories
+  mut pre = ix.vars raw_keywords q site_cats
+  mut keywords = apply_filters ix.r_def.search.keywordsfilters raw_keywords pre
+  mut vars = ix.vars keywords q site_cats
+  ctx = (ParsedUrl.parse ix.base_url)
+  mut base = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "bad site address")?
+  mut out = []
+  for path in ix.r_def.paths
+    if ((not path.categories.is_empty) and (not site_cats.is_empty)) and (not (path.categories.any (fn (c) = site_cats.contains c)))
+      continue
+    mut url_text = render path.path vars
+    ctx_2 = (base.join (_ben_trim_start_matches url_text "/"))
+    mut url = (if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err "bad search path $url_text")?
+    if url_text.starts_with "http"
+      url = (ParsedUrl.parse url_text)?
+    mut inputs: Array[(String, String)] = []
+    mut raw = ""
+    if path.inheritinputs
+      mut _ii: i64 = 0
+      while _ii < ix.r_def.search.inputs.keys.length and _ii < ix.r_def.search.inputs.vals.length
+        mut k = ix.r_def.search.inputs.keys[_ii]
+        mut v = render (_yaml_scalar_at ix.r_def.search.inputs.vals _ii) vars
+        if k == "\$raw"
+          raw += v
+        else
+          inputs.retain (fn (pair) = pair.0 != k)
+          inputs.push (k, v)
+        _ii += 1
+    mut _pi: i64 = 0
+    while _pi < path.inputs.keys.length and _pi < path.inputs.vals.length
+      mut k = path.inputs.keys[_pi]
+      mut v = render (_yaml_scalar_at path.inputs.vals _pi) vars
+      if k == "\$raw"
+        raw += v
+      else
+        inputs.retain (fn (pair) = pair.0 != k)
+        inputs.push (k, v)
+      _pi += 1
+    mut method = (render path.method vars).to_lower
+    mut req = do
+      if method == "post"
+        mut body = (url.form_encode_pairs inputs) ?? ""
+        if not raw.is_empty
+          body = if (body.is_empty) == true then raw else "$body&$raw"
+        ((http.post url).r_header "content-type" "application/x-www-form-urlencoded").body body
+      else
+        mut qp = url.query_pairs_mut
+        for (mut k, mut v) in inputs
+          qp.append_pair k v
+        if not raw.is_empty
+          mut q = if not url.query.is_empty then "${url.query}&$raw" else raw
+          url.set_query (Some q)
+        http.get url
+    mut _hi: i64 = 0
+    while _hi < ix.r_def.search.headers.keys.length and _hi < ix.r_def.search.headers.vals.length
+      mut k = ix.r_def.search.headers.keys[_hi]
+      mut v = _yaml_header_at ix.r_def.search.headers.vals _hi
+      req = req.r_header k (render v vars)
+      _hi += 1
+    mut (final_url, body) = (ix.page req)?
+    if ix.signed_out final_url body (path.response.kind == "json") vars
+      return (Err "${SIGNED_OUT}")
+    if (not path.response.no_results_message.is_empty) and (body.contains path.response.no_results_message)
+      continue
+    mut rows = if (path.response.kind == "json") == true then ((json_rows ix body vars)?) else ((html_rows ix body vars)?)
+    mut andmatch = ix.r_def.search.rows.filters.any (fn (f) = f.name == "andmatch")
+    for _r in rows
+      mut r = _r
+      if andmatch and (not (and_match r.title q.keywords))
+        continue
+      fix_links r base
+      r.needs_resolve = ((ix.r_def.download.is_some_and (fn (d) = not d.selectors.is_empty)) and r.magnet.is_none) and r.infohash.is_none
+      r.indexer_id = ix.id
+      r.indexer = ix.name
+      out.push r
+  Ok out
+
+## Every keyword word appears in the title.
+def and_match title:String keywords:String -> bool
+  mut t = title.to_lower
+  ((keywords.to_lower.split (fn (c:String) = not c.is_alphanumeric)).filter (fn (w) = not w.is_empty)).all (fn (w) = t.contains w)
+
+def fix_links inout r:Release base:url.Url -> ()
+  helper = fn (s:String)
+    if s.starts_with "magnet:"
+      s
+    else
+      ((base.try_join s).map (fn (u) = "$u")) ?? s
+  mut abs = helper
+  r.details = (r.details.filter (fn (d:String) = not d.is_empty)).map abs
+  if let Some(mut d) = r.download.take.filter (fn (d:String) = not d.is_empty)
+    if d.starts_with "magnet:"
+      r.magnet.get_or_insert d
+    else
+      arg_val = do
+        mut s: String = d
+        if s.starts_with "magnet:"
+          s
+        else
+          ((base.try_join s).map (fn (u) = "$u")) ?? s
+      r.download = Some arg_val
+  if let Some(mut h) = r.infohash
+    mut h = h.trim.to_lower
+    mut cond = (h.length == 40)
+    if cond
+      cond = (_ben_utf8_chars h).all fn (c:String)
+        ch = c
+        (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 70)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 102))
+    r.infohash = if ((cond and ((_ben_utf8_chars h).any (fn (c:String) = c != "0")))) == true then Some h else None
+  if r.infohash.is_none
+    r.infohash = r.magnet.and_then premiumize.magnet_hash
+  if r.infohash.is_none
+    call_res = [r.download, r.details].flatten.find_map fn (u)
+      (HASH_IN_URL.captures u).map (fn (c) = c[1].to_lower)
+    r.infohash = call_res
+  if r.magnet.is_none
+    if let Some(mut h) = r.infohash
+      mut name: String = form_urlencoded.byte_serialize r.title.bytes
+      r.magnet = Some "magnet:?xt=urn:btih:$h&dn=$name"
+
+## Fetches a page, decoding it with the site's encoding; Cloudflare walls are named as such.
+pub def fetch_text req:reqwest.RequestBuilder encoding:String -> Result[String, String]
+  Ok ((fetch_page req encoding)?).1
+
+## Like fetch_text, with the address it ended up at.
+pub def fetch_page req:reqwest.RequestBuilder encoding:String -> Result[(url.Url, String), String]
+  mut res = (req.send.map_err (fn (e) = "can't reach the site (${e.without_url})"))?
+  mut final_url = res.url
+  mut status = res.status
+  mut cf = (res.headers.get "cf-mitigated").is_some or (((res.headers.get "server").and_then (fn (s) = s.to_str.ok)).is_some_and (fn (s) = s.contains "cloudflare"))
+  mut bytes = res.bytes?
+  mut enc = (encoding.Encoding.for_label encoding.bytes) ?? encoding.UTF_8
+  mut (text, _, _) = enc.decode bytes
+  if not status.is_success
+    if cf and ((status.as_u16 == 403) or (status.as_u16 == 503))
+      return (Err "the site is behind a Cloudflare check (HTTP ${status.as_u16})")
+    return (Err "the site answered HTTP ${status.as_u16}")
+  if text.contains "<title>Just a moment...</title>"
+    return (Err "the site is behind a Cloudflare check")
+  Ok (final_url, text)
+
+## Asks FlareSolverr to open a page and hands back
+## the Cloudflare clearance cookies and the user agent they belong to.
+pub def solve flare:Flare url:String -> Result[(String, String), String]
+  mut http = (reqwest.Client.builder.timeout (flare.timeout_ms + 15000)).build?
+  mut body = Dict { "cmd": "request.get", "url": url, "maxTimeout": flare.timeout_ms }
+  if not flare.proxy.is_empty
+    body["proxy"] = Dict { "url": flare.proxy }
+  formatted = _ben_trim_end_matches flare.url "/"
+  mut v: J = ((((http.post "$formatted/v1").json body).send.map_err (fn (e) = "can't reach FlareSolverr (${e.without_url})"))?).json?
+  if ((v.get_opt "status").and_then (fn (_jv:json.Json) = _jv.as_str)) != (Some "ok")
+    formatted_2 = ((v.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "failed"
+    return (Err "FlareSolverr: $formatted_2")
+  ctx = (v.get_opt "solution")
+  mut sol = (if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "FlareSolverr gave no solution")?
+  call_res = ((sol.get_opt "cookies").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+    call_res_2 = a.filter_map fn (c:json.Json)
+      formatted_3 = ((c.get_opt "name")?).as_str?
+      formatted_4 = ((c.get_opt "value")?).as_str?
+      Some "$formatted_3=$formatted_4"
+    call_res_2.join "; "
+  mut cookies = call_res ?? ""
+  mut ua = ((sol.get_opt "userAgent").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? USER_AGENT
+  if cookies.is_empty
+    return (Err "FlareSolverr got no cookies")
+  Ok (cookies, ua)
+
+## What a download link gives: a .torrent file or a magnet link.
+pub enum Grabbed
+  Torrent(Array[u8])
+  Magnet(String)
+
+## Fetches a .torrent (through the VPN, with the site's cookies), following
+## redirects by hand so one that ends at a magnet link is caught.
+pub def grab http_no_redirect:Client ix:Option[Indexer] link:String -> Result[Grabbed, String]
+  mut url = link
+  for _ in 0..6
+    if url.starts_with "magnet:"
+      return Ok (Grabbed.Magnet url)
+    mut req = http_no_redirect.get url
+    if let Some(mut ix) = ix
+      if let Some(mut p) = ix.pace
+        p.wait
+      req = ix.prepare req
+    mut res = (req.send.map_err (fn (e) = "can't reach the site (${e.without_url})"))?
+    if res.status.is_redirection
+      ctx = ((res.headers.get "location").and_then (fn (l) = l.to_str.ok))
+      mut loc = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "redirect without an address")?
+      url = if (loc.starts_with "magnet:") == true then loc else "${(res.url.join loc)?}"
+      continue
+    if not res.status.is_success
+      return (Err "the site answered HTTP ${res.status.as_u16}")
+    mut bytes = res.bytes?
+    if bytes.first != (Some 100)
+      min_val = bytes.length
+      min_val_2 = 4000
+      mut text = "${bytes[:if (min_val < min_val_2) == true then min_val else min_val_2]}"
+      if let Some(mut m) = text.find "magnet:?"
+        mut r_end = ((text[m:].find ["\"", "'", "<", " "]).map (fn (e) = m + e)) ?? text.length
+        return Ok (Grabbed.Magnet (html_escape_amp text[m:r_end]))
+      return (Err "the site didn't send a .torrent file (maybe the sign-in ran out)")
+    return Ok (Grabbed.Torrent bytes.to_vec)
+  return (Err "too many redirects")
+
+def html_escape_amp s:String -> String
+  s.replace "&amp;" "&"
+
+static mut HASH_IN_URL: Regex = (Regex.new r"(?:^|[/=])([0-9A-Fa-f]{40})(?:[/&?.]|$)").unwrap
+static mut CONTAINS: Regex = (Regex.new ":contains\\(\\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\\s*\\)").unwrap
+## A CSS selector with jQuery's :contains() taken out (checked by hand on the matches).
+struct Sel
+  css: Option[Selector]
+  contains: Array[String]
+
+def sel s:String -> Result[Sel, String]
+  mut contains: Array[String] = []
+  mut css = ""
+  mut last: i64 = 0
+  for c in CONTAINS.captures_all s
+    if let Some(m0) = c.get 0
+      if m0.start >= last
+        css += s[last:m0.start]
+        val = ((((c.get 1).or_else (fn () = c.get 2)).or_else (fn () = c.get 3)).map (fn (m) = m.text)) ?? ""
+        contains.push val
+        last = m0.end
+  css += s[last:]
+  css = (css.replace ":has()" "").trim
+  css = if ((css.is_empty or (css.ends_with " ")) or (css.ends_with ">")) == true then "$css*" else css
+  mut parsed = ((Selector.parse css).map_err (fn (e) = "bad selector $s: $e"))?
+  Ok (Sel { css: Some parsed, contains: contains })
+
+pub def text_of el:ElementRef -> String
+  (el.text.join " ").split_whitespace.join " "
+
+pub def select_all root:ElementRef s:String -> Result[Array[ElementRef], String]
+  mut sel = (sel s)?
+  let Some(mut css) = sel.css else
+    return Ok [root]
+  call_res = (root.select css).filter fn (e)
+    sel.contains.all (fn (c:String) = (text_of e).contains c)
+  Ok call_res
+
+pub def select_first root:ElementRef s:String -> Result[Option[ElementRef], String]
+  Ok ((select_all root s)?).next
+
+def matches el:ElementRef s:String -> bool
+  ((sel s).ok.and_then (fn (x:Sel) = x.css)).is_some_and (fn (css:Selector) = css.matches el)
+
+## Text of an element without the parts matching `remove`.
+def text_without el:ElementRef remove:Option[String] -> String
+  let Some(mut r) = remove.filter (fn (r:String) = not r.is_empty) else
+    return text_of el
+  extracted = sel r
+  if not (((extracted.is_ok) and (((extracted.unwrap).css.is_some))))
+    return text_of el
+  mut css = ((extracted.unwrap).css.unwrap)
+  mut removed = (el.select css).map (fn (e) = e.id)
+  mut parts: Array[String] = []
+  for node in el.descendants
+    if let Some(mut t) = node.value.as_text and not (node.ancestors.any (fn (a) = removed.contains a.id))
+      parts.push "$t"
+  (parts.join " ").split_whitespace.join " "
+
+def html_field row:ElementRef name:String f:Field vars:Vars -> Result[Option[String], String]
+  mut value = None
+  if let Some(mut t) = f.text
+    value = Some (render (scalar t) vars)
+  elif f.selector.is_some or f.case.is_some
+    mut sel_text = (f.selector.map (fn (s) = render s vars)) ?? ""
+    mut el = if (sel_text.is_empty) == true then (Some row) else ((select_first row sel_text)?)
+    if let Some(mut el) = el
+      if let Some(mut case) = f.case
+        for (mut k, mut v) in case.iter
+          if ((k == "*") or (matches el k)) or (select_first el k).ok.flatten.is_some
+            value = Some (render (scalar v) vars)
+            break
+      elif let Some(mut a) = f.attribute
+        value = (el.value.attr a).map (fn (_s) = "$_s")
+      else
+        value = Some (text_without el f.remove)
+  finish_field name f value vars
+
+pub def finish_field name:String f:Field value:Option[String] vars:Vars -> Result[Option[String], String]
+  mut value = value.map (fn (v:String) = (apply_filters f.filters v.trim vars).trim)
+  match value.filter (fn (v:String) = not v.is_empty)
+    Some(mut v) ->
+      Ok (Some v)
+    None ->
+      if let Some(mut d) = f.default
+        return Ok (Some (render (scalar d) vars))
+      if (f.optional or (name.starts_with "_")) or (not (is_required name))
+        Ok None
+      else
+        Err "field $name missing"
+
+## Fields a row can't do without.
+def is_required name:String -> bool
+  name == "title"
+
+def html_rows ix:Indexer body:String vars:Vars -> Result[Array[Release], String]
+  mut doc = Html.parse_document body
+  mut root = doc.root_element
+  mut _ei: i64 = 0
+  while _ei < ix.r_def.search.error.length
+    if let Some(mut s) = _yaml_map_find_scalar ix.r_def.search.error _ei "selector"
+      if let Some(mut el) = (select_first root s)?
+        mut msg = (_yaml_err_message ix.r_def.search.error _ei) ?? (text_of el)
+        return (Err "the site says: ${if (msg.is_empty) == true then (text_of el) else msg}")
+    _ei += 1
+  mut rows_sel = render ix.r_def.search.rows.selector vars
+  mut rows = (select_all root rows_sel)?
+  mut fields = ix.r_def.fields
+  mut out: Array[Release] = []
+  for row in rows
+    mut v = vars
+    mut values: Dict[String, String] = Dict {}
+    mut ok = true
+    for (mut name, mut f) in fields
+      match html_field row name f v
+        Ok(Some(mut val)) ->
+          v.result.insert name val
+          values.insert name val
+        Ok(None) -> ()
+        Err(_) ->
+          ok = false
+          break
+        _ -> ()
+    if (ok and true)
+      out.push (to_release ix values)
+  Ok out
+
+static mut HAS: Regex = (Regex.new r":(has|not)\(([^)]*\)?)\)").unwrap
+## `a.b[0].c` style paths ("$" is the whole document).
+def json_get v:J path:String -> Option[J]
+  mut cur = v
+  mut path = _ben_trim_start_matches (_ben_trim_start_matches path.trim "\$") "."
+  if path.is_empty
+    return Some cur
+  for part in path.split "."
+    match_val = match part.find "["
+      Some(mut i) ->
+        (part[:i], Some part[i:])
+      None -> (part, None)
+    mut (key, idx) = match_val
+    if not key.is_empty
+      cur = (cur.get_opt key)?
+    if let Some(mut idx) = idx
+      for n in (idx.split ["[", "]"]).filter (fn (s) = not s.is_empty)
+        parsed = n.parse[i64]
+        _arr_idx105 = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok?
+        _arr_items105 = cur.as_array?
+        if _arr_idx105 < 0 or _arr_idx105 >= _arr_items105.length
+          return None
+        cur = _arr_items105[_arr_idx105]
+  Some cur
+
+def json_text v:J -> Option[String]
+  if v.is_null
+    return None
+  if let Some(s) = v.as_str
+    return Some s
+  if v.is_number
+    return Some v.raw
+  if let Some(b) = v.as_bool
+    return Some "$b"
+  if let Some(a) = v.as_array
+    return Some ((a.filter_map json_text).join ",")
+  if v.is_object
+    return Some "$v"
+  None
+
+## Row filters in a JSON selector: `:has(key)`, `:not(key)`, `:has(key:contains(text))`.
+def json_row_ok row:J filters:Array[(bool, String)] -> bool
+  filters.all fn ((mut want, mut f))
+    mut hit = do
+      split_src = f
+      delim = ":contains("
+      split_idx = str_index_of split_src delim
+      match if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+        Some((mut k, mut rest)) ->
+          mut needle = _ben_trim_end_matches rest ")"
+          while (needle.starts_with "\"") or (needle.starts_with "'")
+            needle = needle[1:]
+          while (needle.ends_with "\"") or (needle.ends_with "'")
+            needle = needle[0:(needle.length - 1)]
+          ((json_get row k).and_then json_text).is_some_and (fn (t) = t.contains needle)
+        None -> (json_get row f).is_some_and (fn (x:J) = not (x == 0))
+        _ -> panic "non-exhaustive match"
+    hit == want
+
+def json_rows ix:Indexer body:String vars:Vars -> Result[Array[Release], String]
+  ctx = (json.try_parse (_ben_trim_start_matches body "\u{feff}"))
+  mut doc: J = (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "the site's reply isn't JSON")?
+  mut rows_def = ix.r_def.search.rows
+  mut sel_text = render rows_def.selector vars
+  mut filters: Array[(bool, String)] = []
+  mut path = ""
+  mut last_h: i64 = 0
+  for c in HAS.captures_all sel_text
+    if let Some(m0) = c.get 0
+      if m0.start >= last_h
+        path += sel_text[last_h:m0.start]
+        filters.push ((c.get_str 1) == "has", c.get_str 2)
+        last_h = m0.end
+  path += sel_text[last_h:]
+  let Some(mut found) = json_get doc path else
+    return Ok []
+  mut rows: Array[J] = do
+    if let Some(a) = found.as_array
+      a
+    elif let Some(o) = found.as_object
+      if (path.trim.is_empty or (path.trim == "\$"))
+        if o.is_empty then [] else [found]
+      else
+        [found]
+    else
+      [found]
+  mut fields = ix.r_def.fields
+  mut out: Array[Release] = []
+  for row in rows.filter (fn (r:J) = json_row_ok r filters)
+    mut subs: Array[(J, Option[J])] = do
+      if rows_def.multiple and (not rows_def.attribute.is_empty)
+        if let Some(a) = (row.get_opt rows_def.attribute).and_then (fn (_jv:J) = _jv.as_array)
+          a.map (fn (s) = (s, Some row))
+        else
+          continue
+      else
+        [(row, None)]
+    for (mut r, mut parent) in subs
+      mut v = vars
+      mut values = Dict {}
+      mut ok = true
+      for (mut name, mut f) in fields
+        mut raw = do
+          if let Some(mut t) = f.text
+            Some (render (scalar t) v)
+          elif let Some(mut s) = f.selector
+            mut s = render s v
+            match_val = do
+              text_2 = s
+              prefix_str = ".."
+              match (if (text_2.starts_with prefix_str) == true then Some text_2[prefix_str.length:] else None, parent)
+                (Some(mut rest), Some(mut p)) -> (p, rest)
+                _ -> (r, s)
+            mut (src, s) = match_val
+            mut got = json_get src s
+            got_text = got.and_then json_text
+            if f.case.is_some and got_text.is_some
+              mut case = f.case.unwrap
+              mut val = got_text.unwrap
+              (case.find (fn (pair) = (pair.0 == val) or (pair.0 == "*"))).map (fn (pair) = render (scalar pair.1) v)
+            else
+              got_text
+          else
+            None
+        match finish_field name f raw v
+          Ok(Some(mut val)) ->
+            v.result.insert name val
+            values.insert name val
+          Ok(None) -> ()
+          Err(_) ->
+            ok = false
+            break
+          _ -> ()
+      if (ok and true)
+        out.push (to_release ix values)
+  Ok out
+
+def int s:Option[String] -> Option[i64]
+  mut s = (((s?).replace "," "").replace " " "")
+  parsed = s.parse[i64]
+  (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok.or_else fn ()
+    parsed_2 = s.parse[f64]
+    (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok.map (fn (f) = trunc_i64 f)
+
+def to_release ix:Indexer v:Dict[String, String] -> Release
+  call_res = (v.get "size").map fn (s:String)
+    call_res_2 = (_ben_utf8_chars s).all fn (c:String)
+      ch = c
+      ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)
+    call_res_3 = (_ben_utf8_chars s).all fn (c:String)
+      ch_2 = c
+      ((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) >= 48) and ((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) <= 57)
+    if (call_res_3 and true)
+      ((s.parse[i64]) ?? 0) as u64
+    else
+      filters.parse_size s
+  mut size = call_res ?? 0
+  call_res_4 = (v.get "date").and_then fn (d:String)
+    (filters.parse_any_date d).or_else (fn () = filters.fuzzy_date d)
+  mut date = call_res_4.map (fn (d) = d.to_rfc3339)
+  mut imdb = ((((v.get "imdb").or_else (fn () = (v.get "imdbid"))).map (fn (i:String) = i.trim)).filter (fn (i:String) = (not i.is_empty) and (i != "0"))).map fn (i:String)
+    if i.starts_with "tt"
+      i
+    else
+      formatted = _ben_fmt_pad "$i" 7 "0" 1
+      "tt$formatted"
+  Release { indexer_id: 0, indexer: "", title: (filters.html_decode (((v.get "title").map (fn (_s:String) = _s)) ?? "")).trim, details: (v.get "details").or_else (fn () = (v.get "comments")), download: v.get "download", magnet: (v.get "magnet").filter (fn (m:String) = m.starts_with "magnet:"), infohash: v.get "infohash", size: size, seeders: int (v.get "seeders"), leechers: int (v.get "leechers"), date: date, categories: ((v.get "category").map (fn (c:String) = ix.release_categories c)) ?? [], imdb: imdb, needs_resolve: false }
+
+## Follows a definition's download block: reads the real link from the details page.
+pub def resolve http:Client ix:Indexer r:Release -> Result[Release, String]
+  let Some(mut dl) = ix.r_def.download else
+    return Ok r
+  ctx = (r.download.or_else (fn () = r.details))
+  mut page = (if (ctx.is_some) == true then Ok (ctx.unwrap) else Err "no page to read the download link from")?
+  mut (_, body) = (ix.page (http.get page))?
+  mut doc = Html.parse_document body
+  mut vars = ix.vars "" Query.default_val []
+  vars.result.insert "title" r.title
+  mut base = (ParsedUrl.parse page)?
+  for f in dl.selectors
+    let Some(mut s) = f.selector else
+      continue
+    if let Some(mut el) = (select_first doc.root_element (render s vars))?
+      mut raw = match f.attribute
+        Some(mut a) ->
+          (el.value.attr a).map (fn (_s) = "$_s")
+        None -> Some (text_of el)
+      if let Ok(Some(mut link)) = finish_field "download" f raw vars
+        mut out = r
+        out.needs_resolve = false
+        out.download = Some link
+        fix_links out base
+        return Ok out
+  return (Err "couldn't find the download link on $page")
+
+def indexer yaml:String -> Indexer
+  mut r_def = (Definition.parse yaml).unwrap
+  mut settings = r_def.defaults
+  Indexer { id: 1, name: r_def.name, r_def: r_def, settings: settings, session: None, pace: None, debug: false, flare: None, clearance: Mutex.new (None) }
+
+const HTML_DEF: String = "\nid: test\nname: Test\nlinks: [https://example.org/]\ncaps:\n  categorymappings:\n    - {id: 1, cat: Movies, desc: \"Movies\"}\n    - {id: 2, cat: TV/HD, desc: \"TV\"}\n  modes: {search: [q], tv-search: [q, season, ep]}\nsettings:\n  - {name: sort, type: select, default: date, options: {date: created}}\nsearch:\n  paths:\n    - path: \"search/{{ .Keywords }}/{{ .Config.sort }}/\"\n  rows:\n    selector: table > tbody > tr:has(a[href^=\"magnet:\"])\n  fields:\n    title:\n      selector: td.name a\n    category:\n      selector: td.cat\n    download:\n      selector: a[href^=\"magnet:\"]\n      attribute: href\n    size:\n      selector: td.size\n    seeders:\n      selector: td.seed\n      filters:\n        - name: replace\n          args: [\",\", \"\"]\n    date:\n      text: \"{{ .Result.title }}\"\n      optional: true\n      filters:\n        - name: regexp\n          args: \"(\\\\d{4})\"\n"
+@test
+def test_html_rows_and_fields -> ()
+  mut ix = indexer HTML_DEF
+  mut html = "<table><tbody>\n          <tr><td class=\"cat\">2</td><td class=\"name\"><a href=\"/t/1\">Show S01E02 1080p WEB</a></td><td class=\"size\">1.5 GB</td><td class=\"seed\">1,204</td><td><a href=\"magnet:?xt=urn:btih:ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD&dn=x\">m</a></td></tr>\n          <tr><td class=\"name\">header row without magnet</td></tr>\n        </tbody></table>"
+  mut rows = (html_rows ix html (ix.vars "show" Query.default_val [])).unwrap
+  assert_eq rows.length 1
+  mut r = rows[0]
+  fix_links r (ParsedUrl.parse "https://example.org/").unwrap
+  assert_eq r.title "Show S01E02 1080p WEB"
+  assert_eq r.size 1610612736
+  assert_eq r.seeders (Some 1204)
+  assert_eq r.categories [5040]
+  assert_eq r.infohash (Some "abcdefabcdefabcdefabcdefabcdefabcdefabcd")
+  assert_eq (ix.site_categories [5000]) ["2"]
+
+test "html_rows_and_fields"
+  test_html_rows_and_fields
+
+@test
+def test_json_rows_with_filters -> ()
+  mut ix = indexer "\nid: j\nname: J\nlinks: [https://api.example.org/]\ncaps: {categorymappings: [{id: 201, cat: Movies, desc: Movies}], modes: {search: [q]}}\nsearch:\n  paths: [{path: \"q.php\", response: {type: json}}]\n  rows: {selector: \"\$\"}\n  fields:\n    _id: {selector: id}\n    title: {selector: name}\n    infohash: {selector: info_hash}\n    size: {selector: size}\n    category: {selector: category}\n    details: {text: \"{{ .Config.sitelink }}d?id={{ .Result._id }}\"}\n"
+  mut body = "[{\"id\":\"7\",\"name\":\"Dune 2021 2160p\",\"info_hash\":\"ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD\",\"size\":\"1000\",\"category\":\"201\"},\n                       {\"id\":\"0\",\"name\":\"No results returned\",\"info_hash\":\"0000000000000000000000000000000000000000\",\"size\":\"0\",\"category\":\"0\"}]"
+  mut rows = (json_rows ix body (ix.vars "dune" Query.default_val [])).unwrap
+  mut base = (ParsedUrl.parse ix.base_url).unwrap
+  mut _ri = 0
+  while _ri < rows.length
+    mut r = rows[_ri]
+    fix_links r base
+    rows[_ri] = r
+    _ri += 1
+  assert_eq rows[0].details (Some "https://api.example.org/d?id=7")
+  assert_eq rows[0].categories [2000]
+  assert (rows[0].magnet.unwrap.starts_with "magnet:?xt=urn:btih:abcdef")
+  assert rows[1].infohash.is_none
+
+test "json_rows_with_filters"
+  test_json_rows_with_filters
+
+@test
+def test_contains_selector -> ()
+  mut doc = Html.parse_document r"<div><p>alpha</p><p>beta two</p></div>"
+  mut got = (select_all doc.root_element "p:contains(\"beta\")").unwrap
+  assert_eq got.length 1
+  assert_eq (keywords_for (Query { keywords: "Show", mode: "tv-search", season: Some 1, episode: Some 2, imdb: None, tvdb: None, tmdb: None, year: None, categories: [] })) "Show S01E02"
+
+test "contains_selector"
+  test_contains_selector
+

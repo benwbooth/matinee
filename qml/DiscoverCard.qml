@@ -18,6 +18,14 @@ Item {
     height: Math.round(posterWidth * 1.5)
 
     readonly property bool hovered: hover.hovered
+    property bool hoverSettled: false
+    onHoveredChanged: if (!hovered) hoverSettled = false
+    Timer {
+        id: hoverTimer
+        interval: 90
+        running: dc.hovered && !dc.hoverSettled
+        onTriggered: dc.hoverSettled = true
+    }
     readonly property bool owner: App.role === "owner"
     readonly property bool kid: App.role === "kid" || App.role === "guest"
     readonly property string status: item.status || ""
@@ -48,7 +56,7 @@ Item {
             Behavior on opacity { NumberAnimation { duration: 160 } }
         }
         GLabel {
-            visible: img.status !== Image.Ready
+            visible: img.status !== Image.Ready && !dc.hoverSettled
             anchors.fill: parent
             anchors.margins: 12
             text: dc.item.name || ""
@@ -82,7 +90,7 @@ Item {
             HoverHandler { id: statusHover }
         }
         Rectangle {
-            visible: !!dc.item.rating && !dc.hovered
+            visible: !!dc.item.rating && !dc.hoverSettled
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.margins: 8
@@ -94,7 +102,7 @@ Item {
         }
         // Out on digital or disc.
         Rectangle {
-            visible: !!dc.item.on_video && !dc.hovered
+            visible: !!dc.item.on_video && !dc.hoverSettled
             anchors.left: parent.left
             anchors.bottom: parent.bottom
             anchors.margins: 8
@@ -104,10 +112,10 @@ Item {
             color: Qt.rgba(0.05, 0.58, 0.53, 0.95)
             GLabel { id: videoText; anchors.centerIn: parent; text: "ON VIDEO"; color: "white"; font.pixelSize: 9.5 * Theme.pt; font.weight: Font.Black; font.letterSpacing: 0.8 }
         }
-        // Details and actions on hover (lazily instantiated so Discover rows stay snappy).
+        // Details and actions on hover (lazily instantiated & debounced so Discover scrolling stays buttery smooth).
         Loader {
             anchors.fill: parent
-            active: dc.hovered
+            active: dc.hoverSettled
             sourceComponent: Component {
                 Rectangle {
                     anchors.fill: parent

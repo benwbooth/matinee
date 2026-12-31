@@ -10,9 +10,9 @@ Item {
     property real buttonSize: Math.round(40 * Theme.pt)
     anchors.fill: flickable
     z: 5
-    readonly property real maxX: flickable ? flickable.originX + Math.max(0, flickable.contentWidth - flickable.width) + (flickable.rightMargin || 0) : 0
-    readonly property real minX: flickable ? flickable.originX - (flickable.leftMargin || 0) : 0
-    readonly property bool more: flickable && flickable.contentWidth > flickable.width && flickable.contentX < maxX - 2
+    readonly property real minX: flickable ? flickable.originX : 0
+    readonly property real maxX: flickable ? flickable.originX + Math.max(0, (flickable.leftMargin || 0) + flickable.contentWidth + (flickable.rightMargin || 0) - flickable.width) : 0
+    readonly property bool more: flickable && flickable.contentWidth > 0 && maxX > minX + 2 && flickable.contentX < maxX - 2
     readonly property bool back: flickable && flickable.contentX > minX + 2
     function page(dir) {
         if (!flickable) return

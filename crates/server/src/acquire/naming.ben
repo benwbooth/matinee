@@ -1,0 +1,439 @@
+## Auto-ported from naming.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import regex
+import quality
+from regex import Regex
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+static mut TOKEN: Regex = (Regex.new r"\{([^{}:]+?)(?::(0+))?\}").unwrap
+static mut PART: Regex = (Regex.new r"\s*\(\d+\)\s*$").unwrap
+static mut REPEATS: Regex = (Regex.new r"\.{2,}|-{2,}|_{2,}").unwrap
+static mut SPACES: Regex = (Regex.new r"\s{2,}").unwrap
+## The naming settings in force.
+@derive(Debug)
+pub struct Naming
+  series_folder: String
+  season_folder: String
+  specials_folder: String
+  episode_standard: String
+  episode_daily: String
+  episode_anime: String
+  ## extend, duplicate, repeat, scene, range or prefixed_range
+  multi_style: String
+  movie_folder: String
+  movie_file: String
+
+impl Naming
+  pub def from_settings state:AppState -> Naming
+    arg_val = do
+      mut k: String = "naming.series_folder"
+      state.settings.text k
+    arg_val_2 = do
+      mut k: String = "naming.season_folder"
+      state.settings.text k
+    arg_val_3 = do
+      mut k: String = "naming.specials_folder"
+      state.settings.text k
+    arg_val_4 = do
+      mut k: String = "naming.episode_standard"
+      state.settings.text k
+    arg_val_5 = do
+      mut k: String = "naming.episode_daily"
+      state.settings.text k
+    arg_val_6 = do
+      mut k: String = "naming.episode_anime"
+      state.settings.text k
+    arg_val_7 = do
+      mut k: String = "naming.multi_episode_style"
+      state.settings.text k
+    arg_val_8 = do
+      mut k: String = "naming.movie_folder"
+      state.settings.text k
+    arg_val_9 = do
+      mut k: String = "naming.movie_file"
+      state.settings.text k
+    Naming { series_folder: arg_val, season_folder: arg_val_2, specials_folder: arg_val_3, episode_standard: arg_val_4, episode_daily: arg_val_5, episode_anime: arg_val_6, multi_style: arg_val_7, movie_folder: arg_val_8, movie_file: arg_val_9 }
+
+
+## Characters a file name can't hold, replaced as Sonarr does; colons the
+## "smart" way ("Star Trek: Picard" → "Star Trek - Picard").
+pub def clean s:String -> String
+  mut s = (s.replace ": " " - ").replace ":" "-"
+  mut out = String.with_capacity s.length
+  for c in _ben_utf8_chars s
+    mut matched = false
+    if not matched
+      if (c == "\\")
+        matched = true
+        out += "+"
+    if not matched
+      if (c == "/")
+        matched = true
+        out += "+"
+    if not matched
+      if (c == "<")
+        matched = true
+        ()
+    if not matched
+      if (c == ">")
+        matched = true
+        ()
+    if not matched
+      if (c == "|")
+        matched = true
+        ()
+    if not matched
+      if (c == "\"")
+        matched = true
+        ()
+    if not matched
+      if (c == "?")
+        matched = true
+        ()
+    if not matched
+      if (c == "*")
+        matched = true
+        out += "-"
+    if not matched
+      mut c = c
+      if (c.is_control)
+        matched = true
+        ()
+    if not matched
+      mut c = c
+      matched = true
+      out += c
+  out
+
+def _ben_trim_start_chars s:String pats:Array[String] -> String
+  mut cur = s
+  mut changed = true
+  while changed and (not cur.is_empty)
+    changed = false
+    for p in pats
+      if (not p.is_empty) and (cur.starts_with p)
+        cur = cur[p.length:]
+        changed = true
+        break
+  cur
+def _ben_trim_end_chars s:String pats:Array[String] -> String
+  mut cur = s
+  mut changed = true
+  while changed and (not cur.is_empty)
+    changed = false
+    for p in pats
+      if (not p.is_empty) and (cur.ends_with p)
+        cur = cur[0:(cur.length - p.length)]
+        changed = true
+        break
+  cur
+## One path segment: cleaned, no doubled spaces, no trailing dots or spaces.
+def segment s:String -> String
+  mut s = SPACES.replace_all s.trim " "
+  (_ben_trim_end_chars s [".", " "]).trim_start
+
+def render format:String value:fn (String, i64) -> Option[String] -> String
+  mut out = ""
+  mut last: i64 = 0
+  for c in TOKEN.captures_all format
+    if let Some(m0) = c.get 0
+      if m0.start >= last
+        out += format[last:m0.start]
+        mut name = (c.get_str 1).trim
+        mut pad = ((c.get 2).map (fn (m) = m.length)) ?? 0
+        out += (value name pad) ?? ""
+        last = m0.end
+  out += format[last:]
+  (SPACES.replace_all out " ").trim
+
+def padded n:i64 pad:i64 -> String
+  "${_ben_fmt_dec (n as i64) (pad as i64)}"
+
+## The quality as it goes in a name ("WEBDL-1080p", "HDTV-720p Proper").
+pub def quality_full quality:String kind:String proper:bool repack:bool -> String
+  mut q = if (kind == "movie") == true then quality else (quality.sonarr_name quality)
+  if (repack and true)
+    "$q REPACK"
+  elif (proper and true)
+    "$q Proper"
+  else
+    q
+
+pub struct EpisodeName
+  series_title: String
+  series_year: Option[i64]
+  series_type: String
+  ## (season, number, title, air date, absolute)
+  episodes: Array[(i64, i64, String, Option[String], Option[i64])]
+  quality_full: String
+  release_group: String
+
+## "Black Doves - S02E06 - Peace Summit WEBDL-1080p" (no extension).
+pub def episode_file n:Naming e:EpisodeName -> String
+  mut format = match e.series_type
+    "daily" -> n.episode_daily
+    "anime" -> n.episode_anime
+    _ -> n.episode_standard
+  mut first = e.episodes.first ?? (0, 0, "", None, None)
+  mut multi = e.episodes.length > 1
+  mut titles: Array[String] = e.episodes.map (fn (x:(i64, i64, String, Option[String], Option[i64])) = if (multi) == true then (PART.replace x.2 "").trim else x.2.trim)
+  mut uniq: Array[String] = []
+  for t in titles
+    if not (uniq.contains t)
+      uniq.push t
+  mut joined = uniq.join " + "
+  mut title = ""
+  mut last_r: i64 = 0
+  for c in REPEATS.captures_all joined
+    if let Some(m0) = c.get 0
+      if m0.start >= last_r
+        title += joined[last_r:m0.start]
+        t0 = c.get_str 0
+        if not t0.is_empty
+          title += t0[:1]
+        last_r = m0.end
+  title += joined[last_r:]
+  mut title = if (multi) == true then title else (_ben_trim_end_chars (_ben_trim_start_chars title [".", " ", "-", "_"]) [".", " ", "-", "_"])
+  mut title = if (title.trim.is_empty) == true then "TBA" else title
+  helper = fn (pad:i64) -> String
+    mut eps: Array[i64] = e.episodes.map (fn (x:(i64, i64, String, Option[String], Option[i64])) = x.1)
+    mut (a, b) = (eps.first ?? 0, eps.last ?? 0)
+    helper_2 = fn (x:i64)
+      max_val = 2
+      padded x (if (pad > max_val) == true then pad else max_val)
+    if eps.length < 2
+      arg_val = do
+        mut x: i64 = a
+        max_val_2 = 2
+        padded x (if (pad > max_val_2) == true then pad else max_val_2)
+      return arg_val
+    match n.multi_style
+      "extend" ->
+        arg_val_2 = do
+          mut x: i64 = a
+          max_val_3 = 2
+          padded x (if (pad > max_val_3) == true then pad else max_val_3)
+        arg_val_3 = do
+          mut x: i64 = b
+          max_val_4 = 2
+          padded x (if (pad > max_val_4) == true then pad else max_val_4)
+        "$arg_val_2-$arg_val_3"
+      "range" ->
+        arg_val_4 = do
+          mut x: i64 = a
+          max_val_5 = 2
+          padded x (if (pad > max_val_5) == true then pad else max_val_5)
+        arg_val_5 = do
+          mut x: i64 = b
+          max_val_6 = 2
+          padded x (if (pad > max_val_6) == true then pad else max_val_6)
+        "$arg_val_4-$arg_val_5"
+      "scene" ->
+        arg_val_6 = do
+          mut x: i64 = a
+          max_val_7 = 2
+          padded x (if (pad > max_val_7) == true then pad else max_val_7)
+        arg_val_7 = do
+          mut x: i64 = b
+          max_val_8 = 2
+          padded x (if (pad > max_val_8) == true then pad else max_val_8)
+        "$arg_val_6-E$arg_val_7"
+      "prefixed_range" ->
+        arg_val_8 = do
+          mut x: i64 = a
+          max_val_9 = 2
+          padded x (if (pad > max_val_9) == true then pad else max_val_9)
+        arg_val_9 = do
+          mut x: i64 = b
+          max_val_10 = 2
+          padded x (if (pad > max_val_10) == true then pad else max_val_10)
+        "$arg_val_8-E$arg_val_9"
+      "repeat" ->
+        call_res = eps.map fn (x)
+          do
+            mut x: i64 = x
+            max_val_11 = 2
+            padded x (if (pad > max_val_11) == true then pad else max_val_11)
+        call_res.join "E"
+      "duplicate" ->
+        call_res_2 = eps.map fn (x)
+          do
+            mut x: i64 = x
+            max_val_12 = 2
+            padded x (if (pad > max_val_12) == true then pad else max_val_12)
+        call_res_2.join ".S${_ben_fmt_dec (first.0 as i64) 2}E"
+      _ ->
+        arg_val_10 = do
+          mut x: i64 = a
+          max_val_13 = 2
+          padded x (if (pad > max_val_13) == true then pad else max_val_13)
+        arg_val_11 = do
+          mut x: i64 = b
+          max_val_14 = 2
+          padded x (if (pad > max_val_14) == true then pad else max_val_14)
+        "$arg_val_10-E$arg_val_11"
+  mut numbers = helper
+  helper_3 = fn (name:String, pad:i64) -> Option[String]
+    match_val = match name
+      "Series Title" -> clean e.series_title
+      "Series TitleYear" ->
+        match_val_2 = match e.series_year
+          Some(mut y) if not (e.series_title.ends_with "($y)") -> "${e.series_title} ($y)"
+          _ -> e.series_title
+        clean match_val_2
+      "Series CleanTitle" -> ((clean e.series_title).replace " " ".").replace "'" "."
+      "season" ->
+        max_val_15 = 1
+        padded first.0 (if (pad > max_val_15) == true then pad else max_val_15)
+      "episode" -> numbers pad
+      "absolute" ->
+        call_res_3 = first.4.map fn (a)
+          max_val_16 = 1
+          padded a (if (pad > max_val_16) == true then pad else max_val_16)
+        call_res_3 ?? ""
+      "Episode Title" -> clean title
+      "Episode CleanTitle" -> (clean title).replace " " "."
+      "Air-Date" -> first.3 ?? ""
+      "Air Date" -> (first.3 ?? "").replace "-" " "
+      "Quality Full" -> e.quality_full
+      "Quality Title" -> (e.quality_full.split " ").first ?? ""
+      "Release Group" -> e.release_group
+      _ -> return None
+    Some match_val
+  mut value = helper_3
+  segment (render format value)
+
+## The series folder ("Star Trek - Voyager").
+pub def series_folder n:Naming title:String year:Option[i64] -> String
+  helper = fn (name:String, _) -> Option[String]
+    match_val = match name
+      "Series Title" -> clean title
+      "Series TitleYear" ->
+        clean ((year.map (fn (y) = "$title ($y)")) ?? title)
+      "Series Year" -> (year.map (fn (y) = "$y")) ?? ""
+      "Release Year" -> (year.map (fn (y) = "$y")) ?? ""
+      _ -> return None
+    Some match_val
+  mut value = helper
+  segment (render n.series_folder value)
+
+## "Season 3" (or the specials folder for season 0).
+pub def season_folder n:Naming season:i64 -> String
+  if season == 0
+    return segment n.specials_folder
+  call_res = render n.season_folder fn (name:String, pad:i64)
+    helper = fn ()
+      max_val = 1
+      padded season (if (pad > max_val) == true then pad else max_val)
+    max_val_2 = 1
+    if ((name == "season")) == true then Some (padded season (if (pad > max_val_2) == true then pad else max_val_2)) else None
+  segment call_res
+
+pub struct MovieName
+  title: String
+  year: Option[i64]
+  quality_full: String
+  release_group: String
+  imdb: Option[String]
+  tmdb: Option[i64]
+  edition: String
+
+def movie_value m:MovieName name:String -> Option[String]
+  match_val = match name
+    "Movie Title" -> clean m.title
+    "Movie CleanTitle" -> (clean m.title).replace " " "."
+    "Movie TitleYear" ->
+      clean ((m.year.map (fn (y) = "${m.title} ($y)")) ?? m.title)
+    "Release Year" -> (m.year.map (fn (y) = "$y")) ?? ""
+    "Quality Full" -> m.quality_full
+    "Quality Title" -> (m.quality_full.split " ").first ?? ""
+    "Release Group" -> m.release_group
+    "ImdbId" -> m.imdb ?? ""
+    "imdb-id" -> m.imdb ?? ""
+    "TmdbId" -> (m.tmdb.map (fn (t) = "$t")) ?? ""
+    "tmdb-id" -> (m.tmdb.map (fn (t) = "$t")) ?? ""
+    "Edition Tags" -> m.edition
+    _ -> return None
+  Some match_val
+
+## "Star Trek - Insurrection (1998)".
+pub def movie_folder n:Naming m:MovieName -> String
+  segment (render n.movie_folder (fn (name, _) = movie_value m name))
+
+## "Star Trek - Insurrection (1998) Remux-2160p" (no extension).
+pub def movie_file n:Naming m:MovieName -> String
+  mut s = render n.movie_file (fn (name, _) = movie_value m name)
+  segment ((s.replace "()" "").replace "[]" "")
+
+def naming -> Naming
+  Naming { series_folder: "{Series Title}", season_folder: "Season {season}", specials_folder: "Specials", episode_standard: "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}", episode_daily: "{Series Title} - {Air-Date} - {Episode Title} {Quality Full}", episode_anime: "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}", multi_style: "prefixed_range", movie_folder: "{Movie Title} ({Release Year})", movie_file: "{Movie Title} ({Release Year}) {Quality Full}" }
+
+@test
+def test_like_the_library -> ()
+  mut n = naming
+  assert_eq (series_folder n "Star Trek: The Next Generation" (Some 1987)) "Star Trek - The Next Generation"
+  assert_eq (season_folder n 7) "Season 7"
+  mut e = EpisodeName { series_title: "Star Trek: The Next Generation", series_year: Some 1987, series_type: "standard", episodes: [(7, 25, "All Good Things... (1)", None, None), (7, 26, "All Good Things... (2)", None, None)], quality_full: quality_full "Bluray-1080p" "series" false false, release_group: "" }
+  assert_eq (episode_file n e) "Star Trek - The Next Generation - S07E25-E26 - All Good Things. Bluray-1080p"
+  mut m = MovieName { title: "Star Trek: Insurrection", year: Some 1998, quality_full: quality_full "Remux-2160p" "movie" false false, release_group: "", imdb: None, tmdb: None, edition: "" }
+  assert_eq (movie_folder n m) "Star Trek - Insurrection (1998)"
+  assert_eq (movie_file n m) "Star Trek - Insurrection (1998) Remux-2160p"
+  assert_eq (quality_full "HDTV-720p" "series" true false) "HDTV-720p Proper"
+
+test "like_the_library"
+  test_like_the_library
+
+@test
+def test_movie_ray_gunn_render -> ()
+  mut n = naming
+  mut m = MovieName { title: "Ray Gunn", year: Some 2026, quality_full: quality_full "WEBDL-1080p" "movie" false false, release_group: "FLUX", imdb: None, tmdb: None, edition: "" }
+  assert_eq (movie_folder n m) "Ray Gunn (2026)"
+  assert_eq (movie_file n m) "Ray Gunn (2026) WEBDL-1080p"
+
+test "movie_ray_gunn_render"
+  test_movie_ray_gunn_render
+

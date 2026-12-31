@@ -1,0 +1,464 @@
+## Auto-ported from about.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import sqlite
+import sqlx
+import axum
+import app_error
+import url
+import reqwest
+import indexers
+import acquire
+from auth import User
+from app_error import AppError
+from app_error import AppResult
+from axum import AxumPath
+from axum import State
+from axum import get
+from axum import Json
+from axum import Router
+from url import FormUrlEncoded, form_urlencoded
+
+def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+const TMDB: String = "https://api.themoviedb.org/3"
+const TMDB_IMG: String = "https://image.tmdb.org/t/p"
+const CINEMETA: String = "https://v3-cinemeta.strem.io"
+@derive(Debug, Default, Json)
+pub struct Person
+  name: String
+  ## The part they play, or their job.
+  role: String
+  image: Option[String]
+
+impl Person
+  pub def default -> Person
+    Person
+      name: ""
+      role: ""
+      image: None
+  pub def default_val -> Person = Person.default
+
+@derive(Debug, Default, Json)
+pub struct Rating
+  ## imdb, rotten_tomatoes, metacritic, tmdb
+  source: String
+  label: String
+  ## "8.4/10", "94%", "81/100"
+  value: String
+  url: Option[String]
+
+impl Rating
+  pub def default -> Rating
+    Rating
+      source: ""
+      label: ""
+      value: ""
+      url: None
+  pub def default_val -> Rating = Rating.default
+
+@derive(Debug, Default, Json)
+pub struct Provider
+  name: String
+  logo: Option[String]
+  ## stream (subscription), free, ads, rent, buy
+  kind: String
+
+impl Provider
+  pub def default -> Provider
+    Provider
+      name: ""
+      logo: None
+      kind: ""
+  pub def default_val -> Provider = Provider.default
+
+@derive(Debug, Default, Json)
+pub struct About
+  cast: Array[Person]
+  ## Directors (movies) or creators (shows).
+  makers: Array[Person]
+  writers: Array[String]
+  ratings: Array[Rating]
+  providers: Array[Provider]
+  ## JustWatch's page for where to watch it (from TMDB).
+  providers_link: Option[String]
+  region: String
+  awards: String
+  country: String
+  ## The show's network ("Netflix", "HBO") or the movie's studio.
+  network: String
+  trailer: Option[String]
+  ## What would add more: "tmdb" (cast photos, where to watch), "omdb" (Rotten Tomatoes, Metacritic).
+  missing_keys: Array[String]
+
+impl About
+  pub def default -> About
+    About
+      cast: []
+      makers: []
+      writers: []
+      ratings: []
+      providers: []
+      providers_link: None
+      region: ""
+      awards: ""
+      country: ""
+      network: ""
+      trailer: None
+      missing_keys: []
+  pub def default_val -> About = About.default
+
+pub def routes -> Router[AppState]
+  (Router.new.route "/api/titles/{id}/about" (get about)).route "/api/keys/check" (axum.post check_key)
+
+@derive(FromJson)
+struct KeyCheck
+  ## tmdb or omdb
+  service: String
+  key: String
+
+## Whether a TMDB or OMDb key works (the setup guides check before saving).
+def check_key _owner:Owner arg:Json[KeyCheck] -> AppResult[Json[String]]
+  mut k = arg.inner
+  mut key = k.key.trim
+  if key.is_empty
+    return Err (app_error.bad "Paste the key first.")
+  if key.starts_with "eyJ"
+    return Err (app_error.bad "That's TMDB's long Read Access Token: use the short API Key above it on the same page.")
+  mut enc: String = form_urlencoded.byte_serialize key.bytes
+  match_val = match k.service
+    "tmdb" -> ("$TMDB/configuration?api_key=$enc", "TMDB")
+    "omdb" -> ("https://www.omdbapi.com/?i=tt0111161&apikey=$enc", "OMDb")
+    _ -> return Err (app_error.bad "Which service?")
+  mut (url, name) = match_val
+  mut res = ((HTTP.get url).send.map_err (fn (e) = app_error.bad "Couldn't reach $name: ${e.without_url}"))?
+  mut status = res.status
+  mut body: json.Json = res.json ?? json.null_val
+  if k.service == "omdb"
+    if ((body.get_opt "Response").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some "True")
+      return Ok (Json "The OMDb key works.")
+    mut why = s body "Error"
+    if why.to_lower.contains "not activated"
+      return Err (app_error.bad "OMDb hasn't activated this key yet: click the link in the email OMDb sent, then try again.")
+    return Err (app_error.bad (if (why.is_empty) == true then "OMDb didn't accept that key." else "OMDb says: $why"))
+  if status.is_success
+    Ok (Json "The TMDB key works.")
+  else
+    Err (app_error.bad "TMDB didn't accept that key. Copy the API Key from themoviedb.org › Settings › API (the short one).")
+
+static mut HTTP: Client = ((reqwest.Client.builder.user_agent indexers.USER_AGENT).timeout (10 * 1000)).build.expect "HTTP client"
+static mut CACHE: Mutex[Dict[String, (i64, json.Json)]] = Mutex.new (Dict {})
+def get_json url:String -> Option[json.Json]
+  if let Some((mut at, mut v)) = CACHE.with_lock (fn (guard) = guard.get url)
+    if (os_monotonic_ms - at) < (86400 * 1000)
+      return Some v
+  mut v: json.Json = (((HTTP.get url).send.ok?).error_for_status.ok?).json.ok?
+  lock = CACHE
+  mut c = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store c
+      lock.unlock
+  if c.length > 2000
+    c.clear
+  c.insert url (os_monotonic_ms, v)
+  Some v
+
+def s v:json.Json k:String -> String
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+def strings v:json.Json k:String -> Array[String]
+  match v.get_opt k
+    Some(json.Json.Array(mut a)) ->
+      a.filter_map fn (x)
+        x.as_str.map (fn (_s) = "$_s")
+    Some(json.Json.String(mut t)) -> ((t.split ",").map (fn (x) = x.trim)).filter (fn (x) = not x.is_empty)
+    _ -> []
+
+pub def extract_watch_providers v:json.Json region:String -> (Option[String], Array[Provider])
+  mut link: Option[String] = None
+  mut providers: Array[Provider] = []
+  if let Some(p) = (((v.get_opt "watch/providers").and_then (fn (x:json.Json) = x.get_opt "results")).and_then (fn (x:json.Json) = x.get_opt region))
+    link = (Some (s p "link")).filter (fn (l:String) = not l.is_empty)
+    for (mut key, mut kind) in [("flatrate", "stream"), ("free", "free"), ("ads", "ads"), ("rent", "rent"), ("buy", "buy")]
+      for x in ((p.get_opt key).and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+        mut name = s x "provider_name"
+        if (not name.is_empty) and (not (providers.any (fn (q:Provider) = q.name == name)))
+          providers.push (Provider { name: name, kind: kind, logo: ((Some (s x "logo_path")).filter (fn (l:String) = not l.is_empty)).map (fn (l:String) = "$TMDB_IMG/w92$l") })
+  (link, providers)
+
+def radarr_headshot p:json.Json -> Option[String]
+  if let Some(imgs_j) = p.get_opt "Images"
+    if let Some(imgs) = imgs_j.as_array
+      mut idx: i64 = 0
+      while idx < imgs.length
+        if (s imgs[idx] "CoverType") == "Headshot"
+          u = (s imgs[idx] "Url").replace "/original/" "/w185/"
+          if not u.is_empty
+            return Some u
+          return None
+        idx += 1
+  None
+
+def first_arr_str v:json.Json arr_key:String field_key:String -> Option[String]
+  if let Some(aj) = v.get_opt arr_key
+    if let Some(arr) = aj.as_array
+      if not arr.is_empty
+        val = s arr[0] field_key
+        if not val.is_empty
+          return Some val
+  None
+
+def first_arr_i64 v:json.Json arr_key:String field_key:String -> Option[i64]
+  if let Some(aj) = v.get_opt arr_key
+    if let Some(arr) = aj.as_array
+      if not arr.is_empty
+        if let Some(fv) = arr[0].get_opt field_key
+          return fv.as_i64
+  None
+
+def about arg:State[AppState] _user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[About]]
+  mut state = arg.inner
+  mut id = arg_2.inner
+  opt_val = (((sqlx.query_scalar "SELECT kind FROM titles WHERE id = ?").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
+  mut kind: String = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err AppError.NotFound)?
+  mut ids: Array[(String, String)] = (((sqlx.query_as "SELECT kind, value FROM external_ids WHERE title_id = ?").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+  helper = fn (k:String)
+    (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+  mut movie = kind == "movie"
+  mut imdb = do
+    mut k: String = "imdb"
+    (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+  mut tmdb_key = state.settings.text "tmdb.api_key"
+  mut omdb_key = state.settings.text "omdb.api_key"
+  mut region = do
+    mut r = state.settings.text "metadata.region"
+    if r.trim.is_empty
+      "US"
+    else
+      r.trim.to_upper
+  mut out = About { cast: [], makers: [], writers: [], ratings: [], providers: [], providers_link: None, region: region, awards: "", country: "", network: "", trailer: None, missing_keys: [] }
+  if let Some(mut imdb) = imdb
+    formatted = if (movie) == true then "movie" else "series"
+    if let Some(mut m) = (get_json "$CINEMETA/meta/$formatted/$imdb.json").and_then (fn (v:json.Json) = v.get_opt "meta")
+      out.cast = (strings m "cast").map (fn (n:String) = Person { name: n, role: "", image: None })
+      out.makers = (strings m "director").map (fn (n:String) = Person { name: n, role: "Director", image: None })
+      out.writers = strings m "writer"
+      out.awards = s m "awards"
+      out.country = s m "country"
+      out.trailer = first_arr_str m "trailers" "source"
+      mut r = s m "imdbRating"
+      if not r.is_empty
+        out.ratings.push (Rating { source: "imdb", label: "IMDb", value: "$r/10", url: Some "https://www.imdb.com/title/$imdb/" })
+  if (movie and true)
+    mut radarr = acquire.metadata.radarr_api state
+    mut url = do
+      arg_val = do
+        mut k: String = "tmdb"
+        (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+      match (arg_val, imdb)
+        (Some(mut t), _) -> Some "$radarr/v1/movie/$t"
+        (None, Some(mut i)) -> Some "$radarr/v1/movie/imdb/$i"
+        _ -> None
+    mut m = match url
+      Some(mut u) ->
+        get_json u
+      None -> None
+    mut m_val: Option[json.Json] = None
+    if let Some(mv_raw) = m
+      if mv_raw.is_array
+        at_val = mv_raw.at 0
+        if at_val.found
+          m_val = Some at_val
+      else
+        m_val = Some mv_raw
+    if let Some(mut m) = m_val
+      mut credits = (m.get_opt "Credits") ?? json.null_val
+      call_res = (((credits.get_opt "Cast").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.take 30).map fn (p:json.Json)
+        Person { name: s p "Name", role: s p "Character", image: radarr_headshot p }
+      mut cast: Array[Person] = call_res.filter (fn (p:Person) = not p.name.is_empty)
+      if not cast.is_empty
+        out.cast = cast
+      mut crew: Array[json.Json] = ((credits.get_opt "Crew").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+      mut directors: Array[Person] = (crew.filter (fn (p:json.Json) = (s p "Job") == "Director")).map fn (p:json.Json)
+        Person { name: s p "Name", role: "Director", image: radarr_headshot p }
+      if not directors.is_empty
+        out.makers = directors
+      call_res_2 = crew.filter fn (p:json.Json)
+        s p "Job" is "Screenplay" | "Writer" | "Story" | "Novel" | "Author"
+      mut writers: Array[String] = call_res_2.map (fn (p:json.Json) = s p "Name")
+      writers.dedup
+      if not writers.is_empty
+        out.writers = []
+        for w in writers
+          if not (out.writers.contains w)
+            out.writers.push w
+      out.network = s m "Studio"
+      if out.trailer.is_none
+        out.trailer = (Some (s m "YoutubeTrailerId")).filter (fn (t:String) = not t.is_empty)
+      mut r = (m.get_opt "MovieRatings") ?? json.null_val
+      helper_2 = fn (k:String)
+        (((r.get_opt k).and_then (fn (x:json.Json) = x.get_opt "Value")).and_then (fn (_jv:json.Json) = _jv.as_f64)).filter (fn (v) = v > 0.0)
+      mut val = helper_2
+      out.ratings.clear
+      target = do
+        mut k: String = "Imdb"
+        (((r.get_opt k).and_then (fn (x:json.Json) = x.get_opt "Value")).and_then (fn (_jv:json.Json) = _jv.as_f64)).filter (fn (v) = v > 0.0)
+      if (target.is_some)
+        mut v = (target.unwrap)
+        out.ratings.push (Rating { source: "imdb", label: "IMDb", value: "${_ben_fmt_float v 1}/10", url: imdb.map (fn (i) = "https://www.imdb.com/title/$i/") })
+      target_2 = do
+        mut k: String = "RottenTomatoes"
+        (((r.get_opt k).and_then (fn (x:json.Json) = x.get_opt "Value")).and_then (fn (_jv:json.Json) = _jv.as_f64)).filter (fn (v) = v > 0.0)
+      if (target_2.is_some)
+        mut v = (target_2.unwrap)
+        out.ratings.push (Rating { source: "rotten_tomatoes", label: "Rotten Tomatoes", value: "${_ben_fmt_float v 0}%", url: None })
+      target_3 = do
+        mut k: String = "Metacritic"
+        (((r.get_opt k).and_then (fn (x:json.Json) = x.get_opt "Value")).and_then (fn (_jv:json.Json) = _jv.as_f64)).filter (fn (v) = v > 0.0)
+      if (target_3.is_some)
+        mut v = (target_3.unwrap)
+        out.ratings.push (Rating { source: "metacritic", label: "Metacritic", value: "${_ben_fmt_float v 0}/100", url: None })
+      target_4 = do
+        mut k: String = "Tmdb"
+        (((r.get_opt k).and_then (fn (x:json.Json) = x.get_opt "Value")).and_then (fn (_jv:json.Json) = _jv.as_f64)).filter (fn (v) = v > 0.0)
+      if (target_4.is_some)
+        mut v = (target_4.unwrap)
+        arg_val_2 = do
+          mut k: String = "tmdb"
+          (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+        out.ratings.push (Rating { source: "tmdb", label: "TMDB", value: "${_ben_fmt_float (v * 10.0) 0}%", url: arg_val_2.map (fn (t) = "https://www.themoviedb.org/movie/$t") })
+  else
+    arg_val_3 = do
+      mut k: String = "tvdb"
+      (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    if let Some(mut tvdb) = arg_val_3
+      mut skyhook = acquire.metadata.skyhook state
+      if let Some(mut m) = get_json "$skyhook/v1/tvdb/shows/en/$tvdb"
+        call_res_3 = (((m.get_opt "actors").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.take 30).map fn (p:json.Json)
+          Person { name: s p "name", role: ((((s p "character").split "|").map (fn (_s) = _s.trim)).filter (fn (x) = not x.is_empty)).join ", ", image: (Some (s p "image")).filter (fn (u:String) = not u.is_empty) }
+        mut cast: Array[Person] = call_res_3.filter (fn (p:Person) = not p.name.is_empty)
+        if not cast.is_empty
+          out.cast = cast
+        out.network = ((Some (s m "originalNetwork")).filter (fn (n:String) = not n.is_empty)) ?? (s m "network")
+        call_res_4 = (m.pointer "/rating/value").and_then fn (v:json.Json)
+          call_res_5 = v.as_str.and_then fn (x:String)
+            parsed = x.parse[f64]
+            (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+          call_res_5.or_else (fn () = v.as_f64)
+        mut rating = call_res_4.filter (fn (v) = v > 0.0)
+        if let Some(mut v) = rating
+          out.ratings.retain (fn (r) = r.source != "tvdb")
+          out.ratings.push (Rating { source: "tvdb", label: "TVDB", value: "${_ben_fmt_float v 1}/10", url: Some "https://thetvdb.com/?tab=series&id=$tvdb" })
+  if tmdb_key.trim.is_empty
+    out.missing_keys.push "tmdb"
+  else
+    mut tmdb = do
+      mut k: String = "tmdb"
+      (ids.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    if tmdb.is_none
+      if let Some(mut imdb) = imdb
+        mut found = get_json "$TMDB/find/$imdb?external_source=imdb_id&api_key=$tmdb_key"
+        if let Some(f) = found
+          if let Some(fid) = first_arr_i64 f (if (movie) == true then "movie_results" else "tv_results") "id"
+            tmdb = Some "$fid"
+    if let Some(mut t) = tmdb
+      mut path = if (movie) == true then "movie" else "tv"
+      mut credits = if (movie) == true then "credits" else "aggregate_credits"
+      if let Some(mut v) = get_json "$TMDB/$path/$t?append_to_response=$credits,watch/providers&api_key=$tmdb_key"
+        mut c = (v.get_opt credits) ?? json.null_val
+        call_res_6 = (((c.get_opt "cast").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.take 20).map fn (p:json.Json)
+          Person { name: s p "name", role: if (movie) == true then (s p "character") else ((first_arr_str p "roles" "character") ?? ""), image: ((Some (s p "profile_path")).filter (fn (x:String) = not x.is_empty)).map (fn (x:String) = "$TMDB_IMG/w185$x") }
+        mut cast: Array[Person] = call_res_6.filter (fn (p:Person) = not p.name.is_empty)
+        if (not cast.is_empty) and (out.cast.all (fn (p:Person) = p.image.is_none))
+          out.cast = cast
+        helper_3 = fn (p:json.Json)
+          ((Some (s p "profile_path")).filter (fn (x:String) = not x.is_empty)).map (fn (x:String) = "$TMDB_IMG/w185$x")
+        mut makers: Array[Person] = do
+          if (movie and true)
+            (((c.get_opt "crew").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter (fn (p:json.Json) = (s p "job") == "Director")).map fn (p:json.Json)
+              arg_val_4 = do
+                mut p: json.Json = p
+                ((Some (s p "profile_path")).filter (fn (x:String) = not x.is_empty)).map (fn (x:String) = "$TMDB_IMG/w185$x")
+              Person { name: s p "name", role: "Director", image: arg_val_4 }
+          else
+            ((v.get_opt "created_by").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.map fn (p:json.Json)
+              arg_val_5 = do
+                mut p: json.Json = p
+                ((Some (s p "profile_path")).filter (fn (x:String) = not x.is_empty)).map (fn (x:String) = "$TMDB_IMG/w185$x")
+              Person { name: s p "name", role: "Creator", image: arg_val_5 }
+        if (not makers.is_empty) and (out.makers.is_empty or (not movie))
+          out.makers = makers
+        if movie and out.writers.is_empty
+          call_res_7 = ((c.get_opt "crew").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter fn (p:json.Json)
+            s p "department" is "Writing"
+          out.writers = call_res_7.map (fn (p:json.Json) = s p "name")
+          out.writers.dedup
+        mut vote = ((v.get_opt "vote_average").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0
+        if (vote > 0.0) and (not (out.ratings.any (fn (r:Rating) = r.source == "tmdb")))
+          out.ratings.push (Rating { source: "tmdb", label: "TMDB", value: "${_ben_fmt_float (vote * 10.0) 0}%", url: Some "https://www.themoviedb.org/$path/$t" })
+        (wp_link, wp_list) = extract_watch_providers v region
+        if wp_link.is_some or (not wp_list.is_empty)
+          out.providers_link = wp_link
+          for wp in wp_list
+            if not (out.providers.any (fn (q:Provider) = q.name == wp.name))
+              out.providers.push wp
+  if omdb_key.trim.is_empty
+    out.missing_keys.push "omdb"
+  elif let Some(mut imdb) = imdb
+    if let Some(mut v) = get_json "https://www.omdbapi.com/?i=$imdb&apikey=$omdb_key"
+      for r in ((v.get_opt "Ratings").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+        mut (src, val) = (s r "Source", s r "Value")
+        match_val = match src
+          "Rotten Tomatoes" -> ("rotten_tomatoes", "Rotten Tomatoes", None)
+          "Metacritic" -> ("metacritic", "Metacritic", None)
+          _ -> continue
+        mut (key, label, url) = match_val
+        if not (out.ratings.any (fn (x:Rating) = x.source == key))
+          out.ratings.push (Rating { source: key, label: label, value: val, url: url })
+      if out.awards.is_empty
+        out.awards = (s v "Awards").replace "N/A" ""
+  Ok (Json out)
+
+@test
+def test_extract_watch_providers_slash_key -> ()
+  sample = "{\"id\":123,\"watch/providers\":{\"results\":{\"US\":{\"link\":\"https://www.themoviedb.org/movie/123/watch\",\"flatrate\":[{\"provider_name\":\"Netflix\",\"logo_path\":\"/nf.jpg\"}],\"rent\":[{\"provider_name\":\"Apple TV\",\"logo_path\":\"/atv.jpg\"},{\"provider_name\":\"Netflix\",\"logo_path\":\"/nf.jpg\"}]}}}}"
+  v = (json.try_parse sample).unwrap
+  (link, provs) = extract_watch_providers v "US"
+  assert_eq link (Some "https://www.themoviedb.org/movie/123/watch")
+  assert_eq provs.length 2
+  assert_eq provs[0].name "Netflix"
+  assert_eq provs[0].kind "stream"
+  assert_eq provs[0].logo (Some "$TMDB_IMG/w92/nf.jpg")
+  assert_eq provs[1].name "Apple TV"
+  assert_eq provs[1].kind "rent"
+  (missing_link, missing_provs) = extract_watch_providers v "GB"
+  assert missing_link.is_none
+  assert missing_provs.is_empty
+
+test "extract_watch_providers_slash_key"
+  test_extract_watch_providers_slash_key
+

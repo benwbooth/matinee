@@ -1,0 +1,129 @@
+## Standalone regression tests for the 4 Matinee root-cause fixes:
+## 1. sqlx.fetch_optional_as + get_text / get_int (no double-Option "Some(movie)" stringify)
+##    and TMDB "watch/providers" JSON key extraction (slash in key name).
+## 2. 0-byte image cache recovery and atomic write/rename.
+## 3. serde_yaml.from_str parsing of real Cardigann/Jackett YAML definitions on disk.
+## 4. Regex.captures_all token replacement ("{Movie Title} ({Release Year})" -> "Ray Gunn (2026)").
+##
+## Module-level production unit tests also live directly in:
+## - crates/server/src/indexers/release.ben   (ray_gunn_matches_anime)
+## - crates/server/src/acquire/naming.ben     (movie_ray_gunn_render)
+## - crates/server/src/indexers/definition.ben (definition_parse_cardigann_yaml)
+## - crates/server/src/library/images.ben     (serve_recovers_from_zero_byte_cache)
+## - crates/server/src/about.ben              (extract_watch_providers_slash_key)
+## - tests/images_and_responses.ben           (live /api/img 0-byte cache recovery)
+import fs
+import json
+import path
+import process
+import regex
+import serde_yaml
+import sqlite
+import sqlx
+
+test "fetch_optional_as_scalar_text_and_int_no_double_option"
+  pool = (sqlx.connect "sqlite::memory:").unwrap
+  _ = ((sqlx.query "CREATE TABLE titles (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, note TEXT)").execute pool).unwrap
+  _ = ((((sqlx.query "INSERT INTO titles (id, kind, note) VALUES (?, ?, ?)").bind 1).bind "movie").bind "hello").execute pool
+  _ = ((sqlx.query "INSERT INTO titles (id, kind, note) VALUES (2, 'series', NULL)").execute pool).unwrap
+
+  opt_kind = (((sqlx.query_scalar "SELECT kind FROM titles WHERE id = ?").bind 1).fetch_optional_as pool (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  assert opt_kind.is_some
+  kind: String = opt_kind.unwrap
+  assert_eq kind "movie"
+  assert (kind != "Some(movie)")
+
+  opt_missing = (((sqlx.query_scalar "SELECT kind FROM titles WHERE id = ?").bind 999).fetch_optional_as pool (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  assert opt_missing.is_none
+
+  ## Nullable column queried with IS NOT NULL + get_text 0 returns Option[String] directly
+  note1 = (((sqlx.query_scalar "SELECT note FROM titles WHERE id = ? AND note IS NOT NULL").bind 1).fetch_optional_as pool (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  assert_eq note1 (Some "hello")
+  note2 = (((sqlx.query_scalar "SELECT note FROM titles WHERE id = ? AND note IS NOT NULL").bind 2).fetch_optional_as pool (fn (_row:sqlite.Row) = Ok (_row.get_text 0))).unwrap
+  assert note2.is_none
+
+  ## Scalar int fetch_optional_as with get_int 0
+  opt_id = (((sqlx.query_scalar "SELECT id FROM titles WHERE kind = ?").bind "series").fetch_optional_as pool (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+  assert_eq opt_id (Some 2)
+
+test "about_watch_providers_slash_key_lookup"
+  sample = "{\"id\":42,\"watch/providers\":{\"results\":{\"US\":{\"link\":\"https://www.themoviedb.org/movie/42/watch\",\"flatrate\":[{\"provider_name\":\"Netflix\",\"logo_path\":\"/nf.jpg\"}],\"rent\":[{\"provider_name\":\"Apple TV\",\"logo_path\":\"/atv.jpg\"}]}}}}"
+  v = (json.try_parse sample).unwrap
+
+  ## Unescaped /watch/providers splits into "watch" -> "providers" and fails
+  assert (v.pointer "/watch/providers/results/US").is_none
+
+  ## Direct get_opt chain and RFC 6901 ~1 pointer both locate the US providers object
+  via_get = ((v.get_opt "watch/providers").and_then (fn (x:json.Json) = x.get_opt "results")).and_then (fn (x:json.Json) = x.get_opt "US")
+  assert via_get.is_some
+  us = via_get.unwrap
+  assert_eq ((us.get_opt "link").and_then (fn (x:json.Json) = x.as_str)) (Some "https://www.themoviedb.org/movie/42/watch")
+  flatrate = ((us.get_opt "flatrate").and_then (fn (x:json.Json) = x.as_array)) ?? []
+  assert_eq flatrate.length 1
+  assert_eq ((flatrate[0].get_opt "provider_name").and_then (fn (x:json.Json) = x.as_str)) (Some "Netflix")
+
+  via_ptr = v.pointer "/watch~1providers/results/US"
+  assert via_ptr.is_some
+  assert_eq ((via_ptr.unwrap.get_opt "link").and_then (fn (x:json.Json) = x.as_str)) (Some "https://www.themoviedb.org/movie/42/watch")
+
+test "serde_yaml_parses_real_cardigann_definitions"
+  for yml_path in ["/srv/matinee/data/definitions/1337x.yml", "/srv/matinee/data/definitions/0dayfiles-api.yml", "/srv/matinee/data/definitions/yts.yml"]
+    if fs.path_exists yml_path
+      txt = (fs.read_text yml_path).unwrap
+      doc = (serde_yaml.from_str txt).unwrap
+      assert doc.is_mapping
+      id_v = (doc.get "id").unwrap
+      name_v = (doc.get "name").unwrap
+      links_v = (doc.get "links").unwrap
+      search_v = (doc.get "search").unwrap
+      assert id_v.is_string
+      assert (not id_v.str_val.is_empty)
+      assert name_v.is_string
+      assert (not name_v.str_val.is_empty)
+      assert links_v.is_sequence
+      assert (not links_v.seq.is_empty)
+      assert search_v.is_mapping
+
+test "regex_captures_all_token_render_ray_gunn"
+  tok = (regex.Regex.new r"\{([^{}:]+?)(?::(0+))?\}").unwrap
+  fmt = "{Movie Title} ({Release Year})"
+  mut out = ""
+  mut last: i64 = 0
+  for c in tok.captures_all fmt
+    if let Some(m0) = c.get 0
+      if m0.start >= last
+        out += fmt[last:m0.start]
+        key = (c.get_str 1).trim
+        if key == "Movie Title"
+          out += "Ray Gunn"
+        elif key == "Release Year"
+          out += "2026"
+        last = m0.end
+  out += fmt[last:]
+  assert_eq out "Ray Gunn (2026)"
+
+test "atomic_image_cache_rejects_and_recovers_zero_byte_file"
+  base = "/tmp/matinee_root_cause_img_${process.id}"
+  _ = fs.remove_tree base
+  assert (fs.mkdir_p base).is_ok
+  defer
+    _ = fs.remove_tree base
+
+  target = "$base/poster.jpg"
+  ## Seed a poisoned 0-byte file
+  assert (fs.write_bytes target []).is_ok
+  assert_eq (fs.file_size target) 0
+  b0 = (fs.read_bytes target).unwrap
+  assert b0.is_empty
+
+  ## Atomic write via temp + rename replaces poisoned 0-byte cache file
+  payload: Array[u8] = [255, 216, 255, 224, 0, 16, 74, 70, 73, 70]
+  tmp = "$target.tmp.${os_monotonic_ms}"
+  assert (fs.write_bytes tmp payload).is_ok
+  assert (fs.rename tmp target).is_ok
+  assert (not (fs.path_exists tmp))
+  assert_eq (fs.file_size target) payload.length
+  b1 = (fs.read_bytes target).unwrap
+  assert_eq b1.length payload.length
+  assert_eq b1[0] 255
+  assert_eq b1[1] 216

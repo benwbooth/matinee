@@ -1,0 +1,373 @@
+## Auto-ported from sports.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import sqlite
+import sqlx
+import regex
+import naming
+import indexers
+import library
+from indexers import release
+from library.app_import import Arr
+from regex import Regex
+
+def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+static mut PPV: Regex = (Regex.new r"(?i)^ufc\s+(\d{2,4})\b").unwrap
+static mut FIGHT_NIGHT: Regex = (Regex.new r"(?i)\bufc\s+fight\s+night\s+(\d{1,4})\b|\bufc\s+fn\s+(\d{1,4})\b").unwrap
+static mut ON_NETWORK: Regex = (Regex.new r"(?i)\bufc\s+on\s+(espn|abc|fox|fx|paramount)\+?\s+(\d{1,4})\b").unwrap
+static mut DWCS: Regex = (Regex.new r"(?i)\b(?:dana\s+whites?\s+contender\s+series|dwcs)\b").unwrap
+static mut WEEK: Regex = (Regex.new r"(?i)\b(?:week|w)\s*(\d{1,2})\b|\bS\d{1,2}E(\d{1,2})\b").unwrap
+static mut DATE: Regex = (Regex.new r"\b((?:19|20)\d{2})[.\- _](\d{2})[.\- _](\d{2})\b").unwrap
+static mut EARLY: Regex = (Regex.new r"(?i)\bearly[\s._-]*prelims?\b").unwrap
+static mut PRELIMS: Regex = (Regex.new r"(?i)\bprelims?\b|\bpreliminary\b").unwrap
+static mut MAIN: Regex = (Regex.new r"(?i)\bmain[\s._-]*(?:card|event)\b|\bmain[\s._-]*show\b").unwrap
+static mut POST: Regex = (Regex.new r"(?i)\bpost[\s._-]*(?:show|fight)\b").unwrap
+static mut SPORTARR_ID: Regex = (Regex.new r"\{?sportarr-(ev-\d+)\}?").unwrap
+## ppv, fightnight, dwcs or other, from the event's title.
+pub def event_type title:String -> String
+  if ((FIGHT_NIGHT.is_match title) or (ON_NETWORK.is_match title)) or (title.to_lower.contains "fight night")
+    "fightnight"
+  elif PPV.is_match title
+    "ppv"
+  elif DWCS.is_match title
+    "dwcs"
+  else
+    "other"
+
+## The card parts an event has, in order (part numbers count from 1).
+pub def parts_of event_type:String -> Array[String]
+  match event_type
+    "ppv" ->
+      ["Early Prelims", "Prelims", "Main Card"]
+    "fightnight" ->
+      ["Prelims", "Main Card"]
+    _ ->
+      []
+
+pub def part_number event_type:String part:String -> Option[i64]
+  ((parts_of event_type).position (fn (p) = p.eq_ignore_ascii_case part)).map (fn (i) = (trunc_i64 i) + 1)
+
+## Which card part a release is ("" = the whole event).
+pub def part_of_release title:String -> String
+  mut t = (title.replace "." " ").replace "_" " "
+  if EARLY.is_match t
+    "Early Prelims"
+  elif PRELIMS.is_match t
+    "Prelims"
+  elif MAIN.is_match t
+    "Main Card"
+  elif POST.is_match t
+    "Post Show"
+  else
+    ""
+
+## The event's own key in a title: ("ppv", 329), ("fightnight", 285), ("espn", 70).
+def event_key title:String -> Option[(String, i64)]
+  mut t = (title.replace "." " ").replace "_" " "
+  if let Some(mut c) = FIGHT_NIGHT.captures t
+    call_res = ((c.get 1).or_else (fn () = (c.get 2))).and_then fn (m)
+      parsed = m.parse[i64]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+    return call_res.map (fn (n) = ("fightnight", n))
+  if let Some(mut c) = ON_NETWORK.captures t
+    parsed_2 = c[2].parse[i64]
+    return (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok.map (fn (n) = (c[1].to_lower, n))
+  if let Some(mut c) = PPV.captures t.trim
+    parsed_3 = c[1].parse[i64]
+    return ((if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error").ok.filter (fn (n) = (n < 1900) or (n > 2100))).map (fn (n) = ("ppv", n))
+  None
+
+## Fighters' names without accents ("Procházka" is "Prochazka" in releases).
+def fold s:String -> String
+  call_res = (_ben_utf8_chars s).map fn (c:String)
+    match c
+      "á" -> "a"
+      "à" -> "a"
+      "â" -> "a"
+      "ä" -> "a"
+      "ã" -> "a"
+      "å" -> "a"
+      "ā" -> "a"
+      "ç" -> "c"
+      "č" -> "c"
+      "ć" -> "c"
+      "é" -> "e"
+      "è" -> "e"
+      "ê" -> "e"
+      "ë" -> "e"
+      "ě" -> "e"
+      "ē" -> "e"
+      "í" -> "i"
+      "ì" -> "i"
+      "î" -> "i"
+      "ï" -> "i"
+      "ñ" -> "n"
+      "ń" -> "n"
+      "ň" -> "n"
+      "ó" -> "o"
+      "ò" -> "o"
+      "ô" -> "o"
+      "ö" -> "o"
+      "õ" -> "o"
+      "ø" -> "o"
+      "ú" -> "u"
+      "ù" -> "u"
+      "û" -> "u"
+      "ü" -> "u"
+      "ů" -> "u"
+      "ý" -> "y"
+      "ÿ" -> "y"
+      "š" -> "s"
+      "ś" -> "s"
+      "ž" -> "z"
+      "ź" -> "z"
+      "ż" -> "z"
+      "ř" -> "r"
+      "ł" -> "l"
+      "đ" -> "d"
+      "ď" -> "d"
+      "ť" -> "t"
+      "ğ" -> "g"
+      _ ->
+        mut other = c
+        other
+  call_res.string.join ""
+
+## A league's event, as the matcher sees it.
+pub struct Event
+  id: i64
+  title: String
+  date: Option[String]
+
+## Which event a release is for: by number (UFC 329, Fight Night 285, on ESPN
+## 70), then by date, then by the fighters' names ("McGregor vs Holloway").
+pub def match_event release_title:String league:String events:Array[Event] -> Option[Event]
+  mut t = (release_title.replace "." " ").replace "_" " "
+  mut norm = release.normalize t
+  if (not (norm.starts_with (release.normalize league))) and (not (DWCS.is_match t))
+    return None
+  mut key = event_key t
+  if let Some(mut key) = key
+    if let Some(mut e) = events.find (fn (e:Event) = (event_key e.title) == (Some key))
+      return Some e
+  mut unnumbered: Array[Event] = events.filter (fn (e:Event) = key.is_none or (event_key e.title).is_none)
+  mut events = unnumbered
+  if DWCS.is_match t
+    call_res = (WEEK.captures t).and_then fn (c)
+      (c.get 1).or_else (fn () = (c.get 2))
+    mut week = call_res.and_then fn (m)
+      parsed = m.parse[i64]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+    mut year = ((DATE.captures t).map (fn (c) = c[1])).or_else fn ()
+      ((Regex.new r"\b(20\d{2})\b").unwrap.captures t).map (fn (c) = c[1])
+    call_res_2 = (events.filter (fn (e:Event) = DWCS.is_match e.title)).find fn (e:Event)
+      call_res_3 = (WEEK.captures e.title).and_then fn (c)
+        (c.get 1).or_else (fn () = (c.get 2))
+      mut ew = call_res_3.and_then fn (m)
+        parsed_2 = m.parse[i64]
+        (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+      mut cond = (ew.is_some and (ew == week))
+      if cond
+        cond = year.is_none_or fn (y)
+          e.date.is_some_and (fn (d:String) = d.starts_with y)
+      cond
+    return call_res_2
+  if let Some(mut c) = DATE.captures t
+    mut date = "${c[1]}-${c[2]}-${c[3]}"
+    target = events.find fn (e:Event)
+      e.date.is_some_and (fn (d:String) = d.starts_with date)
+    if (target.is_some)
+      mut e = (target.unwrap)
+      return Some e
+  mut vs = (Regex.new r"(?i)([a-z]+)\s+vs?\s+([a-z]+)").unwrap
+  mut pair = ((vs.captures (fold norm)).map (fn (c) = (c[1], c[2])))?
+  events.find fn (e:Event)
+    (vs.captures (fold (release.normalize e.title))).is_some_and (fn (c) = (c[1] == pair.0) and (c[2] == pair.1))
+
+## Search words for an event: "UFC 329" / "UFC Fight Night 285", or the title.
+pub def search_terms event_title:String -> Array[String]
+  mut t = (event_title.replace "." " ").replace "_" " "
+  mut out: Array[String] = []
+  match event_key t
+    Some((mut k, mut n)) if k == "ppv" -> out.push "UFC $n"
+    Some((mut k, mut n)) if k == "fightnight" -> out.push "UFC Fight Night $n"
+    Some((mut k, mut n)) -> out.push "UFC on ${k.to_upper} $n"
+    None -> ()
+    _ -> ()
+  mut words = indexers.search_words event_title
+  if not (out.contains words)
+    out.push words
+  out
+
+## Sportarr's event id written in a file name ("{sportarr-ev-1662647}").
+pub def sportarr_id_in name:String -> Option[String]
+  (SPORTARR_ID.captures name).map (fn (c) = c[1])
+
+## Sportarr's naming settings.
+pub struct SportsNaming
+  league_folder: String
+  season_folder: String
+  file: String
+
+impl SportsNaming
+  pub def from_settings state:AppState -> SportsNaming
+    SportsNaming { league_folder: state.settings.text "naming.sports_league_folder", season_folder: state.settings.text "naming.sports_season_folder", file: state.settings.text "naming.sports_file" }
+
+
+pub struct EventName
+  league: String
+  season: i64
+  episode: i64
+  part_number: Option[i64]
+  event_title: String
+  quality_full: String
+  event_id: Option[String]
+
+## "UFC - S2026E26 - pt3 - UFC 329 McGregor vs Holloway 2 - WEBDL-1080p - {sportarr-ev-1662647}"
+pub def event_file n:SportsNaming e:EventName -> String
+  mut token = (Regex.new r"\{([^{}]+)\}").unwrap
+  mut out = ""
+  mut last: i64 = 0
+  for c in token.captures_all n.file
+    if let Some(m0) = c.get 0
+      if m0.start >= last
+        out += n.file[last:m0.start]
+        scrutinee = (c.get_str 1).trim
+        match_val = match scrutinee
+          "Series" -> naming.clean e.league
+          "League" -> naming.clean e.league
+          "Season" -> "S${e.season}"
+          "Episode" -> "E${_ben_fmt_dec (e.episode as i64) 2}"
+          "Part" -> (e.part_number.map (fn (p) = " - pt$p")) ?? ""
+          "Event Title" -> naming.clean e.event_title
+          "Quality Full" -> e.quality_full
+          "Sportarr Id" -> (e.event_id.map (fn (i:String) = "{sportarr-$i}")) ?? ""
+          _ -> ""
+        out += match_val
+        last = m0.end
+  out += n.file[last:]
+  out = (Regex.new r"\s{2,}").unwrap.replace_all out " "
+  mut cur = out.trim
+  while (cur.ends_with " ") or (cur.ends_with "-")
+    cur = cur[0:(cur.length - 1)]
+  cur.trim
+
+pub def season_folder n:SportsNaming season:i64 -> String
+  n.season_folder.replace "{Season}" "$season"
+
+## Reads Sportarr's own event and file data (event ids, card parts, part
+## files) onto the league and events imported through its Sonarr-style API.
+pub def enrich_from_sportarr state:AppState -> Result[i64, String]
+  let Some(mut arr) = (Arr.new state "sportarr")? else
+    return Ok 0
+  mut leagues = (arr.get_raw "api/leagues")?
+  mut n = 0
+  for l in leagues.as_array.flatten
+    mut lid = ((l.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+    mut title_id: Option[i64] = (((sqlx.query_scalar "SELECT id FROM titles WHERE source = 'sportarr' AND source_id = ?").bind lid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+    let Some(mut title_id) = title_id else
+      continue
+    (((((sqlx.query "UPDATE titles SET monitored_parts = ?, event_types = ? WHERE id = ?").bind (((l.get_opt "monitoredParts").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).bind (((l.get_opt "monitoredEventTypes").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")).bind title_id).execute state.db)?
+    mut events = (arr.get_raw "api/events?leagueId=$lid")?
+    for e in events.as_array.flatten
+      mut eid = ((e.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0
+      mut title = ((e.get_opt "title").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+      mut ep: Option[i64] = ((((sqlx.query_scalar "SELECT id FROM episodes WHERE title_id = ? AND source_id = ?").bind title_id).bind eid).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
+      let Some(mut ep) = ep else
+        continue
+      ((((((sqlx.query "UPDATE episodes SET event_id = ?, event_type = ?, monitored_parts = ? WHERE id = ?").bind ((e.get_opt "externalId").and_then (fn (_jv:json.Json) = _jv.as_str))).bind (event_type title)).bind ((e.get_opt "monitoredParts").and_then (fn (_jv:json.Json) = _jv.as_str))).bind ep).execute state.db)?
+      for f in ((e.get_opt "files").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten
+        mut path = library.app_import.map_path state (((f.get_opt "filePath").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")
+        (((((((sqlx.query "UPDATE media_files SET episode_id = ?, title_id = ?, part = ?, part_number = ? WHERE path = ?").bind ep).bind title_id).bind ((f.get_opt "partName").and_then (fn (_jv:json.Json) = _jv.as_str))).bind ((f.get_opt "partNumber").and_then (fn (_jv:json.Json) = _jv.as_i64))).bind path).execute state.db)?
+      n += 1
+  Ok n
+
+@test
+def test_ufc_events_and_parts -> ()
+  mut events = [Event { id: 1, title: "UFC 329 McGregor vs Holloway 2", date: Some "2026-07-11" }, Event { id: 2, title: "UFC Fight Night 285 Hernandez vs Rodrigues", date: Some "2026-08-22" }, Event { id: 3, title: "Dana Whites Contender Series season 10 Week 6", date: Some "2026-09-16" }, Event { id: 4, title: "UFC on ESPN 70 Smith vs Jones", date: Some "2026-10-03" }]
+  helper = fn (t:String)
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  arg_val = do
+    mut t: String = "UFC.329.McGregor.vs.Holloway.2.Main.Card.1080p.WEB-DL.H264-nVa"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val (Some 1)
+  arg_val_2 = do
+    mut t: String = "UFC Fight Night 285 Prelims 720p WEB h264-VERUM"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val_2 (Some 2)
+  arg_val_3 = do
+    mut t: String = "UFC on ESPN 70 Main Card 1080p"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val_3 (Some 4)
+  arg_val_4 = do
+    mut t: String = "UFC.2026.07.11.McGregor.vs.Holloway.1080p"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val_4 (Some 1)
+  arg_val_5 = do
+    mut t: String = "Dana Whites Contender Series 2026 Week 6 1080p WEB"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val_5 (Some 3)
+  arg_val_6 = do
+    mut t: String = "UFC 330 Somebody vs Else 1080p"
+    (match_event t "UFC" events).map (fn (e:Event) = e.id)
+  assert_eq arg_val_6 None
+  mut espn = [Event { id: 5, title: "UFC Fight Night Procházka vs Stirling", date: Some "2026-11-21" }]
+  assert_eq ((match_event "UFC.Fight.Night.294.Prochazka.vs.Stirling.Main.Card.1080p" "UFC" espn).map (fn (e:Event) = e.id)) (Some 5)
+  assert_eq (event_type "UFC Fight Night Procházka vs Stirling") "fightnight"
+  assert_eq (part_of_release "UFC.329.Early.Prelims.1080p") "Early Prelims"
+  assert_eq (part_of_release "UFC 329 Prelims 1080p") "Prelims"
+  assert_eq (part_of_release "UFC.329.McGregor.vs.Holloway.Main.Card.1080p") "Main Card"
+  assert_eq (part_of_release "UFC 329 McGregor vs Holloway 1080p") ""
+  assert_eq (part_number "ppv" "Main Card") (Some 3)
+  assert_eq (part_number "fightnight" "Main Card") (Some 2)
+  assert_eq (event_type "UFC Fight Night 285 Hernandez vs Rodrigues") "fightnight"
+  assert_eq (event_type "UFC 329 McGregor vs Holloway 2") "ppv"
+  assert_eq (search_terms "UFC 329 McGregor vs Holloway 2")[0] "UFC 329"
+  assert_eq (sportarr_id_in "UFC - S2026E26 - pt3 - UFC 329 … - {sportarr-ev-1662647}") (Some "ev-1662647")
+  mut n = SportsNaming { league_folder: "{Series}", season_folder: "Season {Season}", file: "{Series} - {Season}{Episode}{Part} - {Event Title} - {Quality Full} - {Sportarr Id}" }
+  mut e = EventName { league: "UFC", season: 2026, episode: 26, part_number: Some 3, event_title: "UFC 329 McGregor vs Holloway 2", quality_full: "WEBDL-1080p", event_id: Some "ev-1662647" }
+  assert_eq (event_file n e) "UFC - S2026E26 - pt3 - UFC 329 McGregor vs Holloway 2 - WEBDL-1080p - {sportarr-ev-1662647}"
+  mut e = EventName { league: e.league, season: e.season, episode: 42, part_number: None, event_title: "Dana Whites Contender Series season 10 Week 6", quality_full: e.quality_full, event_id: Some "ev-2527261" }
+  assert_eq (event_file n e) "UFC - S2026E42 - Dana Whites Contender Series season 10 Week 6 - WEBDL-1080p - {sportarr-ev-2527261}"
+
+test "ufc_events_and_parts"
+  test_ufc_events_and_parts
+

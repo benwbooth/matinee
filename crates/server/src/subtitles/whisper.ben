@@ -1,0 +1,503 @@
+## Auto-ported from whisper.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import path
+import sync
+import process
+import crypto
+import files
+import subtitles
+from files import Video
+from text import Cue
+
+def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+@derive(Debug, Eq, Json, FromJson)
+pub struct Word
+  word: String
+  start_ms: i64
+  end_ms: i64
+
+## One transcription at a time (the GPU is shared with playback).
+static mut ONE: Mutex[i64] = Mutex.new 0
+def whisper_cli -> String
+  (env.var "MATINEE_WHISPER") ?? "whisper-cli"
+
+## The model file, when there is one (Whisper is skipped without it).
+pub def model state:AppState -> Option[Path]
+  mut p = Path (state.settings.text "subtitles.whisper_model")
+  if (((not p.as_os_str.is_empty) and p.is_file)) == true then Some p else None
+
+## Lower-case words with apostrophes kept; text in brackets (sound tags) and
+## speaker labels are left out, since they're never heard.
+pub def words text:String -> Array[String]
+  mut cleaned = ""
+  mut depth = 0
+  for ch in _ben_utf8_chars text
+    mut matched = false
+    if not matched
+      if (ch == "[")
+        matched = true
+        depth += 1
+    if not matched
+      if (ch == "(")
+        matched = true
+        depth += 1
+    if not matched
+      if (ch == "{")
+        matched = true
+        depth += 1
+    if not matched
+      if (ch == "<")
+        matched = true
+        depth += 1
+    if not matched
+      if (ch == "]")
+        matched = true
+        max_val = depth - 1
+        max_val_2 = 0
+        depth = if (max_val > max_val_2) == true then max_val else max_val_2
+    if not matched
+      if (ch == ")")
+        matched = true
+        max_val_3 = depth - 1
+        max_val_4 = 0
+        depth = if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4
+    if not matched
+      if (ch == "}")
+        matched = true
+        max_val_5 = depth - 1
+        max_val_6 = 0
+        depth = if (max_val_5 > max_val_6) == true then max_val_5 else max_val_6
+    if not matched
+      if (ch == ">")
+        matched = true
+        max_val_7 = depth - 1
+        max_val_8 = 0
+        depth = if (max_val_7 > max_val_8) == true then max_val_7 else max_val_8
+    if not matched
+      if (depth == 0)
+        matched = true
+        cleaned += ch
+    if not matched
+      matched = true
+      ()
+  ((cleaned.split (fn (c:String) = not (c.is_alphanumeric or (c == "'")))).map (fn (w) = (_ben_trim_end_matches (_ben_trim_start_matches w "'") "'").to_lower)).filter (fn (w) = not w.is_empty)
+
+def cache_file state:AppState video:Path model:Path translate:bool -> Result[Path, String]
+  mut meta = (fs.metadata video)?
+  mut mtime = ((meta.modified.ok.and_then (fn (t) = (Ok (t - 0)).ok)).map (fn (d) = d.as_nanos)) ?? 0
+  mut key = "${video.display}|${meta.length}|$mtime|${model.display}|$translate"
+  mut hash = crypto.hex_encode (crypto.sha1_bytes key.bytes)
+  Ok (((state.config.data_dir.join "cache").join "transcripts").join "$hash.json")
+
+## What's said in the video, word by word. `translate`: into English.
+pub def transcript state:AppState v:Video language:Option[String] translate:bool -> Result[Array[Word], String]
+  let Some(mut model) = model state else
+    return Err "no Whisper model (Settings › Subtitles)"
+  mut cache = (cache_file state (Path v.path) model translate)?
+  if let Ok(mut body) = fs.read_bytes cache
+    if let Ok(mut w) = json.try_parse body
+      return Ok w
+  _ = ONE.raw_lock
+  defer
+    ONE.unlock
+  mut tmp = ((fs.TempDirBuilder.new.prefix "whisper-").tempdir_in state.config.data_dir)?
+  mut wav = tmp.path.join "audio.wav"
+  mut ffmpeg = (env.var "MATINEE_FFMPEG") ?? "ffmpeg"
+  mut status = (((((process.Command.new ffmpeg).args ["-nostdin", "-v", "error", "-y", "-i", v.path, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]).arg wav).stdin 2).kill_on_drop true).status?
+  if not status.success
+    return (Err "couldn't read the video's audio")
+  mut out = tmp.path.join "words"
+  mut lang = ((language.map (fn (l:String) = files.lang2 l)).filter (fn (l) = l.length == 2)) ?? "auto"
+  mut cmd = process.Command.new whisper_cli
+  ((((cmd.arg "-m").arg model).arg "-f").arg wav).args ["-l", lang, "-ml", "1", "-sow", "-oj", "-np", "-t", "8"]
+  stem = model.file_stem
+  call_res = ((if (stem.is_empty) == true then None else Some stem).and_then (fn (s:String) = Some s)).and_then fn (s:String)
+    text_2 = s
+    prefix_str = "ggml-"
+    if (text_2.starts_with prefix_str) == true then Some text_2[prefix_str.length:] else None
+  if let Some(mut size) = call_res.map (fn (s) = _ben_trim_end_matches s ".en") and ["tiny", "base", "small", "medium"].contains size
+    mut name = if (model.contains ".en") == true then "$size.en" else size
+    cmd.args ["-dtw", name]
+  if (translate and true)
+    cmd.arg "-tr"
+  (((((cmd.arg "-of").arg out).stdin 2).stdout 2).stderr 1).kill_on_drop true
+  mut res = cmd.output?
+  if not res.status.success
+    mut err = res.stderr
+    formatted = ((str_lines err).last ?? "").trim
+    return (Err "Whisper failed: $formatted")
+  mut json: json.Json = (json.try_parse ((fs.read_bytes (out.with_extension "json"))?))?
+  mut list: Array[Word] = ((json.get_opt "transcription").and_then (fn (t:json.Json) = t.as_array)).flatten.filter_map fn (s:json.Json)
+    mut text = (((s.get_opt "text")?).as_str?).trim
+    mut r_from = ((s.pointer "/offsets/from")?).as_i64?
+    mut to = ((s.pointer "/offsets/to")?).as_i64?
+    if (((not text.is_empty) and (text != "-"))) == true then Some (Word { word: text, start_ms: r_from, end_ms: to }) else None
+  if list.is_empty
+    return (Err "Whisper heard nothing")
+  (fs.mkdir_p (Some (cache.parent)).unwrap)?
+  (fs.write cache ((Ok (list.to_json))?))?
+  Ok list
+
+const SHINGLE: i64 = 4
+const CHUNK: i64 = 120
+## The longest run of matching words, then recursively either side of it
+## (Python's difflib matching blocks, which duet uses): (a, b, size).
+def blocks a:Array[String] b:Array[String] inout out:Array[(i64, i64, i64)] ao:i64 bo:i64 -> ()
+  if a.is_empty or b.is_empty
+    return ()
+  mut best = (0, 0, 0)
+  mut prev = [0; b.length + 1]
+  for i in 1..=a.length
+    mut cur = [0; b.length + 1]
+    for j in 1..=b.length
+      if a[i - 1] == b[j - 1]
+        cur[j] = prev[j - 1] + 1
+        if cur[j] > best.2
+          best = (i - cur[j], j - cur[j], cur[j])
+    prev = cur
+  mut (i, j, n) = best
+  if n == 0
+    return ()
+  blocks a[:i] b[:j] out ao bo
+  out.push (ao + i, bo + j, n)
+  blocks a[i + n:] b[j + n:] out ((ao + i) + n) ((bo + j) + n)
+
+## Subtitle word index → heard word index (duet's align()).
+pub def align_words sub:Array[String] heard:Array[String] -> Dict[i64, i64]
+  mut idx: Dict[Array[String], Array[i64]] = Dict {}
+  lhs_val = sub.length
+  lhs_val_2 = SHINGLE - 1
+  for i in 0..(if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0)
+    (idx.entry sub[i:i + SHINGLE]).or_default.push i
+  idx.retain (fn (_, v) = v.length <= 20)
+  mut mapping = Dict {}
+  mut near = 0
+  mut start = 0
+  while start < heard.length
+    min_val = start + CHUNK
+    min_val_2 = heard.length
+    mut part = heard[start:if (min_val < min_val_2) == true then min_val else min_val_2]
+    mut votes: Dict[i64, i64] = Dict {}
+    lhs_val_3 = part.length
+    lhs_val_4 = SHINGLE - 1
+    for j in 0..(if (lhs_val_3 > lhs_val_4) == true then (lhs_val_3 - lhs_val_4) else 0)
+      for p in (idx.get part[j:j + SHINGLE]).flatten
+        (votes.entry (((trunc_i64 p) - (trunc_i64 j)).div_euclid 40)).or_default += 1
+    mut best = votes.values.max ?? 0
+    if best >= 3
+      helper = fn (b)
+        abs_val = (b * 40) - (trunc_i64 near)
+        if (abs_val < 0) == true then -abs_val else abs_val
+      call_res = ((votes.filter (fn (pair) = ((trunc_i64 pair.1) as f64) >= (((trunc_i64 best) as f64) * 0.7))).map (fn (pair) = pair.0)).min_by_key fn (b)
+        abs_val = (b * 40) - (trunc_i64 near)
+        if (abs_val < 0) == true then -abs_val else abs_val
+      mut bucket = call_res ?? 0
+      max_val = bucket * 40
+      max_val_2 = 0
+      mut anchor = trunc_i64 (if (max_val > max_val_2) == true then max_val else max_val_2)
+      lhs_val_5 = 80
+      mut lo = if (anchor > lhs_val_5) == true then (anchor - lhs_val_5) else 0
+      min_val_3 = (anchor + ((part.length * 13) / 10)) + 80
+      min_val_4 = sub.length
+      mut hi = if (min_val_3 < min_val_4) == true then min_val_3 else min_val_4
+      if lo < hi
+        mut bl = []
+        blocks sub[lo:hi] part bl 0 0
+        for (mut a, mut b, mut size) in bl
+          if size < 3
+            continue
+          for k in 0..size
+            (mapping.entry ((lo + a) + k)).or_insert ((start + b) + k)
+          near = (lo + a) + size
+    start += CHUNK / 2
+  mapping
+
+## How far each cue must move (ms) to match the words heard, or None when
+## too little of the subtitle was found in what's said.
+pub def deltas cues:Array[Cue] heard:Array[Word] -> Option[Array[i64]]
+  mut sub = []
+  mut at = []
+  for (mut ci, mut c) in cues.enumerate
+    mut ws = words c.text
+    mut n = ws.length
+    for (mut k, mut w) in ws.enumerate
+      sub.push w
+      at.push (ci, k, n)
+  mut heard_words: Array[String] = heard.map (fn (w:Word) = (words w.word).join " ")
+  mut mapping = align_words sub heard_words
+  mut samples: Array[Array[(i64, i64)]] = [[]; cues.length]
+  entries = mapping
+  for key in entries.keys
+    mut si = key
+    mut hi = entries[key]
+    mut (ci, k, n) = at[si]
+    mut c = cues[ci]
+    max_val = 1
+    mut expected = c.start_ms + (((c.end_ms - c.start_ms) * (trunc_i64 k)) / (trunc_i64 (if (n > max_val) == true then n else max_val)))
+    samples[ci].push (k, heard[hi].start_ms - expected)
+  mut known: Array[(i64, i64)] = []
+  for (mut ci, mut s) in samples.enumerate
+    if s.is_empty
+      continue
+    mut d = do
+      scrutinee = s.find (fn (pair) = pair.0 == 0)
+      mut matched = false
+      mut match_result = None
+      if not matched
+        if (scrutinee.is_some)
+          mut d = ((scrutinee.unwrap)).1
+          matched = true
+          match_result = Some (d)
+      if not matched
+        if (scrutinee.is_none)
+          matched = true
+          s.sort_by_key (fn (pair) = pair.1)
+          match_result = Some (s[s.length / 2].1)
+      match_result.unwrap
+    known.push (ci, d)
+  if (known.length < 10) or ((known.length * 4) < cues.length)
+    return None
+  mut raw: Array[i64] = known.map (fn (pair) = pair.1)
+  for (mut i, mut k) in known.enumerate
+    lhs_val = 7
+    min_val = i + 8
+    min_val_2 = raw.length
+    mut w: Array[i64] = raw[if (i > lhs_val) == true then (i - lhs_val) else 0:if (min_val < min_val_2) == true then min_val else min_val_2].to_vec
+    w.sort
+    k.1 = w[w.length / 2]
+  mut idx: Array[i64] = known.map (fn (pair) = pair.0)
+  mut out = []
+  for (mut ci, mut c) in cues.enumerate
+    mut d = do
+      mut _bs_lo: i64 = 0
+      mut _bs_hi: i64 = idx.length
+      mut _bs_found: bool = false
+      mut _bs_pos: i64 = 0
+      while _bs_lo < _bs_hi
+        _bs_mid = _bs_lo + ((_bs_hi - _bs_lo) / 2)
+        if idx[_bs_mid] == ci
+          _bs_found = true
+          _bs_pos = _bs_mid
+          break
+        elif idx[_bs_mid] < ci
+          _bs_lo = _bs_mid + 1
+        else
+          _bs_hi = _bs_mid
+      if not _bs_found
+        _bs_pos = _bs_lo
+      if _bs_found
+        known[_bs_pos].1
+      elif _bs_pos == 0
+        known[0].1
+      elif _bs_pos >= known.length
+        known[known.length - 1].1
+      else
+        let ((mut pi, mut pd), (mut ni, mut nd)) = (known[_bs_pos - 1], known[_bs_pos])
+        mut (ps, ns) = (cues[pi].start_ms, cues[ni].start_ms)
+        if ns > ps
+          clamped_in = c.start_ms - ps
+          pd + (((nd - pd) * (if (clamped_in < 0) == true then 0 else (if (clamped_in > (ns - ps)) == true then (ns - ps) else clamped_in))) / (ns - ps))
+        else
+          pd
+    out.push d
+  Some out
+
+## Subtitles written from what's heard (when no one has made any): lines of
+## up to two rows of 42 characters, at most 6 seconds, split at pauses.
+pub def cues_from heard:Array[Word] -> Array[Cue]
+  mut out: Array[Cue] = []
+  mut cur: Array[Word] = []
+  helper = fn (cur_in:Array[Word], out_in:Array[Cue])
+    mut cur = cur_in
+    mut out = out_in
+    if cur.is_empty
+      return ()
+    mut text: String = (cur.map (fn (w:Word) = w.word)).join " "
+    mut text = do
+      if text.length > 42
+        mut mid = text.length / 2
+        found_idx = str_rfind text[:mid] " "
+        match (if found_idx >= 0 then Some found_idx else None, (text[mid:].find " ").map (fn (i) = i + mid))
+          (Some(mut a), Some(mut b)) ->
+            mut cut = if ((mid - a) <= (b - mid)) == true then a else b
+            "${text[:cut]}\n${text[cut + 1:]}"
+          (Some(mut a), None) -> "${text[:a]}\n${text[a + 1:]}"
+          (None, Some(mut a)) -> "${text[:a]}\n${text[a + 1:]}"
+          _ -> text
+      else
+        text
+    max_val = cur[cur.length - 1].end_ms
+    max_val_2 = cur[0].start_ms + 700
+    out.push (Cue { start_ms: cur[0].start_ms, end_ms: if (max_val > max_val_2) == true then max_val else max_val_2, text: text })
+    cur.clear
+    ()
+  mut flush = helper
+  for w in heard
+    if let Some(mut last) = cur.last
+      mut len: i64 = (cur.map (fn (w:Word) = w.word.length + 1)).sum + w.word.length
+      mut pause = (w.start_ms - last.end_ms) > 700
+      mut sentence_end = last.word.ends_with [".", "?", "!"]
+      if ((pause or sentence_end) or (len > 84)) or ((w.end_ms - cur[0].start_ms) > 6000)
+        flush cur out
+    cur.push w
+  flush cur out
+  out
+
+def heard_from text:String start:i64 step:i64 -> Array[Word]
+  (text.split " ").enumerate.map (fn ((idx, item)) = Word { word: item, start_ms: start + ((trunc_i64 idx) * step), end_ms: ((start + ((trunc_i64 idx) * step)) + step) - 50 })
+
+@test
+def test_matches_lines_to_words_heard -> ()
+  helper = fn (i:i64)
+    formatted = ["plain", "odd", "new", "dull", "wise"][i % 5]
+    "line number $i says something rather $formatted"
+  mut cues: Array[Cue] = []
+  mut spoken = "previously on the show a lot happened"
+  for i in 0..30
+    mut real = (10000 + ((trunc_i64 i) * 4000)) + (if (i >= 15) == true then 20000 else 0)
+    mut shown = real - (if (i >= 15) == true then 8000 else 3000)
+    arg_val = do
+      mut i: i64 = i
+      formatted_2 = ["plain", "odd", "new", "dull", "wise"][i % 5]
+      "line number $i says something rather $formatted_2"
+    cues.push (Cue { start_ms: shown, end_ms: shown + 3000, text: "[MUSIC] $arg_val" })
+    spoken += " "
+    arg_val_2 = do
+      mut i: i64 = i
+      formatted_3 = ["plain", "odd", "new", "dull", "wise"][i % 5]
+      "line number $i says something rather $formatted_3"
+    spoken += arg_val_2
+  mut heard = heard_from "previously on the show a lot happened" 0 500
+  for i in 0..30
+    mut real = (10000 + ((trunc_i64 i) * 4000)) + (if (i >= 15) == true then 20000 else 0)
+    arg_val_3 = do
+      mut i: i64 = i
+      formatted_4 = ["plain", "odd", "new", "dull", "wise"][i % 5]
+      "line number $i says something rather $formatted_4"
+    heard.extend (heard_from arg_val_3 real 500)
+  mut d = (deltas cues heard).expect "aligned"
+  call_res = d[:15].all fn (d)
+    abs_val = d - 3000
+    (if (abs_val < 0) == true then -abs_val else abs_val) <= 10
+  assert call_res
+  call_res_2 = d[15:].all fn (d)
+    abs_val_2 = d - 8000
+    (if (abs_val_2 < 0) == true then -abs_val_2 else abs_val_2) <= 10
+  assert call_res_2
+  assert (deltas cues (heard_from "completely different words entirely here and there" 0 500)).is_none
+
+test "matches_lines_to_words_heard"
+  test_matches_lines_to_words_heard
+
+@test
+def test_writes_cues_from_words -> ()
+  mut heard = heard_from "Hello there. This is a fairly long sentence that keeps going on and on for a while." 0 300
+  mut c = cues_from heard
+  assert ((c.length >= 2) and (c[0].text.starts_with "Hello there."))
+  call_res = c.all fn (c:Cue)
+    (str_lines c.text).all (fn (l:String) = l.length <= 48)
+  assert call_res
+
+test "writes_cues_from_words"
+  test_writes_cues_from_words
+
+## By hand, on a real file: MATINEE_CHECK_SRT=subtitle.srt MATINEE_CHECK_JSON=whisper.json
+## cargo test -p matinee-server --lib whisper::tests::real -- --ignored --nocapture
+@test
+def test_real -> ()
+  mut srt = (fs.read_text (env.var "MATINEE_CHECK_SRT").unwrap).unwrap
+  mut json: json.Json = (json.try_parse (fs.read_bytes (env.var "MATINEE_CHECK_JSON").unwrap).unwrap).unwrap
+  mut heard: Array[Word] = json["transcription"].as_array.unwrap.filter_map fn (s:json.Json)
+    mut t = (s["text"].as_str?).trim
+    if (((not t.is_empty) and (t != "-"))) == true then Some (Word { word: t, start_ms: s["offsets"]["from"].as_i64.unwrap, end_ms: s["offsets"]["to"].as_i64.unwrap }) else None
+  mut cues = subtitles.text.parse_srt srt
+  mut d = (deltas cues heard).expect "aligned"
+  mut sorted = d
+  sorted.sort
+  arg_val = do
+    mut p: i64 = 10
+    sorted[((sorted.length - 1) * p) / 100]
+  arg_val_2 = do
+    mut p: i64 = 50
+    sorted[((sorted.length - 1) * p) / 100]
+  arg_val_3 = do
+    mut p: i64 = 90
+    sorted[((sorted.length - 1) * p) / 100]
+  print "${cues.length} lines, ${heard.length} words heard; moves (ms): 10%=$arg_val 50%=$arg_val_2 90%=$arg_val_3 min=${sorted[0]} max=${sorted[sorted.length - 1]}"
+  if let Ok(mut out) = env.var "MATINEE_CHECK_OUT"
+    mut moved: Array[Cue] = (cues.zip d).map (fn ((a, b)) = Cue { start_ms: a.start_ms + b, end_ms: a.end_ms + b, text: a.text })
+    (fs.write_text out (subtitles.text.write_srt moved)).unwrap
+  for (mut c, mut d) in (cues.zip d).step_by ((cues.length / 12) + 1)
+    formatted = _ben_fmt_pad "${c.start_ms}" 8 " " 1
+    formatted_2 = c.text.replace "\n" " / "
+    print "$formatted ms $d | $formatted_2"
+
+test "real"
+  test_real
+

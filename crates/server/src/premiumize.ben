@@ -1,0 +1,277 @@
+## Auto-ported from premiumize.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import reqwest
+
+def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub struct Premiumize
+  http: Client
+  base: String
+
+@derive(Debug, FromJson)
+pub struct Account
+  customer_id: Option[json.Json]
+  ## Unix time the subscription ends.
+  premium_until: Option[f64]
+  ## Fair-use points used, 0..1.
+  limit_used: Option[f64]
+  space_used: Option[f64]
+
+@derive(Debug, FromJson)
+pub struct Transfer
+  id: String
+  @serde(default)
+  name: String
+  @serde(default)
+  message: Option[String]
+  ## waiting, queued, running, finished, seeding, error, deleted, banned, timeout
+  @serde(default)
+  status: String
+  @serde(default)
+  progress: Option[f64]
+  @serde(default)
+  folder_id: Option[String]
+  @serde(default)
+  file_id: Option[String]
+
+@derive(Debug, FromJson)
+pub struct Item
+  id: String
+  name: String
+  @serde(rename = "type")
+  kind: String
+  @serde(default)
+  size: Option[f64]
+  @serde(default)
+  link: Option[String]
+
+## A file to fetch: its path inside the download and a direct link.
+@derive(Debug, Eq, Json, FromJson)
+pub struct RemoteFile
+  path: String
+  size: u64
+  link: String
+
+@derive(Debug)
+pub enum PmError
+  ## The key is wrong or the account isn't premium.
+  Auth(String)
+  RateLimited
+  Other(String)
+
+impl Display for PmError
+  def fmt self inout f:Formatter -> Result
+    match self
+      PmError.Auth(mut m) ->
+        f += "Premiumize refused the API key: $m"
+      PmError.RateLimited ->
+        f += "Premiumize is rate limiting Matinee"
+      PmError.Other(mut m) ->
+        f += "$m"
+
+impl PmError
+
+type R[T] = Result[T, PmError]
+impl Premiumize
+  pub def new base:String -> Premiumize
+    Premiumize { http: (reqwest.Client.builder.timeout (40 * 1000)).build.expect "HTTP client", base: _ben_trim_end_matches base "/" }
+
+  def call self key:String method:Method path:String query:Array[(String, String)] form:Array[(String, String)] -> R[json.Json]
+    if key.is_empty
+      return Err (PmError.Auth "no API key set")
+    mut req = ((self.http.request method "${self.base}/$path").query [("apikey", key)]).query query
+    if not form.is_empty
+      req = req.form form
+    mut res = (req.send.map_err (fn (e) = PmError.Other "can't reach Premiumize (${e.without_url})"))?
+    mut status = res.status
+    if status.as_u16 == 429
+      return Err PmError.RateLimited
+    if (status.as_u16 == 401) or (status.as_u16 == 403)
+      return Err (PmError.Auth "HTTP ${status.as_u16}")
+    mut body: json.Json = (res.json.map_err (fn (e) = PmError.Other "unexpected reply from Premiumize: $e"))?
+    if ((body.get_opt "status").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some "error")
+      mut msg = ((body.get_opt "message").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "error"
+      mut lower = msg.to_lower
+      if (((lower.contains "customer_id") or (lower.contains "api key")) or (lower.contains "not logged in")) or ((lower.contains "premium") and (lower.contains "expired"))
+        return Err (PmError.Auth msg)
+      if (lower.contains "too many") or (lower.contains "rate")
+        return Err PmError.RateLimited
+      return Err (PmError.Other msg)
+    Ok body
+
+  pub def account self key:String -> R[Account]
+    mut v = (self.call key "GET" "account/info" [] [])?
+    (Ok v).map_err (fn (e) = PmError.Other e)
+
+  ## Which hashes Premiumize already has, in batches of 50.
+  pub def cached self key:String hashes:Array[String] -> R[Array[bool]]
+    mut out = []
+    for chunk in hashes.chunks 50
+      mut items: Array[(String, String)] = chunk.map (fn (h) = ("items[]", h))
+      mut v = (self.call key "GET" "cache/check" items [])?
+      mut list = ((v.get_opt "response").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+      call_res = (0..chunk.length).map fn (i)
+        ((list.get i).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+      out.extend call_res
+    Ok out
+
+  pub def create self key:String src:String -> R[(String, String)]
+    mut v = (self.call key "POST" "transfer/create" [] [("src", src)])?
+    let Some(mut id) = (v.get_opt "id").and_then (fn (_jv:json.Json) = _jv.as_str) else
+      return Err (PmError.Other "Premiumize didn't return a transfer")
+    Ok (id, ((v.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")
+
+  ## The files of a cached torrent with direct links, without creating a transfer.
+  pub def directdl self key:String src:String -> R[Array[RemoteFile]]
+    mut v = (self.call key "POST" "transfer/directdl" [] [("src", src)])?
+    mut list = ((v.get_opt "content").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+    call_res = list.filter_map fn (f:json.Json)
+      call_res_2 = (f.get_opt "size").and_then fn (s:json.Json)
+        s.as_u64.or_else fn ()
+          s.as_str.and_then fn (x:String)
+            parsed = x.parse[u64]
+            (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+      Some (RemoteFile { path: ((f.get_opt "path")?).as_str?, size: call_res_2 ?? 0, link: ((f.get_opt "link")?).as_str? })
+    Ok call_res
+
+  pub def transfers self key:String -> R[Array[Transfer]]
+    mut v = (self.call key "GET" "transfer/list" [] [])?
+    (Ok ((v.get "transfers") ?? (json.from_array []))).map_err (fn (e) = PmError.Other e)
+
+  pub def delete_transfer self key:String id:String -> R[()]
+    (self.call key "POST" "transfer/delete" [] [("id", id)]).map (fn (_x) = ())
+
+  pub def delete_folder self key:String id:String -> R[()]
+    (self.call key "POST" "folder/delete" [] [("id", id)]).map (fn (_x) = ())
+
+  pub def delete_item self key:String id:String -> R[()]
+    (self.call key "POST" "item/delete" [] [("id", id)]).map (fn (_x) = ())
+
+  def list_folder self key:String id:String -> R[Array[Item]]
+    mut v = (self.call key "GET" "folder/list" [("id", id)] [])?
+    (Ok ((v.get "content") ?? (json.from_array []))).map_err (fn (e) = PmError.Other e)
+
+  ## Every file of a finished transfer, with direct links.
+  pub def files self key:String t:Transfer -> R[Array[RemoteFile]]
+    mut out: Array[RemoteFile] = []
+    if let Some(mut folder) = t.folder_id.filter (fn (f:String) = not f.is_empty)
+      mut stack = [(folder, "")]
+      while let Some((mut id, mut prefix)) = stack.pop
+        for item in (self.list_folder key id)?
+          mut path = if (prefix.is_empty) == true then item.name else "$prefix/${item.name}"
+          if item.kind == "folder"
+            stack.push (item.id, path)
+          elif let Some(mut link) = item.link
+            out.push (RemoteFile { path: path, size: trunc_u64 (trunc_i32 (item.size ?? 0.0)), link: link })
+    elif let Some(mut file) = t.file_id.filter (fn (f:String) = not f.is_empty)
+      mut v = (self.call key "GET" "item/details" [("id", file)] [])?
+      if let Some(mut link) = (v.get_opt "link").and_then (fn (_jv:json.Json) = _jv.as_str)
+        out.push (RemoteFile { path: ((v.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? t.name, size: trunc_u64 (trunc_i32 (((v.get_opt "size").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0)), link: link })
+    out.sort_by (fn (a, b) = if (a.path < b.path) == true then -1 else (if (a.path > b.path) == true then 1 else 0))
+    Ok out
+
+
+## The info hash in a magnet link, lowercase hex (base32 ones converted).
+pub def magnet_hash magnet:String -> Option[String]
+  mut lower = magnet.to_lower
+  mut start = ((lower.find "xt=urn:btih:")?) + "xt=urn:btih:".length
+  mut rest = magnet[start:]
+  mut _hi: i64 = 0
+  while _hi < rest.length
+    _b = str_byte_at rest _hi
+    if ((_b >= 48) and (_b <= 57)) or ((_b >= 65) and (_b <= 90)) or ((_b >= 97) and (_b <= 122))
+      _hi += 1
+    else
+      break
+  mut hash: String = rest[0:_hi]
+  scrutinee = hash.length
+  mut matched = false
+  mut match_result: Option[Option[String]] = None
+  if not matched
+    if (scrutinee == 40)
+      call_res = (_ben_utf8_chars hash).all fn (c:String)
+        ch = c
+        (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 70)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 102))
+      if (call_res)
+        matched = true
+        match_result = Some (Some hash.to_lower)
+  if not matched
+    if (scrutinee == 32)
+      matched = true
+      match_result = Some (base32_to_hex hash)
+  if not matched
+    matched = true
+    match_result = Some (None)
+  match_result.unwrap
+
+def base32_to_hex s:String -> Option[String]
+  mut bits: u64 = 0
+  mut n = 0
+  mut out: Array[u8] = []
+  for c in _ben_utf8_chars s.to_upper
+    mut v = match c
+      "A"..="Z" -> (trunc_u64 c) - 65
+      "2"..="7" -> ((trunc_u64 c) - 50) + 26
+      _ -> return None
+    bits = (bits << 5) | v
+    n += 5
+    if n >= 8
+      n -= 8
+      out.push (trunc_u8 (bits >> n))
+      bits = (bits & ((1 << n) - 1))
+  helper = fn ()
+    (out.map (fn (b:u8) = "${_ben_fmt_hex (b as i64) 2 false}")).string.join ""
+  if ((out.length == 20)) == true then Some ((out.map (fn (b:u8) = "${_ben_fmt_hex (b as i64) 2 false}")).string.join "") else None
+
+@test
+def test_hashes_from_magnets -> ()
+  assert_eq (magnet_hash "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&dn=x") (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert_eq (magnet_hash "magnet:?xt=urn:btih:VPG66AJDIVTYTK6N54ASGRLHRGV433YB") (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert_eq (magnet_hash "https://example.org/x.torrent") None
+
+test "hashes_from_magnets"
+  test_hashes_from_magnets
+
