@@ -20,6 +20,9 @@ const groups = new Set(['anchors','font','border','Layout','palette','icon','Key
 const invisibleTypes = new Set(['QtObject','Timer','Connections','Component','Binding','Settings','Shortcut','Action','ActionGroup','ButtonGroup','ListModel','ListElement','Gradient','GradientStop','FontLoader','FontMetrics','TextMetrics','SystemPalette','State','PropertyChanges','Transition','NumberAnimation','ColorAnimation','PropertyAnimation','SequentialAnimation','ParallelAnimation','PauseAnimation','SpringAnimation','Behavior','WheelHandler','DragHandler','TapHandler','HoverHandler','PointHandler','WindowState','WindowPlacement','GlobalMenu','DBusMenuBar','SystemTrayIcon','IconTheme']);
 const itemTypes = 'Item FocusScope MouseArea Rectangle Window ApplicationWindow Row Column Flow Grid RowLayout ColumnLayout GridLayout StackLayout StackView SplitView Pane Control Frame GroupBox ScrollView Flickable ListView GridView TableView TreeView Repeater Loader Image AnimatedImage BorderImage Text Label TextInput TextEdit TextField TextArea Button AbstractButton ToolButton RoundButton CheckBox RadioButton Switch Slider RangeSlider ProgressBar BusyIndicator SpinBox ComboBox Dialog Popup Menu MenuItem MenuSeparator ToolTip TabBar TabButton ToolBar StatusBar Page Drawer Canvas Shape ShapePath Path PathSvg PathMove PathLine PathCubic PathQuad ShaderEffect MultiEffect OpacityMask RectangularGlow DropShadow'.split(' ');
 
+const polishTypes=new Set(['Menu','Binding','ListModel','Timer','Settings','Loader','Repeater','Instantiator','ListView','GridView','TableView','TreeView']);
+const overlayTypes=new Set(['Popup','Menu','Dialog','Drawer','ToolTip']);
+
 export class Node {
   constructor(runtime,type,parent) {
     this.runtime = runtime; this.type = type; this.parent = parent;
@@ -52,6 +55,9 @@ export class Node {
       has:(target,key) => key === 'parent' || key === 'children' || key === 'data' || key === 'childrenRect' || groups.has(key) || target.values.has(key) || target.bindings.has(key) || target.aliases.has(key) || Object.hasOwn(target.methods,key) || target.signals.has(key) || key.endsWith('Changed'),
     });
     runtime.nodes.add(this);
+    if(polishTypes.has(type))runtime.polishNodes.add(this);
+    if(overlayTypes.has(type))runtime.overlays.add(this);
+    if(type==='MultiEffect')runtime.effects.add(this);
     runtime.geometry.add(this);
     if (parent) {parent.children.push(this);parent.set('@childrenRevision',(parent.get('@childrenRevision')||0)+1,true);}
     if(['Flickable','ListView','GridView','TreeView'].includes(type)){
@@ -123,7 +129,7 @@ export class Node {
     this.methods.itemAt=index=>menuItems()[index]?.proxy??null;
     this.methods.addItem=item=>this.methods.insertItem(this.children.length,item);
     this.methods.addMenu=menu=>{
-      const submenu=menu?.$node;if(!submenu)throw new TypeError('Submenu must be a QML Menu');
+      const submenu=menu?.$node;if(!submenu)throw new TypeError('Submenu must be a BenUI Menu');
       if(submenu.submenuItem)return submenu.submenuItem.proxy;
       const delegate=this.get('delegate');
       const item=delegate?.createObject?delegate.createObject(this.proxy,{subMenu:menu})?.$node:new Node(runtime,'MenuItem',this);
@@ -132,7 +138,7 @@ export class Node {
       this.methods.addItem(item.proxy);return item.proxy;
     };
     this.methods.insertItem=(index,item)=>{
-      const child=item?.$node;if(!child)throw new TypeError('Menu item must be a QML object');
+      const child=item?.$node;if(!child)throw new TypeError('Menu item must be a BenUI object');
       if(child.parent)child.parent.children=child.parent.children.filter(n=>n!==child);
       child.parent=this;this.children.splice(index,0,child);child.set('menu',this.proxy);
       this.set('count',menuItems().length,true);runtime.invalidate();
@@ -143,8 +149,8 @@ export class Node {
     this.methods.removeMenu=menu=>{const item=menu?.$node?.submenuItem;if(item){this.methods.removeItem(item.proxy);item.destroy();menu.$node.submenuItem=null;}};
     this.methods.popup=(parent,x=0,y=0)=>{if(parent?.$node){const point=runtime.mapPoint(parent.$node,this.parent,x,y);this.set('x',point.x);this.set('y',point.y);}this.methods.open();};
     this.methods.setSource = (source,properties={}) => {
-      const def=runtime.components.get(String(source).split('/').at(-1).replace(/\.qml$/,''));
-      if(!def)throw new Error(`Unpackaged QML component: ${source}`);
+      const def=runtime.components.get(String(source).split('/').at(-1).replace(/\.benui$/,''));
+      if(!def)throw new Error(`Unpackaged BenUI component: ${source}`);
       this.set('sourceComponent',runtime.template(def.file,def.index,runtime.globals));
       runtime.flush();for(const [k,v]of Object.entries(properties))this.loadedItem?.set(k,v);
     };
@@ -181,7 +187,7 @@ export class Node {
         if(component?.createObject)item=component.createObject(this.proxy,properties)?.$node;
         else if(component?.$node)item=component.$node;
         else if(typeof component==='string'){
-          const def=runtime.components.get(component.split('/').at(-1).replace(/\.qml$/,''));
+          const def=runtime.components.get(component.split('/').at(-1).replace(/\.benui$/,''));
           if(def)item=runtime.construct(def.file,def.index,this,runtime.globals,{});
         }
         if(!item)throw new TypeError('StackView requires a packaged Component or Item');
@@ -246,6 +252,12 @@ export class Node {
     }
     return this.values.get(key);
   }
+  markForPaint(){
+    this.paintDirty=true;
+    for(let owner=this.parent;owner&&!owner.childPaintDirty;owner=owner.parent){
+      owner.childPaintDirty=true;
+    }
+  }
   set(key,value,preserveBinding = false) {
     if (this.aliases.has(key)) return this.aliases.get(key).set(value);
     if(value?.$binding&&typeof value.$binding==='function'){
@@ -265,7 +277,7 @@ export class Node {
     }
     const old = this.values.get(key);
     if (Object.is(old,value)) return value;
-    this.values.set(key,value);this.paintDirty=true;
+    this.values.set(key,value);this.markForPaint();
     if(this.alive)this.runtime.geometry.add(this);
     for(const reader of this.geometryReaders?.get(key)??[])this.runtime.geometry.add(reader);
     for (const dependent of [...(this.dependents.get(key) ?? [])]) {
@@ -297,6 +309,9 @@ export class Node {
     this.disposers.forEach(fn => fn());
     for(const readers of this.geometrySources??[])readers.delete(this);
     this.runtime.geometry.delete(this);
+    this.runtime.polishNodes.delete(this);
+    this.runtime.overlays.delete(this);
+    this.runtime.effects.delete(this);
     for (const key of this.bindings.keys()) this.runtime.removeBinding(this,key);
     if (this.parent) {this.parent.children = this.parent.children.filter(n => n !== this);this.parent.set('@childrenRevision',(this.parent.get('@childrenRevision')||0)+1,true);}
     this.element?.remove(); this.runtime.nodes.delete(this); this.runtime.invalidate();
@@ -307,6 +322,10 @@ export class Runtime {
   constructor(globals = {}) {
     this.components = new Map(); this.singletons = {}; this.native = new Map();
     this.nodes = new Set(); this.nextId = 1; this.dirty = new Set();
+    this.polishNodes=new Set();
+    this.overlays=new Set();
+    this.effects=new Set();
+    this.failedBindings=new Set();
     this.geometry = new Set();
     this.initializers = []; this.completed = []; this.diagnostics = [];
     this.collector = null; this.scheduled = false; this.flushing = false;
@@ -449,7 +468,7 @@ export class Runtime {
       node.methods.createObject=template.createObject;
     }
     node.scopes ??= []; node.scopes.push(scope);
-    if (spec.id_name) {names[spec.id_name] = node.proxy;node.qmlIds??=[];node.qmlIds.push(`${file.ast.name}.${spec.id_name}`);}
+    if (spec.id_name) {names[spec.id_name] = node.proxy;node.componentIds??=[];node.componentIds.push(`${file.ast.name}.${spec.id_name}`);}
     for (const p of spec.props) {
       node.propertyTypes.set(p.name,p.ptype);
       if (!node.values.has(p.name)) node.values.set(p.name,p.ptype === 'color' ? color('#000000') : p.ptype === 'bool' ? false : ['int','real','double'].includes(p.ptype) ? 0 : p.ptype === 'string' || p.ptype === 'url' ? '' : null);
@@ -479,7 +498,7 @@ export class Runtime {
         }
         const value = this.construct(file,obj,node.aliases.get(key)?.target?.() ?? node,scope,names).proxy;
         if(['contentItem','background','handle','indicator'].includes(key)){
-          // Derived QML can replace a visual part before its base binding
+          // Derived BenUI can replace a visual part before its base binding
           // has run. Exclude that superseded subtree from layout and paint.
           node.parts??=new Map();
           const previous=node.parts.get(key);
@@ -546,14 +565,15 @@ export class Runtime {
     for (const [owner,prop] of old.dependencies) owner.dependents.get(prop)?.delete(old);
     for(const entry of this.asyncValues.values())entry.listeners.delete(old);
     this.dirty.delete(old); node.bindings.delete(key);
+    this.failedBindings.delete(old);
   }
   evaluate(binding) {
     if (!binding.node.alive || binding.running || !binding.dirty) return;
     for (const [owner,prop] of binding.dependencies) owner.dependents.get(prop)?.delete(binding);
     binding.dependencies = []; binding.dirty = false; binding.running = true;
     const collector = this.collector; this.collector = binding;
-    try { binding.node.set(binding.key,binding.getter(),true);binding.error=null; }
-    catch (error) { binding.error=error; }
+    try { binding.node.set(binding.key,binding.getter(),true);binding.error=null;this.failedBindings.delete(binding); }
+    catch (error) { binding.error=error;this.failedBindings.add(binding); }
     finally { this.collector = collector; binding.running = false; this.dirty.delete(binding); }
   }
   report(error,context) {
@@ -582,7 +602,7 @@ export class Runtime {
       do {
         this.initialize();
         for (const binding of [...this.dirty]) this.evaluate(binding);
-        for (const node of [...this.nodes]) this.polish(node);
+        for (const node of [...this.polishNodes]) if(node.alive)this.polish(node);
         // Only objects whose own or referenced geometry changed need layout.
         // Rebuild subscriptions on every pass so hidden pages and replaced
         // delegates release stale anchor targets and wake on visibility.
@@ -597,7 +617,7 @@ export class Runtime {
         }
         if (++rounds > 100) throw new Error('BenUI binding/layout did not converge');
       } while (this.dirty.size || this.initializers.length || (this.layout&&this.geometry.size));
-      for(const node of this.nodes)for(const binding of node.bindings.values())if(binding.error&&!(binding.error instanceof Pending))this.report(binding.error,binding.getter.context||`${node.type}.${binding.key}`);
+      for(const binding of this.failedBindings)if(!(binding.error instanceof Pending))this.report(binding.error,binding.getter.context||`${binding.node.type}.${binding.key}`);
       this.onChange?.();
       const completed = this.completed.splice(0);
       for (const fn of completed) { try { fn(); } catch (e) { this.report(e,'Component.onCompleted'); } }

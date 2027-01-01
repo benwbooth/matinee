@@ -1,4 +1,4 @@
-// Browser media adapter for shared native QML players. The MSE append/eviction
+// Browser media adapter for shared native BenUI players. The MSE append/eviction
 // protocol follows home-services/benui/bridge.js; views and playback queues stay
 // in the application's original QML.
 export function parseHLS(text,base) {

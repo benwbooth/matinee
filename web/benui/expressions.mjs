@@ -1,4 +1,4 @@
-// Execute the native QML compiler's JavaScript AST. No eval, generated source,
+// Execute the BenUI scene's expression tables. No eval, generated source,
 // or application-specific parsing is used by this browser target.
 export class Completion {
   constructor(kind, value) { this.kind = kind; this.value = value; }
@@ -17,7 +17,7 @@ export class Scope {
   get(name) { const owner = this.owner(name); return owner?.[name]; }
   set(name, value) {
     const owner = this.owner(name);
-    if (!owner) throw new ReferenceError(`Unknown QML name: ${name}`);
+    if (!owner) throw new ReferenceError(`Unknown BenUI name: ${name}`);
     owner[name] = value;
     return value;
   }
@@ -44,7 +44,7 @@ export class Interpreter {
       const key = e.kind === 'member' ? e.sval : this.expr(e.b,scope);
       return { object, key, get: () => object[key], set: v => (object[key] = v), del: () => delete object[key] };
     }
-    throw new SyntaxError(`Invalid QML assignment target: ${e.kind}`);
+    throw new SyntaxError(`Invalid BenUI assignment target: ${e.kind}`);
   }
   args(ids, scope) {
     const out = [];
@@ -139,7 +139,7 @@ export class Interpreter {
           fn = typeof receiver === 'string' && key === 'arg' ? (...args)=>formatArgs(receiver,args) : receiver?.[key];
         } else { fn = ev(e.a); receiver = scope.object; }
         if (e.flag && fn == null) return undefined;
-        if (typeof fn !== 'function') throw new TypeError(`QML call is not a function: ${callee.sval || callee.kind}`);
+        if (typeof fn !== 'function') throw new TypeError(`BenUI call is not a function: ${callee.sval || callee.kind}`);
         return Reflect.apply(fn,receiver,this.args(e.children,scope));
       }
       case 'new': return Reflect.construct(ev(e.a),this.args(e.children,scope));
@@ -180,7 +180,7 @@ export class Interpreter {
         catch (c) { if (c instanceof Completion && c.kind === 'return') return c.value; throw c; }
       }
     }
-    throw new SyntaxError(`Unsupported QML expression: ${e.kind} ${e.op}`);
+    throw new SyntaxError(`Unsupported BenUI expression: ${e.kind} ${e.op}`);
   }
   block(ids, scope) {
     // Function declarations are hoisted within their lexical block.
@@ -251,7 +251,7 @@ export class Interpreter {
         return;
       }
     }
-    throw new SyntaxError(`Unsupported QML statement: ${s.kind}`);
+    throw new SyntaxError(`Unsupported BenUI statement: ${s.kind}`);
   }
 }
 

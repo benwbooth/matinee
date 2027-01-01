@@ -1,4 +1,4 @@
-// Browser implementation of Qt platform values used by the shared QML trees.
+// Browser implementation of Qt platform values used by the shared BenUI trees.
 export class Color {
   constructor(r,g,b,a = 1) { Object.assign(this,{r,g,b,a}); }
   toString() { return `rgba(${Math.round(this.r*255)},${Math.round(this.g*255)},${Math.round(this.b*255)},${this.a})`; }
@@ -93,14 +93,14 @@ export function platform(runtime, options = {}) {
     ShapePath:{WindingFill:0,OddEvenFill:1,RoundCap:32,FlatCap:0,SquareCap:16,RoundJoin:128,BevelJoin:64,MiterJoin:0,SolidLine:1,DashLine:2},
   };
   type.Label=type.Text; type.TextField=type.TextInput;
-  const qmlType=(name,enums={})=>Object.assign({[Symbol.hasInstance]:(value)=>{
+  const componentType=(name,enums={})=>Object.assign({[Symbol.hasInstance]:(value)=>{
     const node=value?.$node;if(!node)return false;
     if(name==='Item')return node.visual;
     if(name==='TextInput')return['TextInput','TextField'].includes(node.type);
     if(name==='TextEdit')return['TextEdit','TextArea'].includes(node.type);
     return node.type===name;
   }},enums);
-  type.TextInput=qmlType('TextInput',type.TextInput);type.TextEdit=qmlType('TextEdit');type.TextField=type.TextInput;
+  type.TextInput=componentType('TextInput',type.TextInput);type.TextEdit=componentType('TextEdit');type.TextField=type.TextInput;
   type.QtCore={StandardPaths:{HomeLocation:0,MusicLocation:4,DocumentsLocation:1}};
   type.QtCore.StandardPaths.AppConfigLocation=17;
   type.QtCore.StandardPaths.writableLocation=()=>`web-storage://${encodeURIComponent(options.name??'BenUI')}`;
@@ -114,7 +114,7 @@ export function platform(runtime, options = {}) {
   type.GraphicsInfo={api:0,Software:0,Unknown:-1};
   type.PointerDevice={AllDevices:0x7fffffff,Mouse:1,TouchPad:2,TouchScreen:4};
   type.PointerHandler={CanTakeOverFromAnything:0x7fffffff,ApprovesTakeOverByAnything:0x7fffffff};
-  type.Item=qmlType('Item',{TopLeft:0,Top:1,TopRight:2,Left:3,Center:4,Right:5,BottomLeft:6,Bottom:7,BottomRight:8});
+  type.Item=componentType('Item',{TopLeft:0,Top:1,TopRight:2,Left:3,Center:4,Right:5,BottomLeft:6,Bottom:7,BottomRight:8});
   type.Gradient={Vertical:2,Horizontal:1};
   type.ViewSection={FullString:0,FirstCharacter:1};
   type.Overlay={get overlay(){return runtime.window?.proxy??null;}};

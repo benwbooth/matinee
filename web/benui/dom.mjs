@@ -50,7 +50,7 @@ export class DOMRenderer {
     else if (type==='Canvas') el=document.createElement('canvas');
     else el=document.createElement('div');
     el.dataset.benuiType=type;el.dataset.benuiId=n.id;
-    if(n.qmlIds?.length)el.dataset.qmlId=n.qmlIds.at(-1);
+    if(n.componentIds?.length)el.dataset.componentId=n.componentIds.at(-1);
     el.style.position='absolute';el.style.boxSizing='border-box';el.style.margin='0';
     el.style.border='none';el.style.padding='0';el.style.background='transparent';
     if (type==='Image') {
@@ -169,7 +169,7 @@ export class DOMRenderer {
         const horizontal=handler.get('orientation')===1;
         if(horizontal?!event.deltaX:!event.deltaY)return;
         const pixels=event.deltaMode===0;
-        const wheel={x:event.offsetX,y:event.offsetY,modifiers:eventValue(event).modifiers,angleDelta:{x:pixels?0:-event.deltaX*40,y:pixels?0:-event.deltaY*40},pixelDelta:{x:pixels?-event.deltaX:0,y:pixels?-event.deltaY:0},device:{type:pixels?2:1,name:pixels?'Browser pixel wheel':'Browser line wheel'},phase:0,isEndEvent:false,inverted:false,accepted:true};
+        const wheel={x:event.offsetX,y:event.offsetY,modifiers:eventValue(event).modifiers,angleDelta:{x:pixels?0:-event.deltaX*40,y:pixels?0:-event.deltaY*40},pixelDelta:{x:pixels?-event.deltaX:0,y:pixels?-event.deltaY:0},device:{type:1,name:pixels?'Browser pixel wheel':'Browser line wheel'},phase:0,isEndEvent:false,inverted:false,accepted:true};
         handler.event('wheel')(wheel);
         if(wheel.accepted){event.preventDefault();event.stopPropagation();}
         this.runtime.invalidate();
@@ -179,21 +179,23 @@ export class DOMRenderer {
   paint() {
     if(!this.root)return;
     document.title=String(this.root.get('title')||this.options.name||'BenUI');
-    for(const node of this.runtime.nodes)if(node.element&&['Popup','Menu','Dialog','Drawer','ToolTip'].includes(node.type)){
+    for(const node of this.runtime.overlays)if(node.element){
       let visible=!!node.get('visible'),parent=node.parent;
       while(visible&&parent){visible=!!parent.get('visible');parent=parent.parent;}
       node.element.style.display=visible?'block':'none';
       if(node.backdrop)node.backdrop.style.display=visible?'block':'none';
     }
-    for(const node of this.runtime.nodes)if(node.type==='MultiEffect'&&node.get('source')?.$node?.paintDirty)node.paintDirty=true;
+    for(const node of this.runtime.effects)if(node.get('source')?.$node?.paintDirty)node.markForPaint();
     const visit=(n,parent)=>{
       if(!n.visual)return;
+      if(n.element&&!n.paintDirty&&!n.childPaintDirty)return;
       if(['Popup','Menu','Dialog','Drawer','ToolTip'].includes(n.type)||n!==this.root&&['Window','ApplicationWindow'].includes(n.type))parent=this.root.element??parent;
       const el=n.element??this.make(n);if(el.parentNode!==parent)parent.append(el);
       this.attachHandlers(n);
       const changed=n.paintDirty;
       if(changed){this.style(n,el);n.paintDirty=false;}
       if(!n.get('visible'))return;
+      n.childPaintDirty=false;
       if(n.editor&&n.selectionPending){
         n.selectionPending=false;
         const start=n.get('selectionStart'),end=n.get('selectionEnd');
@@ -255,7 +257,7 @@ export class DOMRenderer {
     if(g('border.width'))s.border=`${px(g('border.width'))} solid ${g('border.color')||'transparent'}`;
     if(textTypes.has(n.type)) {
       const text=String(g('text')??'');
-      // Rich text is sanitized; QML markup never becomes executable HTML.
+      // Rich text is sanitized; BenUI markup never becomes executable HTML.
       if(g('textFormat')===1||g('textFormat')===2&&/<[a-z][\s\S]*>/i.test(text)) {
         if(el.dataset.text!==text){el.replaceChildren(sanitizeText(text));el.dataset.text=text;}
       } else if(el.textContent!==text)el.textContent=text;

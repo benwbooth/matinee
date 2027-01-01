@@ -141,7 +141,7 @@ async function local() {
 }
 
 async function checkLibrary(page) {
-  const grid = page.locator('[data-qml-id="LibraryView.grid"]:visible');
+  const grid = page.locator('[data-component-id="LibraryView.grid"]:visible');
   await grid.waitFor();
   const initial = await grid.evaluate((el) => ({
     y: el.scrollTop,
@@ -202,7 +202,7 @@ async function checkLibrary(page) {
     "reverse scrolling returns to first row",
   );
   await page
-    .locator('[data-qml-id="PosterCard.name"]:visible')
+    .locator('[data-component-id="PosterCard.name"]:visible')
     .filter({ hasText: "Night Crossing" })
     .click();
   await page.getByText("The first snow", { exact: true }).first().waitFor();
@@ -224,7 +224,7 @@ async function checkLibrary(page) {
   await page.waitForFunction(async () => {
     const { runtime } = await import("/entry.mjs");
     return [...runtime.nodes]
-      .find((n) => n.qmlIds?.includes("PlayerView.pv"))
+      .find((n) => n.componentIds?.includes("PlayerView.pv"))
       ?.get("cropped");
   });
   await page.mouse.move(600, 700);
@@ -235,7 +235,7 @@ async function checkLibrary(page) {
       const row = [...runtime.nodes].find(
         (n) =>
           n.type === "Row" &&
-          n.parent?.qmlIds?.includes("PlayerView.bottom") &&
+          n.parent?.componentIds?.includes("PlayerView.bottom") &&
           n.get("anchors.horizontalCenter"),
       );
       return (
@@ -274,17 +274,17 @@ async function checkLibrary(page) {
       .waitFor();
     await page.screenshot({ path: path.join(captures, "setup.png") });
     await page
-      .locator('[data-qml-id="SignInSheet.name"] input')
+      .locator('[data-component-id="SignInSheet.name"] input')
       .fill("Test Owner");
     await page
-      .locator('[data-qml-id="SignInSheet.user"] input')
+      .locator('[data-component-id="SignInSheet.user"] input')
       .fill("test_" + randomBytes(5).toString("hex"));
     const password = randomBytes(24).toString("base64url");
     await page
-      .locator('[data-qml-id="SignInSheet.password"] input')
+      .locator('[data-component-id="SignInSheet.password"] input')
       .fill(password);
     await page
-      .locator('[data-qml-id="SignInSheet.confirm"] input')
+      .locator('[data-component-id="SignInSheet.confirm"] input')
       .fill(password);
     await page
       .getByRole("button", { name: "Create Account", exact: true })
@@ -292,7 +292,7 @@ async function checkLibrary(page) {
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "Shows", exact: true }).click();
     await page
-      .locator('[data-qml-id="PosterCard.name"]:visible')
+      .locator('[data-component-id="PosterCard.name"]:visible')
       .filter({ hasText: "Night Crossing" })
       .waitFor();
     await page.mouse.move(1100, 780);
@@ -302,7 +302,7 @@ async function checkLibrary(page) {
       await page.getByText(mode,{exact:true}).filter({visible:true}).first().click();
       await page.waitForFunction(async expected=>{
         const {runtime}=await import('/entry.mjs');
-        const calendar=[...runtime.nodes].find(n=>n.qmlIds?.includes('CalendarView.cv'));
+        const calendar=[...runtime.nodes].find(n=>n.componentIds?.includes('CalendarView.cv'));
         if(calendar?.get('mode')!==expected)return false;
         const images=[...calendar.element.querySelectorAll('img')].filter(img=>
           img.src.includes('night-crossing-local.jpg')&&img.checkVisibility()&&img.width>0&&img.height>0);
@@ -324,12 +324,12 @@ async function checkLibrary(page) {
     await page.reload();
     await page.getByRole("button", { name: "Shows", exact: true }).click();
     await page
-      .locator('[data-qml-id="PosterCard.name"]:visible')
+      .locator('[data-component-id="PosterCard.name"]:visible')
       .filter({ hasText: "Night Crossing" })
       .waitFor();
     assert.equal(
       await page
-        .locator('[data-qml-id="SignInSheet.password"] input:visible')
+        .locator('[data-component-id="SignInSheet.password"] input:visible')
         .count(),
       0,
     );
@@ -356,7 +356,7 @@ async function checkLibrary(page) {
                 running: n.get("running"),
               })),
             kinetic: [...runtime.nodes]
-              .filter((n) => n.qmlIds?.includes("Kinetic.k"))
+              .filter((n) => n.componentIds?.includes("Kinetic.k"))
               .map((n) => ({
                 target: n.get("target")?.$node?.id,
                 velocity: n.get("velocity"),

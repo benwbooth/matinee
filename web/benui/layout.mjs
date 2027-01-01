@@ -1,5 +1,5 @@
 import {layoutViewport} from './viewport.mjs';
-// Browser layout for retained BenUI objects. Uses the same QML anchors and
+// Browser layout for retained BenUI objects. Uses the same BenUI anchors and
 // positioner properties as native, including implicit sizes and Layout hints.
 const number = v => Number.isFinite(Number(v)) ? Number(v) : 0;
 const size = (n,key) => number(n.get(key));
