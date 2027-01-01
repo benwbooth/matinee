@@ -43,6 +43,7 @@ const MPV_RENDER_PARAM_API_TYPE: i64 = 1
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: i64 = 2
 const MPV_RENDER_PARAM_OPENGL_FBO: i64 = 3
 const MPV_RENDER_PARAM_FLIP_Y: i64 = 4
+const MPV_RENDER_PARAM_NEXT_FRAME_INFO: i64 = 11
 const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: i64 = 12
 const MPV_RENDER_PARAM_SW_SIZE: i64 = 17
 const MPV_RENDER_PARAM_SW_FORMAT: i64 = 18
@@ -70,7 +71,8 @@ const WATCHED: Array[String] = [
 ## 11:mpv_error_string 12:mpv_event_name 13:mpv_free_node_contents
 ## 14:mpv_render_context_create 15:mpv_render_context_free
 ## 16:mpv_render_context_update 17:mpv_render_context_render
-## 18:wait_event_zero_thunk
+## 18:wait_event_zero_thunk 19:mpv_render_context_report_swap
+## 20:mpv_render_context_get_info 21:mpv_get_time_us
 ## 24..31 EGL entry points, 32..45 GL entry points, 50..53 EGL context/thunk state
 ## 64:eglQueryDevicesEXT 65:eglQueryDeviceStringEXT 66:glGetString
 static mut G_GL_RENDERER: String = ""
@@ -397,6 +399,8 @@ def _mpv_table -> i64
         _mset p 16 (ffi.dlsym h "mpv_render_context_update")
         _mset p 17 (ffi.dlsym h "mpv_render_context_render")
         _mset p 19 (ffi.dlsym h "mpv_render_context_report_swap")
+        _mset p 20 (ffi.dlsym h "mpv_render_context_get_info")
+        _mset p 21 (ffi.dlsym h "mpv_get_time_us")
       _init_wait0_thunk p
       ffi.global_set 42 p
   p
@@ -667,6 +671,8 @@ pub struct MpvPlayer
   gl_pbo_size: i64
   gl_sync: i64
   gl_sync_ms: i64
+  frame_due_us: i64
+  frame_stale: bool
   ready: bool
   paused: bool
   position: f64
@@ -716,6 +722,8 @@ pub def new_player -> MpvPlayer
     gl_pbo_size: 0
     gl_sync: 0
     gl_sync_ms: 0
+    frame_due_us: 0
+    frame_stale: false
     ready: false
     paused: false
     position: 0.0
@@ -889,6 +897,10 @@ pub def initialize inout p:MpvPlayer -> bool
         ffi.free out_ctx
         ffi.free params
         ffi.free api_cs
+  ## Render ahead only for the asynchronous GL path. The software renderer
+  ## blocks for the target time and runs on the UI thread.
+  if p.gl_mode and (_mget tbl 20) != 0 and (_mget tbl 21) != 0
+    set_prop p "video-timing-offset" "0.030"
   p.ready = true
   true
 
@@ -1011,7 +1023,7 @@ def _apply_prop inout p:MpvPlayer name:String v:json.Json -> bool
   f = v.to_f64
   b = v.is_truthy
   if name == "pause"
-    p.paused = b
+    _update_pause p b
     return false
   if name == "time-pos"
     p.position = f
@@ -1104,7 +1116,7 @@ def _node_bool node_ptr:i64 -> bool
 
 def _apply_scalar_fast inout p:MpvPlayer idx:i64 pdata:i64 -> bool
   if idx == 0
-    p.paused = _node_bool pdata
+    _update_pause p (_node_bool pdata)
     return true
   if idx == 1
     p.position = _node_f64 pdata
@@ -1175,6 +1187,11 @@ pub def drain inout p:MpvPlayer -> bool
     if eid == EVENT_NONE
       break
     any = true
+    if eid == EVENT_START_FILE or eid == EVENT_END_FILE
+      invalidate_frame p
+    if p.frame_due_us != 0 and (eid == EVENT_SEEK or eid == EVENT_VIDEO_RECONFIG)
+      ## An immediate paused seek redraw may precede its event. Keep it.
+      invalidate_frame p
     err_code = _r32 ev_ptr 4
     udata = _r64 ev_ptr 8
     dptr = _r64 ev_ptr 16
@@ -1251,6 +1268,8 @@ def _gl_reset_async inout p:MpvPlayer tbl:i64 -> ()
     unsafe
       _ = ffi.call1 fn_delsync p.gl_sync
   p.gl_sync = 0
+  p.frame_due_us = 0
+  p.frame_stale = false
   if p.gl_pbo != 0 and fn_delbuf != 0
     unsafe
       box = ffi.alloc 8
@@ -1259,6 +1278,51 @@ def _gl_reset_async inout p:MpvPlayer tbl:i64 -> ()
       ffi.free box
   p.gl_pbo = 0
   p.gl_pbo_size = 0
+
+## A command can invalidate a frame after libmpv rendered it but before the
+## GPU readback completed. Retire the fence in the GL context, never in QML.
+pub def invalidate_frame inout p:MpvPlayer -> ()
+  if p.gl_sync != 0
+    p.frame_stale = true
+    p.frame_due_us = 0
+
+def _update_pause inout p:MpvPlayer paused:bool -> ()
+  ## This includes cycle-pause commands, which bypass the property setter.
+  if paused and not p.paused and p.frame_due_us > 0
+    invalidate_frame p
+  p.paused = paused
+
+def _frame_clock tbl:i64 handle:i64 -> i64
+  clock = _mget tbl 21
+  if clock == 0
+    return 0
+  unsafe
+    ffi.call1 clock handle
+
+## render.h specifies microseconds. libmpv 0.41 copies vo_frame.pts (ns)
+## directly into target_time. Accept only a nearby future deadline in mpv's
+## own clock domain. Late frames, discontinuities and redraws are immediate.
+def _deadline_us target:i64 now_us:i64 -> i64
+  if target <= now_us or now_us <= 0
+    return 0
+  if target - now_us <= 50000
+    return target
+  target_us = target / 1000
+  if target_us > now_us and target_us - now_us <= 50000 then target_us else 0
+
+def _next_frame_time tbl:i64 ctx:i64 handle:i64 -> i64
+  get_info = _mget tbl 20
+  if get_info == 0 or (_mget tbl 21) == 0
+    return 0
+  unsafe
+    info = ffi.alloc 16
+    ffi.memset info 0 16
+    result = ffi.sext_i32 (ffi.call3 get_info ctx MPV_RENDER_PARAM_NEXT_FRAME_INFO info)
+    flags = ffi.read_i64 info 0
+    target = ffi.read_i64 info 8
+    ffi.free info
+    ## Only PRESENT, never REDRAW, REPEAT or BLOCK_VSYNC.
+    if result >= 0 and flags == 1 then _deadline_us target (_frame_clock tbl handle) else 0
 
 def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i64 can_collect:bool -> bool
   fn_gentex = _mget tbl 32
@@ -1343,12 +1407,17 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
       return false
     mut st: i64 = 0
     tm0 = if bench then os_monotonic_ms else 0
+    ## Leave time for the mapped copy and the BenUI scene submission.
+    ## Never sleep here: input and mpv events must continue to be dispatched.
+    if p.frame_due_us > 0 and not p.paused and not p.frame_stale
+      if (_frame_clock tbl p.handle) + 3000 < p.frame_due_us
+        return false
     unsafe
       st = _s32_gl (ffi.call3 fn_waitsync p.gl_sync 1 0)
     if st == 37146 or st == 37148
       unsafe
         _ = ffi.call2 fn_bindbuf 35051 p.gl_pbo
-        ptr = ffi.call4 fn_mapbuf 35051 0 p.gl_pbo_size 1
+        ptr = if p.frame_stale then 0 else ffi.call4 fn_mapbuf 35051 0 p.gl_pbo_size 1
         if ptr != 0
           ffi.memcpy p.frame_buf ptr need_bytes
           _ = ffi.call1 fn_unmapbuf 35051
@@ -1356,6 +1425,8 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
         _ = ffi.call2 fn_bindbuf 35051 0
         _ = ffi.call1 fn_delsync p.gl_sync
       p.gl_sync = 0
+      p.frame_stale = false
+      p.frame_due_us = 0
       if bench
         tm1 = os_monotonic_ms
         eprintln "GL_COLLECT ms=$tm1 wait_since_submit=${tm0 - p.gl_sync_ms}ms map_copy=${tm1 - tm0}ms"
@@ -1409,6 +1480,8 @@ def _render_frame_gl inout p:MpvPlayer tbl:i64 fn_rup:i64 fn_rren:i64 w:i64 h:i6
     ffi.write_i32 params 32 MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME
     ffi.write_i64 params 40 block_target
     ffi.write_i32 params 48 MPV_RENDER_PARAM_INVALID
+    ## Query before rendering consumes libmpv's next-frame slot.
+    p.frame_due_us = _next_frame_time tbl p.render_ctx p.handle
     tr0 = if bench then os_monotonic_ms else 0
     rc = ffi.sext_i32 (ffi.call2 fn_rren p.render_ctx params)
     tr1 = if bench then os_monotonic_ms else 0
@@ -1517,6 +1590,45 @@ def _test_frame fw:i64 fh:i64 px0:i64 py0:i64 pw:i64 ph:i64 -> Array[u8]
       x += 1
     y += 1
   px
+
+@test
+def test_frame_deadlines -> ()
+  for now in [100000, 9000000000000]
+    target = now + 27000
+    assert_eq (_deadline_us target now) target
+    assert_eq (_deadline_us (target * 1000) now) target
+    assert_eq (_deadline_us (now - 1) now) 0
+    assert_eq (_deadline_us ((now - 1) * 1000) now) 0
+    assert_eq (_deadline_us (now + 50001) now) 0
+    assert_eq (_deadline_us ((now + 50001) * 1000) now) 0
+  assert_eq (_deadline_us 0 1000000) 0
+  assert_eq (_deadline_us 500 0) 0
+
+test "frame_deadlines"
+  test_frame_deadlines
+
+@test
+def test_discard_pending_readback -> ()
+  mut p = new_player
+  invalidate_frame p
+  assert (not p.frame_stale)
+  p.gl_sync = 1
+  p.frame_due_us = 123456
+  invalidate_frame p
+  assert p.frame_stale
+  assert_eq p.frame_due_us 0
+  assert_eq p.gl_sync 1
+  p.frame_stale = false
+  p.frame_due_us = 123456
+  _update_pause p true
+  assert p.frame_stale
+  assert_eq p.frame_due_us 0
+  p.frame_stale = false
+  _update_pause p true
+  assert (not p.frame_stale)
+
+test "discard_pending_readback"
+  test_discard_pending_readback
 
 @test
 def test_letterbox_and_pillarbox -> ()

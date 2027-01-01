@@ -622,8 +622,13 @@ def mp_command r:ui_js.HostReq -> ui_js.Val
   idx = _ensure_mpv_player r.h
   _ensure_mpv_initialized idx
   args_json = ui_js.to_str (ui_js.arg r.args 0)
-  if args_json.contains "\"seek\"" or args_json.contains "\"loadfile\""
+  reset_position = args_json.contains "\"seek\"" or args_json.contains "\"loadfile\""
+  if reset_position
     P_LAST_POS[idx] = -1.0
+  if reset_position or args_json.contains "\"stop\""
+    mut p = P_PLAYERS[idx]
+    mpv.invalidate_frame p
+    P_PLAYERS[idx] = p
   mpv.command P_PLAYERS[idx] args_json
   ui_js.Val.Undef
 
@@ -632,6 +637,10 @@ def mp_set_prop r:ui_js.HostReq -> ui_js.Val
   name = ui_js.to_str (ui_js.arg r.args 0)
   val = ui_js.to_str (ui_js.arg r.args 1)
   if P_PLAYERS[idx].ready
+    if name == "pause" or name == "video-crop" or name == "vf" or name == "speed" or name == "time-pos"
+      mut p = P_PLAYERS[idx]
+      mpv.invalidate_frame p
+      P_PLAYERS[idx] = p
     mpv.set_prop P_PLAYERS[idx] name val
   else
     P_PENDING_PROPS[idx].push (name, val)
