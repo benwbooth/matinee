@@ -11,12 +11,18 @@ the shared browser ABI at ../home-services/benui (override with BENUI_WEB).
 Set CLANG and WASM_LD to override tool lookup. Rebuild after changes to the
 desktop QML, browser sources or shared ABI.
 
-The build reads the desktop navigation, theme, sign-in fields and downloaded
-badge. The build translates the desktop EpisodeRow button order, visibility
-conditions, tooltips and actions into BenLang for Wasm. It also reads the
-next-episode countdown from PlayerView. Unrecognized action bindings fail
-the build. The shell and control templates are rendered by BenUI in shell.ben.
-The dynamic browser views are still separate from the native desktop views.
+The desktop build generates BenUI trees in src/ui from qml. Keep both
+in sync before building the web client. retained.py reads those trees and
+projects selected groups, labels and actions into BenUI HTML templates.
+These include PosterCard, EpisodeRow, calendar chips, request and history
+rows, Discover actions and the StreamsPanel release layout. The controller
+clones templates and supplies dynamic data and handlers at runtime.
+
+build.py also reads the desktop navigation, theme, login fields, downloaded
+badge, EpisodeRow action bindings, player icon paths and transport order.
+Unknown episode actions fail the build. Native scene rendering and the
+window system are not loaded in the browser. CSS, event handling and
+some views are browser-specific.
 The controller sources in browser/ compile together into matinee.ben.wasm.
 They own routing, view state, requests, profile actions and playback including
 fMP4 playlist parsing. The shared bridge is also the push worker. The generated

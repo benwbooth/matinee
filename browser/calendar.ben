@@ -1,0 +1,97 @@
+def cal_mode -> i32
+  fallback (load "calendarMode") (lit "week")
+
+def monday offset:i32 -> i32
+  weekday = (num (g (local_date (day offset)) "weekday")) as i32
+  offset - ((weekday + 6) % 7)
+
+def first_of_month offset:i32 -> i32
+  offset - ((num (g (local_date (day offset)) "day")) as i32) + 1
+
+def calendar_url -> i32
+  mode = cal_mode
+  anchor = (num (load "days")) as i32
+  mut start:i32 = anchor
+  mut span:i32 = 1
+  if eq mode "week"
+    start = monday anchor
+    span = 7
+  elif eq mode "month"
+    start = monday (first_of_month anchor)
+    span = 42
+  elif eq mode "agenda"
+    start = -7
+    span = 36
+  save "calStart" (intref start)
+  save "calSpan" (intref span)
+  cat (cat (lit "/api/calendar?start=") (day start)) (cat (lit "&end=") (day (start + span)))
+
+def calendar_chip parent:i32 item:i32 compact:bool -> ()
+  chip = clone parent ".calendarChip"
+  toggle chip "compact" compact
+  if not compact and yes (g item "poster")
+    picture (select chip ".thumb") (g item "poster") 120
+  text (select chip ".itemTitle") (g item "title")
+  clock = if yes (g item "all_day") then lit "" else g (local_date (g item "start")) "time"
+  text (select chip ".eventTime") (line clock (g item "subtitle"))
+  attr chip "title" (line (g item "title") (line (g item "subtitle") (g item "status")))
+  attr chip "data-state" (if yes (g item "live") then lit "airing" else g item "status")
+  if yes (g item "title_id")
+    attr chip "role" (lit "button")
+    attr chip "tabindex" (lit "0")
+    bind chip "click" "open" item
+    bind chip "keydown" "openKey" item
+
+def calendar root:i32 xs:i32 -> ()
+  bar = create root "div" "bar"
+  picker = create bar "select" ""
+  attr picker "aria-label" (lit "Calendar view")
+  desktop_calendar picker
+  mode = cal_mode
+  set_field picker "value" mode
+  bind picker "change" "calMode" 0
+  start = (num (load "calStart")) as i32
+  span = (num (load "calSpan")) as i32
+  anchor = (num (load "days")) as i32
+  month = eq mode "month"
+  grid = month or eq mode "week"
+  if not eq mode "agenda"
+    prev = if month then first_of_month ((first_of_month anchor) - 1) else anchor - span
+    next = if month then first_of_month ((first_of_month anchor) + 32) else anchor + span
+    _ = button bar (lit "Previous") "days" (intref prev)
+    _ = button bar (lit "Today") "days" (intref 0)
+    _ = button bar (lit "Next") "days" (intref next)
+  title = if month then g (local_date (day anchor)) "month" else if span == 1 then day anchor else line (day start) (day (start + span - 1))
+  _ = label bar "strong" "" title
+  by_day = obj
+  mut i:i32 = 0
+  while i < size_of xs
+    x = at xs i
+    date = g x "start"
+    iso = if yes (g x "all_day") then slice date 0 10 else g (local_date date) "iso"
+    if not yes (lookup by_day iso)
+      assign by_day iso list
+    append (lookup by_day iso) x
+    i += 1
+  table = create root "div" "calendar"
+  toggle table "calGrid" grid
+  weekdays = desktop_weekdays
+  i = 0
+  while i < span
+    date = day (start + i)
+    items = lookup by_day date
+    if grid or size_of items > 0
+      cell = create table "div" "calCell"
+      toggle cell "today" (start + i == 0)
+      if grid
+        day_label = line (at weekdays (i % 7)) (g (local_date date) "day")
+        _ = button cell day_label "calDay" (intref (start + i))
+      else
+        _ = label cell "strong" "" date
+      mut j:i32 = 0
+      while j < size_of items
+        calendar_chip cell (at items j) grid
+        j += 1
+    i += 1
+  if not grid and size_of xs == 0
+    _ = label table "p" "empty" (lit "Nothing scheduled.")

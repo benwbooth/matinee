@@ -59,6 +59,7 @@ def setting parent:i32 s:i32 -> ()
 def activity data:i32 -> ()
   root = el "content"
   mut rows = data
+  save "historyDay" 0
   if page "server"
     save "edits" obj
     bar = create root "div" "bar sticky"
@@ -69,25 +70,11 @@ def activity data:i32 -> ()
     switch_control bar "Advanced" "advanced" (yes (load "advanced"))
     toggle (button bar (lit "Save") "save" 0) "primary" true
   elif page "downloads"
-    bar = create root "div" "bar"
-    speed = g data "speed"
-    _ = label bar "small" "" (fallback (g data "guard") (fallback (g speed "reason") (lit "Download speed")))
-    chooser = create bar "select" ""
-    attr chooser "aria-label" (lit "Download speed")
-    option chooser (lit "auto") (lit "Auto")
-    option chooser (lit "full") (lit "Full")
-    option chooser (lit "slow") (lit "Slow")
-    set_field chooser "value" (fallback (g speed "mode") (lit "auto"))
-    bind chooser "change" "speed" 0
-    rows = g data "items"
-    later "downloads" 15000 "reload" (load "view")
+    downloads root data
+    return ()
   elif page "calendar"
-    bar = create root "div" "bar"
-    d = (num (load "days")) as i32
-    _ = button bar (lit "Previous") "days" (intref (d - 36))
-    _ = label bar "small" "" (line (day (d - 7)) (day (d + 28)))
-    _ = button bar (lit "Next") "days" (intref (d + 36))
-    _ = button bar (lit "Today") "days" (intref 0)
+    calendar root data
+    return ()
   elif page "requests" and owner
     chooser = create root "select" ""
     attr chooser "aria-label" (lit "Request status")
@@ -115,6 +102,39 @@ def activity data:i32 -> ()
     filter_settings
 
 def activity_row parent:i32 x:i32 -> ()
+  if page "history" or page "requests"
+    if page "history"
+      stamp = g (local_date (g x "last_seen")) "iso"
+      if not same stamp (load "historyDay")
+        _ = label parent "h2" "" stamp
+        save "historyDay" stamp
+    row = if page "history" then clone parent ".historyRow" else clone parent ".requestRow"
+    toggle row "entry" true
+    name = select row ".itemTitle"
+    text name (fallback (g x "title") (fallback (g x "name") (lit "Something no longer in the library")))
+    if yes (g x "poster")
+      picture (select row ".thumb") (g x "poster") 120
+    if yes (g x "title_id")
+      link = select row ".copy"
+      attr link "tabindex" (lit "0")
+      attr link "role" (lit "button")
+      bind link "click" "open" x
+      bind link "keydown" "openKey" x
+    if page "history"
+      text (select row ".episodeLabel") (g x "episode")
+      text (select row ".historyDetails") (line (g (local_date (g x "last_seen")) "time") (line (g x "device") (duration ((realref ((num (g x "position")) / 60.0))))))
+      remove = select row ".removeHistory"
+      hide remove (not adult)
+      text remove (lit "Remove")
+      bind remove "click" "forget" (g x "id")
+    else
+      text (select row ".requestDetails") (line (g x "user_name") (line (g x "kind") (g x "year")))
+      text (select row ".requestNote") (g x "note")
+      text (select row ".decision") (line (g x "status") (g x "reason"))
+      hide (select row ".actions") (not owner or not eq (g x "status") "pending")
+      bind (select row ".approve") "click" "approve" x
+      bind (select row ".deny") "click" "deny" x
+    return ()
   row = create parent "article" "entry"
   desc = create row "div" "copy"
   if page "profile"
@@ -134,21 +154,17 @@ def activity_row parent:i32 x:i32 -> ()
     state = g x "state"
     _ = label desc "small" "" (line (line (fallback (g x "error") state) (g x "source")) (line (bytes_label (g x "size")) (cat (bytes_label (g x "speed")) (lit "/s"))))
     progress_bar desc (num (g x "progress"))
+    if num (g x "eta") > 0.0
+      _ = label desc "small" "" (cat (fixed ((num (g x "eta")) / 60.0) 0) (lit " min left"))
+    if yes (g x "path")
+      attr (button row (lit "Copy path") "copyPath" (g x "path")) "title" (g x "path")
+    _ = button row (lit "Remove…") "removeDownload" x
     if contains (lower state) (lit "pause") or contains (lower state) (lit "stop")
       _ = button row (lit "Resume") "resume" x
     else
       _ = button row (lit "Pause") "pause" x
-  elif page "requests"
-    _ = label desc "small" "" (line (g x "user_name") (line (g x "status") (g x "reason")))
-    if owner and eq (g x "status") "pending"
-      _ = button row (lit "Approve") "approve" x
-      _ = button row (lit "Deny") "deny" x
   elif page "calendar"
     _ = label desc "small" "" (line (g x "start") (line (g x "subtitle") (g x "status")))
-  else
-    _ = label desc "small" "" (line (g x "episode") (line (g x "device") (g x "last_seen")))
-    if adult
-      _ = button row (lit "Remove") "forget" (g x "id")
 
 def activity_event tag:i32 x:i32 node:i32 -> ()
   if eq tag "advanced"
@@ -176,6 +192,13 @@ def activity_event tag:i32 x:i32 node:i32 -> ()
       message (lit "Check the highlighted settings.")
     elif size_of (keys (load "edits")) > 0
       change "PATCH" (lit "/api/settings") (load "edits")
+  elif eq tag "calMode"
+    save "calendarMode" (value node)
+    refresh
+  elif eq tag "calDay"
+    save "calendarMode" (lit "day")
+    save "days" x
+    refresh
   elif eq tag "days"
     save "days" x
     refresh

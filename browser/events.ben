@@ -75,7 +75,7 @@ def title_event tag:i32 x:i32 -> ()
   elif eq tag "choose" or eq tag "streams"
     sources x (eq tag "choose" and width >= 1150)
   elif eq tag "poll" and valid_sources x
-    get_json (g x "path") "offers" x
+    ask_sources x false
 
 def media_event tag:i32 x:i32 node:i32 -> ()
   if eq tag "play"
@@ -85,6 +85,16 @@ def media_event tag:i32 x:i32 node:i32 -> ()
   elif eq tag "chooseSub"
     choose_sub x
   elif same x (load "video") and yes x
+    if eq tag "transportState"
+      transport_state x
+      return ()
+    if eq tag "scrub"
+      set_field x "currentTime" (realref (num (value node)))
+      return ()
+    if eq tag "volumeLevel"
+      set_field x "muted" (flag false)
+      set_field x "volume" (realref (num (value node)))
+      return ()
     subtitle_event tag x node
     if eq tag "progress"
       report_progress false
@@ -136,6 +146,14 @@ def media_event tag:i32 x:i32 node:i32 -> ()
       buffer_more x
 
 pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
+  if eq tag "transport"
+    if eq ctx "panel"
+      sub = select (el "stage") ".subPanel"
+      hide sub (not yes (g sub "hidden"))
+      attr (el "subtitles") "aria-expanded" (flag (not yes (g sub "hidden")))
+    else
+      _ = playback_key (pair "key" ctx)
+    return true
   if eq tag "signin"
     sign_in
     return true
@@ -149,8 +167,22 @@ pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
     return false
   if eq tag "logout"
     fetch_json "POST" (lit "/api/logout") 0 "logout" 0
+  elif eq tag "instant" or eq tag "oversized" or eq tag "again"
+    state = ctx
+    if valid_sources state
+      if eq tag "instant"
+        set_field state "instant" (g node "checked")
+        if yes (g state "data")
+          offers state (g state "data")
+      else
+        if eq tag "oversized"
+          set_field state "all" (g node "checked")
+        ask_sources state (eq tag "again")
   elif eq tag "close"
     modal (el "sheet") false
+  elif eq tag "openKey" and (eq (g event "key") "Enter" or eq (g event "key") " ")
+    open_card ctx
+    return true
   elif eq tag "go"
     go ctx
   elif eq tag "refresh" or (eq tag "reload" and same ctx (load "view"))
@@ -177,6 +209,8 @@ pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
     later "search" 280 "query" (load "view")
   elif eq tag "query" and same ctx (load "view")
     if page "discover"
+      save "browse" 0
+      save "genre" 0
       refresh
     else
       go (if yes (clean (value (el "search"))) then lit "search" else lit "home")
@@ -187,18 +221,25 @@ pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
   elif eq tag "offset"
     save "offset" ctx
     refresh
-  elif eq tag "disk" or eq tag "videoOnly" or eq tag "upcoming"
+  elif eq tag "disk" or eq tag "videoOnly" or eq tag "releasedOnly"
     if eq tag "disk"
       save "disk" (g node "checked")
     elif eq tag "videoOnly"
       save "videoOnly" (g node "checked")
     else
-      save "upcoming" (g node "checked")
+      save "upcoming" (flag (not yes (g node "checked")))
+    save "browsePage" (intref 1)
+    local_set (lit "matinee.video") (if yes (load "videoOnly") then lit "yes" else lit "no")
+    local_set (lit "matinee.upcoming") (if yes (load "upcoming") then lit "yes" else lit "no")
     save "offset" (intref 0)
     refresh
   elif eq tag "season"
     title_event tag (intref ((num (value node)) as i32))
   else
+    if page "discover"
+      discover_event tag ctx node
+    if page "downloads" and owner
+      downloads_event tag ctx node
     title_event tag ctx
     media_event tag ctx node
     activity_event tag ctx node
@@ -207,10 +248,10 @@ pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
 pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
   if eq tag "ignore"
     return ()
-  if eq tag "screen" or eq tag "opened" or eq tag "changed" or eq tag "notice"
+  if eq tag "watchEntries" or eq tag "screen" or eq tag "opened" or eq tag "changed" or eq tag "notice"
     if not same ctx (load "view")
       return ()
-  if eq tag "offers" and not valid_sources ctx
+  if eq tag "offers" and (not valid_sources (g ctx "state") or not same ctx (g (g ctx "state") "request"))
     return ()
   media = eq tag "media" or eq tag "init" or eq tag "segment" or eq tag "playlist"
   if media and not same ctx (load "video")
@@ -218,6 +259,31 @@ pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
   n = (num status) as i32
   if n == 401 and not eq tag "switch"
     login false
+    return ()
+  if eq tag "fileInfo"
+    if n == 200
+      file_info ctx data
+    return ()
+  if eq tag "genres" or eq tag "mine" or eq tag "vpn" or eq tag "downloadRows"
+    if not same ctx (load "view")
+      return ()
+    if eq tag "downloadRows"
+      later "downloads" 2000 "pollDownloads" ctx
+    if n >= 200 and n < 300
+      if eq tag "genres"
+        save "genres" data
+        genre_options
+      elif eq tag "mine"
+        save "mine" data
+        draw_downloads
+        later "mine" 60000 "mineRefresh" ctx
+      elif eq tag "vpn"
+        save "vpn" data
+        vpn_label
+        later "vpn" 15000 "vpnRefresh" ctx
+      else
+        save "data" data
+        draw_downloads
     return ()
   if eq tag "subDone" or eq tag "subOffers" or eq tag "subFiles" or eq tag "subSaved"
     if same ctx (load "subRequest")
@@ -257,6 +323,8 @@ pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
   elif eq tag "logout"
     login false
     navigate (lit "home")
+  elif eq tag "watchEntries"
+    remove_watch_entry data
   elif eq tag "screen"
     save "data" data
     render data
@@ -268,7 +336,7 @@ pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
   elif eq tag "notice"
     message (fallback (g data "message") (fallback (g data "took") (lit "Done.")))
   elif eq tag "offers"
-    offers ctx data
+    offers (g ctx "state") data
   elif eq tag "pushkey"
     subscribe data (lit "/benui.js") "subscription"
   elif eq tag "subscription"

@@ -1,0 +1,125 @@
+def ours item:i32 -> bool
+  mine = load "mine"
+  if yes (load "allDownloads") or not yes mine or not eq (g item "source") "qbittorrent"
+    return true
+  hashes = g mine "hashes"
+  h = lower (fallback (g item "hash") (at (split (g item "id") ":") 1))
+  mut i:i32 = 0
+  while i < size_of hashes
+    if same h (at hashes i)
+      return true
+    i += 1
+  category = g item "category"
+  names = g mine "categories"
+  i = 0
+  while i < size_of names
+    key = at names i
+    if same category key or same (slice category 0 ((size_of key) + 1)) (cat key (lit "/"))
+      return true
+    i += 1
+  false
+
+def matches_download item:i32 -> bool
+  mode = load "downloadFilter"
+  k = fallback (g item "class") (g item "r_class")
+  if not ours item
+    return false
+  if eq mode "active"
+    return eq k "dl" or eq k "stalled" or eq k "queued" or eq k "checking" or eq k "cloud"
+  if eq mode "done"
+    return eq k "done" or eq k "up"
+  if eq mode "problems"
+    return eq k "error" or yes (g item "error")
+  true
+
+def draw_downloads -> ()
+  root = el "downloadRows"
+  if not yes root
+    return ()
+  clear root
+  xs = g (load "data") "items"
+  mut i:i32 = 0
+  while i < size_of xs
+    x = at xs i
+    if matches_download x
+      activity_row root x
+    i += 1
+  if size_of (g root "children") == 0
+    _ = label root "p" "empty" (lit "No matching downloads.")
+
+def vpn_label -> ()
+  vpn = load "vpn"
+  b = el "vpn"
+  text b (g vpn "headline")
+  attr b "title" (g vpn "explanation")
+  hide b (not yes (g vpn "headline"))
+  toggle b "danger" (eq (g vpn "level") "error")
+
+def downloads root:i32 data:i32 -> ()
+  bar = create root "div" "bar"
+  filter = create bar "select" ""
+  attr filter "aria-label" (lit "Download filter")
+  desktop_downloadFilter filter
+  set_field filter "value" (fallback (load "downloadFilter") (lit "all"))
+  bind filter "change" "filterDownloads" 0
+  switch_control bar "Matinee's only" "mineOnly" (not yes (load "allDownloads"))
+  speed = g data "speed"
+  chooser = create bar "select" ""
+  attr chooser "aria-label" (lit "Download speed")
+  desktop_speed chooser
+  set_field chooser "value" (fallback (g speed "mode") (lit "auto"))
+  bind chooser "change" "speed" 0
+  attr (button bar 0 "vpn" 0) "id" (lit "vpn")
+  vpn_label
+  _ = label root "small" "" (fallback (g data "guard") (g speed "reason"))
+  attr (create root "div" "") "id" (lit "downloadRows")
+  draw_downloads
+  view = load "view"
+  get_json (lit "/api/downloads/mine") "mine" view
+  get_json (lit "/api/health/vpn") "vpn" view
+  later "downloads" 2000 "pollDownloads" view
+
+def downloads_event tag:i32 x:i32 node:i32 -> ()
+  if eq tag "filterDownloads"
+    save "downloadFilter" (value node)
+    draw_downloads
+  elif eq tag "mineOnly"
+    save "allDownloads" (flag (not yes (g node "checked")))
+    draw_downloads
+  elif eq tag "pollDownloads" and same x (load "view")
+    if not yes (g (document_ref) "hidden")
+      get_json (lit "/api/downloads") "downloadRows" x
+    else
+      later "downloads" 2000 "pollDownloads" x
+  elif eq tag "vpnRefresh" and same x (load "view")
+    get_json (lit "/api/health/vpn") "vpn" x
+  elif eq tag "mineRefresh" and same x (load "view")
+    get_json (lit "/api/downloads/mine") "mine" x
+  elif eq tag "vpn"
+    v = load "vpn"
+    sheet = popup (g v "headline")
+    _ = label sheet "p" "" (g v "explanation")
+    _ = label sheet "p" "" (line (g v "region") (g v "server"))
+    _ = label sheet "p" "" (line (g v "exit_ip") (g v "exit_city"))
+    _ = label sheet "p" "" (if yes (g v "kill_switch") then lit "Kill switch on" else lit "Kill switch unconfirmed")
+    _ = label sheet "p" "" (if yes (g v "bound_to_vpn") then lit "qBittorrent bound to VPN" else lit "VPN binding unconfirmed")
+    _ = label sheet "p" "" (line (lit "Forwarded port") (fallback (g v "forwarded_port") (lit "None")))
+  elif eq tag "copyPath"
+    clipboard_write x
+  elif eq tag "removeDownload"
+    sheet = popup (cat (lit "Remove ") (g x "name"))
+    _ = button sheet (lit "Remove and keep files") "keepFiles" x
+    toggle (button sheet (lit "Remove with files") "removeFiles" x) "danger" true
+  elif eq tag "keepFiles" or eq tag "removeFiles"
+    files = eq tag "removeFiles"
+    if files and not confirm_text (lit "Permanently delete the downloaded files too?")
+      return ()
+    id = at (split (g x "id") ":") 1
+    if eq (g x "source") "qbittorrent"
+      body = params
+      param body "hashes" id
+      param body "deleteFiles" (flag files)
+      change "POST" (lit "/api/qbit/torrents/delete") body
+    else
+      url = cat (cat (lit "/api/downloads/debrid/") id) (lit "/delete")
+      change "POST" (if files then cat url (lit "?files=true") else url) 0

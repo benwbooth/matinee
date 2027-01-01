@@ -1,0 +1,56 @@
+def transport_button bar:i32 id:String image:String tip:String key:String -> ()
+  b = icon bar image (lit tip) "transport" (lit key)
+  attr b "id" (lit id)
+
+def media_clock time:f64 -> i32
+  seconds = (if time > 0.0 and time < 1e8 then time else 0.0) as i32
+  h = seconds / 3600
+  mins = intref ((seconds / 60) % 60)
+  left = if h > 0 then cat (cat (intref h) (lit ":")) (two mins) else mins
+  cat (cat left (lit ":")) (two (intref (seconds % 60)))
+
+def transport_state v:i32 -> ()
+  if not yes (el "scrub")
+    return ()
+  now = num (g v "currentTime")
+  total = num (g v "duration")
+  offset = num (g (load "info") "start")
+  if total > 0.0 and total < 1e8
+    set_field (el "scrub") "max" (realref total)
+    set_field (el "scrub") "disabled" (flag false)
+  set_field (el "scrub") "value" (realref now)
+  text (el "elapsed") (media_clock (now + offset))
+  text (el "runtime") (media_clock (total + offset))
+  paused = yes (g v "paused")
+  muted = yes (g v "muted")
+  toggle (el "play") "paused" paused
+  toggle (el "volume") "muted" muted
+  cap = if paused then lit "Play (Space)" else lit "Pause (Space)"
+  sound = if muted then lit "Sound on (M)" else lit "Mute (M)"
+  attr (el "play") "aria-label" cap
+  attr (el "play") "title" cap
+  attr (el "volume") "aria-label" sound
+  attr (el "volume") "title" sound
+  set_field (el "volumeLevel") "value" (if muted then intref 0 else g v "volume")
+
+def transport stage:i32 v:i32 info:i32 -> ()
+  timeline = create stage "div" "timeline"
+  attr (label timeline "small" "" 0) "id" (lit "elapsed")
+  sub_range timeline "scrub" "Drag to jump" "0" "1" "0.1" "scrub" v
+  set_field (el "scrub") "disabled" (flag true)
+  attr (label timeline "small" "" 0) "id" (lit "runtime")
+  bar = create stage "div" "transport"
+  desktop_player bar v
+  hide (el "next") (not yes (g info "next_episode"))
+  hide (el "audio") (size_of (g info "audio") < 2)
+  glyph (el "play") "player-pause"
+  glyph (el "volume") "player-muted"
+  attr (label stage "small" "" 0) "id" (lit "cropStatus")
+  bind v "timeupdate" "transportState" v
+  bind v "durationchange" "transportState" v
+  bind v "volumechange" "transportState" v
+  bind v "play" "transportState" v
+  bind v "pause" "transportState" v
+  bind v "click" "transport" (lit "k")
+  set_field v "controls" (flag false)
+  transport_state v

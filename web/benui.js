@@ -380,6 +380,24 @@ if (typeof document === "undefined") {
       },
       back: () => history.back(),
       width: () => innerWidth,
+      local_date: (x) => {
+        const value = str(values[x]);
+        const d = new Date(value.length === 10 ? value + "T12:00:00" : value);
+        if (!Number.isFinite(d.getTime())) return 0;
+        return put({
+          iso: d.toLocaleDateString("sv-SE"),
+          day: d.getDate(),
+          weekday: d.getDay(),
+          month: d.toLocaleDateString(undefined, {
+            month: "long",
+            year: "numeric",
+          }),
+          time: d.toLocaleTimeString(undefined, {
+            hour: "numeric",
+            minute: "2-digit",
+          }),
+        });
+      },
       day: (offset) => {
         const d = new Date();
         d.setDate(d.getDate() + offset);

@@ -14,17 +14,41 @@ def posters parent:i32 cards:i32 -> ()
   while i < size_of cards
     card = at cards i
     name = fallback (g card "title") (g card "name")
-    b = clone parent ".poster"
-    bind b "click" "open" card
-    art = create b "div" "art"
+    tile = if page "discover" then create parent "div" "discovery" else parent
+    b = clone tile ".poster"
+    art = select b ".art"
+    open = button b 0 "open" card
+    toggle open "openPoster" true
+    attr open "aria-label" name
+    text (select b ".fallbackTitle") name
     if yes (g card "poster")
-      picture art (g card "poster") 360
-    else
-      text art name
-    if num (g card "watched") > 0.0
-      progress_bar art (num (g card "watched"))
-    _ = label b "strong" "" name
-    _ = label b "small" "" (fallback (g card "subtitle") (line (g card "year") (g card "status")))
+      picture art (g card "poster") 300
+    watched = num (g card "watched")
+    hide (select b ".watchedCheck") (watched < 0.999)
+    fraction = if num (g card "runtime") > 0.0 and yes (g card "position") then (num (g card "position")) / (num (g card "runtime")) else watched
+    if fraction > 0.005 and fraction < 0.999
+      progress_bar (select art ".watchProgress") fraction
+    locked = yes (g card "locked")
+    hide (select art ".lockedCover") (not locked)
+    quick = select art ".posterPlay"
+    hide quick (locked or not yes (g card "playable"))
+    if not locked and yes (g card "playable")
+      eid = g card "episode_id"
+      req = if yes eid then pair "episode_id" eid else pair "title_id" (g card "id")
+      bind quick "click" "play" req
+      hint = cat (lit "Play ") (fallback (g card "subtitle") name)
+      attr quick "title" hint
+      attr quick "aria-label" hint
+      glyph quick "play"
+    text (select b ".cardTitle") name
+    text (select b ".cardSubtitle") (fallback (g card "subtitle") (line (g card "year") (g card "status")))
+    if page "discover"
+      if yes (g card "rating")
+        _ = label art "span" "rating" (cat (lit "★ ") (fixed (num (g card "rating")) 1))
+      if yes (g card "on_video")
+        _ = label art "span" "digital" (lit "On video")
+      attr b "title" (g card "overview")
+      discover_actions tile card
     i += 1
 
 def on_disk ep:i32 -> bool
@@ -67,6 +91,7 @@ def feature rows:i32 -> i32
       if yes (g it "fanart")
         rank = r
         best = it
+        save "featuredWhy" (g row "title")
       j += 1
     i += 1
   best
@@ -86,6 +111,8 @@ def hero card:i32 detail:i32 next_ep:i32 -> ()
     hint = line (line (g card "year") (g card "certification")) (duration (g detail "runtime"))
     if yes (g detail "genres")
       hint = line hint (join (g detail "genres") " · ")
+  if not yes detail
+    hint = line (load "featuredWhy") (line (g card "subtitle") (line (g card "year") (g card "certification")))
   _ = label box "small" "" hint
   _ = label box "h1" "" (g card "title")
   if yes detail
@@ -102,7 +129,7 @@ def hero card:i32 detail:i32 next_ep:i32 -> ()
       cap = cat (cat cap (lit " ")) (code next_ep)
     toggle (button actions cap "play" req) "primary" true
   if not yes detail
-    _ = button actions (lit "Details") "open" card
+    _ = button actions (lit "More Info") "open" card
     return ()
   if not locked
     watched = if series then (not yes next_ep and size_of (g detail "episodes") > 0) else num (g card "watched") >= 1.0
@@ -122,7 +149,10 @@ def render_episode ep:i32 next_ep:i32 locked:bool -> ()
   row = clone (el "content") ".episode"
   toggle row "next" (same ep next_ep)
   hide (select row ".badge") (not on_disk ep)
-  text (select row ".episodeName") (cat (cat (g ep "number") (lit ". ")) (fallback (g ep "name") (cat (lit "Episode ") (g ep "number"))))
+  text (select row ".episodeNumber") (g ep "number")
+  text (select row ".episodeName") (fallback (g ep "name") (cat (lit "Episode ") (g ep "number")))
+  hide (select row ".upNextText") (not same ep next_ep)
+  hide (select row ".watchedText") (not yes (g ep "played") or same ep next_ep)
   text (select row ".overview") (g ep "overview")
   text (select row ".aired") (line (g ep "air_date") (duration (g ep "runtime")))
   pos = num (g ep "position")
@@ -142,7 +172,10 @@ def details d:i32 -> ()
   locked = yes (g card "locked")
   next_ep = next_episode eps
   hero card d next_ep
-  if adult and not locked and width >= 1150 and (size_of eps > 0 or not eq (g card "kind") "series")
+  if yes (load "streamAfterOpen") and adult and not locked
+    save "streamAfterOpen" 0
+    sources (fallback next_ep (at eps 0)) (width >= 1150)
+  elif adult and not locked and width >= 1150 and (size_of eps > 0 or not eq (g card "kind") "series")
     sources (fallback next_ep (at eps 0)) true
   if size_of eps == 0
     return ()
@@ -184,11 +217,14 @@ def details d:i32 -> ()
     _ = button bar (if watched then lit "Mark season unwatched" else lit "Mark season watched") "watched" mark
 
 def switch_control parent:i32 caption:String key:String checked:bool -> ()
+  switch_for parent caption key checked 0
+
+def switch_for parent:i32 caption:String key:String checked:bool ctx:i32 -> ()
   lbl = label parent "label" "" (lit caption)
   e = create lbl "input" ""
   attr e "type" (lit "checkbox")
   set_field e "checked" (flag checked)
-  bind e "change" key 0
+  bind e "change" key ctx
 
 def library data:i32 -> ()
   root = el "content"
@@ -197,12 +233,10 @@ def library data:i32 -> ()
   _ = label bar "small" "" (cat total (lit " titles"))
   picker = create bar "select" ""
   attr picker "aria-label" (lit "Sort")
-  option picker (lit "title") (lit "A–Z")
-  option picker (lit "added") (lit "Added")
-  if not page "movies"
-    option picker (lit "episode") (lit "New Episode")
-  option picker (lit "year") (lit "Year")
-  option picker (lit "rating") (lit "Rating")
+  if page "movies"
+    desktop_movies picker
+  else
+    desktop_shows picker
   set_field picker "value" (load "sort")
   bind picker "change" "sort" 0
   switch_control bar "On the drive only" "disk" (yes (load "disk"))
@@ -223,26 +257,36 @@ def render data:i32 -> ()
     details data
   elif page "home" or page "discover"
     if page "discover"
-      bar = create root "div" "bar"
-      switch_control bar "Video only" "videoOnly" (yes (load "videoOnly"))
-      switch_control bar "Include upcoming" "upcoming" (yes (load "upcoming"))
+      if not yes (clean (value (el "search")))
+        discover_filters root
     else
       it = feature data
       if yes it
         hero it 0 0
-    if page "discover" and yes (clean (value (el "search")))
+    if page "discover" and yes (load "browse")
+      posters (create root "div" "grid") data
+      pages = create root "div" "bar"
+      index = (num (load "browsePage")) as i32
+      if index > 1
+        _ = button pages (lit "Previous") "browsePage" (intref (index - 1))
+      if size_of data > 0
+        _ = button pages (lit "Next") "browsePage" (intref (index + 1))
+    elif page "discover" and yes (clean (value (el "search")))
       posters (create root "div" "grid") data
     else
       mut i:i32 = 0
       while i < size_of data
         row = at data i
         if size_of (g row "items") > 0
-          _ = label root "h2" "" (g row "title")
+          head = create root "div" "bar"
+          _ = label head "h2" "" (g row "title")
+          if page "discover" and yes (g row "key")
+            _ = button head (lit "See all ›") "browse" row
           posters (create root "div" "shelf") (g row "items")
         i += 1
   elif page "movies" or page "shows" or page "sports" or page "search"
     library data
   else
     activity data
-  if not yes (select root ".poster,.entry,.hero,.setting")
+  if not yes (select root ".poster,.entry,.hero,.setting,#downloadRows,.calendar")
     _ = label root "p" "empty" (if page "home" then lit "Your library is empty. Open Discover to find something to watch." else lit "Nothing here yet.")

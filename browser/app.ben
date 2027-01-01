@@ -75,7 +75,6 @@ def login first:bool -> ()
   save "me" 0
   save "hasPrevious" 0
   save "edits" 0
-  save "sources" 0
   save "data" 0
   save "view" obj
   save "first" (flag first)
@@ -129,6 +128,10 @@ def route -> ()
   name = fallback (at parts 0) (lit "home")
   save "page" name
   save "title" (intref ((num (at parts 1)) as i32))
+  if not page "title"
+    save "streamAfterOpen" 0
+  save "browse" 0
+  save "genre" 0
   save "season" 0
   save "offset" (intref 0)
   save "days" (intref 0)
@@ -163,11 +166,7 @@ def refresh -> ()
   if page "home"
     path = lit "/api/library/home"
   elif page "discover"
-    if yes query
-      path = cat (lit "/api/discover/search?q=") query
-    else
-      path = cat (lit "/api/discover?video=") (flag (yes (load "videoOnly")))
-      path = cat (cat path (lit "&released=")) (flag (not yes (load "upcoming")))
+    path = discover_url
   elif page "movies" or page "shows" or page "sports" or page "search"
     kind = if page "movies" then lit "movie" else if page "shows" then lit "series" else if page "sports" then lit "sports" else lit ""
     path = cat (lit "/api/library?kind=") kind
@@ -177,8 +176,7 @@ def refresh -> ()
     if yes (load "disk")
       path = cat path (lit "&on_disk=true")
   elif page "calendar"
-    days = (num (load "days")) as i32
-    path = cat (cat (lit "/api/calendar?start=") (day (days - 7))) (cat (lit "&end=") (day (days + 29)))
+    path = calendar_url
   elif page "requests"
     path = cat (lit "/api/requests?scope=") (load "scope")
   elif page "history"
@@ -197,6 +195,8 @@ def refresh -> ()
     message (lit "This page is unavailable for your profile.")
 
 pub def start -> ()
+  save "videoOnly" (flag (eq (local_get (lit "matinee.video")) "yes"))
+  save "upcoming" (flag (eq (local_get (lit "matinee.upcoming")) "yes"))
   bind (el "signin") "submit" "signin" 0
   bind (el "logout") "click" "logout" 0
   bind (el "profile") "click" "go" (lit "profile")

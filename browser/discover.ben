@@ -1,0 +1,146 @@
+def discover_url -> i32
+  query = encode (clean (value (el "search")))
+  if yes query
+    return cat (lit "/api/discover/search?q=") query
+  get_json (lit "/api/discover/genres") "genres" (load "view")
+  filters = cat (cat (lit "video=") (flag (yes (load "videoOnly")))) (cat (lit "&released=") (flag (not yes (load "upcoming"))))
+  if not yes (load "browse")
+    return cat (lit "/api/discover?") filters
+  key = encode (g (load "browse") "key")
+  url = cat (cat (lit "/api/discover/row/") key) (cat (lit "?page=") (load "browsePage"))
+  cat (cat url (cat (lit "&genre=") (encode (load "genre")))) (cat (lit "&") filters)
+
+def genre_options -> ()
+  picker = el "genres"
+  if not yes picker
+    return ()
+  clear picker
+  option picker (lit "") (lit "All genres")
+  items = load "genres"
+  mut i:i32 = 0
+  while i < size_of items
+    item = at items i
+    option picker item item
+    i += 1
+  set_field picker "value" (fallback (load "genre") (lit ""))
+
+def discover_filters root:i32 -> ()
+  bar = create root "div" "bar"
+  browse = load "browse"
+  if yes browse
+    _ = button bar (lit "Back to Discover") "browse" 0
+    _ = label bar "strong" "" (g browse "title")
+  selector = create bar "select" ""
+  attr selector "id" (lit "genres")
+  attr selector "aria-label" (lit "Genre")
+  bind selector "change" "genre" 0
+  genre_options
+  if not yes browse or yes (g browse "popular")
+    types = create bar "select" ""
+    attr types "id" (lit "genreKind")
+    attr types "aria-label" (lit "Genre category")
+    option types (lit "popular_movies") (lit "Movies")
+    option types (lit "popular_series") (lit "Shows")
+    set_field types "value" (fallback (g browse "key") (lit "popular_movies"))
+    bind types "change" "genreKind" 0
+  desktop_filters bar
+
+def discover_actions parent:i32 card:i32 -> ()
+  bar = clone parent ".discActions"
+  add = select bar ".discAdd"
+  stream = select bar ".discStream"
+  ask = select bar ".discAsk"
+  status = g card "status"
+  hide add (not adult or (yes status and not eq status "none"))
+  text add (if owner then lit "Add" else lit "Request")
+  bind add "click" "discAdd" card
+  hide stream (not adult)
+  text stream 0
+  glyph stream "stream"
+  attr stream "title" (lit "Stream this title")
+  attr stream "aria-label" (lit "Stream this title")
+  bind stream "click" "discStream" card
+  hide ask adult
+  bind ask "click" "open" card
+  active = yes (g card "on_watchlist")
+  b = select bar ".watchlist"
+  text b (if active then lit "★" else lit "☆")
+  bind b "click" "watchlist" card
+  hint = if active then lit "Remove from watchlist" else lit "Add to watchlist"
+  attr b "title" hint
+  attr b "aria-label" hint
+
+def disc_entry card:i32 -> i32
+  body = pair "kind" (g card "kind")
+  names = split (lit "title_id tmdb_id tvdb_id imdb_id name year poster") " "
+  mut i:i32 = 0
+  while i < size_of names
+    key = at names i
+    assign body key (lookup card key)
+    i += 1
+  body
+
+def submit_disc card:i32 mode:i32 -> ()
+  body = disc_entry card
+  set_field body "monitor" mode
+  set_field body "overview" (fallback (g card "overview") (lit ""))
+  change "POST" (lit "/api/requests") body
+
+def discover_event tag:i32 x:i32 node:i32 -> ()
+  if eq tag "browse"
+    save "browse" x
+    save "genre" 0
+    save "browsePage" (intref 1)
+    refresh
+  elif eq tag "genre" or eq tag "genreKind"
+    save "genre" (value (el "genres"))
+    if yes (el "genreKind")
+      entry = pair "key" (value (el "genreKind"))
+      set_field entry "popular" (flag true)
+      set_field entry "title" (fallback (load "genre") (lit "Popular"))
+      save "browse" entry
+    save "browsePage" (intref 1)
+    refresh
+  elif eq tag "browsePage"
+    save "browsePage" x
+    refresh
+  elif eq tag "watchlist"
+    if yes (g x "on_watchlist")
+      if yes (g x "title_id")
+        change "DELETE" (cat (lit "/api/watchlist/title/") (g x "title_id")) 0
+      else
+        save "removeWatch" x
+        get_json (lit "/api/watchlist") "watchEntries" (load "view")
+    else
+      change "POST" (lit "/api/watchlist") (disc_entry x)
+  elif eq tag "discAdd" and adult
+    if eq (g x "kind") "series"
+      sheet = popup (g x "name")
+      save "requestCard" x
+      _ = button sheet (lit "All seasons") "discMode" (lit "all")
+      _ = button sheet (lit "Current season") "discMode" (lit "latest")
+      _ = button sheet (lit "Upcoming episodes") "discMode" (lit "future")
+    else
+      submit_disc x (lit "")
+  elif eq tag "discMode" and adult
+    submit_disc (load "requestCard") x
+  elif eq tag "discStream" and adult
+    save "streamAfterOpen" (flag true)
+    open_card x
+
+def remove_watch_entry xs:i32 -> ()
+  x = load "removeWatch"
+  mut i:i32 = 0
+  while i < size_of xs
+    t = at xs i
+    if same (g x "kind") (g t "kind")
+      ids = split (lit "tmdb_id tvdb_id imdb_id") " "
+      mut j:i32 = 0
+      while j < size_of ids
+        k = at ids j
+        if yes (lookup t k) and same (lookup t k) (lookup x k)
+          change "DELETE" (cat (lit "/api/watchlist/") (g t "id")) 0
+          return ()
+        j += 1
+    i += 1
+  message (lit "Unable to match this watchlist entry. Refresh to try again.")

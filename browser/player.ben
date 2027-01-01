@@ -12,20 +12,53 @@ def sources ep:i32 side:bool -> ()
     b = button parent (lit "▶  On your drive") "play" (target_for ep)
     toggle b "local" true
     toggle b "source" true
-    _ = label b "small" "" (line (line (g file "resolution") (g file "video_codec")) (line (g file "audio_codec") (bytes_label (g file "size"))))
+    meta = label b "small" "" (line (line (g file "resolution") (g file "video_codec")) (line (g file "audio_codec") (bytes_label (g file "size"))))
+    if yes (g file "id")
+      get_json (cat (cat (lit "/api/files/") (g file "id")) (lit "/info")) "fileInfo" meta
   state = pair "ep" ep
+  filters = create parent "div" "sourceFilters"
+  switch_for filters "Instant only" "instant" false state
+  switch_for filters "Include oversized releases" "oversized" false state
+  bind (clone filters ".searchAgain") "click" "again" state
   set_field state "note" (label parent "p" "note" (lit "Looking for streams…"))
   set_field state "list" (create parent "div" "sources")
   key = if yes ep then cat (lit "episode_id=") (g ep "id") else cat (lit "title_id=") (load "title")
   set_field state "path" (cat (lit "/api/sources?device=computer&") key)
   set_field state "side" (flag side)
-  save "sources" state
-  get_json (g state "path") "offers" state
+  ask_sources state false
+
+def file_info meta:i32 info:i32 -> ()
+  if not yes (g meta "isConnected") or not yes (g info "width")
+    return ()
+  pic = cat (cat (g info "width") (lit "×")) (g info "height")
+  mut codec = g info "video_codec"
+  if contains (fallback (g info "pix_fmt") (lit "")) (lit "10")
+    codec = cat codec (lit " 10-bit")
+  mut details = line (line pic codec) (g info "hdr")
+  if yes (g info "audio") and size_of (g info "audio") > 0
+    a = at (g info "audio") 0
+    channels = if yes (g a "channels") then cat (g a "channels") (lit " ch") else 0
+    details = line details (line (g a "codec") channels)
+  if yes (g info "bitrate")
+    details = line details (cat (fixed ((num (g info "bitrate")) / 1000000.0) 1) (lit " Mbit/s"))
+  text meta (line (line details (bytes_label (g info "size"))) (g info "release"))
+
+def ask_sources state:i32 fresh:bool -> ()
+  mut url = g state "path"
+  if fresh
+    url = cat url (lit "&fresh=true")
+  if yes (g state "all")
+    url = cat url (lit "&all=true")
+  req = pair "state" state
+  set_field state "request" req
+  text (g state "note") (lit "Looking for streams…")
+  get_json url "offers" req
 
 def valid_sources state:i32 -> bool
-  same state (load "sources") and yes (g (g state "list") "isConnected") and (yes (g state "side") or yes (g (el "sheet") "open"))
+  yes (g (g state "list") "isConnected") and (yes (g state "side") or yes (g (el "sheet") "open"))
 
 def offers state:i32 data:i32 -> ()
+  set_field state "data" data
   root = g state "list"
   clear root
   items = g data "sources"
@@ -33,6 +66,9 @@ def offers state:i32 data:i32 -> ()
   mut i:i32 = 0
   while i < size_of items
     it = at items i
+    i += 1
+    if yes (g state "instant") and not yes (g it "cached")
+      continue
     ref = pair "title" (g it "title")
     set_field ref "magnet" (g it "magnet")
     set_field ref "download" (g it "download")
@@ -41,21 +77,36 @@ def offers state:i32 data:i32 -> ()
     req = target_for ep
     set_field req "source" ref
     row = create root "div" "release"
-    b = button row (g it "title") "play" req
+    b = button row (lit "") "play" req
+    info = clone b ".releaseInfo"
     toggle b "source" true
     res = if yes (g it "resolution") then cat (g it "resolution") (lit "p") else 0
     quality = line (line res (g it "codec")) (line (g it "source") (g it "audio"))
     cached = yes (g it "cached")
-    _ = label b "small" "" (line (if cached then lit "Instant" else 0) (line quality (bytes_label (g it "size"))))
+    hide (select info ".instant") (not cached)
+    text (select info ".releaseQuality") quality
+    text (select info ".releaseTitle") (g it "title")
+    seeds = if g it "seeders" != 0 then cat (g it "seeders") (lit " seeders") else 0
+    text (select info ".releaseDetails") (line (bytes_label (g it "size")) (line seeds (g it "indexer")))
+    v = g it "verdict"
+    if yes v
+      mut verdict = line (g v "quality") (cat (lit "Score ") (g v "score"))
+      rejected = join (fallback (g v "rejections") list) ", "
+      verdict = line verdict (join (fallback (g v "formats") list) ", ")
+      if yes rejected
+        verdict = line verdict (cat (lit "Wouldn't be picked: ") rejected)
+        toggle (select info ".verdict") "error" true
+      text (select info ".verdict") verdict
     if owner
       grab = acquire_target ep
       set_field grab "source" ref
       set_field grab "size" (fallback (g it "size") (intref 0))
       set_field grab "cached" (flag cached)
       _ = icon row "downloads" (lit "Download this release") "grab" grab
-    i += 1
   if yes (g data "done")
-    text (g state "note") (if i == 0 then lit "No streams available." else 0)
+    text (g state "note") (if not yes (g root "childElementCount") then lit "No matching streams." else 0)
+  elif yes (g state "side")
+    later "sideSources" 1500 "poll" state
   else
     later "sources" 1500 "poll" state
 
@@ -146,7 +197,10 @@ def play req:i32 -> ()
   stop
   sheet = popup (lit "Player")
   message (lit "Preparing playback…")
-  video = create sheet "video" ""
+  stage = create sheet "div" "stage"
+  attr stage "id" (lit "stage")
+  attr (create stage "style" "") "id" (lit "captionStyle")
+  video = create stage "video" ""
   save "video" video
   save "ended" (flag false)
   save "started" (flag false)
@@ -169,7 +223,7 @@ def play req:i32 -> ()
 def subtitle_size v:i32 raw:f64 -> ()
   scale = if raw < 0.1 then 0.1 else if raw > 3.0 then 3.0 else raw
   local_set (lit "matinee.subtitleScale") (fixed scale 2)
-  set_field (g v "style") "fontSize" (cat (fixed (scale * 3.5) 2) (lit "vmin"))
+  text (el "captionStyle") (cat (cat (lit "video::cue {font-size:") (fixed (scale * 3.5) 2)) (lit "vmin}"))
   set_field (el "subScale") "value" (realref scale)
   text (el "subSize") (cat (fixed (scale * 100.0) 0) (lit "%"))
 
@@ -223,8 +277,10 @@ def begin_video info:i32 v:i32 -> ()
         set_field t "embedded" (g track "index")
       attr t "src" (g track "url")
     i += 1
-  desktop_player (create sheet "div" "bar") v
-  subtitle_controls sheet v
+  stage = el "stage"
+  transport stage v info
+  subtitle_controls stage v
+  hide (select stage ".subPanel") true
   audio = g info "audio"
   if size_of audio > 1
     chooser = create (select sheet ".subTracks") "select" ""
@@ -243,8 +299,7 @@ def begin_video info:i32 v:i32 -> ()
     if yes (g info "next_source")
       set_field next_req "source" (g info "next_source")
     save "nextRequest" next_req
-    _ = button sheet (lit "Next episode") "play" next_req
-    panel = create sheet "div" "bar"
+    panel = create stage "div" "bar"
     attr panel "id" (lit "upNext")
     attr (label panel "strong" "" 0) "id" (lit "seconds")
     _ = button panel (lit "Play Now") "play" next_req
@@ -258,7 +313,8 @@ def begin_video info:i32 v:i32 -> ()
       set_field prev "source" (g info "previous_source")
     _ = button sheet (lit "Previous episode") "play" prev
   _ = button sheet (lit "Retry with transcoding") "transcode" v
-  panel = label sheet "p" "" (line (g info "method") (line (g info "video_codec") (g info "audio_codec")))
+  dimensions = cat (cat (g info "width") (lit "×")) (g info "height")
+  panel = label stage "p" "" (line (line (g info "method") (g info "reason")) (line dimensions (line (g info "video_codec") (g info "audio_codec"))))
   attr panel "id" (lit "mediaInfo")
   hide panel true
   later "progress" 15000 "progress" v
@@ -292,7 +348,7 @@ def playback_key e:i32 -> bool
   elif eq k "m"
     set_field v "muted" (flag (not yes (g v "muted")))
   elif eq k "f"
-    fullscreen v
+    fullscreen (el "stage")
   elif eq k "arrowup" or eq k "arrowdown"
     vol = (num (g v "volume")) + (if eq k "arrowup" then 0.05 else -0.05)
     set_field v "volume" (realref (if vol < 0.0 then 0.0 else if vol > 1.0 then 1.0 else vol))

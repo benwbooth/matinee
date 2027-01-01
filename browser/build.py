@@ -1,6 +1,7 @@
 """Build Matinee Web from the desktop QML, BenUI and BenLang browser controller."""
 
 import html
+import retained
 import json
 import os
 import re
@@ -86,21 +87,74 @@ def episode_controls(tmp):
     (tmp / "episode.ben").write_text("\n".join(rows) + "\n")
 
 
+def player_icons():
+    shapes = qml("PlayerIcon")
+    layers = {}
+    for name in ("strokes", "fills"):
+        block = extract(rf"property var {name}: \(\{{(.*?)\}}\)", shapes)
+        for kind, path in re.findall(r'(\w+): "([^"]+)"', block):
+            paint = (
+                'fill="currentColor"'
+                if name == "fills"
+                else 'fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"'
+            )
+            layers.setdefault(kind, []).append(
+                f'<path {paint} d="{html.escape(path)}"/>'
+            )
+    for key in ("back", "forward"):
+        layers[key].append(
+            '<text x="12" y="15" text-anchor="middle" font-size="8" font-weight="bold" fill="currentColor">10</text>'
+        )
+    return "".join(
+        f'<svg class="glyph-player-{k}" viewBox="0 0 24 24" aria-hidden="true">{"".join(v)}</svg>'
+        for k, v in layers.items()
+    )
+
+
+def player_bar(player):
+    output = ["def desktop_player bar:i32 v:i32 -> ()"]
+    actions = {
+        "back": "j",
+        "play": "k",
+        "forward": "l",
+        "next": "n",
+        "volume": "m",
+        "audio": "a",
+        "info": "i",
+        "crop": "c",
+        "fullscreen": "f",
+        "subtitles": "panel",
+    }
+    for block in re.findall(r"PlayerButton\s*\{([^{}]+)\}", player):
+        kinds = re.findall(r'"(\w+)"', extract(r"kind: ([^;\n]+)", block))
+        kind = {"muted": "volume", "restore": "fullscreen"}.get(kinds[0], kinds[0])
+        if kind == "motion":
+            continue  # Native mpv GPU filters
+        key = actions.pop(kind)
+        tips = re.findall(r'"([^"]+)"', extract(r"tip: ([^;\n]+)", block))
+        tip = tips[-1] if kind in ("volume", "crop") else tips[0]
+        output.append(
+            f'  transport_button bar "{kind}" "player-{kind}" {json.dumps(tip, ensure_ascii=False)} "{key}"'
+        )
+        if kind == "volume":
+            output.append(
+                '  sub_range bar "volumeLevel" "Volume" "0" "1" "0.01" "volumeLevel" v'
+            )
+    if actions:
+        raise ValueError(f"Missing desktop player controls {list(actions)}")
+    return output
+
+
 def player_bindings(tmp):
     """Compile PlayerView and SubtitlePanel bindings for the browser target."""
     player = qml("PlayerView")
     panel = qml("SubtitlePanel")
     interval = extract(r"id: cropTimer\s+interval: (\d+)", player)
     samples = extract(r"\+\+pv.cropSamples < (\d+)", player)
-    tip = extract(r'kind: "crop".*? : "([^"]+)"', player)
     defs = [
         f"const desktop_interval: i32 = {interval}",
         f"const desktop_samples: i32 = {samples}",
-        "def desktop_player bar:i32 v:i32 -> ()",
-        '  b = button bar (lit "Auto Crop") "crop" v',
-        '  attr b "id" (lit "crop")',
-        f'  attr b "title" (lit "{tip}")',
-        '  attr (label bar "small" "" 0) "id" (lit "cropStatus")',
+        *player_bar(player),
     ]
     codes = json.loads(extract(r"property var codes: (\[.*?\])", panel))
     titles = json.loads(extract(r"id: langPick.*?model: (\[.*?\])", panel))
@@ -135,7 +189,60 @@ def player_bindings(tmp):
     (tmp / "player_controls.ben").write_text("\n".join(defs) + "\n")
 
 
+def collection_bindings(tmp):
+    """Translate the desktop segmented controls and filters in display order."""
+    output = []
+    library = qml("LibraryView")
+    sets = re.findall(r"\[\{ text: .*?\}\]", library, re.S)
+    downloads = qml("DownloadsView")
+    dsets = re.findall(r"model: (\[\{ text: .*?\}\])", downloads, re.S)
+    calendar = qml("CalendarView")
+    sorts = re.findall(r'\["title".*?\]', library)
+    filters = extract(r"dl.filter = (\[.*?\])", downloads)
+    modes = extract(r"mode: (\[.*?\])", downloads)
+    for key, names, block in [
+        (
+            "calendar",
+            extract(r"current: (\[.*?\])", calendar),
+            extract(r"model: (\[\{ text: .*?\}\])", calendar),
+        ),
+        ("movies", sorts[0], sets[0]),
+        ("shows", sorts[1], sets[1]),
+        ("downloadFilter", filters, dsets[0]),
+        ("speed", modes, dsets[1]),
+    ]:
+        output.append(f"def desktop_{key} picker:i32 -> ()")
+        for value, (title, tip) in zip(
+            json.loads(names),
+            re.findall(r'text: "([^"]+)", tip: "([^"]+)"', block),
+            strict=True,
+        ):
+            output.append(
+                f'  attr (label picker "option" "" (lit "{title}")) "value" (lit "{value}")'
+            )
+            output.append(
+                f'  attr (select picker "option:last-child") "title" (lit "{tip}")'
+            )
+    output.append("def desktop_filters bar:i32 -> ()")
+    for name, title in re.findall(
+        r'FilterToggle \{ name: "(\w+)"; label: "([^"]+)"', qml("DiscoverView")
+    ):
+        check = (
+            'not yes (load "upcoming")'
+            if name == "releasedOnly"
+            else 'yes (load "videoOnly")'
+        )
+        output.append(f'  switch_control bar "{title}" "{name}" ({check})')
+    weekdays = extract(r'model: (\["Mon".*?\])', calendar)
+    output.append(
+        f'def desktop_weekdays -> i32 = split (lit "{" ".join(json.loads(weekdays))}") " "'
+    )
+    (tmp / "collections.ben").write_text("\n".join(output) + "\n")
+
+
 def desktop(tmp):
+    retained.emit(tmp)
+    collection_bindings(tmp)
     player_bindings(tmp)
     episode_controls(tmp)
     nav = re.findall(
@@ -229,7 +336,7 @@ def build(tmp):
             + svg(key)
             + "</button>",
         )
-    templates += "".join(svg(k) for k in icons)
+    templates += "".join(svg(k) for k in icons) + player_icons()
     body = (
         body.removesuffix("</div>")
         + '</form></div><template id="templates">'
@@ -278,16 +385,21 @@ def build(tmp):
         shared / "hls.ben",
         tmp / "episode.ben",
         tmp / "player_controls.ben",
+        tmp / "collections.ben",
         *(
             HERE / (source + ".ben")
             for source in (
                 "app",
                 "library",
                 "activity",
+                "calendar",
+                "discover",
+                "downloads",
                 "crop",
                 "subtitles",
                 "sync",
                 "player",
+                "transport",
                 "events",
             )
         ),

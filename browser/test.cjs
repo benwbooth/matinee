@@ -222,11 +222,148 @@ async function test() {
     await page.waitForSelector("#content > *");
     assert.ok(await page.isHidden("#status"), id);
   }
+  // Use the real watchlist storage with an isolated catalog and no provider traffic.
+  const fixture = {
+    title_id: 1,
+    kind: "series",
+    name: "Night Crossing",
+    year: 2026,
+    status: "available",
+    rating: 8.4,
+  };
+  await page.route("**/api/discover**", async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname.endsWith("/genres"))
+      return route.fulfill({ json: ["Drama", "Action"] });
+    const entries = await (
+      await page.request.get(url + "/api/watchlist")
+    ).json();
+    const items = [
+      { ...fixture, on_watchlist: entries.some((t) => t.title_id === 1) },
+    ];
+    await route.fulfill({
+      json: u.pathname.endsWith("/discover")
+        ? [{ key: "popular_series", title: "Popular", items }]
+        : items,
+    });
+  });
+  await page.click("#nav-discover");
+  await page.getByTitle("Add to watchlist").click();
+  await page.getByTitle("Remove from watchlist").click();
+  await page.getByTitle("Add to watchlist").waitFor();
+  assert.deepEqual(
+    await (await page.request.get(url + "/api/watchlist")).json(),
+    [],
+  );
+  await page.getByText("See all ›").click();
+  await page.selectOption("#genres", "Drama");
+  await page.getByText("Back to Discover").waitFor();
+  await page.getByText("On video only").click();
+  await page.waitForSelector(".discStream");
+  await page.route("**/api/downloads", (r) =>
+    r.fulfill({
+      json: {
+        items: [
+          {
+            id: "qbit:abc",
+            source: "qbittorrent",
+            name: "Example download",
+            state: "Paused",
+            class: "dl",
+            category: "Matinee",
+            progress: 0.35,
+          },
+          {
+            id: "qbit:xyz",
+            source: "qbittorrent",
+            name: "Another download",
+            class: "done",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/downloads/mine", (r) =>
+    r.fulfill({ json: { categories: ["Matinee"], hashes: [] } }),
+  );
+  await page.route("**/api/health/vpn", (r) =>
+    r.fulfill({ json: { headline: "Test connection", vpn_up: true } }),
+  );
+  await page.click("#nav-downloads");
+  await page.getByText("Test connection").waitFor();
+  await page.getByText("Another download").waitFor({ state: "hidden" });
+  await page.getByText("Matinee's only").click();
+  await page.getByText("Another download").waitFor();
+  await page.selectOption('[aria-label="Download filter"]', "active");
+  await page.getByText("Example download").waitFor();
+  assert.equal(await page.locator("#downloadRows .entry").count(), 1);
+  await page.getByText("Remove…").click();
+  await page.getByText("Remove and keep files").waitFor();
+  await page.click("dialog .close");
+  await page.route("**/api/calendar?*", (r) =>
+    r.fulfill({
+      json: [
+        {
+          title: "Calendar fixture",
+          title_id: 1,
+          all_day: true,
+          start: new URL(r.request().url()).searchParams.get("start"),
+          status: "downloaded",
+        },
+      ],
+    }),
+  );
+  await page.click("#nav-calendar");
+  for (const [mode, n] of [
+    ["week", 7],
+    ["month", 42],
+    ["day", 1],
+    ["agenda", 1],
+  ]) {
+    await page.selectOption('[aria-label="Calendar view"]', mode);
+    await page.locator(".calendarChip").waitFor();
+    assert.equal(await page.locator(".calCell").count(), n);
+  }
+  await page.route("**/api/me/history", (r) =>
+    r.fulfill({
+      json: [
+        {
+          title: "Test history",
+          id: 1,
+          title_id: 1,
+          last_seen: "2026-01-01T12:00:00Z",
+          position: 120,
+        },
+      ],
+    }),
+  );
+  await page.click("#nav-history");
+  await page.locator(".historyRow .itemTitle").waitFor();
+  await page.route("**/api/requests?*", (r) =>
+    r.fulfill({
+      json: [
+        {
+          name: "Test request",
+          id: 1,
+          user_name: "Sam",
+          status: "pending",
+          note: "Example note",
+        },
+      ],
+    }),
+  );
+  await page.click("#nav-requests");
+  await page.locator(".requestRow .approve").waitFor();
+  await page.getByText("Example note").waitFor();
+  await page.click("#nav-shows");
   await page.getByText("On the drive only").click();
   await page.waitForSelector("#content .poster");
   await page.selectOption('select[aria-label="Sort"]', "episode");
   await page.waitForSelector("#content .poster");
-  await page.click(".poster");
+  await page
+    .locator(".poster .openPoster")
+    .first()
+    .click({ position: { x: 6, y: 6 } });
   await page.waitForSelector(".episode");
   assert.equal(await page.locator(".episode .badge:visible").count(), 1);
   assert.equal(await page.locator(".episode .find").count(), 2);
@@ -242,12 +379,50 @@ async function test() {
       .locator("#content")
       .evaluate((n) => n.scrollWidth <= n.clientWidth),
   );
+  if (process.env.MATINEE_CAPTURE)
+    await page.screenshot({
+      path: path.join(process.env.MATINEE_CAPTURE, "episodes.png"),
+    });
   await page.route("**/api/play", async (route) => {
     const response = await route.fetch();
     const info = await response.json();
     // The next fixture episode has no file. Exercise cancellation without starting it.
     await route.fulfill({ response, json: { ...info, next_episode: 2 } });
   });
+  await page.route("**/api/sources?*", (r) =>
+    r.fulfill({
+      json: {
+        done: true,
+        sources: [
+          {
+            title: "Instant fixture",
+            cached: true,
+            size: 5000,
+            seeders: 42,
+            verdict: {
+              quality: "HD",
+              score: 90,
+              formats: ["AVC"],
+              rejections: [],
+            },
+          },
+          { title: "Slow fixture", cached: false, size: 4200 },
+        ],
+      },
+    }),
+  );
+  await page.locator(".episode .stream").first().click();
+  const streams = page.locator("#sheet");
+  await streams.getByText("Slow fixture").waitFor();
+  await streams.getByText("Instant only").click();
+  assert.equal(await streams.locator(".sources .release").count(), 1);
+  await streams.getByText(/Score 90/).waitFor();
+  await streams.getByText("Include oversized releases").click();
+  await Promise.all([
+    page.waitForRequest((r) => r.url().includes("fresh=true&all=true")),
+    streams.getByText("Search Again").click(),
+  ]);
+  await page.click("dialog .close");
   await page.click(".episode .play");
   await page.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0.5,
@@ -271,6 +446,27 @@ async function test() {
     await page.locator("video").evaluate((v) => v.style.objectViewBox),
     "",
   );
+  await page.click("#volume");
+  assert(await page.locator("video").evaluate((v) => v.muted));
+  await page.click("#volume");
+  await page.click("#subtitles");
+  await page.route("**/api/subtitles/file/*/offers?*", (r) =>
+    r.fulfill({
+      json: [
+        {
+          key: "example",
+          release: "Fixture subtitles",
+          language: "eng",
+          provider: "Test",
+          score: 95,
+          matches: ["year"],
+        },
+      ],
+    }),
+  );
+  await page.selectOption("#subLanguage", "eng");
+  await page.click("#subSearch");
+  await page.getByText("Fixture subtitles").waitFor();
   await page.selectOption("#subTrack", "0");
   await page.waitForFunction(
     () => document.querySelector("video").textTracks[0]?.activeCues?.length > 0,
@@ -297,6 +493,10 @@ async function test() {
     98,
   );
   await page.getByText("Reset Size and Height").click();
+  if (process.env.MATINEE_CAPTURE)
+    await page.screenshot({
+      path: path.join(process.env.MATINEE_CAPTURE, "player.png"),
+    });
   await page.click("#subExtract");
   await page.waitForFunction(() =>
     document
