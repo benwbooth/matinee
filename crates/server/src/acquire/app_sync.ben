@@ -173,19 +173,29 @@ def consider state:AppState cat:Catalog releases:Array[Release] -> Array[Pick]
   out
 
 ## Writes a pick down (shadow) or grabs it (matinee), unless an as-good pick
-## for the same thing was recorded in the last three days.
-def act state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64)
+## for the same thing was recorded in the last three days. Also returns the
+## episode IDs covered by successful/active picks so multi-pass searches don't
+## re-query episodes already grabbed as part of a pack.
+def act_collect state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64, Array[i64])
   mut (recorded, grabbed) = (0, 0)
+  mut covered: Array[i64] = []
   mut since = (datetime.Utc.now.sub_duration (TimeDelta.days 3)).to_rfc3339
   for p in picks
-    mut eps = (Ok (p.episode_ids.to_json)) ?? "[]"
-    mut best_before: Option[i64] = (((((sqlx.query_scalar "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ?\n             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))").bind p.title_id).bind eps).bind since).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).ok.flatten
-    if best_before.is_some_and (fn (b) = b >= p.decision.score)
-      continue
     mut kind = ((cat.titles.get p.title_id).map (fn (t) = t.kind)) ?? ""
-    mut link = SourceRef { title: p.release.title, magnet: p.release.magnet, download: p.release.download.or_else (fn () = p.release.details), infohash: p.release.infohash, indexer_id: p.release.indexer_id }
     mut live = (mode state kind) == "matinee"
+    mut eps = (Ok (p.episode_ids.to_json)) ?? "[]"
+    mut best_sql = if live then "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ? AND d.action = 'grabbed'\n             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))" else "SELECT MAX(d.score) FROM acquire_decisions d WHERE d.title_id = ? AND d.episode_ids = ? AND d.at > ? AND d.action != 'failed'\n             AND NOT EXISTS (SELECT 1 FROM acquire_downloads a WHERE a.decision_id = d.id AND a.state IN ('imported', 'failed'))"
+    mut best_before: Option[i64] = (((((sqlx.query_scalar best_sql).bind p.title_id).bind eps).bind since).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0))).ok.flatten
+    if best_before.is_some_and (fn (b) = b >= p.decision.score)
+      covered.extend p.episode_ids
+      continue
+    mut link = SourceRef { title: p.release.title, magnet: p.release.magnet, download: p.release.download.or_else (fn () = p.release.details), infohash: p.release.infohash, indexer_id: p.release.indexer_id }
     if live and (queue.busy state p.title_id p.episode_ids)
+      ## A single active episode blocks a whole pack. Keep the other
+      ## episodes eligible for the individual fallback search.
+      for eid in p.episode_ids
+        if queue.busy state p.title_id [eid]
+          covered.push eid
       continue
     if live and (not (retention.fits state (trunc_i64 p.release.size)))
       log.info "not downloading ${p.release.title}: it would go below the free-space floor"
@@ -200,16 +210,24 @@ def act state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64)
             grab_info = Some g
             ("grabbed", Some m)
           Err(mut e) ->
+            log.warn "acquire grab failed for ${p.release.title}: $e"
             ("failed", Some "$e")
       else
         ("shadow", None)
     mut (action, message) = branch_val
-    mut r = ((((((((((((((((((sqlx.query_scalar "INSERT OR IGNORE INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind datetime.Utc.now.to_rfc3339).bind p.title_id).bind eps).bind via).bind action).bind p.reason).bind p.release.title).bind p.release.indexer_id).bind p.release.indexer).bind p.decision.quality).bind p.decision.score).bind p.cached).bind (trunc_i64 p.release.size)).bind p.release.seeders).bind ((Ok (link.to_json)) ?? "")).bind p.candidates).bind message).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))
+    if (action == "grabbed") or (action == "shadow")
+      covered.extend p.episode_ids
+    mut insert_sql = if grab_info.is_some then "INSERT INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n             ON CONFLICT (title_id, episode_ids, release_title) DO UPDATE SET at = excluded.at, via = excluded.via, action = excluded.action, reason = excluded.reason, indexer_id = excluded.indexer_id, indexer = excluded.indexer, quality = excluded.quality, score = excluded.score, cached = excluded.cached, size = excluded.size, seeders = excluded.seeders, link = excluded.link, candidates = excluded.candidates, message = excluded.message\n             RETURNING id" else "INSERT OR IGNORE INTO acquire_decisions (at, title_id, episode_ids, via, action, reason, release_title, indexer_id, indexer, quality, score, cached, size, seeders, link, candidates, message)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"
+    mut r = ((((((((((((((((((sqlx.query_scalar insert_sql).bind datetime.Utc.now.to_rfc3339).bind p.title_id).bind eps).bind via).bind action).bind p.reason).bind p.release.title).bind p.release.indexer_id).bind p.release.indexer).bind p.decision.quality).bind p.decision.score).bind p.cached).bind (trunc_i64 p.release.size)).bind p.release.seeders).bind ((Ok (link.to_json)) ?? "")).bind p.candidates).bind message).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))
     if let Ok(Some(mut decision_id)) = r
       recorded += 1
       if let Some(mut g) = grab_info
         queue.track state decision_id p.title_id p.episode_ids p.release.title p.release.indexer_id p.decision.quality g
-  (recorded, grabbed)
+  (recorded, grabbed, covered)
+
+def act state:AppState cat:Catalog picks:Array[Pick] via:String -> (i64, i64)
+  mut (r, g, _) = act_collect state cat picks via
+  (r, g)
 
 ## Where a grab went.
 pub struct Grab
@@ -270,42 +288,54 @@ pub def rss state:AppState -> Result[String, String]
   formatted_2 = if (grabbed > 0) == true then ", $grabbed downloading" else ""
   Ok "$n new releases from ${searched.length} indexers$formatted; $recorded picks$formatted_2"
 
-def queries_for cat:Catalog t:catalog.Title eps:Array[catalog.Episode] season_pack:bool -> Array[Query]
+## Groups episodes by season ascending, sorted by episode number within each season.
+pub def group_episodes_by_season eps:Array[catalog.Episode] -> Array[(i64, Array[catalog.Episode])]
+  mut sorted: Array[catalog.Episode] = []
+  for e in eps
+    sorted.push e
+  sorted.sort_by_key (fn (e:catalog.Episode) = (e.season, e.number))
+  mut out: Array[(i64, Array[catalog.Episode])] = []
+  mut cur_season: i64 = -1
+  mut cur_eps: Array[catalog.Episode] = []
+  for e in sorted
+    if cur_eps.is_empty
+      cur_season = e.season
+      cur_eps.push e
+    elif e.season == cur_season
+      cur_eps.push e
+    else
+      out.push (cur_season, cur_eps)
+      cur_season = e.season
+      cur_eps = [e]
+  if not cur_eps.is_empty
+    out.push (cur_season, cur_eps)
+  out
+
+## Builds a season-pack query for one season of a TV series.
+pub def queries_for_season_pack t:catalog.Title season:i64 -> Array[Query]
   mut words = search_words t.title
-  if t.kind == "movie"
-    mut updated = Query.default
-    updated.keywords = (t.year.map (fn (y) = "$words $y")) ?? words
-    updated.mode = "movie-search"
-    updated.imdb = t.imdb
-    updated.tmdb = t.tmdb
-    updated.year = t.year
-    updated.categories = [2000]
-    return [updated]
-  if t.kind == "sports"
-    mut out: Array[Query] = []
-    for e in eps.take 3
-      for term in sports.search_terms e.name
-        mut updated_2 = Query.default
-        updated_2.keywords = term
-        updated_2.mode = "search"
-        updated_2.categories = [5060, 5000]
-        out.push updated_2
-    return out
   mut anime = t.series_type == "anime"
-  mut updated_3 = Query.default
-  updated_3.keywords = words
-  updated_3.mode = "tv-search"
-  updated_3.imdb = t.imdb
-  updated_3.tvdb = t.tvdb
-  updated_3.categories = (if (anime) == true then [5000, 5070] else [5000])
-  mut base = updated_3
+  mut q = Query.default
+  q.keywords = words
+  q.mode = "tv-search"
+  q.imdb = t.imdb
+  q.tvdb = t.tvdb
+  q.categories = if (anime) == true then [5000, 5070] else [5000]
+  q.season = Some season
+  [q]
+
+## Build every requested query. The caller batches long seasons.
+pub def queries_for_episodes t:catalog.Title eps:Array[catalog.Episode] -> Array[Query]
+  mut words = search_words t.title
+  mut anime = t.series_type == "anime"
+  mut base = Query.default
+  base.keywords = words
+  base.mode = "tv-search"
+  base.imdb = t.imdb
+  base.tvdb = t.tvdb
+  base.categories = if (anime) == true then [5000, 5070] else [5000]
   mut out: Array[Query] = []
-  if (season_pack and true)
-    if let Some(mut e) = eps.first
-      mut updated_4 = base
-      updated_4.season = Some e.season
-      out.push updated_4
-  for e in eps.take 3
+  for e in eps
     if (anime and true)
       if let Some(mut a) = e.absolute
         mut updated_5 = Query.default
@@ -326,8 +356,42 @@ def queries_for cat:Catalog t:catalog.Title eps:Array[catalog.Episode] season_pa
     updated_7.season = Some e.season
     updated_7.episode = Some e.number
     out.push updated_7
-  cat
   out
+
+## Builds season-pack + individual episode queries across all seasons in `eps`.
+pub def queries_for_tv t:catalog.Title eps:Array[catalog.Episode] season_pack:bool -> Array[Query]
+  mut out: Array[Query] = []
+  for grp in group_episodes_by_season eps
+    mut s = grp.0
+    mut s_eps = grp.1
+    if season_pack and (s_eps.length > 1)
+      out.extend (queries_for_season_pack t s)
+    out.extend (queries_for_episodes t s_eps)
+  out
+
+pub def queries_for cat:Catalog t:catalog.Title eps:Array[catalog.Episode] season_pack:bool -> Array[Query]
+  mut words = search_words t.title
+  if t.kind == "movie"
+    mut updated = Query.default
+    updated.keywords = (t.year.map (fn (y) = "$words $y")) ?? words
+    updated.mode = "movie-search"
+    updated.imdb = t.imdb
+    updated.tmdb = t.tmdb
+    updated.year = t.year
+    updated.categories = [2000]
+    return [updated]
+  if t.kind == "sports"
+    mut out: Array[Query] = []
+    for e in eps.take 3
+      for term in sports.search_terms e.name
+        mut updated_2 = Query.default
+        updated_2.keywords = term
+        updated_2.mode = "search"
+        updated_2.categories = [5060, 5000]
+        out.push updated_2
+    return out
+  cat
+  queries_for_tv t eps season_pack
 
 ## The steady search for wanted things, a few each hour: missing first, then
 ## upgrades; each one at most once a day (upgrades once a week, the next
@@ -447,16 +511,52 @@ pub def search_one state:AppState cat:Catalog tid:i64 eps:Array[i64] -> Result[(
   let Some(mut t) = cat.titles.get tid else
     return Ok (0, 0)
   mut ep_refs: Array[catalog.Episode] = eps.filter_map (fn (e) = cat.episodes.get e)
-  mut whole_season = ep_refs.length > 1
-  mut queries = queries_for cat t ep_refs whole_season
-  mut (found, _, _) = indexers.search_with state queries (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
-  found.extend (torrentio_for state queries)
-  mut picks = consider state cat found
-  mut out = act state cat picks "search"
+  mut total_picks: i64 = 0
+  mut total_grabbed: i64 = 0
+  if (t.kind == "series") and (not ep_refs.is_empty)
+    mut grabbed_eps: Set[i64] = Set {}
+    for grp in group_episodes_by_season ep_refs
+      mut s = grp.0
+      mut s_eps: Array[catalog.Episode] = grp.1.filter (fn (e:catalog.Episode) = not (grabbed_eps.contains e.id))
+      if s_eps.is_empty
+        continue
+      if s_eps.length > 1
+        mut pack_q = queries_for_season_pack t s
+        mut (pack_found, _, _) = indexers.search_with state pack_q (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
+        pack_found.extend (torrentio_for state pack_q)
+        mut pack_picks = (consider state cat pack_found).filter (fn (p:Pick) = (p.title_id == tid) and (p.episode_ids.any (fn (id:i64) = s_eps.any (fn (e:catalog.Episode) = e.id == id))))
+        mut (p_rec, p_grab, p_cov) = act_collect state cat pack_picks "search"
+        total_picks += p_rec
+        total_grabbed += p_grab
+        for eid in p_cov
+          grabbed_eps.insert eid
+      mut rem_eps: Array[catalog.Episode] = s_eps.filter (fn (e:catalog.Episode) = not (grabbed_eps.contains e.id))
+      for batch in rem_eps.chunks 25
+        mut pending: Array[catalog.Episode] = batch.filter (fn (e:catalog.Episode) = not (grabbed_eps.contains e.id))
+        if pending.is_empty
+          continue
+        mut ep_q = queries_for_episodes t pending
+        mut (ep_found, _, _) = indexers.search_with state ep_q (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
+        ep_found.extend (torrentio_for state ep_q)
+        mut ep_picks = (consider state cat ep_found).filter (fn (p:Pick) = (p.title_id == tid) and (p.episode_ids.any (fn (id:i64) = pending.any (fn (e:catalog.Episode) = e.id == id))))
+        mut (e_rec, e_grab, e_cov) = act_collect state cat ep_picks "search"
+        total_picks += e_rec
+        total_grabbed += e_grab
+        for eid in e_cov
+          grabbed_eps.insert eid
+  else
+    mut whole_season = ep_refs.length > 1
+    mut queries = queries_for cat t ep_refs whole_season
+    mut (found, _, _) = indexers.search_with state queries (SearchOpts { purpose: Purpose.Automatic, source: "matinee", only: None })
+    found.extend (torrentio_for state queries)
+    mut picks = consider state cat found
+    mut (p_rec, p_grab) = act state cat picks "search"
+    total_picks += p_rec
+    total_grabbed += p_grab
   mut keys: Array[String] = if (eps.is_empty) == true then ["t:$tid"] else (eps.map (fn (e) = "e:$e"))
   for k in keys
     ((((sqlx.query "INSERT INTO acquire_searched (target, last_search) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET last_search = excluded.last_search, searches = searches + 1").bind k).bind datetime.Utc.now.to_rfc3339).execute state.db)?
-  Ok out
+  Ok (total_picks, total_grabbed)
 
 ## Why a search grabbed nothing: the releases found for these episodes, each
 ## judged against the file on the drive (best first): (title, score,
@@ -565,4 +665,3 @@ pub def compare state:AppState -> Result[String, String]
     ((((sqlx.query "UPDATE arr_grabs SET decision_id = ? WHERE id = ?").bind did).bind (g.get_int_by "id")).execute state.db)?
     linked += 1
   Ok "$added new grabs from the apps, $linked matched to Matinee's picks"
-

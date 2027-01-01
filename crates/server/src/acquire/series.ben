@@ -201,15 +201,20 @@ pub def add_series state:AppState req:AddSeries -> Result[i64, String]
     state_cap = state
     id_cap = id
     task = fn ()
-      if let Ok(mut cat) = catalog.load state_cap
-        mut eps: Array[i64] = ((cat.episodes_of id_cap).filter (fn (e) = (cat.episode_want e).is_some)).map (fn (e) = e.id)
-        if not eps.is_empty
-          app_sync.search_one state_cap cat id_cap eps
+      match catalog.load state_cap
+        Ok(mut cat) ->
+          mut eps: Array[i64] = ((cat.episodes_of id_cap).filter (fn (e) = (cat.episode_want e).is_some)).map (fn (e) = e.id)
+          if not eps.is_empty
+            if let Err(mut e) = app_sync.search_one state_cap cat id_cap eps
+              log.warn "add_series search failed for title $id_cap: $e"
+              ()
+            else
+              ()
+          else
+            ()
+        Err(mut e) ->
+          log.warn "add_series catalog load failed for title $id_cap: $e"
           ()
-        else
-          ()
-      else
-        ()
     spawn task
   Ok id
 
@@ -245,9 +250,18 @@ pub def refresh state:AppState -> Result[String, String]
   formatted = if (failed > 0) == true then ", $failed failed" else ""
   Ok "$ok shows refreshed, $added new episodes$formatted"
 
-@derive(FromJson)
+@derive(FromJson, Default)
+@serde(default)
 struct SeasonUpdate
   monitored: bool
+  search: Option[bool]
+
+impl SeasonUpdate
+  pub def default -> SeasonUpdate
+    SeasonUpdate
+      monitored: false
+      search: None
+  pub def default_val -> SeasonUpdate = SeasonUpdate.default
 
 ## Monitors (or stops monitoring) a whole season.
 def season_api arg:State[AppState] unused:Owner arg_2:axum.AxumPath[(i64, i64)] arg_3:Json[SeasonUpdate] -> AppResult[Json[TitleAcquire]]
@@ -257,7 +271,27 @@ def season_api arg:State[AppState] unused:Owner arg_2:axum.AxumPath[(i64, i64)] 
   mut u = arg_3.inner
   (((((sqlx.query "UPDATE episodes SET monitored = ? WHERE title_id = ? AND season = ?").bind u.monitored).bind id).bind season).execute state.db)?
   if u.monitored
-    (((sqlx.query "UPDATE titles SET monitored = 1 WHERE id = ?").bind id).execute state.db)?
+    (((sqlx.query "UPDATE titles SET monitored = 1, in_library = 1 WHERE id = ?").bind id).execute state.db)?
+    if u.search != (Some false)
+      state_cap = state
+      id_cap = id
+      season_cap = season
+      task = fn ()
+        match catalog.load state_cap
+          Ok(mut cat) ->
+            mut eps: Array[i64] = ((cat.episodes_of id_cap).filter (fn (e) = (e.season == season_cap) and (cat.episode_want e).is_some)).map (fn (e) = e.id)
+            if not eps.is_empty
+              if let Err(mut e) = app_sync.search_one state_cap cat id_cap eps
+                log.warn "season monitor search failed for title $id_cap S$season_cap: $e"
+                ()
+              else
+                ()
+            else
+              ()
+          Err(mut e) ->
+            log.warn "season monitor catalog load failed for title $id_cap S$season_cap: $e"
+            ()
+      spawn task
   Ok (Json ((movies.title_acquire state id)?))
 
 ## Takes over from Sonarr: its shows become Matinee's own (episodes keyed by

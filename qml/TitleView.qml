@@ -172,8 +172,8 @@ Item {
         const next = !tv.seasonMonitored
         const s = tv.season
         const sname = s === 0 ? "Specials" : ("Season " + s)
-        Async.send(App.m, "PATCH", "/api/acquire/title/" + tv.titleId + "/season/" + s, { monitored: next }, () => {
-            App.toast(next ? ("Monitoring " + sname + ".") : ("Stopped monitoring " + sname + "."))
+        Async.send(App.m, "PATCH", "/api/acquire/title/" + tv.titleId + "/season/" + s, { monitored: next, search: next }, () => {
+            App.toast(next ? ("Monitoring " + sname + ": Matinee is looking for missing episodes.") : ("Stopped monitoring " + sname + "."))
             tv.refresh()
         }, err => App.toast(err, true))
     }

@@ -1,0 +1,91 @@
+from matinee_server import AppState
+import sqlite
+import sqlx
+import matinee_server.acquire.catalog as catalog
+import matinee_server.acquire.app_sync as app_sync
+
+def _test_ep id:i64 s:i64 n:i64 -> catalog.Episode
+  catalog.Episode { id: id, title_id: 1, season: s, number: n, absolute: None, name: "Ep $s-$n", air_date: Some "2025-01-01", aired: true, early: false, monitored: true, runtime: Some 45, file_path: None, event_id: None, event_type: None, monitored_parts: None }
+
+test "multi_season_and_gt3_episode_queries_cover_all"
+  t = catalog.Title { id: 1, kind: "series", title: "Slow Horses", year: Some 2022, series_type: "standard", monitored: true, runtime: Some 45, poster: None, profile_id: None, imdb: Some "tt5875444", tvdb: Some 391502, tmdb: Some 95480, available: true, path: None, monitored_parts: None }
+  ## Out-of-order episodes across 3 seasons: S1 (8 eps), S2 (5 eps), S3 (2 eps)
+  mut eps: Array[catalog.Episode] = [
+    _test_ep 302 3 2,
+    _test_ep 301 3 1,
+    _test_ep 108 1 8,
+    _test_ep 101 1 1,
+    _test_ep 105 1 5,
+    _test_ep 102 1 2,
+    _test_ep 104 1 4,
+    _test_ep 103 1 3,
+    _test_ep 107 1 7,
+    _test_ep 106 1 6,
+    _test_ep 205 2 5,
+    _test_ep 201 2 1,
+    _test_ep 203 2 3,
+    _test_ep 202 2 2,
+    _test_ep 204 2 4
+  ]
+  groups = app_sync.group_episodes_by_season eps
+  assert_eq groups.length 3
+  assert_eq groups[0].0 1
+  assert_eq groups[0].1.length 8
+  assert_eq groups[0].1[0].number 1
+  assert_eq groups[0].1[7].number 8
+  assert_eq groups[1].0 2
+  assert_eq groups[1].1.length 5
+  assert_eq groups[2].0 3
+  assert_eq groups[2].1.length 2
+
+  ## Individual episode queries for S1 must cover all 8 episodes (not truncated to 3)
+  s1_q = app_sync.queries_for_episodes t groups[0].1
+  assert_eq s1_q.length 8
+  mut i: i64 = 0
+  while i < 8
+    assert_eq (s1_q[i].season ?? 0) 1
+    assert_eq (s1_q[i].episode ?? 0) (i + 1)
+    i += 1
+
+  mut long_season: Array[catalog.Episode] = []
+  for n in 1..32
+    long_season.push (_test_ep (400 + n) 4 n)
+  long_q = app_sync.queries_for_episodes t long_season
+  assert_eq long_q.length 31
+  assert_eq (long_q[30].episode ?? 0) 31
+
+  ## Season pack query sets season and leaves episode None
+  p2 = app_sync.queries_for_season_pack t 2
+  assert_eq p2.length 1
+  assert_eq (p2[0].season ?? 0) 2
+  assert p2[0].episode.is_none
+
+  ## Full multi-season query set covers all 3 season packs + all 15 episodes = 18 queries
+  all_q = app_sync.queries_for_tv t eps true
+  assert_eq all_q.length 18
+  mut pack_seasons: Array[i64] = []
+  mut ep_pairs: Array[(i64, i64)] = []
+  for q in all_q
+    if let Some(s) = q.season
+      match q.episode
+        Some(n) -> ep_pairs.push (s, n)
+        None -> pack_seasons.push s
+  assert_eq pack_seasons.length 3
+  assert_eq pack_seasons[0] 1
+  assert_eq pack_seasons[1] 2
+  assert_eq pack_seasons[2] 3
+  assert_eq ep_pairs.length 15
+  assert (ep_pairs.contains (1, 1))
+  assert (ep_pairs.contains (1, 4))
+  assert (ep_pairs.contains (1, 8))
+  assert (ep_pairs.contains (2, 5))
+  assert (ep_pairs.contains (3, 2))
+
+test "best_before_empty_max_score_is_none"
+  pool = (sqlx.connect "sqlite://:memory:").unwrap
+  _ = ((sqlx.query "CREATE TABLE acquire_decisions (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)").execute pool).unwrap
+  empty_max: Option[i64] = ((sqlx.query_scalar "SELECT MAX(score) FROM acquire_decisions").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0))).ok.flatten
+  assert empty_max.is_none
+  _ = ((sqlx.query "INSERT INTO acquire_decisions (score) VALUES (0)").execute pool).unwrap
+  zero_max: Option[i64] = ((sqlx.query_scalar "SELECT MAX(score) FROM acquire_decisions").fetch_one_as pool (fn (_row:sqlite.Row) = Ok (_row.get_opt_int 0))).ok.flatten
+  assert_eq (zero_max ?? -1) 0

@@ -10,7 +10,7 @@ import log
 import sqlx
 import regex
 import torrent_stream
-import reqwest
+import http_client
 from events import EventInput
 from premiumize import PmError
 from premiumize import Premiumize
@@ -88,7 +88,12 @@ impl Debrid
   pub def set_limit self bytes_per_sec:u64 -> ()
     self.limit.set bytes_per_sec
     if bytes_per_sec == PAUSED
-      for entry in self.live.get.running.drain
+      lock = self.live
+      mut live = lock.raw_lock
+      mut to_abort = live.running.drain
+      lock.raw_store live
+      lock.unlock
+      for entry in to_abort
         mut h = entry.1
         h.abort
     else
@@ -101,10 +106,28 @@ impl Debrid
   pub def progress self id:i64 -> Option[(u64, f64)]
     (self.live.get.progress.get id).map (fn ((a, b)) = (a, b))
 
+  def set_progress self id:i64 bytes:u64 speed:f64 now_ms:i64 -> ()
+    lock = self.live
+    mut live = lock.raw_lock
+    live.progress.insert id (bytes, speed, now_ms, 0)
+    lock.raw_store live
+    lock.unlock
+
+  def finish_worker self id:i64 -> ()
+    lock = self.live
+    mut live = lock.raw_lock
+    _ = live.progress.remove id
+    _ = live.running.remove id
+    lock.raw_store live
+    lock.unlock
+
   pub def stop self id:i64 -> ()
-    rem_key = id
-    rem_val = self.live.get.running.get rem_key
-    _ = self.live.get.running.remove rem_key
+    lock = self.live
+    mut live = lock.raw_lock
+    rem_val = live.running.get id
+    _ = live.running.remove id
+    lock.raw_store live
+    lock.unlock
     if let Some(mut h) = rem_val
       h.abort
 
@@ -130,9 +153,12 @@ pub def rows state:AppState filter:String -> Result[Array[Row], String]
 
 ## Keep only safe path parts: no "..", no empty parts, no leading slash.
 pub def safe_rel path:String -> Path
-  ((path.split ["/", "\\"]).filter (fn (p) = ((not p.is_empty) and (p != ".")) and (p != ".."))).map fn (p_in)
-    mut p = p_in
-    p.replace "\0" ""
+  mut parts: Array[String] = []
+  for segment in (path.replace "\\" "/").split "/"
+    part = segment.replace "\0" ""
+    if not part.is_empty and (part != ".") and (part != "..")
+      parts.push part
+  Path (parts.join "/")
 
 def filter_files state:AppState files:Array[RemoteFile] -> (Array[RemoteFile], Array[String])
   mut re = (regex.Regex.new (state.settings.text "downloads.exclude_regex")).ok
@@ -422,7 +448,7 @@ def remove_cloud_copy state:AppState key:String row:Row -> ()
 ## Start downloading a row if a slot is free and it isn't already running.
 def ensure_download state:AppState row:Row -> ()
   mut debrid = state.debrid
-  if debrid.limit == PAUSED
+  if debrid.limit.get == PAUSED
     return ()
   max_val = state.settings.number "downloads.debrid_parallel"
   max_val_2 = 1
@@ -441,100 +467,117 @@ def ensure_download state:AppState row:Row -> ()
   mut id = row.id
   task = fn ()
     mut result = download st row
-    st.debrid.live.get.progress.remove row.id
-    mut matched = false
-    if not matched
-      if ((result.is_ok) and ((result.unwrap) == ()))
-        matched = true
+    match result
+      Ok(bytes) ->
         max_val_3 = st.settings.number "downloads.debrid_cleanup_minutes"
         max_val_4 = 0
         mut delay = if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4
         mut now = datetime.Utc.now
-        set st row.id "UPDATE debrid_downloads SET state = 'completed', done_bytes = total_bytes, error = NULL, completed_at = ?, cleanup_at = ? WHERE id = ?" [now.to_rfc3339, (now.add_duration (TimeDelta.minutes delay)).to_rfc3339]
+        _ = set st row.id "UPDATE debrid_downloads SET state = 'completed', done_bytes = ?, total_bytes = ?, error = NULL, completed_at = ?, cleanup_at = ? WHERE id = ?" [bytes, bytes, now.to_rfc3339, (now.add_duration (TimeDelta.minutes delay)).to_rfc3339]
         mut hash_j541 = match row.hash
           Some(h) -> json.from_str h
           None -> json.null_val
-        st.events.emit ((EventInput.new "download.completed" Level.Info "downloads" "Finished downloading ${row.name} from Premiumize").data (json.from_entries [("source", json.from_str PROVIDER), ("id", json.from_i64 row.id), ("hash", hash_j541), ("path", json.from_str row.dest), ("size", json.from_i64 row.total_bytes)]))
-    if not matched
-      match result
-        Err(e) ->
-          matched = true
-          r_fail st row "$e"
-        _ -> ()
+        st.events.emit ((EventInput.new "download.completed" Level.Info "downloads" "Finished downloading ${row.name} from Premiumize").data (json.from_entries [("source", json.from_str PROVIDER), ("id", json.from_i64 row.id), ("hash", hash_j541), ("path", json.from_str row.dest), ("size", json.from_i64 bytes)]))
+      Err(e) ->
+        _ = r_fail st row "$e"
+    st.debrid.finish_worker row.id
     st.debrid.nudge
     ()
   mut handle = spawn task
   live.running.insert id handle.abort_handle
 
-def download state:AppState row:Row -> Result[(), String]
+def download state:AppState row:Row -> Result[i64, String]
   mut files: Array[RemoteFile] = (json.try_parse row.files)?
   mut base = Path row.dest
-  mut client = ((reqwest.Client.builder.connect_timeout (20 * 1000)).read_timeout (60 * 1000)).build?
   mut done_before: u64 = 0
   for file in files
-    mut path = base.join (safe_rel file.path)
-    if not (path.starts_with base)
+    rel = safe_rel file.path
+    mut path = base.join rel.raw
+    if rel.raw.is_empty or not (path.starts_with base)
       return (Err "unsafe file name ${file.path}")
-    if (fs.metadata path).is_ok_and (fn (m) = m.length == file.size)
+    if (file.size > 0) and (fs.metadata path).is_ok_and (fn (m) = m.length == file.size)
       done_before += file.size
       continue
     if let Some(mut dir) = Some (path.parent)
       (fs.mkdir_p dir)?
     mut attempt = 0
     while true
-      match fetch state row.id client file path done_before
-        Ok(()) -> break
+      match fetch state row.id file path done_before
+        Ok(bytes) ->
+          done_before += trunc_u64 bytes
+          break
         Err(e) if attempt < 3 ->
           attempt += 1
           log.warn "${file.path}: $e; retrying"
           sync.sleep_ms ((5 * attempt) * 1000)
         Err(e) ->
-          ctx = e
-          return Err (if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err "downloading ${file.path}")
+          return Err "downloading ${file.path}: $e"
         _ -> ()
-    done_before += file.size
     (((sqlx.query "UPDATE debrid_downloads SET done_bytes = ? WHERE id = ?").bind (trunc_i64 done_before)).bind row.id).execute state.db
-  Ok ()
+  Ok (trunc_i64 done_before)
 
-## One file, resuming a `.part` file, at the shared speed limit.
-def fetch state:AppState id:i64 client:Client file:RemoteFile path:Path before:u64 -> Result[(), String]
+## One file, streaming directly to a `.part` file on disk (resuming if present, at the shared speed limit).
+def fetch state:AppState id:i64 file:RemoteFile path:Path before:u64 -> Result[i64, String]
   ext = path.extension
   formatted = ((if (ext.is_empty) == true then None else Some ext).map (fn (e:String) = "$e.")) ?? ""
   mut part = path.with_extension "${formatted}part"
-  mut have = ((fs.metadata part).map (fn (m) = m.length)) ?? 0
-  mut req = client.get file.link
-  if have > 0
-    req = req.r_header reqwest.r_header.RANGE "bytes=$have-"
-  mut res = (req.send?).error_for_status?
-  mut resumed = res.status == reqwest.StatusCode.PARTIAL_CONTENT
-  mut out = (((((fs.OpenOptions.new.create true).write true).append resumed).truncate (not resumed)).open part)?
-  mut got = if (resumed) == true then have else 0
-  mut window_start = os_monotonic_ms
-  mut window_bytes: u64 = 0
-  mut last_save = os_monotonic_ms
-  while let Some(chunk) = res.chunk?
-    (out.write_all chunk)?
-    got += trunc_u64 chunk.length
-    window_bytes += trunc_u64 chunk.length
-    mut limit = state.debrid.limit
-    if (limit != 0) and (limit != PAUSED)
-      mut should = Duration.from_secs_f64 (((trunc_i64 window_bytes) as f64) / ((trunc_i64 limit) as f64))
-      mut elapsed = os_monotonic_ms - window_start
-      if should > elapsed
-        sync.sleep_ms (should - elapsed)
-    if (os_monotonic_ms - window_start) > (2 * 1000)
-      mut speed = ((trunc_i64 window_bytes) as f64) / (((trunc_i64 (os_monotonic_ms - window_start)) as f64) / 1000.0)
-      state.debrid.live.get.progress.insert id (before + got, speed, os_monotonic_ms, 0)
-      window_start = os_monotonic_ms
-      window_bytes = 0
-    if (os_monotonic_ms - last_save) > (5 * 1000)
-      (((sqlx.query "UPDATE debrid_downloads SET done_bytes = ? WHERE id = ?").bind (trunc_i64 (before + got))).bind id).execute state.db
-      last_save = os_monotonic_ms
-  out.flush?
-  if (file.size > 0) and (got != file.size)
-    return (Err "got $got of ${file.size} bytes")
+  mut have: i64 = ((fs.metadata part).map (fn (m) = m.length)) ?? 0
+  mut expected_size: i64 = trunc_i64 file.size
+  if (expected_size > 0) and (have == expected_size)
+    (fs.rename part path)?
+    return Ok have
+  if (expected_size > 0) and (have > expected_size)
+    have = 0
+
+  mut limit_u64 = state.debrid.limit.get
+  if limit_u64 == PAUSED
+    return Err "download paused"
+  mut max_bps: i64 = if limit_u64 == 0 then 0 else (trunc_i64 limit_u64)
+
+  ## A captured AtomicBool is copied by spawn. Share the stop flag via Mutex.
+  done_flag = Mutex.new false
+  w_done = done_flag
+  w_state = state
+  w_part = part.raw
+  w_id = id
+  w_before = before
+  w_init = have
+  watcher_task = fn ()
+    mut prev_bytes: i64 = w_init
+    mut prev_ms = os_monotonic_ms
+    mut last_save = prev_ms
+    while not (w_done.get)
+      sync.sleep_ms 250
+      if w_done.get
+        break
+      now_ms = os_monotonic_ms
+      cur_bytes: i64 = ((fs.metadata w_part).map (fn (m) = m.length)) ?? prev_bytes
+      if (now_ms - prev_ms) >= 2000
+        dt_s = ((now_ms - prev_ms) as f64) / 1000.0
+        delta = if cur_bytes > prev_bytes then (cur_bytes - prev_bytes) else 0
+        speed = if dt_s > 0.0 then ((delta as f64) / dt_s) else 0.0
+        w_state.debrid.set_progress w_id (w_before + (trunc_u64 cur_bytes)) speed now_ms
+        prev_bytes = cur_bytes
+        prev_ms = now_ms
+      if (now_ms - last_save) >= 5000
+        _ = (((sqlx.query "UPDATE debrid_downloads SET done_bytes = ? WHERE id = ?").bind (trunc_i64 (w_before + (trunc_u64 cur_bytes)))).bind w_id).execute w_state.db
+        last_save = now_ms
+    ()
+  watcher_handle = spawn watcher_task
+
+  dl = http_client.download_to_part file.link part.raw have max_bps 20000 60 []
+  done_flag.set true
+  watcher_handle.join
+
+  if not dl.error.is_empty
+    return Err dl.error
+  mut got: i64 = dl.bytes_written
+  if (expected_size > 0) and (got != expected_size)
+    return Err "got $got of $expected_size bytes"
+  if (expected_size <= 0) and (got <= 0)
+    return Err "got 0 bytes"
   (fs.rename part path)?
-  Ok ()
+  Ok got
 
 @test
 def test_remote_paths_stay_inside -> ()
