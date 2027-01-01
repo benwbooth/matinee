@@ -1,116 +1,220 @@
-## Browser entry points. The host owns the DOM and the JSON response for
-## one render. Handles are ephemeral and never cross an asynchronous call.
-extern "C" def at_page name:String -> bool
-extern "C" def request path:String -> ()
-extern "C" def field obj:i32 key:String -> i32
-extern "C" def count obj:i32 -> i32
-extern "C" def item obj:i32 index:i32 -> i32
-extern "C" def show kind:String obj:i32 -> ()
-extern "C" def present obj:i32 -> bool
-extern "C" def owner -> bool
-extern "C" def adult -> bool
-extern "C" def selected ep:i32 -> bool
-extern "C" def downloaded ep:i32 -> bool
+## UI state survives a turn only through save/load. API callbacks carry
+## the original view object to discard stale responses after navigation.
+def page name:String -> bool
+  eq (load "page") name
 
-pub def route -> ()
-  if at_page "home"
-    request "/api/library/home"
-  elif at_page "discover"
-    request "/api/discover?video=false&released=true"
-  elif at_page "movies"
-    request "/api/library?kind=movie"
-  elif at_page "shows"
-    request "/api/library?kind=series"
-  elif at_page "sports"
-    request "/api/library?kind=sports"
-  elif at_page "search"
-    request "/api/library?kind="
-  elif at_page "calendar"
-    request "/api/calendar"
-  elif at_page "history"
-    request "/api/me/history"
-  elif at_page "requests"
-    if owner
-      request "/api/requests?scope=all"
+def owner -> bool
+  eq (g (load "me") "role") "owner"
+
+def adult -> bool
+  owner or eq (g (load "me") "role") "adult"
+
+def message msg:i32 -> ()
+  box = if yes (g (el "sheet") "open") then select (el "sheet") ".notice" else el "status"
+  text box msg
+  hide box (not yes msg)
+
+def popup title:i32 -> i32
+  sheet = el "sheet"
+  clear sheet
+  head = create sheet "header" ""
+  _ = label head "h2" "" title
+  _ = icon head "close" (lit "Close") "close" 0
+  hide (create sheet "p" "notice") true
+  modal sheet true
+  sheet
+
+def icon parent:i32 key:String tip:i32 action:String data:i32 -> i32
+  b = button parent 0 action data
+  toggle b key true
+  attr b "title" tip
+  attr b "aria-label" tip
+  glyph b key
+  b
+
+def line a:i32 b:i32 -> i32
+  if not yes a
+    return b
+  if not yes b
+    return a
+  cat (cat a (lit " · ")) b
+
+def duration mins:i32 -> i32
+  m = (num mins) as i32
+  if m <= 0
+    return 0
+  h = m / 60
+  rest = m % 60
+  left = if h > 0 then cat (intref h) (lit " h ") else 0
+  right = if rest > 0 then cat (intref rest) (lit " min") else 0
+  cat left right
+
+def bytes_label bytes:i32 -> i32
+  n = num bytes
+  if n >= 1e12
+    return cat (fixed (n / 1e12) 1) (lit " TB")
+  if n >= 1e9
+    return cat (fixed (n / 1e9) 1) (lit " GB")
+  if n >= 1e6
+    return cat (fixed (n / 1e6) 0) (lit " MB")
+  cat (fixed (n / 1e3) 0) (lit " KB")
+
+def two x:i32 -> i32
+  if num x < 10.0 then cat (lit "0") x else x
+
+def code ep:i32 -> i32
+  cat (cat (lit "S") (two (g ep "season"))) (cat (lit "E") (two (g ep "number")))
+
+def get_json path:i32 tag:String ctx:i32 -> ()
+  fetch_json "GET" path 0 tag ctx
+
+def change method:String path:i32 body:i32 -> ()
+  fetch_json method path body "changed" (load "view")
+
+def login first:bool -> ()
+  save "me" 0
+  save "hasPrevious" 0
+  save "edits" 0
+  save "sources" 0
+  save "data" 0
+  save "view" obj
+  save "first" (flag first)
+  clear (el "content")
+  clear (el "streams")
+  modal (el "sheet") false
+  hide (el "workspace") true
+  hide (el "signin") false
+  hide (el "nameLabel") (not first)
+  hide (el "confirmLabel") (not first)
+  hide (el "name") (not first)
+  hide (el "confirm") (not first)
+  set_field (el "name") "disabled" (flag (not first))
+  set_field (el "confirm") "disabled" (flag (not first))
+  set_field (el "submit") "disabled" (flag false)
+  set_field (el "password") "value" (lit "")
+  set_field (el "confirm") "value" (lit "")
+  attr (el "password") "autocomplete" (if first then lit "new-password" else lit "current-password")
+  text (el "loginTitle") (if first then lit "Set up Matinee" else lit "Sign in to Matinee")
+  text (el "submit") (if first then lit "Create Account" else lit "Sign In")
+  message 0
+
+def sign_in -> ()
+  if yes (g (el "submit") "disabled")
+    return ()
+  pass = value (el "password")
+  body = pair "username" (lower (clean (value (el "user"))))
+  set_field body "password" pass
+  first = yes (load "first")
+  if first
+    if not same pass (value (el "confirm"))
+      message (lit "The passwords do not match.")
+      return ()
+    set_field body "display_name" (clean (value (el "name")))
+  else
+    set_field body "device" (lit "Matinee Web")
+  set_field (el "submit") "disabled" (flag true)
+  fetch_json "POST" (if first then lit "/api/setup" else lit "/api/login") body "user" 0
+
+def go path:i32 -> ()
+  if same hash path
+    route
+  else
+    save "hasPrevious" (flag true)
+    navigate path
+
+def route -> ()
+  if not yes (load "me")
+    return ()
+  parts = split hash "/"
+  name = fallback (at parts 0) (lit "home")
+  save "page" name
+  save "title" (intref ((num (at parts 1)) as i32))
+  save "season" 0
+  save "offset" (intref 0)
+  save "days" (intref 0)
+  save "sort" (lit "title")
+  save "scope" (if owner then lit "all" else lit "mine")
+  if not page "search" and not page "discover"
+    set_field (el "search") "value" (lit "")
+  toggle (el "workspace") "open" false
+  modal (el "sheet") false
+  hide (el "back") (page "home")
+  text (el "heading") (if page "profile" then lit "Profiles" else if page "search" then lit "Search" else lit "Details")
+  nav = all 0 "[data-action]"
+  mut i:i32 = 0
+  while i < size_of nav
+    b = at nav i
+    id = g (g b "dataset") "action"
+    hide b ((yes (g (g b "dataset") "owner")) and not owner)
+    toggle b "active" (same name id)
+    if same name id
+      text (el "heading") (g b "textContent")
+    i += 1
+  refresh
+
+def refresh -> ()
+  view = obj
+  save "view" view
+  clear (el "content")
+  clear (el "streams")
+  message (lit "Loading…")
+  mut path:i32 = 0
+  query = encode (clean (value (el "search")))
+  if page "home"
+    path = lit "/api/library/home"
+  elif page "discover"
+    if yes query
+      path = cat (lit "/api/discover/search?q=") query
     else
-      request "/api/requests?scope=mine"
-  elif at_page "downloads" and owner
-    request "/api/downloads"
-  elif at_page "server" and owner
-    request "/api/settings"
-  elif at_page "title"
-    request "/api/titles/"
-  elif at_page "profile"
-    request "/api/profiles"
+      path = cat (lit "/api/discover?video=") (flag (yes (load "videoOnly")))
+      path = cat (cat path (lit "&released=")) (flag (not yes (load "upcoming")))
+  elif page "movies" or page "shows" or page "sports" or page "search"
+    kind = if page "movies" then lit "movie" else if page "shows" then lit "series" else if page "sports" then lit "sports" else lit ""
+    path = cat (lit "/api/library?kind=") kind
+    path = cat (cat path (lit "&sort=")) (load "sort")
+    path = cat (cat path (lit "&limit=120&offset=")) (load "offset")
+    path = cat (cat path (lit "&q=")) query
+    if yes (load "disk")
+      path = cat path (lit "&on_disk=true")
+  elif page "calendar"
+    days = (num (load "days")) as i32
+    path = cat (cat (lit "/api/calendar?start=") (day (days - 7))) (cat (lit "&end=") (day (days + 29)))
+  elif page "requests"
+    path = cat (lit "/api/requests?scope=") (load "scope")
+  elif page "history"
+    path = lit "/api/me/history"
+  elif page "server" and owner
+    path = lit "/api/settings"
+  elif page "downloads" and owner
+    path = lit "/api/downloads"
+  elif page "profile"
+    path = lit "/api/profiles"
+  elif page "title" and yes (load "title")
+    path = cat (lit "/api/titles/") (load "title")
+  if yes path
+    get_json path "screen" view
   else
-    show "forbidden" 0
+    message (lit "This page is unavailable for your profile.")
 
-def posters xs:i32 -> ()
+pub def start -> ()
+  bind (el "signin") "submit" "signin" 0
+  bind (el "logout") "click" "logout" 0
+  bind (el "profile") "click" "go" (lit "profile")
+  bind (el "refresh") "click" "refresh" 0
+  bind (el "menu") "click" "menu" 0
+  bind (el "back") "click" "back" 0
+  bind (el "search") "input" "search" 0
+  bind 0 "hashchange" "route" 0
+  bind 0 "keydown" "key" 0
+  bind 0 "pagehide" "stop" 0
+  bind (el "sheet") "close" "stop" 0
+  buttons = all 0 "[data-action]"
   mut i:i32 = 0
-  while i < count xs
-    show "poster" (item xs i)
+  while i < size_of buttons
+    b = at buttons i
+    bind b "click" "go" (g (g b "dataset") "action")
     i += 1
-
-def episodes xs:i32 -> ()
-  show "seasons" xs
-  mut i:i32 = 0
-  while i < count xs
-    ep = item xs i
-    if selected ep
-      show "episode" ep
-      if downloaded ep
-        show "badge" ep
-      show "mark" ep
-      if downloaded ep
-        if present (field ep "position")
-          show "restart" ep
-        show "play" ep
-        if owner
-          show "manage" ep
-      elif owner
-        show "find" ep
-      if adult
-        show "stream" ep
-    i += 1
-
-pub def render data:i32 -> ()
-  mut i:i32 = 0
-  if at_page "home" or at_page "discover"
-    if at_page "home"
-      show "featured" data
-    while i < count data
-      row = item data i
-      cards = field row "items"
-      if count cards > 0
-        show "shelf" row
-        posters cards
-      i += 1
-  elif at_page "title"
-    show "details" data
-    if adult
-      show "sources" data
-    eps = field data "episodes"
-    if count eps > 0
-      episodes eps
-  elif at_page "downloads"
-    show "speed" data
-    xs = field data "items"
-    while i < count xs
-      show "download" (item xs i)
-      i += 1
-  elif at_page "server" or at_page "profile" or at_page "requests" or at_page "calendar" or at_page "history"
-    if at_page "server"
-      show "settings" data
-    elif at_page "profile"
-      show "preferences" data
-    while i < count data
-      show "entry" (item data i)
-      i += 1
-  else
-    show "grid" data
-    posters (field data "items")
-    show "pagination" data
-  show "finish" data
+  get_json (lit "/api/setup") "setup" 0
 
 def main -> ()
-  route
+  start

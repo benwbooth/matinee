@@ -1,0 +1,219 @@
+def sources ep:i32 side:bool -> ()
+  parent = if side then el "streams" else popup (lit "Streams")
+  if side
+    clear parent
+    _ = label parent "h2" "" (lit "Streams")
+  if yes ep
+    _ = label parent "small" "" (line (code ep) (g ep "name"))
+  detail = load "data"
+  disk = if yes ep then on_disk ep else yes (g (g detail "card") "files")
+  if disk
+    file = if yes ep then g ep "file" else at (g detail "files") 0
+    b = button parent (lit "▶  On your drive") "play" (target_for ep)
+    toggle b "local" true
+    toggle b "source" true
+    _ = label b "small" "" (line (line (g file "resolution") (g file "video_codec")) (line (g file "audio_codec") (bytes_label (g file "size"))))
+  state = pair "ep" ep
+  set_field state "note" (label parent "p" "note" (lit "Looking for streams…"))
+  set_field state "list" (create parent "div" "sources")
+  key = if yes ep then cat (lit "episode_id=") (g ep "id") else cat (lit "title_id=") (load "title")
+  set_field state "path" (cat (lit "/api/sources?device=computer&") key)
+  set_field state "side" (flag side)
+  save "sources" state
+  get_json (g state "path") "offers" state
+
+def valid_sources state:i32 -> bool
+  same state (load "sources") and yes (g (g state "list") "isConnected") and (yes (g state "side") or yes (g (el "sheet") "open"))
+
+def offers state:i32 data:i32 -> ()
+  root = g state "list"
+  clear root
+  items = g data "sources"
+  ep = g state "ep"
+  mut i:i32 = 0
+  while i < size_of items
+    it = at items i
+    ref = pair "title" (g it "title")
+    set_field ref "magnet" (g it "magnet")
+    set_field ref "download" (g it "download")
+    set_field ref "infohash" (g it "infohash")
+    set_field ref "indexer_id" (g it "indexer_id")
+    req = target_for ep
+    set_field req "source" ref
+    row = create root "div" "release"
+    b = button row (g it "title") "play" req
+    toggle b "source" true
+    res = if yes (g it "resolution") then cat (g it "resolution") (lit "p") else 0
+    quality = line (line res (g it "codec")) (line (g it "source") (g it "audio"))
+    cached = yes (g it "cached")
+    _ = label b "small" "" (line (if cached then lit "Instant" else 0) (line quality (bytes_label (g it "size"))))
+    if owner
+      grab = acquire_target ep
+      set_field grab "source" ref
+      set_field grab "size" (fallback (g it "size") (intref 0))
+      set_field grab "cached" (flag cached)
+      _ = icon row "downloads" (lit "Download this release") "grab" grab
+    i += 1
+  if yes (g data "done")
+    text (g state "note") (if i == 0 then lit "No streams available." else 0)
+  else
+    later "sources" 1500 "poll" state
+
+def acquire_target ep:i32 -> i32
+  r = target_for 0
+  ids = list
+  if yes ep
+    append ids (g ep "id")
+  set_field r "episode_ids" ids
+  r
+
+def stop_session info:i32 -> ()
+  if yes (g info "session")
+    fetch_json "DELETE" (cat (lit "/api/play/") (encode (g info "session"))) 0 "ignore" 0
+
+def report_progress ended:bool -> ()
+  v = load "video"
+  info = load "info"
+  if not yes info or not yes (g v "readyState") or yes (load "ended")
+    return ()
+  body = pair "file_id" (g info "file_id")
+  set_field body "position" (realref ((num (g v "currentTime")) + (num (g info "start"))))
+  set_field body "duration" (fallback (g info "duration") (g v "duration"))
+  set_field body "ended" (flag ended)
+  set_field body "session" (g info "session")
+  fetch_json "POST" (lit "/api/progress") body "ignore" 0
+  save "ended" (flag ended)
+
+def stop -> ()
+  v = load "video"
+  if yes v
+    report_progress false
+    stop_session (load "info")
+    save "info" 0
+    save "video" 0
+    stop_media v
+    later "progress" (-1) "progress" 0
+    later "buffer" (-1) "buffer" 0
+
+def play req:i32 -> ()
+  stop
+  sheet = popup (lit "Player")
+  message (lit "Preparing playback…")
+  video = create sheet "video" ""
+  save "video" video
+  save "ended" (flag false)
+  save "started" (flag false)
+  set_field video "controls" (flag true)
+  set_field video "playsInline" (flag true)
+  caps = pair "h264" (flag (playable "video/mp4; codecs=\"avc1.640028\""))
+  set_field caps "aac" (flag true)
+  set_field caps "av1" (flag (playable "video/mp4; codecs=\"av01.0.12M.10\""))
+  set_field caps "vp9" (flag (playable "video/webm; codecs=\"vp9\""))
+  set_field caps "opus" (flag (playable "audio/webm; codecs=\"opus\""))
+  set_field caps "flac" (flag (playable "audio/flac"))
+  set_field caps "max_height" (if width >= 3000 then intref 2160 else intref 1080)
+  set_field req "caps" caps
+  set_field req "vod_hls" (flag true)
+  if page "title"
+    set_field req "title_id" (load "title")
+  save "playRequest" req
+  fetch_json "POST" (lit "/api/play") req "play" video
+
+def begin_video info:i32 v:i32 -> ()
+  if not same v (load "video")
+    stop_session info
+    return ()
+  if yes (g info "fetching")
+    message (lit "Fetching this release…")
+    later "fetching" 4000 "retryPlay" v
+    return ()
+  if not yes (g info "url")
+    message (lit "No playable stream was returned.")
+    return ()
+  save "info" info
+  message 0
+  sheet = el "sheet"
+  text (select sheet "h2") (g info "title")
+  bind v "ended" "ended" v
+  bind v "error" "mediaError" v
+  tracks = g info "subtitles"
+  mut i:i32 = 0
+  while i < size_of tracks
+    track = at tracks i
+    if yes (g track "url")
+      t = create v "track" ""
+      attr t "kind" (lit "subtitles")
+      attr t "label" (fallback (g track "title") (g track "language"))
+      attr t "srclang" (fallback (g track "language") (lit "und"))
+      if same (g info "subtitle_pick") (g track "index")
+        attr t "default" (lit "")
+      attr t "src" (g track "url")
+    i += 1
+  audio = g info "audio"
+  if size_of audio > 1
+    chooser = create sheet "select" ""
+    attr chooser "aria-label" (lit "Audio track")
+    i = 0
+    while i < size_of audio
+      tr = at audio i
+      option chooser (g tr "index") (line (g tr "language") (line (g tr "title") (g tr "codec")))
+      i += 1
+    set_field chooser "value" (g info "audio_selected")
+    bind chooser "change" "audio" v
+  if yes (g info "next_episode")
+    next_req = pair "episode_id" (g info "next_episode")
+    set_field next_req "source" (g info "next_source")
+    _ = button sheet (lit "Next episode") "play" next_req
+  _ = button sheet (lit "Retry with transcoding") "transcode" v
+  later "progress" 15000 "progress" v
+  start_at = (num (g info "resume")) - (num (g info "start"))
+  if yes (g info "hls") and supports_mse "video/mp4; codecs=\"avc1.640028,mp4a.40.2\""
+    open_media v (lit "video/mp4; codecs=\"avc1.640028,mp4a.40.2\"") start_at ((num (g info "duration")) - (num (g info "start"))) "media" v
+  else
+    set_field v "src" (g info "url")
+    if start_at > 0.0
+      set_field v "currentTime" (realref start_at)
+    play_media v
+
+## Matinee serves a single rendition of fragmented MP4. The playlist and
+## seek decisions stay here. The host only appends bytes into MediaSource.
+def playlist body:i32 v:i32 -> ()
+  lines = split body "\n"
+  segments = list
+  ends = list
+  mut end_time:f64 = 0.0
+  mut i:i32 = 0
+  while i < size_of lines
+    l = clean (at lines i)
+    if contains l (lit "#EXTINF:")
+      end_time += num (at (split (at (split l ":") 1) ",") 0)
+    elif contains l (lit ".m4s")
+      append segments l
+      append ends (realref end_time)
+    i += 1
+  save "segments" segments
+  save "ends" ends
+  save "complete" (flag (contains body (lit "#EXT-X-ENDLIST")))
+  buffer_more v
+
+def buffer_more v:i32 -> ()
+  if not same v (load "video")
+    return ()
+  info = load "info"
+  url = g info "url"
+  target = buffered v
+  if target - num (g v "currentTime") > 35.0
+    later "buffer" 700 "buffer" v
+    return ()
+  ends = load "ends"
+  mut i:i32 = 0
+  while i < size_of ends and num (at ends i) <= target + 0.12
+    i += 1
+  if i >= size_of ends
+    if yes (load "complete")
+      end_media v
+      later "buffer" 1200 "buffer" v
+    else
+      later "buffer" 800 "playlist" v
+  else
+    append_media v (resolve_url (at (load "segments") i) url) "segment" v

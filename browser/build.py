@@ -1,5 +1,6 @@
 """Build Matinee Web from the desktop QML, BenUI and BenLang browser controller."""
 
+import html
 import json
 import os
 import re
@@ -14,13 +15,6 @@ ROOT = HERE.parent
 QML = ROOT / "qml"
 OUT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "web"
 OUT.mkdir(exist_ok=True, parents=True)
-
-
-def tool(name, glob):
-    found = os.environ.get(name.upper().replace("-", "_")) or shutil.which(name)
-    if found:
-        return found
-    return str(next(Path("/nix/store").glob(glob)))
 
 
 def qml(name):
@@ -63,67 +57,7 @@ def desktop(tmp):
             for k, v in model.items()
         )
     )
-    # Reuse the pure QML expressions verbatim, without executing QML at runtime.
-    js = (
-        "export const navigation = "
-        + json.dumps(
-            {
-                n: {"icon": i, "tip": tip, "owner": bool(owner)}
-                for n, _, i, tip, owner in nav
-            }
-        )
-        + ";\n"
-    )
-    for source, func in [
-        ("App", "size"),
-        ("App", "duration"),
-        ("App", "episodeCode"),
-        ("StreamsPanel", "ref"),
-        ("StreamsPanel", "quality"),
-        ("ServerSettingsView", "retired"),
-        ("ServerSettingsView", "isAdvanced"),
-    ]:
-        end = r"[^\n]+\}" if func in ("episodeCode", "ref") else r".*?\n    \}"
-        js += (
-            "export "
-            + extract(r"    (function " + func + r"\(" + end + ")", qml(source))
-            + "\n"
-        )
-    for source, prop, arg in [
-        ("HomeView", "featured", "rows"),
-        ("TitleView", "upNextEpisode", "detail,isShow"),
-    ]:
-        js += (
-            "export function "
-            + prop
-            + "("
-            + arg
-            + ") {"
-            + extract(
-                r"readonly property var " + prop + r": \{(.*?)\n    \}", qml(source)
-            )
-            + "\n}\n"
-        )
-    row = qml("EpisodeRow")
-    js += (
-        "export function playable(ep) {return "
-        + extract(r"property bool playable: ([^\n]+)", row)
-        + "}\n"
-    )
-    tips = re.findall(r"^ +tip: (.+)$", row, re.MULTILINE)
-    if len(tips) != 6:
-        raise ValueError("Episode control definitions changed")
-    js += (
-        "export function episodeTips(ep){const r={ep,playable:playable(ep),frac:ep.runtime>0?ep.position/(60*ep.runtime):0};return {"
-        + ",".join(
-            k + ":" + v
-            for k, v in zip(
-                ["mark", "restart", "play", "find", "manage", "stream"], tips
-            )
-        )
-        + "}}\n"
-    )
-    (tmp / "desktop.js").write_text(js)
+    (tmp / "nav.json").write_text(json.dumps(nav))
     colors = re.findall(
         r'readonly property color (\w+): "(#[\da-fA-F]+)"', qml("Theme")
     )
@@ -147,7 +81,8 @@ def build(tmp):
         'id="signin"', 'id="signin" hidden'
     )
     body = body.replace(
-        '<div class="ben-col" id="signin"', '<form class="ben-col" id="signin"'
+        '<div class="ben-col" id="signin"',
+        '<form method="post" class="ben-col" id="signin"',
     )
     body, templates = body.split('<div class="ben-col" id="templates">')
     templates = re.sub(
@@ -155,6 +90,24 @@ def build(tmp):
         r'class="\1 \2"',
         templates.removesuffix("</div></div>"),
     )
+    icons = json.loads((HERE / "icons.json").read_text())
+
+    def svg(key):
+        return f'<svg viewBox="0 0 24 24" class="glyph-{key}" aria-hidden="true"><path d="{icons[key]}"/></svg>'
+
+    for key, title, _, tip, owner in json.loads((tmp / "nav.json").read_text()):
+        attrs = f'title="{html.escape(tip)}"' + (' data-owner="1"' if owner else "")
+        body = body.replace(
+            f'data-action="{key}">', f'data-action="{key}" {attrs}>' + svg(key)
+        )
+    for key in ("menu", "back", "refresh"):
+        body = body.replace(
+            f'id="{key}">{key.title()}</button>',
+            f'id="{key}" title="{key.title()}" aria-label="{key.title()}">'
+            + svg(key)
+            + "</button>",
+        )
+    templates += "".join(svg(k) for k in icons)
     body = (
         body.removesuffix("</div>")
         + '</form></div><template id="templates">'
@@ -182,46 +135,34 @@ def build(tmp):
     )
     if body.count('type="password"') != 2 or 'type="submit"' not in body:
         raise ValueError("BenUI form controls changed")
+    # HTML permits implicit body and html end tags. Older proxies inject a
+    # second development script at explicit body end tags.
     (tmp / "index.html").write_text(
         """<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0b0f"><title>Matinee</title>
 <link rel="icon" href="/icon.svg"><link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/benui.css"><script type="module" src="/main.js"></script>
+<link rel="stylesheet" href="/benui.css"><script type="module" src="/benui.js" data-wasm="/matinee.ben.wasm"></script>
 </head><body>"""
         + body
-        + """<div role="status" id="status">Opening Matinee…</div><dialog id="sheet"></dialog></body></html>"""
+        + """<div role="status" id="status">Opening Matinee…</div><dialog id="sheet"></dialog>"""
     )
     (tmp / "benui.css").write_text(colors + (HERE / "style.css").read_text())
-    run(ben, "lang", "emit-wasm", "app.ben", "app.ll")
-    clang = tool("clang", "*-clang-21*/bin/clang")
-    if "wrapper" in os.path.realpath(clang):
-        clang = str(next(Path("/nix/store").glob("*-clang-21*/bin/clang")))
-    run(clang, "--target=wasm32-unknown-unknown", "-O2", "-c", "app.ll", "-o", "app.o")
+    shared = Path(os.getenv("BENUI_WEB", ROOT.parent / "home-services" / "benui"))
     run(
-        tool("wasm-ld", "*-lld-21*/bin/wasm-ld"),
-        "--no-entry",
-        "--allow-undefined",
-        "--export=route",
-        "--export=render",
-        "app.o",
-        "-o",
-        "matinee.ben.wasm",
+        sys.executable,
+        shared / "compile.py",
+        tmp / "matinee.ben.wasm",
+        *(
+            HERE / (source + ".ben")
+            for source in ("app", "library", "activity", "player", "events")
+        ),
     )
-    for name in [
-        "main.js",
-        "icon.svg",
-        "manifest.webmanifest",
-        "player.js",
-        "push.js",
-        "sw.js",
-        "hls-1.7.4.min.js",
-        "hls.js-LICENSE.txt",
-    ]:
+    for name in ("icon.svg", "manifest.webmanifest"):
         src = ROOT / "web" / name
         if src.resolve() != (OUT / name).resolve():
             shutil.copyfile(src, OUT / name)
-    for name in ["desktop.js", "benui.css", "matinee.ben.wasm", "index.html"]:
+    for name in ["benui.js", "benui.css", "matinee.ben.wasm", "index.html"]:
         shutil.copyfile(tmp / name, OUT / name)
 
 

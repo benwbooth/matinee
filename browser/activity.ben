@@ -1,0 +1,217 @@
+def advanced key:i32 -> bool
+  if contains key (lit "sonarr") or contains key (lit "radarr") or contains key (lit "sportarr") or contains key (lit "jellyfin") or contains key (lit "seerr")
+    return true
+  prefix = at (split key ".") 0
+  if eq prefix "vpn" or eq prefix "metadata" or eq prefix "indexers"
+    return true
+  contains (lit "|health.docker_url|health.containers|health.media_path|qbit.url|qbit.username|qbit.password|notify.ntfy_reply_url|cleanup.legacy_dir|cleanup.categories_movies|cleanup.categories_shows|cleanup.categories_sports|downloads.debrid_dir|downloads.debrid_retries|downloads.debrid_lifetime_hours|downloads.debrid_cleanup_minutes|downloads.debrid_parallel|subtitles.whisper_model|subtitles.addons|subtitles.searches_per_pass|logs.level|library.path_map|library.stremio_storage|library.jellyfin_db|library.jellyfin_metadata|acquire.searches_per_hour|") (cat (cat (lit "|") key) (lit "|"))
+
+def filter_settings -> ()
+  query = lower (value (el "filter"))
+  rows = all (el "content") ".setting"
+  mut i:i32 = 0
+  while i < size_of rows
+    row = at rows i
+    key = g (g row "dataset") "key"
+    hide row ((not yes (load "advanced") and advanced key) or not contains (lower (cat key (g row "textContent"))) query)
+    i += 1
+
+def setting parent:i32 s:i32 -> ()
+  row = create parent "label" "setting"
+  attr row "data-key" (g s "key")
+  desc = create row "div" "copy"
+  _ = label desc "small" "" (g s "section")
+  _ = label desc "strong" "" (g s "label")
+  _ = label desc "p" "" (g s "help")
+  spec = g s "kind"
+  k = g spec "type"
+  v = value s
+  mut ctl:i32 = 0
+  if eq k "choice"
+    ctl = create row "select" ""
+    choices = g spec "options"
+    mut i:i32 = 0
+    while i < size_of choices
+      entry = at choices i
+      option ctl (at entry 0) (at entry 1)
+      i += 1
+    set_field ctl "value" v
+  elif eq k "list"
+    ctl = create row "textarea" ""
+    set_field ctl "value" (join v "\n")
+  else
+    ctl = create row "input" ""
+    if eq k "toggle"
+      attr ctl "type" (lit "checkbox")
+      set_field ctl "checked" v
+    elif eq k "secret"
+      attr ctl "type" (lit "password")
+      attr ctl "autocomplete" (lit "new-password")
+      attr ctl "placeholder" (if yes v then lit "Saved · Type to replace" else lit "Not set")
+    else
+      if eq k "number"
+        attr ctl "type" (lit "number")
+        attr ctl "min" (g spec "min")
+        attr ctl "max" (g spec "max")
+      set_field ctl "value" v
+  bind ctl "input" "edit" s
+
+def activity data:i32 -> ()
+  root = el "content"
+  mut rows = data
+  if page "server"
+    save "edits" obj
+    bar = create root "div" "bar sticky"
+    filter = create bar "input" ""
+    attr filter "placeholder" (lit "Filter settings")
+    attr filter "id" (lit "filter")
+    bind filter "input" "filter" 0
+    switch_control bar "Advanced" "advanced" (yes (load "advanced"))
+    toggle (button bar (lit "Save") "save" 0) "primary" true
+  elif page "downloads"
+    bar = create root "div" "bar"
+    speed = g data "speed"
+    _ = label bar "small" "" (fallback (g data "guard") (fallback (g speed "reason") (lit "Download speed")))
+    chooser = create bar "select" ""
+    attr chooser "aria-label" (lit "Download speed")
+    option chooser (lit "auto") (lit "Auto")
+    option chooser (lit "full") (lit "Full")
+    option chooser (lit "slow") (lit "Slow")
+    set_field chooser "value" (fallback (g speed "mode") (lit "auto"))
+    bind chooser "change" "speed" 0
+    rows = g data "items"
+    later "downloads" 15000 "reload" (load "view")
+  elif page "calendar"
+    bar = create root "div" "bar"
+    d = (num (load "days")) as i32
+    _ = button bar (lit "Previous") "days" (intref (d - 36))
+    _ = label bar "small" "" (line (day (d - 7)) (day (d + 28)))
+    _ = button bar (lit "Next") "days" (intref (d + 36))
+    _ = button bar (lit "Today") "days" (intref 0)
+  elif page "requests" and owner
+    chooser = create root "select" ""
+    attr chooser "aria-label" (lit "Request status")
+    option chooser (lit "all") (lit "All")
+    option chooser (lit "pending") (lit "Pending")
+    option chooser (lit "mine") (lit "Mine")
+    set_field chooser "value" (load "scope")
+    bind chooser "change" "scope" 0
+  elif page "profile"
+    if adult
+      _ = button root (if yes (g (load "me") "private") then lit "Turn off private mode" else lit "Private mode") "private" 0
+    if push_supported
+      _ = button root (lit "Enable notifications") "push" 0
+  elif page "history" and adult and size_of rows > 0
+    _ = button root (lit "Clear history") "forget" 0
+  mut i:i32 = 0
+  while i < size_of rows
+    x = at rows i
+    if page "server"
+      setting root x
+    else
+      activity_row root x
+    i += 1
+  if page "server"
+    filter_settings
+
+def activity_row parent:i32 x:i32 -> ()
+  row = create parent "article" "entry"
+  desc = create row "div" "copy"
+  if page "profile"
+    _ = label desc "strong" "" (g x "display_name")
+    _ = label desc "small" "" (g x "role")
+    if same (g x "id") (g (load "me") "id")
+      _ = label row "span" "badge" (lit "Current")
+    else
+      _ = button row (lit "Switch") "switch" x
+    return ()
+  name = fallback (g x "title") (g x "name")
+  if yes (g x "title_id")
+    toggle (button desc name "open" x) "link" true
+  else
+    _ = label desc "strong" "" name
+  if page "downloads"
+    state = g x "state"
+    _ = label desc "small" "" (line (line (fallback (g x "error") state) (g x "source")) (line (bytes_label (g x "size")) (cat (bytes_label (g x "speed")) (lit "/s"))))
+    progress_bar desc (num (g x "progress"))
+    if contains (lower state) (lit "pause") or contains (lower state) (lit "stop")
+      _ = button row (lit "Resume") "resume" x
+    else
+      _ = button row (lit "Pause") "pause" x
+  elif page "requests"
+    _ = label desc "small" "" (line (g x "user_name") (line (g x "status") (g x "reason")))
+    if owner and eq (g x "status") "pending"
+      _ = button row (lit "Approve") "approve" x
+      _ = button row (lit "Deny") "deny" x
+  elif page "calendar"
+    _ = label desc "small" "" (line (g x "start") (line (g x "subtitle") (g x "status")))
+  else
+    _ = label desc "small" "" (line (g x "episode") (line (g x "device") (g x "last_seen")))
+    if adult
+      _ = button row (lit "Remove") "forget" (g x "id")
+
+def activity_event tag:i32 x:i32 node:i32 -> ()
+  if eq tag "advanced"
+    save "advanced" (g node "checked")
+    filter_settings
+  elif eq tag "filter"
+    filter_settings
+  elif eq tag "edit"
+    k = g (g x "kind") "type"
+    mut v = value node
+    if eq k "toggle"
+      v = g node "checked"
+    elif eq k "list"
+      v = split v "\n"
+    elif eq k "number"
+      if not yes v or not yes (g (g node "validity") "valid")
+        return ()
+      v = realref (num v)
+    elif eq k "secret" and not yes v
+      remove_field (load "edits") (g x "key")
+      return ()
+    assign (load "edits") (g x "key") v
+  elif eq tag "save"
+    if yes (select (el "content") ":invalid")
+      message (lit "Check the highlighted settings.")
+    elif size_of (keys (load "edits")) > 0
+      change "PATCH" (lit "/api/settings") (load "edits")
+  elif eq tag "days"
+    save "days" x
+    refresh
+  elif eq tag "speed"
+    change "POST" (lit "/api/downloads/speed") (pair "mode" (value node))
+  elif eq tag "scope"
+    save "scope" (value node)
+    refresh
+  elif eq tag "private"
+    fetch_json "POST" (lit "/api/me/private") (pair "on" (flag (not yes (g (load "me") "private")))) "user" 0
+  elif eq tag "push"
+    get_json (lit "/api/push/key") "pushkey" 0
+  elif eq tag "switch" or eq tag "unlock"
+    if eq tag "switch" and yes (g x "locked")
+      sheet = popup (g x "display_name")
+      field = create sheet "input" ""
+      attr field "type" (lit "password")
+      attr field "placeholder" (lit "PIN or password")
+      _ = button sheet (lit "Switch") "unlock" x
+    else
+      body = pair "id" (g x "id")
+      set_field body "secret" (if eq tag "unlock" then value (select (el "sheet") "input") else lit "")
+      fetch_json "POST" (lit "/api/switch") body "switch" 0
+  elif eq tag "approve" or eq tag "deny"
+    body = pair "follow" (flag true)
+    set_field body "reason" (lit "")
+    change "POST" (cat (cat (lit "/api/requests/") (g x "id")) (cat (lit "/") tag)) body
+  elif eq tag "forget"
+    if confirm_text (if yes x then lit "Remove this history entry?" else lit "Clear your entire watch history?")
+      change "DELETE" (if yes x then cat (lit "/api/me/history/") x else lit "/api/me/history") 0
+  elif eq tag "pause" or eq tag "resume"
+    bits = split (g x "id") ":"
+    id = at bits ((size_of bits) - 1)
+    if eq (g x "source") "qbittorrent"
+      body = params
+      param body "hashes" id
+      change "POST" (if eq tag "pause" then lit "/api/qbit/torrents/stop" else lit "/api/qbit/torrents/start") body
+    else
+      change "POST" (cat (cat (lit "/api/downloads/debrid/") id) (cat (lit "/") tag)) 0

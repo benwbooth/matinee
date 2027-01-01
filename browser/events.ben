@@ -1,0 +1,248 @@
+def open_card x:i32 -> ()
+  id = fallback (g x "title_id") (g x "id")
+  if yes id
+    go (cat (lit "title/") id)
+  else
+    body = pair "kind" (g x "kind")
+    set_field body "tmdb_id" (g x "tmdb_id")
+    set_field body "tvdb_id" (g x "tvdb_id")
+    set_field body "imdb_id" (g x "imdb_id")
+    if adult
+      fetch_json "POST" (lit "/api/discover/open") body "opened" (load "view")
+    else
+      set_field body "name" (g x "name")
+      set_field body "year" (g x "year")
+      set_field body "poster" (g x "poster")
+      set_field body "overview" (g x "overview")
+      _ = button (popup (g x "name")) (lit "Request") "request" body
+
+def title_event tag:i32 x:i32 -> ()
+  if eq tag "open"
+    open_card x
+  elif eq tag "season"
+    save "season" x
+    render (load "data")
+  elif eq tag "monitor"
+    url = cat (cat (lit "/api/acquire/title/") (load "title")) (cat (lit "/season/") (load "season"))
+    body = pair "monitored" x
+    set_field body "search" x
+    change "PATCH" url body
+  elif eq tag "watched"
+    change "POST" (lit "/api/watched") x
+  elif eq tag "request"
+    change "POST" (lit "/api/requests") x
+  elif eq tag "watch"
+    sheet = popup (lit "Watch / Download")
+    _ = button sheet (lit "All seasons") "mode" (lit "all")
+    _ = button sheet (lit "Current season") "mode" (lit "latest")
+    _ = button sheet (lit "Upcoming episodes") "mode" (lit "future")
+    if yes (g x "monitored")
+      _ = button sheet (lit "Stop monitoring") "mode" (lit "none")
+  elif eq tag "mode"
+    if yes (g (load "data") "monitored")
+      body = pair "monitor" x
+      set_field body "search" (flag (not eq x "none"))
+      change "PATCH" (cat (lit "/api/acquire/title/") (load "title")) body
+    else
+      body = target_for 0
+      set_field body "monitor" x
+      change "POST" (lit "/api/requests") body
+  elif eq tag "manage"
+    sheet = popup (if yes x then code x else g (g (load "data") "card") "title")
+    if yes x and not yes (g x "played") and yes (g x "season")
+      mark = target_for x
+      set_field mark "played" (flag true)
+      set_field mark "up_to" (flag true)
+      _ = button sheet (lit "Mark watched up to here") "watched" mark
+    if owner
+      _ = button sheet (lit "Search now") "find" x
+      if not yes x or on_disk x
+        _ = button sheet (lit "Delete and download another") "replace" x
+        toggle (button sheet (lit "Delete file") "delete" x) "danger" true
+  elif eq tag "find" and owner
+    message (lit "Searching indexers…")
+    fetch_json "POST" (lit "/api/acquire/search-now") (acquire_target x) "notice" (load "view")
+  elif (eq tag "delete" or eq tag "replace") and owner
+    replace = flag (eq tag "replace")
+    if confirm_text (if yes replace then lit "Delete this file, block this release and download another?" else lit "Delete this file from disk?")
+      req = target_for x
+      set_field req "blocklist" replace
+      set_field req "search" replace
+      change "POST" (lit "/api/acquire/delete-file") req
+  elif eq tag "grab" and owner
+    if confirm_text (lit "Download this release? This can replace the file on your drive.")
+      fetch_json "POST" (lit "/api/acquire/grab") x "notice" (load "view")
+  elif eq tag "choose" or eq tag "streams"
+    sources x (eq tag "choose" and width >= 1150)
+  elif eq tag "poll" and valid_sources x
+    get_json (g x "path") "offers" x
+
+def media_event tag:i32 x:i32 node:i32 -> ()
+  if eq tag "play"
+    play x
+  elif eq tag "stop"
+    stop
+  elif same x (load "video") and yes x
+    if eq tag "progress"
+      report_progress false
+      later "progress" 15000 "progress" x
+    elif eq tag "ended"
+      report_progress true
+    elif eq tag "mediaError"
+      message (lit "Playback failed. Try transcoding or choose another release.")
+    elif eq tag "retryPlay"
+      fetch_json "POST" (lit "/api/play") (load "playRequest") "play" x
+    elif eq tag "audio" or eq tag "transcode"
+      req = load "playRequest"
+      set_field req "start" (realref ((num (g x "currentTime")) + (num (g (load "info") "start"))))
+      if eq tag "audio"
+        set_field req "audio" (realref (num (value node)))
+      else
+        set_field req "force_transcode" (flag true)
+      play req
+    elif eq tag "playlist"
+      get_json (g (load "info") "url") "playlist" x
+    elif eq tag "buffer"
+      buffer_more x
+
+pub def dispatch tag:i32 ctx:i32 node:i32 event:i32 -> bool
+  if eq tag "signin"
+    sign_in
+    return true
+  if eq tag "route"
+    route
+    return false
+  if eq tag "stop"
+    stop
+    return false
+  if not yes (load "me")
+    return false
+  if eq tag "logout"
+    fetch_json "POST" (lit "/api/logout") 0 "logout" 0
+  elif eq tag "close"
+    modal (el "sheet") false
+  elif eq tag "go"
+    go ctx
+  elif eq tag "refresh" or (eq tag "reload" and same ctx (load "view"))
+    refresh
+  elif eq tag "menu"
+    ws = el "workspace"
+    toggle ws "open" (not contains (g ws "className") (lit "open"))
+  elif eq tag "back"
+    if yes (load "hasPrevious")
+      back
+    else
+      go (lit "home")
+  elif eq tag "key"
+    key = g event "key"
+    if eq key "f" and (yes (g event "ctrlKey") or yes (g event "metaKey"))
+      focus (el "search")
+      return true
+    if eq key "Escape" and not yes (g (el "sheet") "open") and not page "home"
+      go (lit "home")
+      return true
+  elif eq tag "search"
+    later "search" 280 "query" (load "view")
+  elif eq tag "query" and same ctx (load "view")
+    if page "discover"
+      refresh
+    else
+      go (if yes (clean (value (el "search"))) then lit "search" else lit "home")
+  elif eq tag "sort"
+    save "sort" (value node)
+    save "offset" (intref 0)
+    refresh
+  elif eq tag "offset"
+    save "offset" ctx
+    refresh
+  elif eq tag "disk" or eq tag "videoOnly" or eq tag "upcoming"
+    if eq tag "disk"
+      save "disk" (g node "checked")
+    elif eq tag "videoOnly"
+      save "videoOnly" (g node "checked")
+    else
+      save "upcoming" (g node "checked")
+    save "offset" (intref 0)
+    refresh
+  elif eq tag "season"
+    title_event tag (intref ((num (value node)) as i32))
+  else
+    title_event tag ctx
+    media_event tag ctx node
+    activity_event tag ctx node
+  eq (g event "type") "contextmenu"
+
+pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
+  if eq tag "ignore"
+    return ()
+  if eq tag "screen" or eq tag "opened" or eq tag "changed" or eq tag "notice"
+    if not same ctx (load "view")
+      return ()
+  if eq tag "offers" and not valid_sources ctx
+    return ()
+  media = eq tag "media" or eq tag "init" or eq tag "segment" or eq tag "playlist"
+  if media and not same ctx (load "video")
+    return ()
+  n = (num status) as i32
+  if n == 401 and not eq tag "switch"
+    login false
+    return ()
+  if n < 200 or n >= 300
+    set_field (el "submit") "disabled" (flag false)
+    if media
+      message (lit "Unable to load this stream. Try transcoding.")
+    elif n == 429
+      message (lit "Too many attempts. Wait a few minutes and try again.")
+    elif n >= 500 or n == 0
+      message (lit "Matinee is temporarily unavailable. Try again in a few seconds.")
+    else
+      message (fallback (g data "error") (fallback data (lit "Request failed.")))
+    return ()
+  if eq tag "setup"
+    if yes (g data "needs_setup")
+      login true
+    else
+      get_json (lit "/api/me") "user" 0
+  elif eq tag "user" or eq tag "switch"
+    save "me" data
+    reset (el "signin")
+    hide (el "signin") true
+    hide (el "workspace") false
+    text (el "profile") (line (g data "display_name") (if yes (g data "private") then lit "Private" else 0))
+    if eq tag "switch"
+      go (lit "home")
+    else
+      route
+  elif eq tag "logout"
+    login false
+    navigate (lit "home")
+  elif eq tag "screen"
+    save "data" data
+    render data
+  elif eq tag "changed"
+    modal (el "sheet") false
+    refresh
+  elif eq tag "opened"
+    go (cat (lit "title/") data)
+  elif eq tag "notice"
+    message (fallback (g data "message") (fallback (g data "took") (lit "Done.")))
+  elif eq tag "offers"
+    offers ctx data
+  elif eq tag "pushkey"
+    subscribe data (lit "/benui.js") "subscription"
+  elif eq tag "subscription"
+    set_field data "label" (lit "Matinee Web")
+    fetch_json "POST" (lit "/api/push/subscribe") data "notice" (load "view")
+  elif eq tag "play"
+    begin_video data ctx
+  elif eq tag "media"
+    append_media ctx (resolve_url (lit "init.mp4") (g (load "info") "url")) "init" ctx
+  elif eq tag "init"
+    get_json (g (load "info") "url") "playlist" ctx
+  elif eq tag "playlist"
+    playlist data ctx
+  elif eq tag "segment"
+    if not yes (load "started")
+      play_media ctx
+      save "started" (flag true)
+    buffer_more ctx

@@ -11,7 +11,7 @@ const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
 const { chromium } = require("playwright");
 const root = path.resolve(__dirname, "..");
-const assets = path.join(root, "web");
+const assets = process.env.MATINEE_TEST_WEB || path.join(root, "web");
 const live = process.argv.includes("--live");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "matinee-browser-"));
 let child, browser;
@@ -118,7 +118,10 @@ async function test() {
   page.setDefaultTimeout(10000);
   const errors = [],
     requests = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("pageerror", (e) => {
+    console.error(e);
+    errors.push(e.message);
+  });
   page.on("request", (r) => requests.push(new URL(r.url()).pathname));
   await page.goto(url);
   await page.waitForSelector("#signin:visible");
@@ -130,14 +133,11 @@ async function test() {
     requests.filter((p) => p.endsWith(".wasm")),
     ["/matinee.ben.wasm"],
   );
-  for (const file of [
-    "main.js",
-    "desktop.js",
-    "benui.css",
-    "matinee.ben.wasm",
-    "player.js",
-    "push.js",
-  ]) {
+  assert.deepEqual(
+    requests.filter((p) => p.endsWith(".js")),
+    ["/benui.js"],
+  );
+  for (const file of ["benui.js", "benui.css", "matinee.ben.wasm"]) {
     const response = await page.request.get(url + "/" + file);
     assert.equal(response.status(), 200);
     assert.ok(
@@ -193,10 +193,28 @@ async function test() {
     "profile",
     "shows",
   ]) {
+    const path =
+      {
+        movies: "library",
+        sports: "library",
+        history: "me/history",
+        server: "settings",
+        profile: "profiles",
+        shows: "library",
+      }[id] || id;
+    const loaded = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/api/" + path,
+    );
     await page.click(id === "profile" ? "#profile" : "#nav-" + id);
+    assert.equal((await loaded).status(), 200, id);
+    await page.waitForSelector("#status", { state: "hidden" });
     await page.waitForSelector("#content > *");
     assert.ok(await page.isHidden("#status"), id);
   }
+  await page.getByText("On the drive only").click();
+  await page.waitForSelector("#content .poster");
+  await page.selectOption('select[aria-label="Sort"]', "episode");
+  await page.waitForSelector("#content .poster");
   await page.click(".poster");
   await page.waitForSelector(".episode");
   assert.equal(await page.locator(".episode .badge:visible").count(), 1);
@@ -217,6 +235,18 @@ async function test() {
   await page.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0.5,
   );
+  await page.getByText("Retry with transcoding").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector("video")?.currentTime > 1 &&
+      document.querySelector("video").src.startsWith("blob:"),
+  );
+  assert.ok(requests.some((r) => r.endsWith(".m4s")));
+  await page.locator("video").evaluate((v) => (v.currentTime = 11));
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return v.currentTime > 11.5 && !v.seeking && !v.paused;
+  });
   await page.click("dialog .close");
   await page.waitForSelector("dialog", { state: "hidden" });
   assert.deepEqual(errors, []);

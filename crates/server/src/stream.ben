@@ -350,7 +350,7 @@ pub struct Vod
   ## The segment the running ffmpeg started at.
   r_from: Mutex[i64]
   restarting: Mutex[()]
-  ## Every ffmpeg run so far: (first segment, when it started).
+  ## Every ffmpeg run so far: (first segment, start time in Unix milliseconds).
   runs: Mutex[Array[(i64, i64)]]
   ## Each track's timescale (from init.mp4), for fixing segment times.
   scales: Option[Array[u32]]
@@ -618,7 +618,7 @@ impl Vod
     helper = fn ()
       ((fs.read_bytes (dir.join "init.mp4")).map (fn (b:Array[u8]) = mp4_timescales b)) ?? []
     mut scales = self.scales ?? (((fs.read_bytes (dir.join "init.mp4")).map (fn (b:Array[u8]) = mp4_timescales b)) ?? [])
-    mut written = ((fs.metadata (dir.join (seg_name n))).and_then (fn (m) = m.modified)).ok
+    mut written = ((fs.metadata (dir.join (seg_name n))).map (fn (m) = (m.mtime * 1000) + (m.mtime_nsec / 1000000))).ok
     call_res = self.runs.get.rev.find fn ((mut r_from, mut started))
       (r_from <= n) and (written.is_none_or (fn (w) = started <= w))
     mut run = call_res.map (fn (r) = r.0)
@@ -740,7 +740,7 @@ impl Session
   def vod_ready self v:Vod n:i64 -> bool
     let Some((mut r_from, mut started)) = v.runs.with_lock (fn (guard) = guard.last) else
       return false
-    (n >= r_from) and (((fs.metadata (self.dir.join (seg_name n))).and_then (fn (m) = m.modified)).is_ok_and (fn (w) = w >= started))
+    (n >= r_from) and (((fs.metadata (self.dir.join (seg_name n))).map (fn (m) = (m.mtime * 1000) + (m.mtime_nsec / 1000000))).is_ok_and (fn (w) = w >= started))
 
   ## Makes sure ffmpeg is making segment `n`: when it's behind where the
   ## running ffmpeg started, or well past where it got, start it again there.

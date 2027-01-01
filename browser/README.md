@@ -6,21 +6,18 @@ The native Matinee systemd service serves that directory. Its asset version is
 calculated at startup, so the service must restart for cached browsers to see
 a new version. On the development host the build watcher handles that restart.
 
-The build uses BenLang, Clang with the wasm32 target and wasm-ld. Set CLANG
-and WASM_LD to override tool lookup. Rebuild after editing the desktop QML,
-`shell.ben`, `app.ben` or `style.css`. The build reads the desktop navigation
-models, sign-in controls, theme, playback helpers and episode actions. It fails
-if the expected QML fields or controls are missing.
+The build needs BenLang, Clang with the wasm32 target, wasm-ld, Node and
+the shared browser ABI at ../home-services/benui (override with BENUI_WEB).
+Set CLANG and WASM_LD to override tool lookup. Rebuild after changes to the
+desktop QML, browser sources or shared ABI.
 
-- `shell.ben` renders BenUI HTML for the shell and reusable controls.
-- `app.ben` compiles to `matinee.ben.wasm` and controls routing, data traversal
-  and which actions each view presents.
-- `web/main.js` hosts the module, handles HTTP, DOM events, dialogs and playback.
-  It uses per-render handles for API objects. Only numbers and UTF-8 string
-  literals cross the WebAssembly boundary. `web/player.js` handles HTML video
-  and HLS. Browser-specific layout and controls differ from the native window.
-- `web/index.html`, `web/desktop.js`, `web/benui.css` and `web/matinee.ben.wasm`
-  are generated. The served app needs no Cargo build.
+The build reads the desktop navigation, theme, sign-in fields and downloaded
+badge. The shell and control templates are rendered by BenUI in shell.ben.
+The dynamic browser views are still separate from the native desktop views.
+The five controller sources in browser/ compile together into matinee.ben.wasm.
+They own routing, view state, requests, profile actions and playback including
+fMP4 playlist parsing. The shared bridge is also the push worker. The generated
+web directory has no application-specific JavaScript or Cargo dependency.
 
 Run `node browser/test.cjs` with Node 24, Playwright, ffmpeg, the Matinee SQL
 migrations and a built server. Set MATINEE_SERVER_BIN for a custom executable

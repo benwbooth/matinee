@@ -1,0 +1,265 @@
+def picture parent:i32 path:i32 w:i32 -> ()
+  if yes path
+    img = create parent "img" ""
+    attr img "loading" (lit "lazy")
+    attr img "alt" (lit "")
+    attr img "src" (cat (cat (lit "/api/img?src=") (encode path)) (cat (lit "&w=") (intref w)))
+
+def progress_bar parent:i32 fraction:f64 -> ()
+  bar = create parent "progress" ""
+  set_field bar "value" (realref fraction)
+
+def posters parent:i32 cards:i32 -> ()
+  mut i:i32 = 0
+  while i < size_of cards
+    card = at cards i
+    name = fallback (g card "title") (g card "name")
+    b = clone parent ".poster"
+    bind b "click" "open" card
+    art = create b "div" "art"
+    if yes (g card "poster")
+      picture art (g card "poster") 360
+    else
+      text art name
+    if num (g card "watched") > 0.0
+      progress_bar art (num (g card "watched"))
+    _ = label b "strong" "" name
+    _ = label b "small" "" (fallback (g card "subtitle") (line (g card "year") (g card "status")))
+    i += 1
+
+def on_disk ep:i32 -> bool
+  file = g ep "file"
+  yes file and not same (g file "present") (flag false)
+
+def next_episode eps:i32 -> i32
+  ## Resume in-progress episodes first. Otherwise start after the
+  ## furthest watched episode, falling back to gaps before it.
+  mut first:i32 = 0
+  mut after:i32 = 0
+  mut i:i32 = 0
+  while i < size_of eps
+    ep = at eps i
+    if num (g ep "season") > 0.0
+      if yes (g ep "played")
+        after = 0
+      else
+        if num (g ep "position") > 0.0
+          return ep
+        if first == 0
+          first = ep
+        if after == 0
+          after = ep
+    i += 1
+  fallback after first
+
+def feature rows:i32 -> i32
+  mut best:i32 = 0
+  mut rank:i64 = 5
+  mut i:i32 = 0
+  while i < size_of rows
+    row = at rows i
+    key = g row "key"
+    r = if eq key "continue" then 1 else if eq key "next" then 2 else if eq key "recent" then 3 else 4
+    cards = g row "items"
+    mut j:i32 = 0
+    while r < rank and j < size_of cards
+      it = at cards j
+      if yes (g it "fanart")
+        rank = r
+        best = it
+      j += 1
+    i += 1
+  best
+
+def target_for ep:i32 -> i32
+  if yes ep then pair "episode_id" (g ep "id") else pair "title_id" (load "title")
+
+def hero card:i32 detail:i32 next_ep:i32 -> ()
+  h = create (el "content") "section" "hero"
+  toggle h "detail" (yes detail)
+  picture h (fallback (g card "fanart") (g card "poster")) 1280
+  if yes detail and yes (g card "poster")
+    picture (create h "div" "cover") (g card "poster") 360
+  box = create h "div" "heroText"
+  mut hint = fallback (g card "subtitle") (lit "Featured")
+  if yes detail
+    hint = line (line (g card "year") (g card "certification")) (duration (g detail "runtime"))
+    if yes (g detail "genres")
+      hint = line hint (join (g detail "genres") " · ")
+  _ = label box "small" "" hint
+  _ = label box "h1" "" (g card "title")
+  if yes detail
+    _ = label box "p" "" (g detail "overview")
+  actions = create box "div" "actions"
+  series = eq (g card "kind") "series" or size_of (g detail "episodes") > 0
+  locked = yes (g card "locked")
+  ready = if yes next_ep then on_disk next_ep else yes (g card "playable") or (not series and yes (g card "files"))
+  if ready and not locked
+    eid = fallback (g next_ep "id") (g card "episode_id")
+    req = if yes eid then pair "episode_id" eid else pair "title_id" (g card "id")
+    mut cap = if yes (g next_ep "position") or yes (g card "position") then lit "Resume" else lit "Play"
+    if yes next_ep
+      cap = cat (cat cap (lit " ")) (code next_ep)
+    toggle (button actions cap "play" req) "primary" true
+  if not yes detail
+    _ = button actions (lit "Details") "open" card
+    return ()
+  if not locked
+    watched = if series then (not yes next_ep and size_of (g detail "episodes") > 0) else num (g card "watched") >= 1.0
+    mark = pair "title_id" (g card "id")
+    set_field mark "played" (flag (not watched))
+    _ = button actions (if watched then lit "Mark unwatched" else lit "Mark watched") "watched" mark
+    if not series and adult
+      _ = button actions (lit "Streams") "streams" 0
+  if series and not locked and (not yes (g detail "monitored") or owner)
+    _ = button actions (lit "Watch / Download ▾") "watch" detail
+  elif locked or not yes (g card "files")
+    _ = button actions (lit "Request") "request" (pair "title_id" (g card "id"))
+  if owner and not series and yes (g card "files")
+    _ = button actions (lit "Manage") "manage" 0
+
+def render_episode ep:i32 next_ep:i32 locked:bool -> ()
+  row = clone (el "content") ".episode"
+  toggle row "next" (same ep next_ep)
+  hide (select row ".badge") (not on_disk ep)
+  text (select row ".episodeName") (cat (cat (g ep "number") (lit ". ")) (fallback (g ep "name") (cat (lit "Episode ") (g ep "number"))))
+  text (select row ".overview") (g ep "overview")
+  text (select row ".aired") (line (g ep "air_date") (duration (g ep "runtime")))
+  pos = num (g ep "position")
+  if pos > 0.0 and num (g ep "runtime") > 0.0
+    progress_bar (select row ".copy") (pos / (60.0 * num (g ep "runtime")))
+  if locked
+    return ()
+  buttons = select row ".controls"
+  marked = yes (g ep "played")
+  mark = target_for ep
+  set_field mark "played" (flag (not marked))
+  if marked
+    _ = icon buttons "checked" (lit "Mark unwatched") "watched" mark
+  else
+    _ = icon buttons "mark" (lit "Mark watched") "watched" mark
+  if on_disk ep
+    if pos > 0.0
+      req = target_for ep
+      set_field req "start" (intref 0)
+      _ = icon buttons "restart" (lit "Play from the start") "play" req
+    _ = icon buttons "play" (if pos > 0.0 then lit "Resume" else lit "Play") "play" (target_for ep)
+    if owner
+      _ = icon buttons "manage" (lit "Search for a better copy, replace or delete this episode's file") "manage" ep
+  elif owner
+    _ = icon buttons "find" (lit "Search indexers and download this episode now") "find" ep
+  if adult
+    _ = icon buttons "stream" (if on_disk ep then lit "Other releases: stream or download" else lit "Stream this episode") "streams" ep
+    bind (select row ".copy") "click" "choose" ep
+  bind row "contextmenu" "manage" ep
+
+def details d:i32 -> ()
+  eps = g d "episodes"
+  card = g d "card"
+  locked = yes (g card "locked")
+  next_ep = next_episode eps
+  hero card d next_ep
+  if adult and not locked and width >= 1150 and (size_of eps > 0 or not eq (g card "kind") "series")
+    sources (fallback next_ep (at eps 0)) true
+  if size_of eps == 0
+    return ()
+  bar = create (el "content") "div" "bar"
+  picker = create bar "select" ""
+  attr picker "aria-label" (lit "Season")
+  grouped = obj
+  mut i:i32 = 0
+  while i < size_of eps
+    ep = at eps i
+    n = g ep "season"
+    if not yes (lookup grouped n)
+      assign grouped n list
+      option picker n (if yes n then cat (lit "Season ") n else lit "Specials")
+    append (lookup grouped n) ep
+    i += 1
+  mut season = load "season"
+  if season == 0
+    season = g (fallback next_ep (at eps 0)) "season"
+    save "season" season
+  set_field picker "value" season
+  bind picker "change" "season" 0
+  rows = lookup grouped season
+  mut watched = true
+  mut monitored = false
+  i = 0
+  while i < size_of rows
+    ep = at rows i
+    watched = watched and yes (g ep "played")
+    monitored = monitored or yes (g ep "monitored")
+    render_episode ep next_ep locked
+    i += 1
+  if owner
+    _ = button bar (if monitored then lit "Stop monitoring" else lit "Monitor season") "monitor" (flag (not monitored))
+  if not locked
+    mark = target_for 0
+    set_field mark "played" (flag (not watched))
+    set_field mark "season" season
+    _ = button bar (if watched then lit "Mark season unwatched" else lit "Mark season watched") "watched" mark
+
+def switch_control parent:i32 caption:String key:String checked:bool -> ()
+  lbl = label parent "label" "" (lit caption)
+  e = create lbl "input" ""
+  attr e "type" (lit "checkbox")
+  set_field e "checked" (flag checked)
+  bind e "change" key 0
+
+def library data:i32 -> ()
+  root = el "content"
+  bar = create root "div" "bar"
+  total = g data "total"
+  _ = label bar "small" "" (cat total (lit " titles"))
+  picker = create bar "select" ""
+  attr picker "aria-label" (lit "Sort")
+  option picker (lit "title") (lit "A–Z")
+  option picker (lit "added") (lit "Added")
+  if not page "movies"
+    option picker (lit "episode") (lit "New Episode")
+  option picker (lit "year") (lit "Year")
+  option picker (lit "rating") (lit "Rating")
+  set_field picker "value" (load "sort")
+  bind picker "change" "sort" 0
+  switch_control bar "On the drive only" "disk" (yes (load "disk"))
+  posters (create root "div" "grid") (g data "items")
+  offset = (num (load "offset")) as i32
+  pages = create root "div" "bar"
+  if offset >= 120
+    _ = button pages (lit "Previous") "offset" (intref (offset - 120))
+  if offset + 120 < ((num total) as i32)
+    _ = button pages (lit "Next") "offset" (intref (offset + 120))
+
+def render data:i32 -> ()
+  root = el "content"
+  clear root
+  clear (el "streams")
+  message 0
+  if page "title"
+    details data
+  elif page "home" or page "discover"
+    if page "discover"
+      bar = create root "div" "bar"
+      switch_control bar "Video only" "videoOnly" (yes (load "videoOnly"))
+      switch_control bar "Include upcoming" "upcoming" (yes (load "upcoming"))
+    else
+      it = feature data
+      if yes it
+        hero it 0 0
+    if page "discover" and yes (clean (value (el "search")))
+      posters (create root "div" "grid") data
+    else
+      mut i:i32 = 0
+      while i < size_of data
+        row = at data i
+        if size_of (g row "items") > 0
+          _ = label root "h2" "" (g row "title")
+          posters (create root "div" "shelf") (g row "items")
+        i += 1
+  elif page "movies" or page "shows" or page "sports" or page "search"
+    library data
+  else
+    activity data
+  if not yes (select root ".poster,.entry,.hero,.setting")
+    _ = label root "p" "empty" (if page "home" then lit "Your library is empty. Open Discover to find something to watch." else lit "Nothing here yet.")
