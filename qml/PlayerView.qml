@@ -605,7 +605,7 @@ Item {
             GLabel { id: remaining; anchors.verticalCenter: parent.verticalCenter; text: "−" + App.clock(Math.max(0, pv.total - (seek.pressed && seek.pendingSeek >= 0 ? seek.pendingSeek : pv.position))); color: "white"; font.features: { "tnum": 1 }; elide: Text.ElideNone }
         }
         Row {
-            x: 16
+            anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Math.round(16 * Theme.pt)
             spacing: 6
