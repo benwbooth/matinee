@@ -66,6 +66,11 @@ async function local() {
     await delay(100);
   }
   const movie = path.join(tmp, "clip.mp4");
+  const captions = path.join(tmp, "fixture.srt");
+  fs.writeFileSync(
+    captions,
+    "1\n00:00:00,000 --> 00:00:25,000\nThe first snow\n\n",
+  );
   execFileSync("ffmpeg", [
     "-v",
     "error",
@@ -77,6 +82,12 @@ async function local() {
     "lavfi",
     "-i",
     "anullsrc",
+    "-i",
+    captions,
+    "-c:s",
+    "mov_text",
+    "-metadata:s:s:0",
+    "language=eng",
     "-t",
     "28",
     "-c:v",
@@ -231,12 +242,38 @@ async function test() {
       .locator("#content")
       .evaluate((n) => n.scrollWidth <= n.clientWidth),
   );
+  await page.route("**/api/play", async (route) => {
+    const response = await route.fetch();
+    const info = await response.json();
+    // The next fixture episode has no file. Exercise cancellation without starting it.
+    await route.fulfill({ response, json: { ...info, next_episode: 2 } });
+  });
   await page.click(".episode .play");
   await page.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0.5,
   );
   await page.keyboard.press("k");
   assert.ok(await page.locator("video").evaluate((v) => v.paused));
+  await page.selectOption("#subTrack", "0");
+  await page.waitForFunction(
+    () => document.querySelector("video").textTracks[0]?.activeCues?.length > 0,
+  );
+  await page.getByTitle("Show subtitles later").click();
+  assert.equal(await page.innerText("#subtitleDelay"), "0.1 s");
+  assert.equal(
+    await page
+      .locator("video")
+      .evaluate((v) => v.textTracks[0].cues[0].startTime),
+    0.1,
+  );
+  await page.keyboard.press("s");
+  assert.equal(await page.inputValue("#subTrack"), "-1");
+  await page.keyboard.press("s");
+  assert.equal(await page.inputValue("#subTrack"), "0");
+  await page.keyboard.press("]");
+  assert.equal(await page.innerText("#subSize"), "110%");
+  await page.keyboard.press("[");
+  assert.equal(await page.innerText("#subSize"), "100%");
   await page.keyboard.press("5");
   await page.waitForFunction(
     () => Math.abs(document.querySelector("video").currentTime - 14) < 0.5,
@@ -259,6 +296,13 @@ async function test() {
     const v = document.querySelector("video");
     return v.currentTime > 11.5 && !v.seeking && !v.paused;
   });
+  await page
+    .locator("video")
+    .evaluate((v) => v.dispatchEvent(new Event("ended")));
+  await page.getByText("Up next in 9 s").waitFor();
+  await page.keyboard.press("Escape");
+  assert(await page.locator("#upNext").isHidden());
+  assert(await page.locator("video").isVisible());
   await page.click("dialog .close");
   await page.waitForSelector("dialog", { state: "hidden" });
   assert.deepEqual(errors, []);

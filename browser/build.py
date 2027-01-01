@@ -28,7 +28,66 @@ def extract(pattern, text):
     return match[1]
 
 
+def episode_controls(tmp):
+    """Translate the restricted GButton bindings in the desktop episode row."""
+    predicates = {
+        "r.canMark": "not locked",
+        "r.canStream": "adult",
+        "r.canManage": "owner",
+        "r.playable": "on_disk ep",
+        "!r.playable": "not on_disk ep",
+        "r.frac > 0": "pos > 0.0",
+        "r.ep.played": "marked",
+    }
+    actions = {
+        "r.mark(r.ep, !r.ep.played, false)": ("mark", "watched", "mark"),
+        "r.playFromStart(r.ep)": ("restart", "play", "restart"),
+        "r.play(r.ep)": ("play", "play", "(target_for ep)"),
+        'r.manage(r.ep, "search")': ("find", "find", "ep"),
+        "manageMenu.openBelow(moreButton)": ("manage", "manage", "ep"),
+        "r.stream(r.ep)": ("stream", "streams", "ep"),
+    }
+    rows = [
+        "def episode_controls buttons:i32 ep:i32 pos:f64 locked:bool -> ()",
+        '  marked = yes (g ep "played")',
+        "  mark = target_for ep",
+        '  set_field mark "played" (flag (not marked))',
+        "  restart = target_for ep",
+        '  set_field restart "start" (intref 0)',
+    ]
+    for block in re.findall(r"GButton\s*\{([^{}]+)\}", qml("EpisodeRow")):
+        binding = dict(re.findall(r"^\s*(\w+): (.+)$", block, re.M))
+        glyph, action, arg = actions.pop(binding["onClicked"])
+        condition = " and ".join(
+            "(" + predicates[x] + ")" for x in binding["visible"].split(" && ")
+        )
+        rows.append("  if " + condition)
+        tip = binding["tip"]
+        if " ? " in tip:
+            test, choices = tip.split(" ? ", 1)
+            left, right = choices.split(" : ", 1)
+            tip = f"(if {predicates[test]} then lit {left} else lit {right})"
+        else:
+            tip = f"(lit {tip})"
+        if glyph == "mark":
+            rows.extend(
+                [
+                    "    if marked",
+                    f'      _ = icon buttons "checked" {tip} "watched" mark',
+                    "    else",
+                ]
+            )
+        indent = "      " if glyph == "mark" else "    "
+        rows.append(f'{indent}_ = icon buttons "{glyph}" {tip} "{action}" {arg}')
+    if actions:
+        raise ValueError(f"Missing desktop episode actions {list(actions)}")
+    seconds = extract(r"id: upNext.*?property int secs: (\d+)", qml("PlayerView"))
+    rows.insert(0, f"const desktop_countdown: i32 = {seconds}")
+    (tmp / "episode.ben").write_text("\n".join(rows) + "\n")
+
+
 def desktop(tmp):
+    episode_controls(tmp)
     nav = re.findall(
         r'{ id: "(\w+)", text: "([^"]+)", icon: "([^"]+)", tip: "([^"]+)"(, owner: true)?',
         qml("Main"),
@@ -154,6 +213,7 @@ def build(tmp):
         shared / "compile.py",
         tmp / "matinee.ben.wasm",
         shared / "hls.ben",
+        tmp / "episode.ben",
         *(
             HERE / (source + ".ben")
             for source in ("app", "library", "activity", "player", "events")

@@ -84,9 +84,49 @@ def report_progress ended:bool -> ()
   fetch_json "POST" (lit "/api/progress") body "ignore" 0
   save "ended" (flag ended)
 
+def cancel_next -> ()
+  later "upNext" (-1) "countdown" 0
+  save "countdown" 0
+  if yes (el "upNext")
+    hide (el "upNext") true
+
+def countdown v:i32 secs:i32 -> ()
+  if secs <= 0
+    play (load "nextRequest")
+    return ()
+  save "countdown" (intref secs)
+  hide (el "upNext") false
+  text (el "seconds") (cat (cat (lit "Up next in ") (intref secs)) (lit " s"))
+  later "upNext" 1000 "countdown" v
+
+def timing v:i32 delta:f64 -> ()
+  tracks = g v "textTracks"
+  mut i:i32 = 0
+  while i < size_of tracks
+    track = at tracks i
+    if eq (g track "mode") "showing"
+      cues = g track "cues"
+      if size_of cues == 0
+        return ()
+      ## Reverse when moving later so that the live cue list stays ordered.
+      mut j:i32 = 0
+      while j < size_of cues
+        cue = at cues (if delta > 0.0 then (size_of cues) - j - 1 else j)
+        set_field cue "endTime" (realref ((num (g cue "endTime")) + delta))
+        set_field cue "startTime" (realref ((num (g cue "startTime")) + delta))
+        j += 1
+      delay = (num (g track "matineeDelay")) + delta
+      set_field track "matineeDelay" (realref delay)
+      show_delay track
+    i += 1
+
+def show_delay track:i32 -> ()
+  text (el "subtitleDelay") (cat (fixed (num (g track "matineeDelay")) 1) (lit " s"))
+
 def stop -> ()
   v = load "video"
   if yes v
+    cancel_next
     report_progress false
     stop_session (load "info")
     save "info" 0
@@ -121,6 +161,52 @@ def play req:i32 -> ()
   save "playRequest" req
   fetch_json "POST" (lit "/api/play") req "play" video
 
+def subtitle_size v:i32 raw:f64 -> ()
+  scale = if raw < 0.1 then 0.1 else if raw > 3.0 then 3.0 else raw
+  local_set (lit "matinee.subtitleScale") (fixed scale 2)
+  set_field (g v "style") "fontSize" (cat (fixed (scale * 3.5) 2) (lit "vmin"))
+  text (el "subSize") (cat (fixed (scale * 100.0) 0) (lit "%"))
+
+def adjust_size v:i32 bigger:bool -> ()
+  current = num (local_get (lit "matinee.subtitleScale"))
+  step = if current > 0.5 or (current >= 0.5 and bigger) then 0.1 else 0.05
+  subtitle_size v (if bigger then current + step else current - step)
+
+def subtitle_select v:i32 index:i32 -> ()
+  tracks = g v "textTracks"
+  mut i:i32 = 0
+  while i < size_of tracks
+    set_field (at tracks i) "mode" (if i == index then lit "showing" else lit "disabled")
+    i += 1
+  show_delay (at tracks index)
+  set_field (el "subTrack") "selectedIndex" (intref (index + 1))
+
+def subtitle_controls sheet:i32 v:i32 -> ()
+  bar = create sheet "div" "subtitleControls"
+  chooser = create bar "select" ""
+  attr chooser "id" (lit "subTrack")
+  attr chooser "aria-label" (lit "Subtitles")
+  option chooser (intref (-1)) (lit "Subtitles off")
+  tracks = all v "track"
+  mut i:i32 = 0
+  while i < size_of tracks
+    t = at tracks i
+    option chooser (intref i) (fallback (g t "label") (g t "srclang"))
+    if yes (g t "default")
+      set_field chooser "selectedIndex" (intref (i + 1))
+    i += 1
+  bind chooser "change" "subtitle" v
+  attr (button bar (lit "A−") "smaller" v) "title" (lit "Smaller ([)")
+  attr (label bar "output" "" 0) "id" (lit "subSize")
+  attr (button bar (lit "A+") "bigger" v) "title" (lit "Bigger (])")
+  attr (button bar (lit "−0.1 s") "earlier" v) "title" (lit "Show subtitles earlier")
+  attr (label bar "output" "" 0) "id" (lit "subtitleDelay")
+  show_delay 0
+  attr (button bar (lit "+0.1 s") "later" v) "title" (lit "Show subtitles later")
+  bind (g v "textTracks") "change" "trackChanged" v
+  subtitle_size v (num (fallback (local_get (lit "matinee.subtitleScale")) (lit "1")))
+  hide bar (size_of tracks == 0)
+
 def begin_video info:i32 v:i32 -> ()
   if not same v (load "video")
     stop_session info
@@ -151,6 +237,7 @@ def begin_video info:i32 v:i32 -> ()
         attr t "default" (lit "")
       attr t "src" (g track "url")
     i += 1
+  subtitle_controls sheet v
   audio = g info "audio"
   if size_of audio > 1
     chooser = create sheet "select" ""
@@ -165,9 +252,24 @@ def begin_video info:i32 v:i32 -> ()
     save "audioChooser" chooser
   if yes (g info "next_episode")
     next_req = pair "episode_id" (g info "next_episode")
-    set_field next_req "source" (g info "next_source")
+    set_field next_req "title_id" (g info "title_id")
+    if yes (g info "next_source")
+      set_field next_req "source" (g info "next_source")
     save "nextRequest" next_req
     _ = button sheet (lit "Next episode") "play" next_req
+    panel = create sheet "div" "bar"
+    attr panel "id" (lit "upNext")
+    attr (label panel "strong" "" 0) "id" (lit "seconds")
+    _ = button panel (lit "Play Now") "play" next_req
+    _ = button panel (lit "Stop") "close" 0
+    hide panel true
+    bind v "playing" "replay" v
+  if yes (g info "previous_episode")
+    prev = pair "episode_id" (g info "previous_episode")
+    set_field prev "title_id" (g info "title_id")
+    if yes (g info "previous_source")
+      set_field prev "source" (g info "previous_source")
+    _ = button sheet (lit "Previous episode") "play" prev
   _ = button sheet (lit "Retry with transcoding") "transcode" v
   panel = label sheet "p" "" (line (g info "method") (line (g info "video_codec") (g info "audio_codec")))
   attr panel "id" (lit "mediaInfo")
@@ -191,7 +293,9 @@ def playback_key e:i32 -> bool
   k = lower (g e "key")
   if eq target "INPUT" or eq target "SELECT" or eq target "TEXTAREA" or (eq target "BUTTON" and eq k " ")
     return false
-  if eq k "k" or eq k " "
+  if eq k "escape" and yes (load "countdown")
+    cancel_next
+  elif eq k "k" or eq k " "
     if yes (g v "paused")
       play_media v
     else
@@ -221,8 +325,10 @@ def playback_key e:i32 -> bool
         set_field track "mode" (lit "disabled")
         next = i + 1
       i += 1
-    if next < size_of tracks
-      set_field (at tracks next) "mode" (lit "showing")
+    if size_of tracks > 0
+      subtitle_select v (if next < size_of tracks then next else (-1) as i32)
+  elif eq k "[" or eq k "]"
+    adjust_size v (eq k "]")
   elif eq k "n" and yes (load "nextRequest")
     play (load "nextRequest")
   elif eq k "a" and yes (load "audioChooser")

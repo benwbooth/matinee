@@ -12,9 +12,12 @@ Set CLANG and WASM_LD to override tool lookup. Rebuild after changes to the
 desktop QML, browser sources or shared ABI.
 
 The build reads the desktop navigation, theme, sign-in fields and downloaded
-badge. The shell and control templates are rendered by BenUI in shell.ben.
+badge. The build translates the desktop EpisodeRow button order, visibility
+conditions, tooltips and actions into BenLang for Wasm. It also reads the
+next-episode countdown from PlayerView. Unrecognized action bindings fail
+the build. The shell and control templates are rendered by BenUI in shell.ben.
 The dynamic browser views are still separate from the native desktop views.
-The five controller sources in browser/ compile together into matinee.ben.wasm.
+The controller sources in browser/ compile together into matinee.ben.wasm.
 They own routing, view state, requests, profile actions and playback including
 fMP4 playlist parsing. The shared bridge is also the push worker. The generated
 web directory has no application-specific JavaScript or Cargo dependency.
