@@ -1,8 +1,8 @@
 // Real isolated Matinee HTTP/SQLite acceptance for the unchanged desktop QML.
-// Run after build-shared.py; requires Node SQLite, Playwright, Chromium and ffmpeg.
+// Run after build.py; requires Node SQLite, Playwright, Chromium and ffmpeg.
 const assert = require("node:assert/strict"),
   { spawn, execFileSync } = require("node:child_process"),
-  { randomUUID, randomBytes } = require("node:crypto"),
+  { randomUUID, randomBytes, createHash } = require("node:crypto"),
   fs = require("node:fs"),
   os = require("node:os"),
   path = require("node:path"),
@@ -12,7 +12,7 @@ const assert = require("node:assert/strict"),
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const root = path.resolve(__dirname, ".."),
   assets =
-    process.env.MATINEE_SHARED_WEB || path.join(root, "out/shared-web-preview"),
+    process.env.MATINEE_SHARED_WEB || path.join(root, "web"),
   captures =
     process.env.MATINEE_CAPTURE_DIR ||
     path.join(os.tmpdir(), "matinee-shared-captures"),
@@ -128,6 +128,14 @@ async function local() {
         : "");
     title.run(i, name, name, i);
   }
+  const poster = "https://image.tmdb.org/t/p/original/night-crossing-local.jpg";
+  const hash = createHash("sha256").update(poster).digest("hex");
+  const cache = path.join(tmp, "images", hash.slice(0, 2));
+  fs.mkdirSync(cache, {recursive:true});
+  execFileSync("ffmpeg", ["-v","error","-i",movie,"-frames:v","1","-vf","scale=320:480",path.join(cache,hash+"-orig.jpg")]);
+  fs.renameSync(path.join(cache,hash+"-orig.jpg"),path.join(cache,hash+"-orig"));
+  db.prepare("UPDATE titles SET poster=? WHERE id=1").run(poster);
+  db.exec("UPDATE episodes SET air_date=date('now','localtime'), monitored=1 WHERE id=1");
   db.close();
   return url;
 }
@@ -255,6 +263,11 @@ async function checkLibrary(page) {
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.stack));
+    page.on("console",message=>{if(message.text().startsWith("BenUI "))console.error(message.text().slice(0,200));});
+    let calendarRequests = 0;
+    page.on("request",request=>{
+      if(new URL(request.url()).pathname==="/api/calendar")calendarRequests++;
+    });
     await page.goto(url);
     await page
       .getByRole("button", { name: "Create Account", exact: true })
@@ -284,6 +297,23 @@ async function checkLibrary(page) {
       .waitFor();
     await page.mouse.move(1100, 780);
     await page.screenshot({ path: path.join(captures, "library.png") });
+    await page.getByRole("button",{name:"Calendar",exact:true}).click();
+    for(const mode of ["Week","Month","Day","Agenda"]){
+      await page.getByText(mode,{exact:true}).filter({visible:true}).first().click();
+      await page.waitForFunction(async expected=>{
+        const {runtime}=await import('/entry.mjs');
+        const calendar=[...runtime.nodes].find(n=>n.qmlIds?.includes('CalendarView.cv'));
+        if(calendar?.get('mode')!==expected)return false;
+        const images=[...calendar.element.querySelectorAll('img')].filter(img=>
+          img.src.includes('night-crossing-local.jpg')&&img.checkVisibility()&&img.width>0&&img.height>0);
+        return images.length===1 && images[0].naturalWidth>0;
+      },mode.toLowerCase());
+      assert.ok(calendarRequests<=4,'Calendar replies must not trigger another request');
+      await page.mouse.move(1100,780);
+      await page.evaluate(()=>Promise.all([...document.images].filter(img=>img.src.includes('night-crossing-local.jpg')&&img.checkVisibility()).map(img=>img.decode())));
+      await page.screenshot({path:path.join(captures,"calendar-"+mode+".png")});
+    }
+    await page.getByRole("button",{name:"Shows",exact:true}).click();
     await checkLibrary(page);
     assert.deepEqual(
       await page.evaluate(

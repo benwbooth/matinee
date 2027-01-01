@@ -349,9 +349,11 @@ ApplicationWindow {
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.separator }
             // Drag to move, double-click to maximize, right-click for the
             // window menu; minimize, maximize and close at the right end.
-            ChromeTitleArea { anchors.fill: parent; window: win; menuDark: Theme.dark; menuAccent: Theme.accent }
+            ChromeTitleArea { anchors.fill: parent; visible: Qt.platform.os !== "web"; window: win; menuDark: Theme.dark; menuAccent: Theme.accent }
             ChromeButtons {
                 id: winButtons
+                visible: Qt.platform.os !== "web"
+                width: visible ? implicitWidth : 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 window: win
@@ -755,5 +757,5 @@ ApplicationWindow {
     }
 
     // Resizing from the edges (no system frame).
-    ChromeResizeEdges { anchors.fill: parent; z: 10000; window: win }
+    ChromeResizeEdges { anchors.fill: parent; visible: Qt.platform.os !== "web"; z: 10000; window: win }
 }
