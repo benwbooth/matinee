@@ -235,6 +235,18 @@ async function test() {
   await page.waitForFunction(
     () => document.querySelector("video")?.currentTime > 0.5,
   );
+  await page.keyboard.press("k");
+  assert.ok(await page.locator("video").evaluate((v) => v.paused));
+  await page.keyboard.press("5");
+  await page.waitForFunction(
+    () => Math.abs(document.querySelector("video").currentTime - 14) < 0.5,
+  );
+  await page.keyboard.press("j");
+  await page.waitForFunction(
+    () => Math.abs(document.querySelector("video").currentTime - 4) < 0.5,
+  );
+  await page.keyboard.press("0");
+  await page.keyboard.press("k");
   await page.getByText("Retry with transcoding").click();
   await page.waitForFunction(
     () =>

@@ -90,6 +90,8 @@ def stop -> ()
     report_progress false
     stop_session (load "info")
     save "info" 0
+    save "nextRequest" 0
+    save "audioChooser" 0
     save "video" 0
     stop_media v
     later "progress" (-1) "progress" 0
@@ -160,11 +162,16 @@ def begin_video info:i32 v:i32 -> ()
       i += 1
     set_field chooser "value" (g info "audio_selected")
     bind chooser "change" "audio" v
+    save "audioChooser" chooser
   if yes (g info "next_episode")
     next_req = pair "episode_id" (g info "next_episode")
     set_field next_req "source" (g info "next_source")
+    save "nextRequest" next_req
     _ = button sheet (lit "Next episode") "play" next_req
   _ = button sheet (lit "Retry with transcoding") "transcode" v
+  panel = label sheet "p" "" (line (g info "method") (line (g info "video_codec") (g info "audio_codec")))
+  attr panel "id" (lit "mediaInfo")
+  hide panel true
   later "progress" 15000 "progress" v
   start_at = (num (g info "resume")) - (num (g info "start"))
   if yes (g info "hls") and supports_mse "video/mp4; codecs=\"avc1.640028,mp4a.40.2\""
@@ -217,3 +224,59 @@ def buffer_more v:i32 -> ()
       later "buffer" 800 "playlist" v
   else
     append_media v (resolve_url (at (load "segments") i) url) "segment" v
+
+## Match PlayerView's desktop shortcuts except when a form control owns the key.
+def playback_key e:i32 -> bool
+  v = load "video"
+  if not yes v or yes (g e "ctrlKey") or yes (g e "altKey") or yes (g e "metaKey")
+    return false
+  target = g (g e "target") "tagName"
+  k = lower (g e "key")
+  if eq target "INPUT" or eq target "SELECT" or eq target "TEXTAREA" or (eq target "BUTTON" and eq k " ")
+    return false
+  if eq k "k" or eq k " "
+    if yes (g v "paused")
+      play_media v
+    else
+      pause_media v
+  elif eq k "m"
+    set_field v "muted" (flag (not yes (g v "muted")))
+  elif eq k "f"
+    fullscreen v
+  elif eq k "arrowup" or eq k "arrowdown"
+    vol = (num (g v "volume")) + (if eq k "arrowup" then 0.05 else -0.05)
+    set_field v "volume" (realref (if vol < 0.0 then 0.0 else if vol > 1.0 then 1.0 else vol))
+  elif eq k "j" or eq k "l" or eq k "arrowleft" or eq k "arrowright"
+    step = if yes (g e "shiftKey") then 30.0 else 10.0
+    t = (num (g v "currentTime")) + (if eq k "j" or eq k "arrowleft" then -step else step)
+    set_field v "currentTime" (realref (if t < 0.0 then 0.0 else t))
+  elif size_of k == 1 and contains (lit "0123456789") k
+    d = num (g v "duration")
+    if d > 0.0 and d < 1e8
+      set_field v "currentTime" (realref (d * (num k) / 10.0))
+  elif eq k "s"
+    tracks = g v "textTracks"
+    mut i:i32 = 0
+    mut next:i32 = 0
+    while i < size_of tracks
+      track = at tracks i
+      if eq (g track "mode") "showing"
+        set_field track "mode" (lit "disabled")
+        next = i + 1
+      i += 1
+    if next < size_of tracks
+      set_field (at tracks next) "mode" (lit "showing")
+  elif eq k "n" and yes (load "nextRequest")
+    play (load "nextRequest")
+  elif eq k "a" and yes (load "audioChooser")
+    chooser = load "audioChooser"
+    index = ((num (g chooser "selectedIndex")) as i32) + 1
+    set_field chooser "selectedIndex" (intref (index % (size_of chooser)))
+    media_event (lit "audio") v chooser
+  elif eq k "i"
+    panel = el "mediaInfo"
+    if yes panel
+      hide panel (not yes (g panel "hidden"))
+  else
+    return false
+  true

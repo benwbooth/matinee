@@ -195,6 +195,42 @@ if (typeof document === "undefined") {
       if (channels.get(video) === ch) send(tag, 200, null, data);
     }
     const env = {
+      socket_open: (x) => {
+        const u = sameOrigin(values[x]);
+        u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+        return put(new WebSocket(u));
+      },
+      socket_send: (x, y) => {
+        const s = values[x];
+        if (s?.readyState === WebSocket.OPEN) s.send(values[y]);
+      },
+      clipboard_read_event: (x) =>
+        put(values[x].clipboardData?.getData("text/plain")),
+      clipboard_write: (x) => {
+        navigator.clipboard?.writeText(values[x]).catch(() => {});
+      },
+      local_get: (x) => {
+        try {
+          return put(localStorage.getItem(values[x]));
+        } catch {
+          return 0;
+        }
+      },
+      local_set: (x, y) => {
+        try {
+          localStorage.setItem(values[x], values[y]);
+        } catch {}
+      },
+      color_hex: (x) => put("#" + (x & 0xffffff).toString(16).padStart(6, "0")),
+      document_ref: () => put(document),
+      height: () => innerHeight,
+      pause_media: (x) => values[x].pause(),
+      fullscreen: (x) => {
+        (document.fullscreenElement
+          ? document.exitFullscreen()
+          : values[x].requestFullscreen?.()
+        )?.catch(() => {});
+      },
       stringify: (x) => put(JSON.stringify(values[x], null, 2)),
       parse_json: (x) => {
         try {
