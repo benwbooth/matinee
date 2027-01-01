@@ -66,6 +66,9 @@ def check_episode_files(db, url, cookie):
         VALUES (277, ?, ?, ?, ?, datetime('now'))""",
         [(8183, "three.mkv", 1, 10), (8181, "one.mkv", 1, 10), (8182, "two.mkv", 1, 10),
          (8181, "old.mkv", 0, 20), (8184, "removed.mkv", 0, 10), (8182, "zzz-small.mkv", 1, 1)])
+    probe = {"streams": [{"codec_type": "video", "width": 3840, "height": 2160, "codec_name": "hevc"},
+                         {"codec_type": "audio", "codec_name": "eac3", "channels": 6}]}
+    db.execute("UPDATE media_files SET probe = ? WHERE path = 'one.mkv'", (json.dumps(probe),))
     db.commit()
     req = urllib.request.Request(url + "/api/titles/277", headers={"Cookie": cookie})
     with urllib.request.urlopen(req, timeout=3) as response:
@@ -73,6 +76,12 @@ def check_episode_files(db, url, cookie):
     assert len(detail["files"]) == 6
     paths = [(e.get("file") or {}).get("path") for e in detail["episodes"]]
     assert paths == ["one.mkv", "two.mkv", "three.mkv", "removed.mkv", None], paths
+    file_id = detail["episodes"][0]["file"]["id"]
+    req = urllib.request.Request(f"{url}/api/files/{file_id}/info", headers={"Cookie": cookie})
+    with urllib.request.urlopen(req, timeout=3) as response:
+        info = json.load(response)
+    assert (info["width"], info["height"], info["video_codec"]) == (3840, 2160, "hevc")
+    assert info["audio"][0]["channels"] == 6
 
 
 def check(server, root, url, provider_url):

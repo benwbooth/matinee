@@ -872,7 +872,29 @@ pub def routes -> Router[AppState]
 
 ## What a file on the drive really is (ffprobe, remembered): picture,
 ## codecs, HDR kind, size, bitrate, sound, and the release it came as.
-def file_info arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[json.Json]]
+@derive(Json)
+struct FileAudio
+  codec: String
+  channels: Option[u64]
+  language: String
+  title: String
+
+@derive(Json)
+struct DriveFileInfo
+  width: u32
+  height: u32
+  video_codec: String
+  pix_fmt: String
+  hdr: String
+  size: i64
+  bitrate: u64
+  duration: f64
+  container: String
+  audio: Array[FileAudio]
+  quality: String
+  release: Option[String]
+
+def file_info arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[axum.Json[DriveFileInfo]]
   mut state = arg.inner
   mut id = arg_2.inner
   (grown_up user)?
@@ -905,10 +927,10 @@ def file_info arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResul
       trunc_u64 (trunc_i32 ((((trunc_i64 size) as f64) * 8.0) / p.duration))
     else
       0
-  mut audio: Array[json.Json] = p.audio.map fn (pair)
+  mut audio: Array[FileAudio] = p.audio.map fn (pair)
     mut a = pair.1
-    Dict { "codec": sv a "codec_name", "channels": (a.get_opt "channels").and_then (fn (_jv:json.Json) = _jv.as_u64), "language": tag a "language", "title": tag a "title" }
-  Ok (Json (Dict { "width": p.width, "height": p.height, "video_codec": p.video_codec, "pix_fmt": p.pix_fmt, "hdr": hdr, "size": size, "bitrate": bitrate, "duration": p.duration, "container": p.format, "audio": audio, "quality": quality, "release": release }))
+    FileAudio { codec: sv a "codec_name", channels: (a.get_opt "channels").and_then (fn (_jv:json.Json) = _jv.as_u64), language: tag a "language", title: tag a "title" }
+  Ok (axum.Json (DriveFileInfo { width: p.width, height: p.height, video_codec: p.video_codec, pix_fmt: p.pix_fmt, hdr: hdr, size: size, bitrate: bitrate, duration: p.duration, container: p.format, audio: audio, quality: quality, release: release }))
 
 ## A file on the drive this person may play (kids: by their family rules).
 def file_allowed state:AppState user:User file_id:i64 -> AppResult[()]
