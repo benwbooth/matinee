@@ -306,7 +306,7 @@ ApplicationWindow {
         }
     }
     GlobalMenuBar { id: globalMenu; window: win; model: win.menuModel; onTriggered: id => win.act(id) }
-    onVisibleChanged: if (visible) Qt.callLater(globalMenu.attach)
+    onVisibleChanged: if (visible && typeof globalMenu.attach === "function") Qt.callLater(globalMenu.attach)
     AppMenu {
         id: appMenu
         model: win.menuModel

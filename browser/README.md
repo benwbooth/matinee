@@ -1,5 +1,22 @@
 # Matinee Web
 
+The shared desktop UI preview is built with
+`python3 browser/build-shared.py out/shared-web-preview`. It packages the complete
+original `qml/` component graph using BenUI's native parser. `native.mjs` supplies
+HTTP, cookie sessions, settings, wake locks and browser media; it contains no
+replacement views. The production default remains on the older build until all
+shared workflow and visual gates pass.
+
+Run `MATINEE_SHARED_WEB=out/shared-web-preview node browser/test.cjs --shared`
+with Node SQLite, Playwright, Chromium, ffmpeg and a current server binary.
+`MATINEE_SERVER_BIN`, `PLAYWRIGHT`, `CHROMIUM` and `MATINEE_CAPTURE_DIR` select
+those dependencies and capture output. This test creates and removes its own
+database/account, exercises setup, session restoration, a populated scrolling
+library, details and silent playback, and checks runtime diagnostics. It never
+changes a live account or downloads recordings.
+
+The following describes the older production build.
+
 Run `python3 browser/build.py /tmp/matinee-preview` to build outside the live tree.
 Run `python3 browser/build.py` to regenerate the tracked files in `web/`.
 The native Matinee systemd service serves that directory. Its asset version is

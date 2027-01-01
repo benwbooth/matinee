@@ -1,5 +1,14 @@
 // Run with Node 24, Playwright and ffmpeg. Only the local, throwaway instance
 // receives credentials or mutations. --live checks public assets and sign-in.
+if (process.argv.includes("--shared")) {
+  const result = require("node:child_process").spawnSync(
+    process.execPath,
+    [require("node:path").join(__dirname, "test-shared.cjs")],
+    { stdio: "inherit", env: process.env },
+  );
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
 const assert = require("node:assert/strict");
 const { spawn, execFileSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
