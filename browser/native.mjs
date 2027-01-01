@@ -1,6 +1,7 @@
 // Browser services for the desktop BenUI scene. This file contains no view/layout code.
 import { BrowserMedia } from "./benui/media.mjs";
 export function register(runtime, renderer, options = {}) {
+  renderer.options.hideNativeScrollbars = true;
   runtime.registerNative("Matinee", (node) => {
     node.visual = false;
     for (const name of ["asyncReply", "notify", "streamSyncDone"])

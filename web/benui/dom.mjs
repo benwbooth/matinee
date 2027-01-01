@@ -334,7 +334,7 @@ export class DOMRenderer {
     }
     if(['Flickable','ListView','GridView','TreeView','ScrollView'].includes(n.type)){
       const vertical=g('ScrollBar.vertical')?.$node,horizontal=g('ScrollBar.horizontal')?.$node;
-      s.overflow='auto';s.scrollbarWidth=vertical||horizontal?'none':'thin';
+      s.overflow='auto';s.scrollbarWidth=vertical||horizontal||this.options.hideNativeScrollbars?'none':'thin';
       if(Math.abs(el.scrollTop-(g('contentY')||0))>1)el.scrollTop=g('contentY')||0;
       if(Math.abs(el.scrollLeft-(g('contentX')||0))>1)el.scrollLeft=g('contentX')||0;
     }
