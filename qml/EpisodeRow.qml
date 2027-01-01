@@ -164,24 +164,46 @@ Rectangle {
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
         spacing: 10
-        GLabel {
+        Column {
             width: Math.round(136 * Theme.pt)
-            horizontalAlignment: Text.AlignRight
             anchors.verticalCenter: parent.verticalCenter
-            color: r.watched ? Theme.fgTertiary : Theme.fgSecondary
-            font.pixelSize: Theme.small
-            text: [r.ep.air_date ? Qt.formatDate(new Date(r.ep.air_date + "T12:00:00"), "d MMM yyyy") : "", App.duration(r.ep.runtime)].filter(x => x).join("  ·  ")
+            spacing: 4
+            GLabel {
+                width: parent.width
+                horizontalAlignment: Text.AlignRight
+                color: r.watched ? Theme.fgTertiary : Theme.fgSecondary
+                font.pixelSize: Theme.small
+                visible: text !== ""
+                text: [r.ep.air_date ? Qt.formatDate(new Date(r.ep.air_date + "T12:00:00"), "d MMM yyyy") : "", App.duration(r.ep.runtime)].filter(x => x).join("  ·  ")
+            }
+            Rectangle {
+                visible: r.playable
+                anchors.right: parent.right
+                width: downloaded.implicitWidth + 14
+                height: Math.round(18 * Theme.pt)
+                radius: height / 2
+                color: Qt.rgba(0.18, 0.75, 0.44, 0.16)
+                GLabel {
+                    id: downloaded
+                    anchors.centerIn: parent
+                    text: "✓ Downloaded"
+                    font.pixelSize: Theme.caption
+                    font.weight: Font.DemiBold
+                    color: "#69df9d"
+                }
+            }
         }
         GButton {
             visible: r.canMark
             text: r.ep.played ? "✓" : "○"
             tint: r.ep.played ? Qt.rgba(0.42, 0.88, 0.52, 1) : Theme.fgSecondary
             tip: r.ep.played ? "Watched: click to mark it not watched" : "Mark watched (right-click row for 'Up to here')"
+            Accessible.name: tip
             onClicked: r.mark(r.ep, !r.ep.played, false)
         }
         Item {
             visible: r.playable || r.canStream || r.canManage
-            width: Math.round(176 * Theme.pt)
+            width: Math.round(146 * Theme.pt)
             height: Math.round(30 * Theme.pt)
             anchors.verticalCenter: parent.verticalCenter
             Row {
@@ -192,12 +214,14 @@ Rectangle {
                     visible: r.playable && r.frac > 0
                     iconName: "media-skip-backward"
                     tip: "Play from the start"
+                    Accessible.name: tip
                     onClicked: r.playFromStart(r.ep)
                 }
                 GButton {
                     visible: r.playable
                     iconName: "media-playback-start"
                     tip: r.frac > 0 ? "Resume" : "Play"
+                    Accessible.name: tip
                     onClicked: r.play(r.ep)
                 }
                 // Missing episodes get a direct Search button (always laid out,
@@ -205,24 +229,26 @@ Rectangle {
                 GButton {
                     visible: r.canManage && !r.playable
                     iconName: "edit-find|system-search"
-                    text: "Search"
-                    opacity: (r.isUpNext || hover.hovered || r.selected) ? 1.0 : 0.65
+                    tint: Theme.fg
                     tip: "Search indexers and download this episode now"
+                    Accessible.name: tip
                     onClicked: r.manage(r.ep, "search")
                 }
                 GButton {
                     id: moreButton
                     visible: r.canManage && r.playable
                     iconName: "view-more-horizontal|application-menu"
-                    opacity: (hover.hovered || manageMenu.visible) ? 1.0 : 0.55
+                    tint: Theme.fgSecondary
                     tip: "Search for a better copy, replace or delete this episode's file"
+                    Accessible.name: tip
                     onClicked: manageMenu.openBelow(moreButton)
                 }
                 GButton {
                     visible: r.canStream
                     iconName: "network-wireless|media-playback-start"
-                    text: r.playable ? "" : "Stream"
+                    tint: "#81b1ff"
                     tip: r.playable ? "Other releases: stream or download" : "Stream it from your indexers (nothing is saved on the drive)"
+                    Accessible.name: tip
                     onClicked: r.stream(r.ep)
                 }
             }
