@@ -37,6 +37,8 @@ export class Node {
     for (const [key,value] of Object.entries(flags)) this.values.set(key,value);
     if(['Popup','Menu','Dialog','Drawer','ToolTip','Window','ApplicationWindow'].includes(type))this.values.set('visible',false);
     for (const key of ['text','title','source','placeholderText','objectName','color']) this.values.set(key,'');
+    // Unqualified status bindings must subscribe before the first image request.
+    if (['Image','AnimatedImage','BorderImage'].includes(type)) this.values.set('status',0);
     this.proxy = new Proxy(this,{
       get:(target,key) => {
         if (key === '$node') return target;
