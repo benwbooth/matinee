@@ -1,0 +1,117 @@
+## Streams have no local subtitle file. Sample the speech band during
+## playback and correlate it with the time spans of nearby WebVTT cues.
+def stop_sync -> ()
+  h = load "analyser"
+  if yes h
+    spectrum_close h
+    save "analyser" 0
+    save "samples" 0
+    later "speech" (-1) "speech" 0
+
+def stream_sync v:i32 -> ()
+  if yes (load "analyser")
+    stop_sync
+    sub_note (lit "Sync cancelled.")
+    return ()
+  if yes (g v "paused")
+    sub_note (lit "Start playback to align subtitles with stream audio.")
+    return ()
+  h = spectrum_open v
+  if not yes h
+    sub_note (lit "The browser cannot sample this stream. Adjust timing manually.")
+    return ()
+  save "analyser" h
+  save "syncTrack" sub_track
+  save "samples" list
+  save "sampleStart" (g v "currentTime")
+  sub_note (lit "Listening for speech… Keep playing for 20 seconds.")
+  later "speech" 100 "speech" v
+
+def speech_tick v:i32 -> ()
+  h = load "analyser"
+  if not yes h
+    return ()
+  now = num (g v "currentTime")
+  xs = load "samples"
+  last = num (g (at xs ((size_of xs) - 1)) "time")
+  if not same sub_track (load "syncTrack") or yes (g v "paused") or (size_of xs > 0 and (now < last or now - last > 1.0))
+    stop_sync
+    sub_note (lit "Sync stopped because playback changed.")
+    return ()
+  bins = spectrum_read h
+  sample = pair "time" (realref now)
+  rate = num (g (g h "context") "sampleRate")
+  mut energy = 0.0
+  mut i:i32 = 0
+  while i < size_of bins
+    hz = (i as f64) * rate / 1024.0
+    if hz > 3600.0
+      break
+    if hz >= 180.0
+      power = num (at bins i)
+      energy += power * power
+    i += 1
+  set_field sample "level" (realref energy)
+  append xs sample
+  if now - num (load "sampleStart") < 20.0 and size_of xs < 400
+    later "speech" 100 "speech" v
+    return ()
+  stop_sync
+  align_stream v xs
+
+def align_stream v:i32 xs:i32 -> ()
+  cues = g (g sub_track "track") "cues"
+  mut peak = 0.0
+  mut floor_level = 1e12
+  mut i:i32 = 0
+  while i < size_of xs
+    level = num (g (at xs i) "level")
+    if level > peak
+      peak = level
+    if level < floor_level
+      floor_level = level
+    i += 1
+  if peak < 10000.0 or peak < floor_level * 1.25 or size_of cues < 2
+    sub_note (lit "Insufficient speech or subtitles to sync.")
+    return ()
+  threshold = floor_level + (peak - floor_level) * 0.25
+  nearby = list
+  start = num (g (at xs 0) "time")
+  i = 0
+  while i < size_of cues
+    c = at cues i
+    if num (g c "endTime") >= start - 30.0 and num (g c "startTime") <= start + 52.0
+      append nearby c
+    i += 1
+  mut best:i32 = 0
+  mut best_score:i32 = 0
+  mut baseline:i32 = 0
+  mut shift_ms:i32 = -30000
+  while shift_ms <= 30000
+    mut score:i32 = 0
+    mut j:i32 = 0
+    i = 0
+    while i < size_of xs and j < size_of nearby
+      s = at xs i
+      t = num (g s "time") - (shift_ms as f64) / 1000.0
+      c = at nearby j
+      if num (g c "endTime") < t
+        j += 1
+      else
+        if num (g c "startTime") <= t
+          if num (g s "level") > threshold
+            score += 1
+          else
+            score -= 1
+        i += 1
+    if shift_ms == 0
+      baseline = score
+    if score > best_score
+      best = shift_ms
+      best_score = score
+    shift_ms += 100
+  if best_score < (size_of xs) / 8 or best_score - baseline < 5
+    sub_note (lit "No reliable improvement found. Timing unchanged.")
+  else
+    timing v ((best as f64) / 1000.0)
+    sub_note (lit "Aligned to the sampled stream. Use Reset to undo.")

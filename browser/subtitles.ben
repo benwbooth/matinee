@@ -1,0 +1,272 @@
+## Browser binding for the desktop SubtitlePanel. Keep DOM tracks in
+## source order and store file/stream metadata on each track element.
+def sub_track -> i32
+  at (all (load "video") "track") ((num (value (el "subTrack"))) as i32)
+
+def saved_path id:i32 suffix:String -> i32
+  cat (cat (lit "/api/subtitles/saved/") id) (lit suffix)
+
+def file_path suffix:String -> i32
+  cat (cat (lit "/api/subtitles/file/") (g (load "info") "file_id")) (lit suffix)
+
+def sub_note msg:i32 -> ()
+  text (el "subNote") msg
+
+def sub_update -> ()
+  t = sub_track
+  id = g t "savedId"
+  busy = yes (load "subRequest")
+  delay = num (g (g t "track") "matineeDelay")
+  hide (el "subTiming") (not yes t)
+  set_field (el "delayReset") "disabled" (flag (delay == 0.0))
+  if adult
+    set_field (el "subSave") "disabled" (flag (busy or not yes id or delay == 0.0))
+    set_field (el "subSync") "disabled" (flag (busy or not yes t))
+    set_field (el "subSearch") "disabled" (flag busy)
+    set_field (el "subExtract") "disabled" (flag busy)
+    hide (el "subExtract") (yes id or num (g (load "info") "file_id") <= 0.0 or not yes t)
+    hide (el "subSave") (not yes id)
+
+def apply_height t:i32 -> ()
+  pos = num (value (el "subHeight"))
+  cues = g (g t "track") "cues"
+  mut i:i32 = 0
+  while i < size_of cues
+    c = at cues i
+    if g c "originalLine" == 0
+      set_field c "originalLine" (g c "line")
+      set_field c "originalSnap" (g c "snapToLines")
+    if pos >= 100.0
+      set_field c "snapToLines" (g c "originalSnap")
+      set_field c "line" (g c "originalLine")
+    else
+      set_field c "snapToLines" (flag false)
+      set_field c "line" (realref pos)
+    i += 1
+
+def move_subtitles raw:f64 -> ()
+  pos = if raw < 0.0 then 0.0 else if raw > 100.0 then 100.0 else raw
+  local_set (lit "matinee.subtitleHeight") (fixed pos 0)
+  set_field (el "subHeight") "value" (fixed pos 0)
+  text (el "subPosition") (if pos == 100.0 then lit "Bottom" else cat (fixed pos 0) (lit "%"))
+  apply_height sub_track
+
+def sub_range bar:i32 id:String title:String low:String high:String step:String tag:String v:i32 -> ()
+  s = create bar "input" ""
+  attr s "type" (lit "range")
+  attr s "min" (lit low)
+  attr s "max" (lit high)
+  attr s "step" (lit step)
+  attr s "aria-label" (lit title)
+  attr s "id" (lit id)
+  bind s "input" tag v
+
+def sub_button bar:i32 id:String title:String tag:String v:i32 -> ()
+  attr (button bar (lit title) tag v) "id" (lit id)
+
+def subtitle_controls sheet:i32 v:i32 -> ()
+  panel = clone sheet ".subPanel"
+  chooser = create (select panel ".subTracks") "select" ""
+  attr chooser "id" (lit "subTrack")
+  attr chooser "aria-label" (lit "Subtitles")
+  option chooser (intref (-1)) (lit "Subtitles off")
+  tracks = all v "track"
+  mut i:i32 = 0
+  while i < size_of tracks
+    t = at tracks i
+    option chooser (intref i) (fallback (g t "label") (g t "srclang"))
+    if yes (g t "default")
+      set_field chooser "selectedIndex" (intref (i + 1))
+    i += 1
+  bind chooser "change" "subtitle" v
+  size = select panel ".subSizes"
+  desktop_setScale size v
+  sub_range size "subScale" "Subtitle size" "0.1" "3" "0.05" "scale" v
+  heightbar = select panel ".subHeights"
+  desktop_setPos heightbar v
+  sub_range heightbar "subHeight" "Subtitle height" "0" "100" "1" "height" v
+  _ = button heightbar (lit "Reset Size and Height") "resetStyle" v
+  times = select panel ".subTimes"
+  attr times "id" (lit "subTiming")
+  desktop_setDelay times v
+  sub_button times "delayReset" "Reset" "delayReset" v
+  more = select panel ".subFind"
+  hide more (not adult)
+  if adult
+    sub_button times "subSave" "Save Timing" "subSave" v
+    sub_button times "subExtract" "Save a copy" "extract" v
+    sub_button times "subSync" "Auto Sync" "subSync" v
+    langs = create more "select" ""
+    attr langs "id" (lit "subLanguage")
+    attr langs "aria-label" (lit "Subtitle language")
+    desktop_languages langs
+    sub_button more "subSearch" "Search" "subSearch" v
+  attr (label panel "p" "" 0) "id" (lit "subNote")
+  attr (el "subNote") "role" (lit "status")
+  attr (create panel "div" "" ) "id" (lit "subResults")
+  bind (g v "textTracks") "change" "trackChanged" v
+  subtitle_size v (num (fallback (local_get (lit "matinee.subtitleScale")) (lit "1")))
+  move_subtitles (num (fallback (local_get (lit "matinee.subtitleHeight")) (lit "100")))
+  show_delay (g sub_track "track")
+
+def track_events t:i32 v:i32 -> ()
+  bind t "load" "subLoaded" v
+  bind t "error" "subFailed" v
+
+def sub_request method:String url:i32 body:i32 tag:String state:i32 -> ()
+  save "subRequest" state
+  sub_update
+  fetch_json method url body tag state
+
+def saved_track id:i32 -> i32
+  ts = all (load "video") "track"
+  mut i:i32 = 0
+  while i < size_of ts
+    if same id (g (at ts i) "savedId")
+      return i
+    i += 1
+  -1
+
+def add_subtitle item:i32 -> ()
+  v = load "video"
+  id = g item "id"
+  lang = g item "language"
+  mut index:i32 = -1
+  mut url = g item "url"
+  if yes id
+    index = saved_track id
+    url = cat (saved_path id "/vtt?offset=") (fixed (num (g (load "info") "start")) 3)
+    rev = (num (load "subRevision")) + 1.0
+    save "subRevision" (realref rev)
+    url = cat (cat url (lit "&v=")) (fixed rev 0)
+  mut t = at (all v "track") index
+  if index < 0
+    index = size_of (all v "track")
+    t = create v "track" ""
+    attr t "kind" (lit "subtitles")
+    attr t "srclang" (fallback lang (lit "und"))
+    title = fallback (g item "title") (line lang (fallback (g item "provider") (lit "Saved")))
+    attr t "label" title
+    set_field t "savedId" id
+    option (el "subTrack") (intref index) title
+    track_events t v
+  set_field (g t "track") "matineeDelay" (intref 0)
+  attr t "src" url
+  subtitle_select v index
+  clear (el "subResults")
+
+def sync_saved state:i32 -> ()
+  sub_note (lit "Syncing subtitles to speech…")
+  sub_request "POST" (saved_path (g state "id") "/sync") 0 "subDone" state
+
+def subtitle_event tag:i32 v:i32 node:i32 -> ()
+  if eq tag "speech"
+    speech_tick v
+    return ()
+  if eq tag "subLoaded"
+    apply_height node
+  elif eq tag "subFailed"
+    sub_note (lit "Unable to load this subtitle track.")
+  elif eq tag "scale"
+    subtitle_size v (num (value node))
+  elif eq tag "height"
+    move_subtitles (num (value node))
+  elif eq tag "higher" or eq tag "lower"
+    move_subtitles ((num (value (el "subHeight"))) + (if eq tag "higher" then -2.0 else 2.0))
+  elif eq tag "resetStyle"
+    move_subtitles 100.0
+    subtitle_size v 1.0
+  elif eq tag "halfEarlier" or eq tag "halfLater"
+    timing v (if eq tag "halfLater" then 0.5 else -0.5)
+  elif eq tag "delayReset"
+    timing v (0.0 - (num (g (g sub_track "track") "matineeDelay")))
+  elif adult and not yes (load "subRequest")
+    info = load "info"
+    local = num (g info "file_id") > 0.0
+    t = sub_track
+    id = g t "savedId"
+    state = pair "id" id
+    set_field state "language" (g t "srclang")
+    if eq tag "subSearch"
+      clear (el "subResults")
+      sub_note (lit "Searching…")
+      lang = value (el "subLanguage")
+      set_field state "language" lang
+      url = if local then cat (file_path "/offers?lang=") (encode lang) else cat (lit "/api/subtitles/search?session=") (encode (g info "session"))
+      sub_request "GET" url 0 "subOffers" state
+    elif eq tag "subSave" and yes id
+      ms = fixed ((num (g (g t "track") "matineeDelay")) * 1000.0) 0
+      sub_note (lit "Saving timing…")
+      sub_request "POST" (saved_path id "/shift") (pair "ms" (realref (num ms))) "subDone" state
+    elif eq tag "subSync" and yes id
+      sync_saved state
+    elif eq tag "extract" or eq tag "subSync"
+      if local and g t "embedded" != 0
+        set_field state "sync" (flag (eq tag "subSync"))
+        set_field state "extract" (flag true)
+        sub_note (lit "Saving the embedded track…")
+        sub_request "POST" (file_path "/extract") (pair "track" (g t "embedded")) "subSaved" state
+      else
+        stream_sync v
+
+def choose_sub x:i32 -> ()
+  if not adult or yes (load "subRequest")
+    return ()
+  if yes (g x "url")
+    add_subtitle x
+    sub_note (lit "Online subtitles added.")
+  else
+    sub_note (lit "Downloading subtitles…")
+    sub_request "POST" (file_path "/download") (pair "key" (g x "key")) "subSaved" (pair "language" (g x "language"))
+
+def sub_reply tag:i32 data:i32 state:i32 -> ()
+  save "subRequest" 0
+  sub_update
+  if eq tag "subDone"
+    add_subtitle state
+    sub_note data
+  elif eq tag "subSaved"
+    sub_request "GET" (cat (lit "/api/subtitles/title/") (g (load "info") "title_id")) 0 "subFiles" state
+  elif eq tag "subFiles"
+    mut i:i32 = 0
+    mut pick:i32 = 0
+    while i < size_of data
+      file = at data i
+      if same (g file "file_id") (g (load "info") "file_id")
+        have = g file "have"
+        mut j:i32 = 0
+        while j < size_of have
+          t = at have j
+          if yes (g t "id") and same (g t "language") (g state "language")
+            matches = if yes (g state "extract") then eq (g t "provider") "extracted" else saved_track (g t "id") < 0
+            if matches and num (g t "id") > num (g pick "id")
+              pick = t
+          j += 1
+      i += 1
+    if not yes pick
+      sub_note (lit "Saved, but the new track could not be identified. Reopen the video to reload tracks.")
+    elif yes (g state "sync")
+      sync_saved pick
+    else
+      add_subtitle pick
+      sub_note (lit "Saved and selected.")
+  elif eq tag "subOffers"
+    root = el "subResults"
+    clear root
+    mut i:i32 = 0
+    while i < size_of data
+      t = at data i
+      lang = g t "language"
+      if not yes (g state "language") or same lang (g state "language")
+        mut title = line lang (fallback (g t "provider") (g t "codec"))
+        if g t "score" != 0
+          title = line title (cat (g t "score") (lit "%"))
+        if yes (g t "hi")
+          title = line title (lit "SDH")
+        if yes (g t "forced")
+          title = line title (lit "Forced")
+        b = button root title "chooseSub" t
+        _ = label b "small" "" (fallback (g t "release") (g t "title"))
+        attr b "title" (join (fallback (g t "matches") list) ", ")
+      i += 1
+    sub_note (if size_of (g root "children") == 0 then lit "Nothing found." else 0)

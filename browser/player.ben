@@ -121,11 +121,16 @@ def timing v:i32 delta:f64 -> ()
     i += 1
 
 def show_delay track:i32 -> ()
+  sub_update
   text (el "subtitleDelay") (cat (fixed (num (g track "matineeDelay")) 1) (lit " s"))
 
 def stop -> ()
   v = load "video"
   if yes v
+    later "crop" (-1) "sampleCrop" 0
+    save "crop" 0
+    save "subRequest" 0
+    stop_sync
     cancel_next
     report_progress false
     stop_session (load "info")
@@ -165,6 +170,7 @@ def subtitle_size v:i32 raw:f64 -> ()
   scale = if raw < 0.1 then 0.1 else if raw > 3.0 then 3.0 else raw
   local_set (lit "matinee.subtitleScale") (fixed scale 2)
   set_field (g v "style") "fontSize" (cat (fixed (scale * 3.5) 2) (lit "vmin"))
+  set_field (el "subScale") "value" (realref scale)
   text (el "subSize") (cat (fixed (scale * 100.0) 0) (lit "%"))
 
 def adjust_size v:i32 bigger:bool -> ()
@@ -178,34 +184,9 @@ def subtitle_select v:i32 index:i32 -> ()
   while i < size_of tracks
     set_field (at tracks i) "mode" (if i == index then lit "showing" else lit "disabled")
     i += 1
-  show_delay (at tracks index)
   set_field (el "subTrack") "selectedIndex" (intref (index + 1))
-
-def subtitle_controls sheet:i32 v:i32 -> ()
-  bar = create sheet "div" "subtitleControls"
-  chooser = create bar "select" ""
-  attr chooser "id" (lit "subTrack")
-  attr chooser "aria-label" (lit "Subtitles")
-  option chooser (intref (-1)) (lit "Subtitles off")
-  tracks = all v "track"
-  mut i:i32 = 0
-  while i < size_of tracks
-    t = at tracks i
-    option chooser (intref i) (fallback (g t "label") (g t "srclang"))
-    if yes (g t "default")
-      set_field chooser "selectedIndex" (intref (i + 1))
-    i += 1
-  bind chooser "change" "subtitle" v
-  attr (button bar (lit "A−") "smaller" v) "title" (lit "Smaller ([)")
-  attr (label bar "output" "" 0) "id" (lit "subSize")
-  attr (button bar (lit "A+") "bigger" v) "title" (lit "Bigger (])")
-  attr (button bar (lit "−0.1 s") "earlier" v) "title" (lit "Show subtitles earlier")
-  attr (label bar "output" "" 0) "id" (lit "subtitleDelay")
-  show_delay 0
-  attr (button bar (lit "+0.1 s") "later" v) "title" (lit "Show subtitles later")
-  bind (g v "textTracks") "change" "trackChanged" v
-  subtitle_size v (num (fallback (local_get (lit "matinee.subtitleScale")) (lit "1")))
-  hide bar (size_of tracks == 0)
+  show_delay (at tracks index)
+  apply_height sub_track
 
 def begin_video info:i32 v:i32 -> ()
   if not same v (load "video")
@@ -235,12 +216,18 @@ def begin_video info:i32 v:i32 -> ()
       attr t "srclang" (fallback (g track "language") (lit "und"))
       if same (g info "subtitle_pick") (g track "index")
         attr t "default" (lit "")
+      track_events t v
+      if eq (g track "codec") "saved"
+        set_field t "savedId" (realref (num (at (split (g track "url") "/") 4)))
+      else
+        set_field t "embedded" (g track "index")
       attr t "src" (g track "url")
     i += 1
+  desktop_player (create sheet "div" "bar") v
   subtitle_controls sheet v
   audio = g info "audio"
   if size_of audio > 1
-    chooser = create sheet "select" ""
+    chooser = create (select sheet ".subTracks") "select" ""
     attr chooser "aria-label" (lit "Audio track")
     i = 0
     while i < size_of audio
@@ -300,6 +287,8 @@ def playback_key e:i32 -> bool
       play_media v
     else
       pause_media v
+  elif eq k "c" and yes (el "crop")
+    auto_crop v
   elif eq k "m"
     set_field v "muted" (flag (not yes (g v "muted")))
   elif eq k "f"

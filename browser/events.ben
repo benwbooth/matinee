@@ -82,10 +82,17 @@ def media_event tag:i32 x:i32 node:i32 -> ()
     play x
   elif eq tag "stop"
     stop
+  elif eq tag "chooseSub"
+    choose_sub x
   elif same x (load "video") and yes x
+    subtitle_event tag x node
     if eq tag "progress"
       report_progress false
       later "progress" 15000 "progress" x
+    elif eq tag "crop"
+      auto_crop x
+    elif eq tag "sampleCrop"
+      sample_crop x
     elif eq tag "ended"
       report_progress true
       if yes (load "nextRequest")
@@ -106,6 +113,7 @@ def media_event tag:i32 x:i32 node:i32 -> ()
         i += 1
       set_field (el "subTrack") "selectedIndex" (intref selected)
       show_delay (at node (selected - 1))
+      apply_height sub_track
     elif eq tag "mediaError"
       message (lit "Playback failed. Try transcoding or choose another release.")
     elif eq tag "retryPlay"
@@ -210,6 +218,15 @@ pub def receive tag:i32 status:i32 data:i32 ctx:i32 -> ()
   n = (num status) as i32
   if n == 401 and not eq tag "switch"
     login false
+    return ()
+  if eq tag "subDone" or eq tag "subOffers" or eq tag "subFiles" or eq tag "subSaved"
+    if same ctx (load "subRequest")
+      if n < 200 or n >= 300
+        save "subRequest" 0
+        sub_update
+        sub_note (fallback (g data "error") (fallback data (lit "Subtitle request failed.")))
+      else
+        sub_reply tag data ctx
     return ()
   if n < 200 or n >= 300
     set_field (el "submit") "disabled" (flag false)

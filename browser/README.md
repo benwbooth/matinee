@@ -27,3 +27,14 @@ migrations and a built server. Set MATINEE_SERVER_BIN for a custom executable
 and CHROMIUM for an installed browser. The test runs a loopback instance with
 a temporary database and synthetic media. `node browser/test.cjs --live`
 checks the deployed assets and signed-out screen without submitting credentials.
+
+The browser build translates the desktop SubtitlePanel section order, timing
+and size controls, language picker, and PlayerView crop sampling parameters.
+The browser host exposes raw frames and frequency bins. The Wasm controller
+detects borders and aligns streaming captions. It samples 20 seconds of
+playback and declines low-confidence adjustments. Saved subtitles use the
+same extraction, shift and speech sync endpoints as desktop.
+
+Crop rendering needs CSS object-view-box. Stream sync needs media element
+capture and Web Audio. Browsers without these APIs retain manual timing and
+uncropped playback. Browser playback accepts text tracks, not bitmap tracks.

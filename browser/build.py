@@ -86,7 +86,57 @@ def episode_controls(tmp):
     (tmp / "episode.ben").write_text("\n".join(rows) + "\n")
 
 
+def player_bindings(tmp):
+    """Compile PlayerView and SubtitlePanel bindings for the browser target."""
+    player = qml("PlayerView")
+    panel = qml("SubtitlePanel")
+    interval = extract(r"id: cropTimer\s+interval: (\d+)", player)
+    samples = extract(r"\+\+pv.cropSamples < (\d+)", player)
+    tip = extract(r'kind: "crop".*? : "([^"]+)"', player)
+    defs = [
+        f"const desktop_interval: i32 = {interval}",
+        f"const desktop_samples: i32 = {samples}",
+        "def desktop_player bar:i32 v:i32 -> ()",
+        '  b = button bar (lit "Auto Crop") "crop" v',
+        '  attr b "id" (lit "crop")',
+        f'  attr b "title" (lit "{tip}")',
+        '  attr (label bar "small" "" 0) "id" (lit "cropStatus")',
+    ]
+    codes = json.loads(extract(r"property var codes: (\[.*?\])", panel))
+    titles = json.loads(extract(r"id: langPick.*?model: (\[.*?\])", panel))
+    defs.append("def desktop_languages chooser:i32 -> ()")
+    for code, title in zip(codes, titles, strict=True):
+        defs.append(f'  option chooser (lit "{code}") (lit "{title}")')
+    actions = {
+        "sp.setScale": "smaller bigger",
+        "sp.setPos": "higher lower",
+        "sp.setDelay": "halfEarlier earlier later halfLater",
+    }
+    controls = re.findall(
+        r'TimeButton \{ text: "([^"]+)"; tip: "([^"]+)"; onClicked: (sp\.\w+)\((.*?)\) \}',
+        panel,
+    )
+    for key, tags in actions.items():
+        defs.append(f"def desktop_{key[3:]} bar:i32 v:i32 -> ()")
+        buttons = [b for b in controls if b[2] == key]
+        for tag, (title, hint, _, expression) in zip(
+            tags.split(), buttons, strict=True
+        ):
+            if tag in ("bigger", "lower", "later"):
+                output = {
+                    "bigger": "subSize",
+                    "lower": "subPosition",
+                    "later": "subtitleDelay",
+                }[tag]
+                defs.append(f'  attr (label bar "output" "" 0) "id" (lit "{output}")')
+            defs.append(
+                f'  attr (button bar (lit "{title}") "{tag}" v) "title" (lit "{hint}")'
+            )
+    (tmp / "player_controls.ben").write_text("\n".join(defs) + "\n")
+
+
 def desktop(tmp):
+    player_bindings(tmp)
     episode_controls(tmp)
     nav = re.findall(
         r'{ id: "(\w+)", text: "([^"]+)", icon: "([^"]+)", tip: "([^"]+)"(, owner: true)?',
@@ -98,7 +148,20 @@ def desktop(tmp):
     )
     if len(nav) != 10 or len(fields) != 5:
         raise ValueError((nav, fields))
+    sections = re.findall(
+        r'GLabel \{ text: "(SUBTITLES|SIZE|HEIGHT|TIMING|FIND MORE)"',
+        qml("SubtitlePanel"),
+    )
+    if len(sections) != 5:
+        raise ValueError("SubtitlePanel sections changed")
     model = {
+        "sections": list(
+            zip(
+                ("subTracks", "subSizes", "subHeights", "subTimes", "subFind"),
+                sections,
+                strict=True,
+            )
+        ),
         "badge": extract(r'id: downloaded.*?text: "([^"]+)"', qml("EpisodeRow")),
         "navigation": [[n, t] for n, t, *_ in nav],
         "fields": [[n, t] for t, n in fields if n != "server"],
@@ -214,9 +277,19 @@ def build(tmp):
         tmp / "matinee.ben.wasm",
         shared / "hls.ben",
         tmp / "episode.ben",
+        tmp / "player_controls.ben",
         *(
             HERE / (source + ".ben")
-            for source in ("app", "library", "activity", "player", "events")
+            for source in (
+                "app",
+                "library",
+                "activity",
+                "crop",
+                "subtitles",
+                "sync",
+                "player",
+                "events",
+            )
         ),
     )
     for name in ("icon.svg", "manifest.webmanifest"):

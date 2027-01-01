@@ -1,0 +1,84 @@
+## Look for symmetric letterboxing and pillarboxing. Sampling all four
+## edges at 200x200 keeps the tolerance independent of source resolution.
+def border pixels:i32 base:i32 step:i32 stride:i32 -> i32
+  mut depth:i32 = 0
+  while depth <= 50
+    mut hits:i32 = 0
+    mut i:i32 = 28
+    while i < 172
+      p = (base + depth * step + i * stride) * 4
+      if num (at pixels p) + num (at pixels (p + 1)) + num (at pixels (p + 2)) > 66.0
+        hits += 1
+        if hits >= 3
+          return depth
+      i += 3
+    depth += 1
+  depth
+
+def symmetric_border first:i32 last:i32 -> i32
+  if first > 50 or last > 50 or first - last > 2 or last - first > 2
+    return 0
+  if first < last then first else last
+
+def crop_reset v:i32 -> ()
+  later "crop" (-1) "sampleCrop" 0
+  save "crop" 0
+  set_field (g v "style") "objectViewBox" (lit "")
+  set_field (g v "style") "aspectRatio" (lit "")
+  text (el "crop") (lit "Auto Crop")
+  attr (el "crop") "aria-pressed" (lit "false")
+  text (el "cropStatus") 0
+
+def sample_crop v:i32 -> ()
+  state = load "crop"
+  if not yes state
+    return ()
+  pixels = frame_rgba v 200 200
+  if not yes pixels or num (g v "readyState") < 2.0
+    crop_reset v
+    text (el "cropStatus") (lit "Play the video before detecting bars.")
+    return ()
+  top = border pixels 0 200 1
+  bottom = border pixels 39800 (-200) 1
+  left = border pixels 0 1 200
+  right = border pixels 199 (-1) 200
+  if top + bottom < 102 and left + right < 102
+    x = symmetric_border left right
+    y = symmetric_border top bottom
+    if (x as f64) < num (g state "x")
+      set_field state "x" (intref x)
+    if (y as f64) < num (g state "y")
+      set_field state "y" (intref y)
+  count = ((num (g state "count")) as i32) + 1
+  set_field state "count" (intref count)
+  if count < desktop_samples
+    later "crop" desktop_interval "sampleCrop" v
+    return ()
+  dx = num (g state "x")
+  dy = num (g state "y")
+  if dx > 50.0 or dy > 50.0 or dx + dy < 1.0
+    crop_reset v
+    text (el "cropStatus") (lit "No black bars to trim.")
+    return ()
+  style = g v "style"
+  if g style "objectViewBox" == 0
+    crop_reset v
+    text (el "cropStatus") (lit "This browser cannot crop video.")
+    return ()
+  rect = cat (cat (cat (lit "inset(") (fixed (dy * 0.5) 1)) (lit "% ")) (cat (fixed (dx * 0.5) 1) (lit "%)"))
+  set_field style "objectViewBox" rect
+  aspect = ((num (g v "videoWidth")) * (100.0 - dx)) / ((num (g v "videoHeight")) * (100.0 - dy))
+  set_field style "aspectRatio" (fixed aspect 6)
+  text (el "crop") (lit "Show whole picture")
+  attr (el "crop") "aria-pressed" (lit "true")
+  text (el "cropStatus") (lit "Black bars trimmed.")
+
+def auto_crop v:i32 -> ()
+  if yes (load "crop")
+    crop_reset v
+    return ()
+  state = pair "x" (intref 51)
+  set_field state "y" (intref 51)
+  save "crop" state
+  text (el "cropStatus") (lit "Looking for black bars…")
+  sample_crop v

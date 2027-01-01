@@ -392,6 +392,49 @@ if (typeof document === "undefined") {
       playable: (p, n) =>
         !!document.createElement("video").canPlayType(read(p, n)) ||
         !!window.MediaSource?.isTypeSupported(read(p, n)),
+      spectrum_open: (x) => {
+        let context;
+        try {
+          const media = values[x];
+          const stream = (media.captureStream || media.mozCaptureStream).call(
+            media,
+          );
+          context = new AudioContext();
+          const analyser = context.createAnalyser();
+          analyser.fftSize = 1024;
+          analyser.smoothingTimeConstant = 0;
+          const source = context.createMediaStreamSource(stream);
+          source.connect(analyser);
+          return put({ context, analyser, source, stream });
+        } catch {
+          context?.close();
+          return 0;
+        }
+      },
+      spectrum_read: (x) => {
+        const analyser = values[x].analyser;
+        const bins = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteFrequencyData(bins);
+        return put(bins);
+      },
+      spectrum_close: (x) => {
+        const { context, source, stream } = values[x];
+        source.disconnect();
+        stream.getTracks().forEach((t) => t.stop());
+        context.close();
+      },
+      frame_rgba: (x, w, h) => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          ctx.drawImage(values[x], 0, 0, w, h);
+          return put(ctx.getImageData(0, 0, w, h).data);
+        } catch {
+          return 0;
+        }
+      },
       play_media: (x) => {
         values[x].play().catch(() => {});
       },

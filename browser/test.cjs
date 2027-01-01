@@ -77,7 +77,7 @@ async function local() {
     "-f",
     "lavfi",
     "-i",
-    "testsrc2=s=320x180:r=24",
+    "testsrc2=s=320x144:r=24,pad=320:180:0:18:black",
     "-f",
     "lavfi",
     "-i",
@@ -254,11 +254,28 @@ async function test() {
   );
   await page.keyboard.press("k");
   assert.ok(await page.locator("video").evaluate((v) => v.paused));
+  await page.keyboard.press("c");
+  await page.waitForFunction(() =>
+    document.querySelector("video").style.objectViewBox.includes("10%"),
+  );
+  assert(
+    Math.abs(
+      parseFloat(
+        await page.locator("video").evaluate((v) => v.style.aspectRatio),
+      ) -
+        320 / 144,
+    ) < 0.001,
+  );
+  await page.click("#crop");
+  assert.equal(
+    await page.locator("video").evaluate((v) => v.style.objectViewBox),
+    "",
+  );
   await page.selectOption("#subTrack", "0");
   await page.waitForFunction(
     () => document.querySelector("video").textTracks[0]?.activeCues?.length > 0,
   );
-  await page.getByTitle("Show subtitles later").click();
+  await page.getByTitle("A tenth of a second later").click();
   assert.equal(await page.innerText("#subtitleDelay"), "0.1 s");
   assert.equal(
     await page
@@ -274,6 +291,31 @@ async function test() {
   assert.equal(await page.innerText("#subSize"), "110%");
   await page.keyboard.press("[");
   assert.equal(await page.innerText("#subSize"), "100%");
+  await page.getByTitle("Higher up the screen").click();
+  assert.equal(
+    await page.locator("video").evaluate((v) => v.textTracks[0].cues[0].line),
+    98,
+  );
+  await page.getByText("Reset Size and Height").click();
+  await page.click("#subExtract");
+  await page.waitForFunction(() =>
+    document
+      .querySelector("#subNote")
+      .textContent.includes("Saved and selected"),
+  );
+  await page.waitForFunction(
+    () => document.querySelector("video").textTracks[1]?.cues?.length,
+  );
+  await page.getByTitle("Half a second later").click();
+  await page.click("#subSave");
+  await page.waitForFunction(() =>
+    document.querySelector("#subNote").textContent.includes("Moved"),
+  );
+  await page.waitForFunction(
+    () =>
+      document.querySelector("video").textTracks[1]?.cues?.[0]?.startTime ===
+      0.5,
+  );
   await page.keyboard.press("5");
   await page.waitForFunction(
     () => Math.abs(document.querySelector("video").currentTime - 14) < 0.5,
