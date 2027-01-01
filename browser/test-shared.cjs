@@ -1,4 +1,4 @@
-// Real isolated Matinee HTTP/SQLite acceptance for the unchanged desktop QML.
+// Real isolated Matinee HTTP/SQLite acceptance for the unchanged desktop BenUI scene.
 // Run after build.py; requires Node SQLite, Playwright, Chromium and ffmpeg.
 const assert = require("node:assert/strict"),
   { spawn, execFileSync } = require("node:child_process"),

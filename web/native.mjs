@@ -1,4 +1,4 @@
-// Browser services for the desktop QML. This file contains no view/layout code.
+// Browser services for the desktop BenUI scene. This file contains no view/layout code.
 import { BrowserMedia } from "./benui/media.mjs";
 export function register(runtime, renderer, options = {}) {
   runtime.registerNative("Matinee", (node) => {
