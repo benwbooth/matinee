@@ -195,6 +195,26 @@ if (typeof document === "undefined") {
       if (channels.get(video) === ch) send(tag, 200, null, data);
     }
     const env = {
+      stringify: (x) => put(JSON.stringify(values[x], null, 2)),
+      parse_json: (x) => {
+        try {
+          return put(JSON.parse(values[x]));
+        } catch {
+          return 0;
+        }
+      },
+      slice: (x, i, j) => put(values[x]?.slice(i, j)),
+      shift: (x) => put(values[x].shift()),
+      blob_url: (x) => put(URL.createObjectURL(values[x])),
+      revoke: (x) => URL.revokeObjectURL(values[x]),
+      fetch_blob: (u, p, n, x) => {
+        const tag = read(p, n),
+          ctx = values[x];
+        fetch(sameOrigin(values[u]))
+          .then(async (r) => [r.status, r.ok ? await r.blob() : null])
+          .catch(() => [0, null])
+          .then(([s, b]) => send(tag, s, b, ctx));
+      },
       focus: (x) => values[x].focus(),
       remove_field: (x, k) => delete values[x][values[k]],
       push_supported: () =>
