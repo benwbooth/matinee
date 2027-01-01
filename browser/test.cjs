@@ -1,0 +1,240 @@
+// Run with Node 24, Playwright and ffmpeg. Only the local, throwaway instance
+// receives credentials or mutations. --live checks public assets and sign-in.
+const assert = require("node:assert/strict");
+const { spawn, execFileSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const net = require("node:net");
+const { once } = require("node:events");
+const { setTimeout: delay } = require("node:timers/promises");
+const { chromium } = require("playwright");
+const root = path.resolve(__dirname, "..");
+const assets = path.join(root, "web");
+const live = process.argv.includes("--live");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "matinee-browser-"));
+let child, browser;
+
+async function local() {
+  const sock = net.createServer();
+  sock.listen(0, "127.0.0.1");
+  await once(sock, "listening");
+  const address = "127.0.0.1:" + sock.address().port;
+  sock.close();
+  await once(sock, "close");
+  for (const [name, n] of [
+    ["definitions", 1],
+    ["definitions-jackett", 10],
+  ]) {
+    fs.mkdirSync(path.join(tmp, name));
+    for (let i = 0; i < n; i++)
+      fs.writeFileSync(path.join(tmp, name, String(i)), "");
+  }
+  const dbFile = path.join(tmp, "test.db");
+  child = spawn(
+    process.env.MATINEE_SERVER_BIN ||
+      path.join(os.homedir(), ".local/bin/matinee-server"),
+    ["serve"],
+    {
+      cwd: tmp,
+      stdio: "inherit",
+      env: {
+        PATH: process.env.PATH,
+        HOME: tmp,
+        MATINEE_LISTEN: address,
+        MATINEE_DB: "sqlite://" + dbFile,
+        MATINEE_NO_TASKS: "1",
+        MATINEE_MIGRATIONS_DIR: path.join(root, "migrations"),
+        MATINEE_WEB_DIR: assets,
+        MATINEE_DATA_DIR: tmp,
+        MATINEE_RAM_DIR: path.join(tmp, "ram"),
+      },
+    },
+  );
+  await once(child, "spawn");
+  const url = "http://" + address;
+  for (let t = 0; t < 100; t++) {
+    if (child.exitCode !== null) throw Error("Test server exited");
+    if (
+      await fetch(url + "/healthz").then(
+        (r) => r.ok,
+        () => false,
+      )
+    )
+      break;
+    await delay(100);
+  }
+  const movie = path.join(tmp, "clip.mp4");
+  execFileSync("ffmpeg", [
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=s=320x180:r=24",
+    "-f",
+    "lavfi",
+    "-i",
+    "anullsrc",
+    "-t",
+    "28",
+    "-c:v",
+    "libx264",
+    "-c:a",
+    "aac",
+    "-movflags",
+    "+faststart",
+    movie,
+  ]);
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(dbFile);
+  db.exec(`INSERT INTO titles(id,kind,title,sort_title,year,overview,added_at,updated_at,source,source_id)
+    VALUES(1,'series','Night Crossing','Night Crossing',2026,'Three winter journeys through the mountains.',datetime('now'),datetime('now'),'fixture',1)`);
+  const episode =
+    db.prepare(`INSERT INTO episodes(id,title_id,season,number,name,overview,air_date,runtime,source_id)
+    VALUES(?,1,1,?,?,'The crew sets out for the pass.','2026-01-01',50,?)`);
+  ["The first snow", "Rendezvous", "Signals in the valley"].forEach((name, i) =>
+    episode.run(i + 1, i + 1, name, i + 1),
+  );
+  const file =
+    db.prepare(`INSERT INTO media_files(title_id,episode_id,path,size,video_codec,audio_codec,added_at,present)
+    VALUES(1,?,?,?,'h264','aac',datetime('now'),?)`);
+  file.run(1, movie, fs.statSync(movie).size, 1);
+  file.run(2, movie + ".missing", 0, 0);
+  db.close();
+  return url;
+}
+async function test() {
+  const url = live
+    ? "https://matinee.benwbooth-nixos.duckdns.org"
+    : await local();
+  browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM || undefined,
+  });
+  const page = await browser.newPage({
+    viewport: { width: 1240, height: 780 },
+  });
+  page.setDefaultTimeout(10000);
+  const errors = [],
+    requests = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("request", (r) => requests.push(new URL(r.url()).pathname));
+  await page.goto(url);
+  await page.waitForSelector("#signin:visible");
+  assert.equal(
+    await page.locator("#password").getAttribute("type"),
+    "password",
+  );
+  assert.deepEqual(
+    requests.filter((p) => p.endsWith(".wasm")),
+    ["/matinee.ben.wasm"],
+  );
+  for (const file of [
+    "main.js",
+    "desktop.js",
+    "benui.css",
+    "matinee.ben.wasm",
+    "player.js",
+    "push.js",
+  ]) {
+    const response = await page.request.get(url + "/" + file);
+    assert.equal(response.status(), 200);
+    assert.ok(
+      (await response.body()).equals(fs.readFileSync(path.join(assets, file))),
+      file + " differs",
+    );
+  }
+  assert.deepEqual(errors, []);
+  if (live) {
+    assert.equal(
+      await page.locator("#loginTitle").innerText(),
+      "Sign in to Matinee",
+    );
+    console.log("Public HTTPS assets and BenUI sign-in passed");
+    return;
+  }
+  const password = randomUUID();
+  async function signIn() {
+    await page.fill("#user", "testuser");
+    await page.fill("#password", password);
+    await page.click("#submit");
+  }
+  await page.fill("#name", "Example");
+  await page.fill("#confirm", password);
+  await signIn();
+  await page.click("#logout");
+  await page.waitForSelector("#signin:visible");
+  await page.route(
+    "**/api/login",
+    (route) =>
+      route.fulfill({
+        status: 502,
+        contentType: "text/html",
+        body: "<html>Bad Gateway</html>",
+      }),
+    { times: 1 },
+  );
+  await signIn();
+  await page.getByText(/temporarily unavailable/).waitFor();
+  assert.equal(requests.filter((p) => p === "/api/login").length, 1);
+  await signIn();
+  await page.waitForSelector("#workspace:visible");
+  await page.reload();
+  await page.waitForSelector("#workspace:visible");
+  for (const id of [
+    "movies",
+    "sports",
+    "calendar",
+    "requests",
+    "history",
+    "downloads",
+    "server",
+    "profile",
+    "shows",
+  ]) {
+    await page.click(id === "profile" ? "#profile" : "#nav-" + id);
+    await page.waitForSelector("#content > *");
+    assert.ok(await page.isHidden("#status"), id);
+  }
+  await page.click(".poster");
+  await page.waitForSelector(".episode");
+  assert.equal(await page.locator(".episode .badge:visible").count(), 1);
+  assert.equal(await page.locator(".episode .find").count(), 2);
+  assert.equal(await page.locator(".episode .stream").count(), 3);
+  for (const b of await page.locator(".controls button").all()) {
+    assert.equal(await b.innerText(), "");
+    assert.ok(await b.getAttribute("title"));
+    assert.ok(await b.getAttribute("aria-label"));
+  }
+  await page.setViewportSize({ width: 375, height: 750 });
+  assert.ok(
+    await page
+      .locator("#content")
+      .evaluate((n) => n.scrollWidth <= n.clientWidth),
+  );
+  await page.click(".episode .play");
+  await page.waitForFunction(
+    () => document.querySelector("video")?.currentTime > 0.5,
+  );
+  await page.click("dialog .close");
+  await page.waitForSelector("dialog", { state: "hidden" });
+  assert.deepEqual(errors, []);
+  console.log(
+    "Setup, authentication, gateway error, session restore, navigation, episodes, mobile layout and playback passed",
+  );
+}
+test()
+  .catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    if (browser) await browser.close();
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const done = once(child, "exit");
+      child.kill();
+      await done;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });

@@ -1,0 +1,116 @@
+## Browser entry points. The host owns the DOM and the JSON response for
+## one render. Handles are ephemeral and never cross an asynchronous call.
+extern "C" def at_page name:String -> bool
+extern "C" def request path:String -> ()
+extern "C" def field obj:i32 key:String -> i32
+extern "C" def count obj:i32 -> i32
+extern "C" def item obj:i32 index:i32 -> i32
+extern "C" def show kind:String obj:i32 -> ()
+extern "C" def present obj:i32 -> bool
+extern "C" def owner -> bool
+extern "C" def adult -> bool
+extern "C" def selected ep:i32 -> bool
+extern "C" def downloaded ep:i32 -> bool
+
+pub def route -> ()
+  if at_page "home"
+    request "/api/library/home"
+  elif at_page "discover"
+    request "/api/discover?video=false&released=true"
+  elif at_page "movies"
+    request "/api/library?kind=movie"
+  elif at_page "shows"
+    request "/api/library?kind=series"
+  elif at_page "sports"
+    request "/api/library?kind=sports"
+  elif at_page "search"
+    request "/api/library?kind="
+  elif at_page "calendar"
+    request "/api/calendar"
+  elif at_page "history"
+    request "/api/me/history"
+  elif at_page "requests"
+    if owner
+      request "/api/requests?scope=all"
+    else
+      request "/api/requests?scope=mine"
+  elif at_page "downloads" and owner
+    request "/api/downloads"
+  elif at_page "server" and owner
+    request "/api/settings"
+  elif at_page "title"
+    request "/api/titles/"
+  elif at_page "profile"
+    request "/api/profiles"
+  else
+    show "forbidden" 0
+
+def posters xs:i32 -> ()
+  mut i:i32 = 0
+  while i < count xs
+    show "poster" (item xs i)
+    i += 1
+
+def episodes xs:i32 -> ()
+  show "seasons" xs
+  mut i:i32 = 0
+  while i < count xs
+    ep = item xs i
+    if selected ep
+      show "episode" ep
+      if downloaded ep
+        show "badge" ep
+      show "mark" ep
+      if downloaded ep
+        if present (field ep "position")
+          show "restart" ep
+        show "play" ep
+        if owner
+          show "manage" ep
+      elif owner
+        show "find" ep
+      if adult
+        show "stream" ep
+    i += 1
+
+pub def render data:i32 -> ()
+  mut i:i32 = 0
+  if at_page "home" or at_page "discover"
+    if at_page "home"
+      show "featured" data
+    while i < count data
+      row = item data i
+      cards = field row "items"
+      if count cards > 0
+        show "shelf" row
+        posters cards
+      i += 1
+  elif at_page "title"
+    show "details" data
+    if adult
+      show "sources" data
+    eps = field data "episodes"
+    if count eps > 0
+      episodes eps
+  elif at_page "downloads"
+    show "speed" data
+    xs = field data "items"
+    while i < count xs
+      show "download" (item xs i)
+      i += 1
+  elif at_page "server" or at_page "profile" or at_page "requests" or at_page "calendar" or at_page "history"
+    if at_page "server"
+      show "settings" data
+    elif at_page "profile"
+      show "preferences" data
+    while i < count data
+      show "entry" (item data i)
+      i += 1
+  else
+    show "grid" data
+    posters (field data "items")
+    show "pagination" data
+  show "finish" data
+
+def main -> ()
+  route
