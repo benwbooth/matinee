@@ -178,17 +178,20 @@ def detail arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[J
     return Err AppError.NotFound
   mut t = (((sqlx.query "SELECT * FROM titles WHERE id = ?").bind id).fetch_one state.db)?
   mut ids: Array[(String, String)] = (((sqlx.query_as "SELECT kind, value FROM external_ids WHERE title_id = ? ORDER BY kind").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
-  mut files: Array[FileInfo] = ((((sqlx.query "SELECT * FROM media_files WHERE title_id = ? ORDER BY path").bind id).fetch_all state.db)?).map file_info
+  mut rows = (((sqlx.query "SELECT * FROM media_files WHERE title_id = ? ORDER BY path").bind id).fetch_all state.db)?
+  mut files: Array[FileInfo] = []
+  mut by_episode: Dict[i64, FileInfo] = Dict {}
+  for row in rows
+    file = file_info row
+    files.push file
+    if let Some(eid) = row.get_opt_int_by "episode_id"
+      ## Match playback's largest present copy, keeping history if all are gone.
+      if (by_episode.get eid).is_none_or (fn (old:FileInfo) = file.present and (not old.present or file.size > old.size))
+        by_episode.insert eid file
   mut eps = ((((sqlx.query "SELECT e.*, COALESCE(w.played, 0) AS played, COALESCE(w.position, 0) AS position\n         FROM episodes e LEFT JOIN watch_state w ON w.episode_id = e.id AND w.user_id = ?\n         WHERE e.title_id = ? ORDER BY e.season, e.number").bind uid).bind id).fetch_all state.db)?
   mut episodes = eps.map fn (r)
     mut eid: i64 = r.get_int_by "id"
-    EpisodeRow { id: eid, season: r.get_int_by "season", number: r.get_int_by "number", name: r.get_text_by "name", overview: r.get_text_by "overview", air_date: r.get_opt_text_by "air_date", runtime: r.get_int_by "runtime", played: r.get_bool_by "played", position: r.get_int_by "position", file: None, monitored: r.get_bool_by "monitored" }
-  mut ep_files = (((sqlx.query "SELECT * FROM media_files WHERE title_id = ? AND episode_id IS NOT NULL").bind id).fetch_all state.db)?
-  mut episodes = episodes
-  for r in ep_files
-    mut eid: i64 = r.get_int_by "episode_id"
-    if let Some(mut e) = episodes.find (fn (e:EpisodeRow) = e.id == eid)
-      e.file = Some (file_info r)
+    EpisodeRow { id: eid, season: r.get_int_by "season", number: r.get_int_by "number", name: r.get_text_by "name", overview: r.get_text_by "overview", air_date: r.get_opt_text_by "air_date", runtime: r.get_int_by "runtime", played: r.get_bool_by "played", position: r.get_int_by "position", file: by_episode.get eid, monitored: r.get_bool_by "monitored" }
   mut credits = ((((sqlx.query "SELECT p.id, p.name, p.image, c.role, c.character FROM credits c JOIN people p ON p.id = c.person_id WHERE c.title_id = ? ORDER BY c.ord").bind id).fetch_all state.db)?).map (fn (r) = Credit { person_id: r.get_int_by "id", name: r.get_text_by "name", role: r.get_text_by "role", character: r.get_text_by "character", image: r.get_opt_text_by "image" })
   mut collections: Array[CollectionRef] = []
   mut cols: Array[(i64, String)] = (((sqlx.query_as "SELECT c.id, c.name FROM collections c JOIN collection_titles ct ON ct.collection_id = c.id WHERE ct.title_id = ?").bind id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?

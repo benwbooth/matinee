@@ -56,6 +56,25 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def check_episode_files(db, url, cookie):
+    db.execute("""INSERT INTO titles
+        (id, kind, title, sort_title, added_at, updated_at, source, source_id, monitored)
+        VALUES (277, 'series', 'Fixture', 'Fixture', datetime('now'), datetime('now'), 'sonarr', 277, 1)""")
+    db.executemany("""INSERT INTO episodes (id, title_id, season, number, source_id, monitored)
+        VALUES (?, 277, 1, ?, ?, 1)""", [(8180 + n, n, n) for n in range(1, 6)])
+    db.executemany("""INSERT INTO media_files (title_id, episode_id, path, present, size, added_at)
+        VALUES (277, ?, ?, ?, ?, datetime('now'))""",
+        [(8183, "three.mkv", 1, 10), (8181, "one.mkv", 1, 10), (8182, "two.mkv", 1, 10),
+         (8181, "old.mkv", 0, 20), (8184, "removed.mkv", 0, 10), (8182, "zzz-small.mkv", 1, 1)])
+    db.commit()
+    req = urllib.request.Request(url + "/api/titles/277", headers={"Cookie": cookie})
+    with urllib.request.urlopen(req, timeout=3) as response:
+        detail = json.load(response)
+    assert len(detail["files"]) == 6
+    paths = [(e.get("file") or {}).get("path") for e in detail["episodes"]]
+    assert paths == ["one.mkv", "two.mkv", "three.mkv", "removed.mkv", None], paths
+
+
 def check(server, root, url, provider_url):
     def request(route, data, method, cookie=""):
         req = urllib.request.Request(url + route, json.dumps(data).encode(),
@@ -78,6 +97,7 @@ def check(server, root, url, provider_url):
         pass
     (root / "small.mkv.part").write_bytes(VIDEO[:10])
     with contextlib.closing(sqlite3.connect(root / "local.db")) as db:
+        check_episode_files(db, url, cookie)
         db.executemany("""INSERT INTO debrid_downloads
             (provider, transfer_id, name, src, dest, cloud_only, state, created_at)
             VALUES ('premiumize', ?, ?, 'fixture', ?, ?, 'cloud', datetime('now'))""",
