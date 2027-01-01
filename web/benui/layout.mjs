@@ -21,7 +21,9 @@ export function installLayout(runtime, measure = defaultMeasure) {
       const signature=JSON.stringify([text,font,width,wrap]);
       if(n.textMetricsSignature!==signature){n.textMetrics=measure(text,font,width,wrap);n.textMetricsSignature=signature;}
       const metrics=n.textMetrics;
-      if (!n.bindings.has('implicitWidth')) set(n,'implicitWidth',metrics.width+size(n,'leftPadding')+size(n,'rightPadding'));
+      // DOM glyph advances can exceed canvas metrics by a fraction of a CSS pixel.
+      const intrinsicWidth = metrics.width > 0 ? Math.ceil(metrics.width) + 1 : 0;
+      if (!n.bindings.has('implicitWidth')) set(n,'implicitWidth',intrinsicWidth+size(n,'leftPadding')+size(n,'rightPadding'));
       if (!n.bindings.has('implicitHeight')) set(n,'implicitHeight',metrics.height+size(n,'topPadding')+size(n,'bottomPadding'));
       set(n,'contentWidth',metrics.width); set(n,'contentHeight',metrics.height);
       set(n,'paintedWidth',metrics.width); set(n,'paintedHeight',metrics.height);
