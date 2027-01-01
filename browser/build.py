@@ -153,6 +153,7 @@ def build(tmp):
         sys.executable,
         shared / "compile.py",
         tmp / "matinee.ben.wasm",
+        shared / "hls.ben",
         *(
             HERE / (source + ".ben")
             for source in ("app", "library", "activity", "player", "events")

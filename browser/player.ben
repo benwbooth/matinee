@@ -182,49 +182,6 @@ def begin_video info:i32 v:i32 -> ()
       set_field v "currentTime" (realref start_at)
     play_media v
 
-## Matinee serves a single rendition of fragmented MP4. The playlist and
-## seek decisions stay here. The host only appends bytes into MediaSource.
-def playlist body:i32 v:i32 -> ()
-  lines = split body "\n"
-  segments = list
-  ends = list
-  mut end_time:f64 = 0.0
-  mut i:i32 = 0
-  while i < size_of lines
-    l = clean (at lines i)
-    if contains l (lit "#EXTINF:")
-      end_time += num (at (split (at (split l ":") 1) ",") 0)
-    elif contains l (lit ".m4s")
-      append segments l
-      append ends (realref end_time)
-    i += 1
-  save "segments" segments
-  save "ends" ends
-  save "complete" (flag (contains body (lit "#EXT-X-ENDLIST")))
-  buffer_more v
-
-def buffer_more v:i32 -> ()
-  if not same v (load "video")
-    return ()
-  info = load "info"
-  url = g info "url"
-  target = buffered v
-  if target - num (g v "currentTime") > 35.0
-    later "buffer" 700 "buffer" v
-    return ()
-  ends = load "ends"
-  mut i:i32 = 0
-  while i < size_of ends and num (at ends i) <= target + 0.12
-    i += 1
-  if i >= size_of ends
-    if yes (load "complete")
-      end_media v
-      later "buffer" 1200 "buffer" v
-    else
-      later "buffer" 800 "playlist" v
-  else
-    append_media v (resolve_url (at (load "segments") i) url) "segment" v
-
 ## Match PlayerView's desktop shortcuts except when a form control owns the key.
 def playback_key e:i32 -> bool
   v = load "video"
