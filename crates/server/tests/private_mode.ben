@@ -1,0 +1,80 @@
+## Auto-ported from private_mode.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import sqlite
+import sqlx
+import common
+import axum
+from axum import StatusCode
+
+## Private mode: an adult's viewing leaves no trace; kids are always tracked.
+pub def count app:App sql:String user:i64 -> i64
+  (((sqlx.query_scalar sql).bind user).fetch_one_as app.state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+
+pub def traces app:App user:i64 -> (i64, i64, i64)
+  (count app "SELECT COUNT(*) FROM watch_state WHERE user_id = ?" user, count app "SELECT COUNT(*) FROM plays WHERE user_id = ?" user, count app "SELECT COUNT(*) FROM events WHERE user_id = ?" user)
+
+pub def sign_in app:App owner:String username:String role:String -> (String, i64)
+  mut (s, u, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": username, "display_name": username, "role": role, "password": "longpassword" }))
+  assert_eq s StatusCode.OK
+  mut (s, _, cookie) = app.call "POST" "/api/login" None (Some (Dict { "username": username, "password": "longpassword" }))
+  assert_eq s StatusCode.OK
+  (cookie.unwrap, u["id"].as_i64.unwrap)
+
+pub def continue_row home:json.Json -> bool
+  home.as_array.flatten.any (fn (r:json.Json) = r["key"] == "continue")
+
+@test
+pub def test_private_mode_leaves_no_trace_and_kids_cant_use_it -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut file: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', 'A Film', 'a film', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'radarr', 1);\n         INSERT INTO media_files (title_id, path, added_at) VALUES (last_insert_rowid(), '/nowhere/a.mkv', '2026-01-01T00:00:00Z') RETURNING id").fetch_one_as app.state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+  mut (mom, mom_id) = sign_in app owner "mom" "adult"
+  mut (s, me, _) = app.call "POST" "/api/me/private" (Some mom) (Some (Dict { "on": true }))
+  assert_eq s StatusCode.OK
+  assert_eq me["private"] true
+  mut (_, me, _) = app.call "GET" "/api/me" (Some mom) None
+  assert_eq me["private"] true
+  mut before = traces app mom_id
+  for pos in [500.0, 1000.0]
+    arg_val = do
+      mut pos: f64 = pos
+      Dict { "file_id": file, "position": pos, "duration": 1000.0 }
+    mut (s, _, _) = app.call "POST" "/api/progress" (Some mom) (Some arg_val)
+    assert_eq s StatusCode.NO_CONTENT
+  assert_eq (traces app mom_id) before
+  mut (_, home, _) = app.call "GET" "/api/library/home" (Some mom) None
+  assert (not (continue_row home))
+  mut (_, me, _) = app.call "POST" "/api/me/private" (Some mom) (Some (Dict { "on": false }))
+  assert_eq me["private"] false
+  arg_val_2 = do
+    mut pos: f64 = 500.0
+    Dict { "file_id": file, "position": pos, "duration": 1000.0 }
+  app.call "POST" "/api/progress" (Some mom) (Some arg_val_2)
+  mut (ws, plays, _) = traces app mom_id
+  assert_eq (ws, plays) (1, 1)
+  mut (_, home, _) = app.call "GET" "/api/library/home" (Some mom) None
+  assert (continue_row home)
+  mut (kid, kid_id) = sign_in app owner "ryan" "kid"
+  mut (s, _, _) = app.call "POST" "/api/me/private" (Some kid) (Some (Dict { "on": true }))
+  assert_eq s StatusCode.FORBIDDEN
+  (((sqlx.query "UPDATE sessions SET private = 1 WHERE user_id = ?").bind kid_id).execute app.state.db).unwrap
+  mut (_, me, _) = app.call "GET" "/api/me" (Some kid) None
+  assert_eq me["private"] false
+  arg_val_3 = do
+    mut pos: f64 = 500.0
+    Dict { "file_id": file, "position": pos, "duration": 1000.0 }
+  app.call "POST" "/api/progress" (Some kid) (Some arg_val_3)
+  mut (ws, plays, _) = traces app kid_id
+  assert_eq (ws, plays) (1, 1)
+  mut (guest, _) = sign_in app owner "visitor" "guest"
+  mut (s, _, _) = app.call "POST" "/api/me/private" (Some guest) (Some (Dict { "on": true }))
+  assert_eq s StatusCode.FORBIDDEN
+  mut (_, me, _) = app.call "POST" "/api/me/private" (Some owner) (Some (Dict { "on": true }))
+  assert_eq me["private"] true
+  mut (s, me, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": mom_id, "secret": "longpassword" }))
+  assert_eq s StatusCode.OK
+  mut (_, me, _) = app.call "GET" "/api/me" (Some owner) None
+  assert_eq (me["username"].as_str, me["private"].as_bool) (Some "mom", Some false)
+
+test "private_mode_leaves_no_trace_and_kids_cant_use_it"
+  test_private_mode_leaves_no_trace_and_kids_cant_use_it

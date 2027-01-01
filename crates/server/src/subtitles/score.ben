@@ -1,0 +1,189 @@
+## Auto-ported from score.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+from indexers import release
+from indexers.release import Parsed
+
+## What a subtitle matched about the video.
+@derive(Debug, Default, Eq)
+pub struct Matches
+  pub hash: bool
+  ## Series name (episodes) or movie title.
+  pub title: bool
+  pub year: bool
+  pub season: bool
+  pub episode: bool
+  pub source: bool
+  pub release_group: bool
+  pub resolution: bool
+  pub video_codec: bool
+  pub audio_codec: bool
+  pub hearing_impaired: bool
+  pub edition: bool
+
+impl Matches
+  pub def default -> Matches
+    Matches
+      hash: false
+      title: false
+      year: false
+      season: false
+      episode: false
+      source: false
+      release_group: false
+      resolution: false
+      video_codec: false
+      audio_codec: false
+      hearing_impaired: false
+      edition: false
+  pub def default_val -> Matches = Matches.default
+
+impl Matches
+  pub def names self -> Array[String]
+    mut v = []
+    for (mut on, mut n) in [(self.hash, "hash"), (self.title, "title"), (self.year, "year"), (self.season, "season"), (self.episode, "episode"), (self.source, "source"), (self.release_group, "release group"), (self.resolution, "resolution"), (self.video_codec, "video codec"), (self.audio_codec, "audio codec"), (self.edition, "edition")]
+      if (on and true)
+        v.push n
+    v
+
+
+pub const EPISODE_MAX: i64 = 359
+pub const MOVIE_MAX: i64 = 179
+## The points (Bazarr's numbers) for an episode or a movie.
+pub def points m:Matches episode:bool -> i64
+  mut max = if (episode) == true then EPISODE_MAX else MOVIE_MAX
+  if m.hash
+    return max + (i64.r_from m.hearing_impaired)
+  mut s = 0
+  if (episode and true)
+    s += (((if (m.title) == true then 160 else 0) + (if (m.year) == true then 90 else 0)) + (if (m.season) == true then 30 else 0)) + (if (m.episode) == true then 30 else 0)
+    s += (if (m.source) == true then 25 else 0) + (if (m.release_group) == true then 20 else 0)
+  else
+    s += (((if (m.title) == true then 60 else 0) + (if (m.year) == true then 40 else 0)) + (if (m.source) == true then 30 else 0)) + (if (m.edition) == true then 30 else 0)
+    s += if (m.release_group) == true then 15 else 0
+  s += (((i64.r_from m.resolution) + (i64.r_from m.video_codec)) + (i64.r_from m.audio_codec)) + (i64.r_from m.hearing_impaired)
+  min_val = max + 1
+  if (s < min_val) == true then s else min_val
+
+## The score as a percentage of the most a subtitle can get (what the minimum-score settings use).
+pub def percent m:Matches episode:bool -> i64
+  mut max = if (episode) == true then EPISODE_MAX else MOVIE_MAX
+  min_val = ((points m episode) * 100) / max
+  min_val_2 = 100
+  if (min_val < min_val_2) == true then min_val else min_val_2
+
+pub def same_source a:String b:String -> bool
+  helper = fn (s:String)
+    mut s = s.to_lower.replace ["-", " ", "."] ""
+    match s
+      "webdl" ->
+        "web"
+      "web" ->
+        "web"
+      "webrip" ->
+        "web"
+      "bluray" ->
+        "bluray"
+      "bdrip" ->
+        "bluray"
+      "brrip" ->
+        "bluray"
+      "remux" ->
+        "bluray"
+      "hdtv" ->
+        "hdtv"
+      "pdtv" ->
+        "hdtv"
+      _ ->
+        mut other = s
+        other
+  mut cond = (not a.is_empty)
+  if cond
+    arg_val = do
+      mut s: String = a
+      mut s = s.to_lower.replace ["-", " ", "."] ""
+      match s
+        "webdl" ->
+          "web"
+        "web" ->
+          "web"
+        "webrip" ->
+          "web"
+        "bluray" ->
+          "bluray"
+        "bdrip" ->
+          "bluray"
+        "brrip" ->
+          "bluray"
+        "remux" ->
+          "bluray"
+        "hdtv" ->
+          "hdtv"
+        "pdtv" ->
+          "hdtv"
+        _ ->
+          mut other = s
+          other
+    arg_val_2 = do
+      mut s: String = b
+      mut s = s.to_lower.replace ["-", " ", "."] ""
+      match s
+        "webdl" ->
+          "web"
+        "web" ->
+          "web"
+        "webrip" ->
+          "web"
+        "bluray" ->
+          "bluray"
+        "bdrip" ->
+          "bluray"
+        "brrip" ->
+          "bluray"
+        "remux" ->
+          "bluray"
+        "hdtv" ->
+          "hdtv"
+        "pdtv" ->
+          "hdtv"
+        _ ->
+          mut other = s
+          other
+    cond = (arg_val == arg_val_2)
+  cond
+
+## Matches from the subtitle's release name against the video's, given that
+## the provider was asked for this title (and season/episode).
+pub def matches video:Parsed sub_release:String hash:bool asked_by_id:bool hearing_impaired_wanted:bool hearing_impaired:bool -> Matches
+  mut s = release.parse sub_release
+  mut episode = not video.episodes.is_empty
+  mut same_ep = ((not episode) or ((s.season == video.season) and (video.episodes.any (fn (e) = s.episodes.contains e)))) or (s.season.is_none and s.episodes.is_empty)
+  mut named = ((not s.name.is_empty) and (not video.name.is_empty)) and (((s.name == video.name) or (s.name.starts_with video.name)) or (video.name.starts_with s.name))
+  Matches { hash: hash, title: asked_by_id or named, year: asked_by_id or (video.year.is_some and (s.year == video.year)), season: episode and (asked_by_id or (s.season == video.season)), episode: episode and (asked_by_id or same_ep), source: same_source video.source s.source, release_group: (not video.group.is_empty) and (s.group.eq_ignore_ascii_case video.group), resolution: (video.resolution > 0) and (s.resolution == video.resolution), video_codec: (not video.codec.is_empty) and (s.codec.eq_ignore_ascii_case video.codec), audio_codec: (not video.audio.is_empty) and (s.audio.eq_ignore_ascii_case video.audio), hearing_impaired: hearing_impaired == hearing_impaired_wanted, edition: false }
+
+@test
+pub def test_bazarr_numbers -> ()
+  mut full = Matches { hash: true, title: false, year: false, season: false, episode: false, source: false, release_group: false, resolution: false, video_codec: false, audio_codec: false, hearing_impaired: false, edition: false }
+  assert_eq (percent full true) 100
+  assert_eq (percent full false) 100
+  mut by_id = Matches { hash: false, title: true, year: true, season: true, episode: true, source: false, release_group: false, resolution: false, video_codec: false, audio_codec: false, hearing_impaired: false, edition: false }
+  assert_eq (percent by_id true) 86
+  mut close = Matches { hash: by_id.hash, title: by_id.title, year: by_id.year, season: by_id.season, episode: by_id.episode, source: true, release_group: true, resolution: by_id.resolution, video_codec: by_id.video_codec, audio_codec: by_id.audio_codec, hearing_impaired: by_id.hearing_impaired, edition: by_id.edition }
+  assert_eq (percent close true) 98
+  mut m = Matches { hash: false, title: true, year: true, season: false, episode: false, source: false, release_group: false, resolution: false, video_codec: false, audio_codec: false, hearing_impaired: false, edition: false }
+  assert_eq (percent m false) 55
+  assert_eq (percent (Matches { hash: m.hash, title: m.title, year: m.year, season: m.season, episode: m.episode, source: true, release_group: true, resolution: m.resolution, video_codec: m.video_codec, audio_codec: m.audio_codec, hearing_impaired: m.hearing_impaired, edition: m.edition }) false) 81
+
+test "bazarr_numbers"
+  test_bazarr_numbers
+
+@test
+pub def test_matches_from_release_names -> ()
+  mut v = release.parse "Star.Trek.Strange.New.Worlds.S04E02.1080p.WEB.h264-ETHEL"
+  mut m = matches v "Star.Trek.Strange.New.Worlds.S04E02.1080p.WEB.H264-ETHEL" false true false false
+  assert ((((m.source and m.release_group) and m.resolution) and m.title) and m.episode)
+  assert ((percent m true) >= 99)
+  mut other = matches v "Star.Trek.Strange.New.Worlds.S04E02.720p.HDTV.x264-SYNCOPY" false true false false
+  assert ((not other.release_group) and (not other.source))
+  assert_eq (percent other true) 86
+
+test "matches_from_release_names"
+  test_matches_from_release_names

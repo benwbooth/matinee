@@ -17,13 +17,13 @@ from events import EventInput
 
 @derive(Debug, Default)
 pub struct Link
-  hash: String
-  client: String
-  category: String
-  content_path: Option[String]
-  added_at: Option[String]
+  pub hash: String
+  pub client: String
+  pub category: String
+  pub content_path: Option[String]
+  pub added_at: Option[String]
   ## The release name it was downloaded as.
-  release: String
+  pub release: String
 
 impl Link
   pub def default -> Link
@@ -53,12 +53,12 @@ pub def open_copy state:AppState db:Path -> Result[Option[(SqlitePool, fs.TempDi
   mut pool = ((SqlitePoolOptions.new.max_connections 1).connect_with opts)?
   Ok (Some (pool, tmp))
 
-def debrid_client name:String -> bool
+pub def debrid_client name:String -> bool
   mut n = name.to_lower
   (((n.contains "rdtclient") or (n.contains "premiumize")) or (n.contains "alldebrid")) or (n.contains "debrid")
 
 ## RDTClient's downloads by hash: category, folder on the drive, when added.
-def rdtclient state:AppState dir:Path -> Result[Dict[String, Link], String]
+pub def rdtclient state:AppState dir:Path -> Result[Dict[String, Link], String]
   mut out = Dict {}
   for provider in ["premiumize", "alldebrid"]
     let Some((mut db, mut _tmp)) = (open_copy state (((dir.join "rdtclient").join provider).join "rdtclient.db"))? else
@@ -77,12 +77,12 @@ def rdtclient state:AppState dir:Path -> Result[Dict[String, Link], String]
 
 ## The folder (or file) a debrid download dropped, from the file's path in it:
 ## ".../debrid-premiumize/sonarr/<download>/<file>" → ".../sonarr/<download>".
-def dropped_root state:AppState dropped:String -> Option[String]
+pub def dropped_root state:AppState dropped:String -> Option[String]
   mut parts: Array[String] = dropped.split "/"
   mut i = (parts.position (fn (p) = p.starts_with "debrid-"))?
   if ((parts.length > (i + 2))) == true then Some (map_path state (parts[:i + 3].join "/")) else None
 
-def link_for state:AppState rdt:Dict[String, Link] hash:String client_name:String category:String dropped:Option[String] -> Link
+pub def link_for state:AppState rdt:Dict[String, Link] hash:String client_name:String category:String dropped:Option[String] -> Link
   mut hash = hash.to_lower
   if debrid_client client_name
     helper = fn ()
@@ -91,7 +91,7 @@ def link_for state:AppState rdt:Dict[String, Link] hash:String client_name:Strin
   Link { hash: hash, client: "qbittorrent", category: category, content_path: None, added_at: None, release: "" }
 
 ## Sonarr or Radarr: the newest import of each library path.
-def arr_history state:AppState db:SqlitePool category:String rdt:Dict[String, Link] -> Result[Dict[String, Link], String]
+pub def arr_history state:AppState db:SqlitePool category:String rdt:Dict[String, Link] -> Result[Dict[String, Link], String]
   mut rows = ((sqlx.query "SELECT DownloadId, Data, COALESCE(SourceTitle, '') AS SourceTitle FROM History WHERE EventType = 3 AND DownloadId IS NOT NULL AND DownloadId != '' ORDER BY Date, Id").fetch_all db)?
   mut out = Dict {}
   for r in rows
@@ -105,7 +105,7 @@ def arr_history state:AppState db:SqlitePool category:String rdt:Dict[String, Li
   Ok out
 
 ## Sportarr: each import, joined to the newest grab of that event before it.
-def sportarr_history state:AppState db:SqlitePool rdt:Dict[String, Link] -> Result[Dict[String, Link], String]
+pub def sportarr_history state:AppState db:SqlitePool rdt:Dict[String, Link] -> Result[Dict[String, Link], String]
   mut client_rows = ((sqlx.query "SELECT Id, Name FROM DownloadClients").fetch_all db)?
   mut clients: Dict[i64, String] = Dict {}
   for _cr in client_rows
@@ -125,7 +125,7 @@ def sportarr_history state:AppState db:SqlitePool rdt:Dict[String, Link] -> Resu
   Ok out
 
 ## Titles carrying the app's "keep" tag, as Matinee title ids.
-def keep_tagged state:AppState db:SqlitePool app:String table:String -> Result[Array[i64], String]
+pub def keep_tagged state:AppState db:SqlitePool app:String table:String -> Result[Array[i64], String]
   mut tags: Array[(i64, String)] = ((sqlx.query_as "SELECT Id, Label FROM Tags").fetch_all_as db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1)))?
   mut keep: Set[i64] = Set {}
   for _t in tags

@@ -14,16 +14,16 @@ import sqlx
 import string
 import sync
 
-const DB_PATH: String = "/srv/matinee/data/matinee.db"
-const LOCAL_BASE: String = "http://127.0.0.1:8797"
-const HTTPS_BASE: String = "https://matinee.benwbooth-nixos.duckdns.org"
+pub const DB_PATH: String = "/srv/matinee/data/matinee.db"
+pub const LOCAL_BASE: String = "http://127.0.0.1:8797"
+pub const HTTPS_BASE: String = "https://matinee.benwbooth-nixos.duckdns.org"
 
-def _assert_no_sqlite_value label:String body:String -> Result[(), String]
+pub def _assert_no_sqlite_value label:String body:String -> Result[(), String]
   if body.contains "SqliteValue"
     return Err "$label: response contains 'SqliteValue'!"
   Ok ()
 
-def _get_json client:reqwest.Client url:String token:String label:String -> Result[(i64, String, json.Json), String]
+pub def _get_json client:reqwest.Client url:String token:String label:String -> Result[(i64, String, json.Json), String]
   mut rb = client.get url
   if not token.is_empty
     rb = rb.bearer_auth token
@@ -43,7 +43,7 @@ def _get_json client:reqwest.Client url:String token:String label:String -> Resu
       return Err "$label ($url): invalid JSON: $e (len=${body.length}, body=$preview)"
   Ok (code, body, parsed)
 
-def _check_healthz client:reqwest.Client base:String label:String -> Result[(), String]
+pub def _check_healthz client:reqwest.Client base:String label:String -> Result[(), String]
   url = "$base/healthz"
   resp = match (client.get url).send
     Ok(r) -> r
@@ -55,7 +55,7 @@ def _check_healthz client:reqwest.Client base:String label:String -> Result[(), 
   print "  [PASS] GET $url -> $code ($body)"
   Ok ()
 
-def _check_range_stream client:reqwest.Client base:String file_id:i64 token:String label:String -> Result[(), String]
+pub def _check_range_stream client:reqwest.Client base:String file_id:i64 token:String label:String -> Result[(), String]
   url = "$base/api/stream/file/$file_id"
   resp = match (((client.get url).bearer_auth token).r_header "Range" "bytes=0-65535").send
     Ok(r) -> r
@@ -82,7 +82,7 @@ def _check_range_stream client:reqwest.Client base:String file_id:i64 token:Stri
   print "  [PASS] GET $url (Range: bytes=0-65535) -> $code, content-range='$cr', content-length=$cl, received=${bs.length} bytes"
   Ok ()
 
-def _check_abrupt_disconnect file_id:i64 token:String -> Result[(), String]
+pub def _check_abrupt_disconnect file_id:i64 token:String -> Result[(), String]
   stream = match net.TcpStream.connect "127.0.0.1:8797"
     Ok(s) -> s
     Err(e) -> return Err "raw TCP connect 127.0.0.1:8797 failed: $e"
@@ -102,7 +102,7 @@ def _check_abrupt_disconnect file_id:i64 token:String -> Result[(), String]
   print "  [PASS] Raw TCP GET /api/stream/file/$file_id: read 4096 bytes and immediately closed socket"
   Ok ()
 
-def _cleanup_ephemeral db:sqlx.SqlitePool uid:i64 username:String tok_hash:String -> ()
+pub def _cleanup_ephemeral db:sqlx.SqlitePool uid:i64 username:String tok_hash:String -> ()
   if not tok_hash.is_empty
     _ = ((sqlx.query "DELETE FROM api_tokens WHERE token_hash = ?").bind tok_hash).execute db
   if uid > 0
@@ -114,7 +114,7 @@ def _cleanup_ephemeral db:sqlx.SqlitePool uid:i64 username:String tok_hash:Strin
   if not username.is_empty
     _ = ((sqlx.query "DELETE FROM users WHERE username = ?").bind username).execute db
 
-def run_verification db:sqlx.SqlitePool username:String raw_token:String tok_hash:String -> Result[(), String]
+pub def run_verification db:sqlx.SqlitePool username:String raw_token:String tok_hash:String -> Result[(), String]
   mut ephemeral_uid: i64 = 0
   defer
     _cleanup_ephemeral db ephemeral_uid username tok_hash

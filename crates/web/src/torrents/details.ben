@@ -1,0 +1,729 @@
+## Auto-ported from details.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import ui
+import json
+import log
+import web_sys
+import leptos
+import format
+import qapi
+from store import sleep
+from mod import copy_text
+from mod import ui
+from lib import ctx
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+@derive(Eq)
+pub enum Tab
+  General
+  Trackers
+  Peers
+  WebSeeds
+  Content
+
+## Re-fetch `load` every couple of seconds while `alive`.
+pub def poll load:fn () -> () -> ()
+  mut alive = leptos.StoredValue.new true
+  on_cleanup (fn () = alive.set_value false)
+  task = fn ()
+    while alive.get_value
+      load
+      sleep 2000
+    ()
+  spawn task
+
+pub def Details hash:String -> ui.El
+  mut ui = ui
+  mut tab = leptos.RwSignal.new Tab.General
+  mut name = do
+    mut h = hash
+    fn ()
+      call_res = ui.store.torrents.with fn (m)
+        (m.get h).map fn (s)
+          s.with (fn (t) = s0 t "name")
+      call_res ?? ui.El.default_val
+  mut tabs = [(Tab.General, "General"), (Tab.Trackers, "Trackers"), (Tab.Peers, "Peers"), (Tab.WebSeeds, "Web seeds"), (Tab.Content, "Content")]
+  _on_click3 = fn (ev) = ev.stop_propagation
+  call_res_2 = tabs.map fn ((mut t, mut l))
+    _on_click4 = fn (_)
+      tab.set t
+    ui.Button text="$l" action="button:click"
+  _on_click6 = fn (_)
+    ui.focus.set None
+  block_val = do
+    mut h = hash
+    match tab.get
+      Tab.General ->
+        (General hash=h).into_any
+      Tab.Trackers ->
+        (Trackers hash=h).into_any
+      Tab.Peers ->
+        (Peers hash=h).into_any
+      Tab.WebSeeds ->
+        (WebSeeds hash=h).into_any
+      Tab.Content ->
+        (Content hash=h).into_any
+  ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$call_res_2"], ui.Label text="$name", ui.Button text="✕" action="button:click"], ui.Column children=[ui.Label text="$block_val"]]
+
+pub def s0 t:T k:String -> String
+  s t k
+
+pub def General hash:String -> ui.El
+  mut rwd_val: Dict[String, json.Json] = Dict {}
+  mut props = leptos.RwSignal.new rwd_val
+  mut vec_val: Array[u8] = []
+  mut pieces = leptos.RwSignal.new vec_val
+  mut h = hash
+  poll fn ()
+    mut h = h
+    if let Ok(json.Json.Object(mut p)) = qapi.get "torrents/properties?hash=$h"
+      props.set p
+    if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/pieceStates?hash=$h"
+      pieces.set (a.map (fn (v) = trunc_u8 (v.as_u64 ?? 0)))
+      ()
+    else
+      ()
+  mut ui = ui
+  mut t = do
+    mut h = hash
+    fn () = (ui.store.get h) ?? ui.El.default_val
+  block_val = do
+    mut p = props.get
+    mut t = t
+    mut have = pieces.with fn (ps)
+      (ps.filter (fn (x) = x == 2)).length
+    arg_val = do
+      mut label: String = "Progress"
+      mut value: String = percent (f t "progress")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted = duration (i p "time_elapsed")
+    formatted_2 = duration (i p "seeding_time")
+    arg_val_2 = do
+      mut label: String = "Time active"
+      mut value: String = "$formatted (seeding $formatted_2)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_3 = do
+      mut label: String = "ETA"
+      mut value: String = if (is_completed t) == true then "—" else (duration (i p "eta"))
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_3 = i p "nb_connections"
+    formatted_4 = i p "nb_connections_limit"
+    arg_val_4 = do
+      mut label: String = "Connections"
+      mut value: String = "$formatted_3 (limit $formatted_4)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_5 = bytes (f p "total_downloaded")
+    formatted_6 = bytes (f p "total_downloaded_session")
+    arg_val_5 = do
+      mut label: String = "Downloaded"
+      mut value: String = "$formatted_5 (this session $formatted_6)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_7 = bytes (f p "total_uploaded")
+    formatted_8 = bytes (f p "total_uploaded_session")
+    arg_val_6 = do
+      mut label: String = "Uploaded"
+      mut value: String = "$formatted_7 (this session $formatted_8)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_9 = i p "seeds"
+    formatted_10 = i p "seeds_total"
+    arg_val_7 = do
+      mut label: String = "Seeds"
+      mut value: String = "$formatted_9 of $formatted_10"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_11 = i p "peers"
+    formatted_12 = i p "peers_total"
+    arg_val_8 = do
+      mut label: String = "Peers"
+      mut value: String = "$formatted_11 of $formatted_12"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_13 = speed (f p "dl_speed")
+    formatted_14 = speed (f p "dl_speed_avg")
+    arg_val_9 = do
+      mut label: String = "Download speed"
+      mut value: String = "$formatted_13 (average $formatted_14)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_15 = speed (f p "up_speed")
+    formatted_16 = speed (f p "up_speed_avg")
+    arg_val_10 = do
+      mut label: String = "Upload speed"
+      mut value: String = "$formatted_15 (average $formatted_16)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_11 = do
+      mut label: String = "Download limit"
+      mut value: String = limit (f p "dl_limit")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_12 = do
+      mut label: String = "Upload limit"
+      mut value: String = limit (f p "up_limit")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_13 = do
+      mut label: String = "Wasted"
+      mut value: String = bytes (f p "total_wasted")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_14 = do
+      mut label: String = "Share ratio"
+      mut value: String = ratio (f p "share_ratio")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_15 = do
+      mut label: String = "Popularity"
+      mut value: String = ratio (f p "popularity")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    match_val = match f t "availability"
+      mut a if a < 0.0 -> "—"
+      mut a -> "${_ben_fmt_float a 3}"
+    arg_val_16 = do
+      mut label: String = "Availability"
+      mut value: String = match_val
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_17 = do
+      mut label: String = "Reannounce in"
+      mut value: String = duration (i p "reannounce")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_18 = do
+      mut label: String = "Last seen complete"
+      mut value: String = date (i p "last_seen")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_19 = do
+      mut label: String = "Total size"
+      mut value: String = bytes (f p "total_size")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    formatted_17 = i p "pieces_num"
+    formatted_18 = bytes (f p "piece_size")
+    arg_val_20 = do
+      mut label: String = "Pieces"
+      mut value: String = "$formatted_17 × $formatted_18 (have $have)"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_21 = do
+      mut label: String = "Created by"
+      mut value: String = s p "created_by"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_22 = do
+      mut label: String = "Created on"
+      mut value: String = date (i p "creation_date")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_23 = do
+      mut label: String = "Added on"
+      mut value: String = date (i p "addition_date")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_24 = do
+      mut label: String = "Completed on"
+      mut value: String = date (i p "completion_date")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    arg_val_25 = do
+      mut label: String = "Private"
+      mut value: String = if ((b p "is_private") or (b t "private")) == true then "Yes" else "No"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$value"]]
+    val = s p "infohash_v1"
+    block_val_2 = do
+      mut v = s p "infohash_v2"
+      if v.is_empty
+        "—"
+      else
+        v
+    val_2 = s p "save_path"
+    helper = fn ()
+      val_3 = s p "download_path"
+      ui.Column children=[ui.Column children=[ui.Label text="Incomplete path"], ui.Column children=[ui.Label text="$val_3"]]
+    val_4 = s p "download_path"
+    val_5 = if ((not (s p "download_path").is_empty)) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="Incomplete path"], ui.Column children=[ui.Label text="$val_4"]]) else None
+    val_6 = linkify (s p "comment")
+    ui.Column children=[ui.Column children=[ui.Label text="Transfer" size=15 bold=true, ui.Label text="", ui.Label text="$arg_val", ui.Label text="$arg_val_2", ui.Label text="$arg_val_3", ui.Label text="$arg_val_4", ui.Label text="$arg_val_5", ui.Label text="$arg_val_6", ui.Label text="$arg_val_7", ui.Label text="$arg_val_8", ui.Label text="$arg_val_9", ui.Label text="$arg_val_10", ui.Label text="$arg_val_11", ui.Label text="$arg_val_12", ui.Label text="$arg_val_13", ui.Label text="$arg_val_14", ui.Label text="$arg_val_15", ui.Label text="$arg_val_16", ui.Label text="$arg_val_17", ui.Label text="$arg_val_18"], ui.Column children=[ui.Label text="Information" size=15 bold=true, ui.Label text="", ui.Label text="$arg_val_19", ui.Label text="$arg_val_20", ui.Label text="$arg_val_21", ui.Label text="$arg_val_22", ui.Label text="$arg_val_23", ui.Label text="$arg_val_24", ui.Label text="$arg_val_25", ui.Column children=[ui.Label text="Info hash v1"], ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="Info hash v2"], ui.Column children=[ui.Label text="$block_val_2"], ui.Column children=[ui.Label text="Save path"], ui.Column children=[ui.Label text="$val_2"], ui.Label text="$val_5", ui.Column children=[ui.Label text="Comment"], ui.Column children=[ui.Label text="$val_6"]]]
+  ui.Column children=[PieceMap pieces=pieces, ui.Label text="$block_val"]
+
+pub def linkify text:String -> AnyView
+  if (text.starts_with "http://") or (text.starts_with "https://")
+    mut (href, label) = (text, text)
+    (ui.Column children=[ui.Label text="$label"]).into_any
+  else
+    text.into_any
+
+## Downloaded / downloading / missing pieces, squeezed into a fixed number of
+## segments.
+pub def PieceMap pieces:RwSignal[Array[u8]] -> ui.El
+  mut BINS: i64 = 240
+  block_val = do
+    mut p = pieces.get
+    if p.is_empty
+      return ().into_any
+    min_val = p.length
+    mut bins = if (BINS < min_val) == true then BINS else min_val
+    call_res = (0..bins).map fn (b)
+      mut lo = (b * p.length) / bins
+      max_val = ((b + 1) * p.length) / bins
+      max_val_2 = lo + 1
+      mut hi = if (max_val > max_val_2) == true then max_val else max_val_2
+      mut slice = p[lo:hi]
+      mut have = ((trunc_i64 (slice.filter (fn (x) = x == 2)).length) as f64) / ((trunc_i64 slice.length) as f64)
+      mut busy = slice.contains 1
+      mut cls = if (busy) == true then "seg busy" else "seg"
+      ui.Label text=""
+    call_res.into_any
+  ui.Column children=[ui.Label text="$block_val"]
+
+pub def tracker_status code:i64 -> (String, String)
+  match code
+    0 ->
+      ("Disabled", "muted")
+    1 ->
+      ("Not contacted yet", "muted")
+    2 ->
+      ("Working", "ok")
+    3 ->
+      ("Updating", "muted")
+    _ ->
+      ("Not working", "bad")
+
+pub def Trackers hash:String -> ui.El
+  mut ui = ui
+  mut vec_val: Array[Map[String, json.Json]] = []
+  mut list = leptos.RwSignal.new vec_val
+  mut h = hash
+  poll fn ()
+    mut h = h
+    if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/trackers?hash=$h"
+      list.set (a.filter_map (fn (v) = v.as_object))
+      ()
+    else
+      ()
+  mut h_add = hash
+  mut h_re = hash
+  _on_click80 = fn (_)
+    ui.dialog.set (Some (Dialog.AddTrackers h_add))
+  _on_click81 = fn (_) = ui.act "torrents/reannounce" [h_re] []
+  call_res = list.get.map fn (t)
+    mut url = s t "url"
+    mut pseudo = url.starts_with "** ["
+    mut (st, cls) = tracker_status (i t "status")
+    helper = fn (k:String)
+      scrutinee = i t k
+      match scrutinee
+        -1 -> "—"
+        _ ->
+          mut v = scrutinee
+          "$v"
+    mut n = helper
+    mut hash = hash
+    mut (u1, u2, u3) = (url, url, url)
+    branch_val = do
+      if (pseudo and true)
+        ""
+      else
+        ts_val = i t "tier"
+        "$ts_val"
+    arg_val = do
+      mut k: String = "num_peers"
+      scrutinee_2 = i t k
+      match scrutinee_2
+        -1 -> "—"
+        _ ->
+          mut v = scrutinee_2
+          "$v"
+    arg_val_2 = do
+      mut k: String = "num_seeds"
+      scrutinee_3 = i t k
+      match scrutinee_3
+        -1 -> "—"
+        _ ->
+          mut v = scrutinee_3
+          "$v"
+    arg_val_3 = do
+      mut k: String = "num_leeches"
+      scrutinee_4 = i t k
+      match scrutinee_4
+        -1 -> "—"
+        _ ->
+          mut v = scrutinee_4
+          "$v"
+    arg_val_4 = do
+      mut k: String = "num_downloaded"
+      scrutinee_5 = i t k
+      match scrutinee_5
+        -1 -> "—"
+        _ ->
+          mut v = scrutinee_5
+          "$v"
+    val = s t "msg"
+    helper_2 = fn ()
+      mut (h1, h2) = (hash, hash)
+      _on_click101 = fn (_) = copy_text u1
+      _on_click102 = fn (_)
+        mut new = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default "Tracker URL" u2).ok.flatten)
+        if let Some(mut new) = new.filter (fn (n) = (not n.trim.is_empty) and (n != u2))
+          mut (h, old) = (h1, u2)
+          task = fn ()
+            if let Err(mut e) = qapi.post "torrents/editTracker" [("hash", h), ("origUrl", old), ("newUrl", new)]
+              ctx.r_fail e
+              ()
+            else
+              ()
+          spawn task
+          ()
+        else
+          ()
+      _on_click106 = fn (_)
+        mut (h, u) = (h2, u3)
+        task_2 = fn ()
+          if let Err(mut e) = qapi.post "torrents/removeTrackers" [("hash", h), ("urls", u)]
+            ctx.r_fail e
+            ()
+          else
+            ()
+        spawn task_2
+        ()
+      ui.Column children=[ui.Button text="⧉" action="button:click", ui.Button text="✎" action="button:click", ui.Button text="×" action="button:click"]
+    block_val = do
+      mut (h1, h2) = (hash, hash)
+      _on_click110 = fn (_) = copy_text u1
+      _on_click111 = fn (_)
+        mut new = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default "Tracker URL" u2).ok.flatten)
+        if let Some(mut new) = new.filter (fn (n) = (not n.trim.is_empty) and (n != u2))
+          mut (h, old) = (h1, u2)
+          task_3 = fn ()
+            if let Err(mut e) = qapi.post "torrents/editTracker" [("hash", h), ("origUrl", old), ("newUrl", new)]
+              ctx.r_fail e
+              ()
+            else
+              ()
+          spawn task_3
+          ()
+        else
+          ()
+      _on_click115 = fn (_)
+        mut (h, u) = (h2, u3)
+        task_4 = fn ()
+          if let Err(mut e) = qapi.post "torrents/removeTrackers" [("hash", h), ("urls", u)]
+            ctx.r_fail e
+            ()
+          else
+            ()
+        spawn task_4
+        ()
+      ui.Column children=[ui.Button text="⧉" action="button:click", ui.Button text="✎" action="button:click", ui.Button text="×" action="button:click"]
+    val_2 = if ((not pseudo)) == true then Some block_val else None
+    ui.Column children=[ui.Column children=[ui.Label text="$url"], ui.Column children=[ui.Label text="$branch_val"], ui.Column children=[ui.Label text="$st"], ui.Column children=[ui.Label text="$arg_val"], ui.Column children=[ui.Label text="$arg_val_2"], ui.Column children=[ui.Label text="$arg_val_3"], ui.Column children=[ui.Label text="$arg_val_4"], ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2"]]
+  ui.Column children=[ui.Row children=[ui.Button text="Add trackers…" action="button:click", ui.Button text="Reannounce now" action="button:click"], ui.Column children=[ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="URL"], ui.Column children=[ui.Label text="Tier"], ui.Column children=[ui.Label text="Status"], ui.Column children=[ui.Label text="Peers"], ui.Column children=[ui.Label text="Seeds"], ui.Column children=[ui.Label text="Leeches"], ui.Column children=[ui.Label text="Downloaded"], ui.Column children=[ui.Label text="Message"], ui.Column children=[]]], ui.Column children=[ui.Label text="$call_res"]]]
+
+pub def flag cc:String -> String
+  call_res = (_ben_utf8_chars cc.to_upper).filter fn (c:String)
+    ch = c
+    ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90)
+  (call_res.map (fn (c:String) = (char.from_u32 (0x1F1E6 + ((trunc_u32 c) - 65))) ?? c)).string.join ""
+
+pub def Peers hash:String -> ui.El
+  mut ui = ui
+  mut vec_val: Array[(String, Map[String, json.Json])] = []
+  mut peers = leptos.RwSignal.new vec_val
+  mut h = hash
+  poll fn ()
+    mut h = h
+    if let Ok(mut data) = qapi.get "sync/torrentPeers?hash=$h&rid=0"
+      call_res = ((data.get "peers").and_then (fn (_jv:json.Json) = _jv.as_object)).map fn (m:Map[String, json.Json])
+        m.filter_map fn ((mut k, mut v))
+          v.as_object.map (fn (o:Map[String, json.Json]) = (k, o))
+      mut list: Array[(String, Map[String, json.Json])] = call_res ?? []
+      list.sort_by (fn (a, b) = (Some (if ((f b.1 "dl_speed") < (f a.1 "dl_speed")) == true then -1 else (if ((f b.1 "dl_speed") > (f a.1 "dl_speed")) == true then 1 else 0))) ?? 0)
+      peers.set list
+      ()
+    else
+      ()
+  mut h_add = hash
+  _on_click128 = fn (_)
+    ui.dialog.set (Some (Dialog.AddPeers h_add))
+  call_res_2 = peers.get.map fn ((mut addr, mut p))
+    mut (a1, a2) = (addr, addr)
+    val = flag (s p "country_code")
+    val_2 = s p "connection"
+    val_3 = s p "flags"
+    val_4 = s p "client"
+    val_5 = percent (f p "progress")
+    val_6 = speed (f p "dl_speed")
+    val_7 = speed (f p "up_speed")
+    val_8 = bytes (f p "downloaded")
+    val_9 = bytes (f p "uploaded")
+    val_10 = percent (f p "relevance")
+    _on_click139 = fn (_) = copy_text a1
+    _on_click140 = fn (_)
+      if confirm "Ban $a2 permanently?"
+        mut a = a2
+        task = fn ()
+          if let Err(mut e) = qapi.post "transfer/banPeers" [("peers", a)]
+            ctx.r_fail e
+            ()
+          else
+            ()
+        spawn task
+        ()
+      else
+        ()
+    ui.Column children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$addr"], ui.Column children=[ui.Label text="$val_2"], ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Label text="$val_4"], ui.Column children=[ui.Label text="$val_5"], ui.Column children=[ui.Label text="$val_6"], ui.Column children=[ui.Label text="$val_7"], ui.Column children=[ui.Label text="$val_8"], ui.Column children=[ui.Label text="$val_9"], ui.Column children=[ui.Label text="$val_10"], ui.Column children=[ui.Button text="⧉" action="button:click", ui.Button text="⛔" action="button:click"]]
+  ui.Column children=[ui.Row children=[ui.Button text="Add peers…" action="button:click", ui.Label text="${peers.with (fn (p) = p.length)} connected"], ui.Column children=[ui.Column children=[ui.Column children=[ui.Column children=[], ui.Column children=[ui.Label text="Address"], ui.Column children=[ui.Label text="Connection"], ui.Column children=[ui.Label text="Flags"], ui.Column children=[ui.Label text="Client"], ui.Column children=[ui.Label text="Progress"], ui.Column children=[ui.Label text="Down"], ui.Column children=[ui.Label text="Up"], ui.Column children=[ui.Label text="Downloaded"], ui.Column children=[ui.Label text="Uploaded"], ui.Column children=[ui.Label text="Relevance"], ui.Column children=[]]], ui.Column children=[ui.Label text="$call_res_2"]]]
+
+pub def WebSeeds hash:String -> ui.El
+  mut vec_val: Array[String] = []
+  mut seeds = leptos.RwSignal.new vec_val
+  mut h = hash
+  helper = fn (h:String)
+    if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/webseeds?hash=$h"
+      call_res = a.filter_map fn (v)
+        ((v.get "url").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+      seeds.set call_res
+      ()
+    else
+      ()
+  poll fn ()
+    do
+      mut h: String = h
+      if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/webseeds?hash=$h"
+        call_res_2 = a.filter_map fn (v)
+          ((v.get "url").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+        seeds.set call_res_2
+        ()
+      else
+        ()
+  mut h_add = hash
+  _on_click151 = fn (_)
+    mut url = web_sys.window.and_then (fn (w) = (w.prompt_with_message "Web seed URL").ok.flatten)
+    if let Some(mut url) = url.filter (fn (u) = not u.trim.is_empty)
+      mut h = h_add
+      task = fn ()
+        if let Err(mut e) = qapi.post "torrents/addWebSeeds" [("hash", h), ("urls", url)]
+          ctx.r_fail e
+          ()
+        else
+          ()
+      spawn task
+      ()
+    else
+      ()
+  block_val = do
+    mut list = seeds.get
+    if list.is_empty
+      return (ui.Column children=[ui.Label text="No web seeds (HTTP sources)."]).into_any
+    call_res_3 = list.map fn (u)
+      mut (u1, u2, u3) = (u, u, u)
+      mut (h1, h2) = (hash, hash)
+      _on_click155 = fn (_) = copy_text u1
+      _on_click156 = fn (_)
+        mut new = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default "Web seed URL" u2).ok.flatten)
+        if let Some(mut new) = new.filter (fn (n) = not n.trim.is_empty)
+          mut (h, old) = (h1, u2)
+          task_2 = fn ()
+            if let Err(mut e) = qapi.post "torrents/editWebSeed" [("hash", h), ("origUrl", old), ("newUrl", new)]
+              ctx.r_fail e
+              ()
+            else
+              ()
+          spawn task_2
+          ()
+        else
+          ()
+      _on_click160 = fn (_)
+        mut (h, u) = (h2, u3)
+        task_3 = fn ()
+          if let Err(mut e) = qapi.post "torrents/removeWebSeeds" [("hash", h), ("urls", u)]
+            ctx.r_fail e
+            ()
+          else
+            ()
+        spawn task_3
+        ()
+      ui.Column children=[ui.Label text="$u", ui.Button text="⧉" action="button:click", ui.Button text="✎" action="button:click", ui.Button text="×" action="button:click"]
+    call_res_3.into_any
+  ui.Column children=[ui.Row children=[ui.Button text="Add web seed…" action="button:click"], ui.Column children=[ui.Label text="$block_val"]]
+
+## qBittorrent's file priorities.
+pub const PRIORITIES: Array[(i64, String)] = [(0, "Don't download"), (1, "Normal"), (6, "High"), (7, "Maximum")]
+pub struct FileRow
+  pub index: i64
+  pub name: String
+  pub size: f64
+  pub progress: f64
+  pub priority: i64
+  pub availability: f64
+
+pub def Content hash:String -> ui.El
+  mut vec_val: Array[FileRow] = []
+  mut files = leptos.RwSignal.new vec_val
+  mut filter = leptos.RwSignal.new ""
+  mut collapsed = leptos.RwSignal.new (Set {})
+  mut h = hash
+  poll fn ()
+    mut h = h
+    if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/files?hash=$h"
+      files.set ((a.filter_map (fn (_jv:json.Json) = _jv.as_object)).map (fn (o) = FileRow { index: i o "index", name: s o "name", size: f o "size", progress: f o "progress", priority: i o "priority", availability: f o "availability" }))
+      ()
+    else
+      ()
+  mut set_prio = do
+    mut hash = hash
+    fn (ids:Array[i64], prio:i64)
+      mut h = hash
+      files.update fn (inout fs)
+        for _f in fs
+          mut f = _f
+          if ids.contains f.index
+            f.priority = prio
+      task = fn ()
+        mut ids = (ids.map i64.to_string).join "|"
+        if let Err(mut e) = qapi.post "torrents/filePrio" [("hash", h), ("id", ids), ("priority", "$prio")]
+          ctx.r_fail e
+          ()
+        else
+          ()
+      spawn task
+      ()
+  mut rename = do
+    mut hash = hash
+    fn (path:String, folder:bool)
+      mut leaf = (path.rsplit "/").next ?? path
+      let Some(mut new_leaf) = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default (if (folder) == true then "Folder name" else "File name") leaf).ok.flatten) else
+        return ()
+      if new_leaf.trim.is_empty or (new_leaf == leaf)
+        return ()
+      mut new_path = do
+        split_src = path
+        delim = "/"
+        split_idx = str_rfind split_src delim
+        scrutinee = if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+        mut matched = false
+        mut match_result: Option[String] = None
+        if not matched
+          if (scrutinee.is_some)
+            mut dir = ((scrutinee.unwrap)).0
+            matched = true
+            match_result = Some ("$dir/$new_leaf")
+        if not matched
+          if (scrutinee.is_none)
+            matched = true
+            match_result = Some (new_leaf)
+        match_result.unwrap
+      mut h = hash
+      task_2 = fn ()
+        mut r = qapi.post (if (folder) == true then "torrents/renameFolder" else "torrents/renameFile") [("hash", h), ("oldPath", path), ("newPath", new_path)]
+        if let Err(mut e) = r
+          ctx.r_fail e
+          ()
+        else
+          ()
+      spawn task_2
+      ()
+  _on_input182 = fn (ev)
+    filter.set (event_target_value ev)
+  _on_click183 = do
+    mut sp = set_prio
+    fn (_)
+      call_res = files.with_untracked fn (f)
+        f.map (fn (x) = x.index)
+      sp call_res 1
+  _on_click186 = do
+    mut sp = set_prio
+    fn (_)
+      call_res_2 = files.with_untracked fn (f)
+        f.map (fn (x) = x.index)
+      sp call_res_2 0
+  block_val = do
+    mut q = filter.get.to_lower
+    mut all = files.get
+    mut shown: Array[FileRow] = all.filter (fn (f) = q.is_empty or (f.name.to_lower.contains q))
+    mut seen = Set {}
+    mut rows = []
+    for file in shown
+      mut parts: Array[String] = file.name.split "/"
+      mut hidden = false
+      for d in 1..parts.length
+        mut folder = parts[:d].join "/"
+        if (hidden and true)
+          break
+        if seen.insert folder
+          mut inside: Array[FileRow] = all.filter (fn (f) = f.name.starts_with "$folder/")
+          mut ids: Array[i64] = inside.map (fn (f:FileRow) = f.index)
+          mut size: f64 = (inside.map (fn (f:FileRow) = f.size)).sum
+          mut done: f64 = (inside.map (fn (f:FileRow) = f.size * f.progress)).sum
+          mut prio = if (inside.all (fn (f:FileRow) = f.priority == inside[0].priority)) == true then inside[0].priority else -1
+          mut is_collapsed = collapsed.with (fn (c) = c.contains folder)
+          mut (fd1, fd2) = (folder, folder)
+          mut sp = set_prio
+          mut rn = rename
+          _on_click189 = fn (_)
+            collapsed.update fn (inout c)
+              if not (c.remove fd1)
+                c.insert fd1
+                ()
+              else
+                ()
+          _on_dblclick191 = fn (_) = rn fd2 true
+          val = bytes size
+          val_2 = percent (if (size > 0.0) == true then (done / size) else 0.0)
+          val_3 = bytes (size - done)
+          rows.push (ui.Column children=[ui.Column children=[ui.Button text=(if (is_collapsed) == true then "▸" else "▾") action="button:click", ui.Label text="📁 ${parts[d - 1]}"], ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2"], ui.Column children=[PrioritySelect value=prio on_change=(leptos.Callback.new (fn (p) = sp ids p))], ui.Column children=[ui.Label text="$val_3"], ui.Column children=[]]).into_any
+        if collapsed.with (fn (c) = c.contains (parts[:d].join "/"))
+          hidden = true
+      if (hidden and true)
+        continue
+      mut depth = parts.length - 1
+      mut idx = file.index
+      mut sp = set_prio
+      mut rn = rename
+      mut path = file.name
+      _on_dblclick195 = fn (_) = rn path false
+      val_4 = parts.last ?? ""
+      val_5 = bytes file.size
+      val_6 = bytes (file.size * (1.0 - file.progress))
+      val_7 = if (file.availability < 0.0) == true then "—" else "${_ben_fmt_float file.availability 2}"
+      rows.push (ui.Column children=[ui.Column children=[ui.Label text="$val_4"], ui.Column children=[ui.Label text="$val_5"], ui.Column children=[ui.Row children=[ui.Column children=[], ui.Label text="${percent file.progress}"]], ui.Column children=[PrioritySelect value=file.priority on_change=(leptos.Callback.new (fn (p) = sp [idx] p))], ui.Column children=[ui.Label text="$val_6"], ui.Column children=[ui.Label text="$val_7"]]).into_any
+    rows
+  ui.Column children=[ui.Row children=[ui.TextField text=filter.get placeholder="Filter files…" action="input:input", ui.Button text="All" action="button:click", ui.Button text="None" action="button:click"], ui.Column children=[ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="Name"], ui.Column children=[ui.Label text="Size"], ui.Column children=[ui.Label text="Progress"], ui.Column children=[ui.Label text="Priority"], ui.Column children=[ui.Label text="Remaining"], ui.Column children=[ui.Label text="Availability"]]], ui.Column children=[ui.Label text="$block_val"]]]
+
+pub def PrioritySelect value:i64 on_change:Callback[i64] -> ui.El
+  _on_change201 = fn (ev)
+    parsed = (event_target_value ev).parse[i64]
+    if let Ok(mut p) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+      on_change.run p
+    else
+      ()
+  ui.ComboBox action="select:change"

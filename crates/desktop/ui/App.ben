@@ -1,0 +1,202 @@
+## Auto-ported QML Singleton `App` from App.qml via ben-port v3.
+import ui
+import string
+import json
+import fs
+import Async
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct AppState
+  pub m: json.Json
+  pub watchRev: i64
+  pub watchSince: json.Json
+  pub following: bool
+  pub role: String
+  pub toaster: json.Json
+  pub keyGuider: json.Json
+
+pub static mut _sg_m: json.Json = json.null_val
+pub static mut _sg_set_m: bool = false
+pub def set_m v:json.Json -> ()
+  _sg_m = v
+  _sg_set_m = true
+
+pub def m -> json.Json
+  if _sg_set_m
+    return _sg_m
+  _sg_m = json.null_val
+  _sg_set_m = true
+  return _sg_m
+
+pub static mut _sg_watchRev: i64 = 0
+pub static mut _sg_set_watchRev: bool = false
+pub def set_watchRev v:i64 -> ()
+  _sg_watchRev = v
+  _sg_set_watchRev = true
+
+pub def watchRev -> i64
+  if _sg_set_watchRev
+    return _sg_watchRev
+  _sg_watchRev = 0
+  _sg_set_watchRev = true
+  return _sg_watchRev
+
+pub static mut _sg_watchSince: json.Json = json.null_val
+pub static mut _sg_set_watchSince: bool = false
+pub def set_watchSince v:json.Json -> ()
+  _sg_watchSince = v
+  _sg_set_watchSince = true
+
+pub def watchSince -> json.Json
+  if _sg_set_watchSince
+    return _sg_watchSince
+  _sg_watchSince = json.null_val
+  _sg_set_watchSince = true
+  return _sg_watchSince
+
+pub static mut _sg_following: bool = false
+pub static mut _sg_set_following: bool = false
+pub def set_following v:bool -> ()
+  _sg_following = v
+  _sg_set_following = true
+
+pub def following -> bool
+  if _sg_set_following
+    return _sg_following
+  _sg_following = false
+  _sg_set_following = true
+  return _sg_following
+
+pub static mut _sg_role: String = ""
+pub static mut _sg_set_role: bool = false
+pub def set_role v:String -> ()
+  _sg_role = v
+  _sg_set_role = true
+
+pub def role -> String
+  if _sg_set_role
+    return _sg_role
+  _sg_role = ""
+  _sg_set_role = true
+  return _sg_role
+
+pub static mut _sg_toaster: json.Json = json.null_val
+pub static mut _sg_set_toaster: bool = false
+pub def set_toaster v:json.Json -> ()
+  _sg_toaster = v
+  _sg_set_toaster = true
+
+pub def toaster -> json.Json
+  if _sg_set_toaster
+    return _sg_toaster
+  _sg_toaster = json.null_val
+  _sg_set_toaster = true
+  return _sg_toaster
+
+pub static mut _sg_keyGuider: json.Json = json.null_val
+pub static mut _sg_set_keyGuider: bool = false
+pub def set_keyGuider v:json.Json -> ()
+  _sg_keyGuider = v
+  _sg_set_keyGuider = true
+
+pub def keyGuider -> json.Json
+  if _sg_set_keyGuider
+    return _sg_keyGuider
+  _sg_keyGuider = json.null_val
+  _sg_set_keyGuider = true
+  return _sg_keyGuider
+
+pub def followWatch -> ()
+  if ((_sg_following or (not (_sg_m.is_truthy))) or (not ((_sg_m.get "signedIn").is_truthy)))
+    return ()
+  _sg_following = true
+  _sg_following
+  pollWatch
+
+pub def pollWatch -> ()
+  if ((not (_sg_m.is_truthy)) or (not ((_sg_m.get "signedIn").is_truthy)))
+    _sg_following = false
+    _sg_following
+    _sg_watchSince = json.null_val
+    _sg_watchSince
+    return ()
+  path = "/api/watch/changes${((if (((_sg_watchSince.to_str) == "")) == true then "" else "?since=${(_sg_watchSince.to_str)}"))}"
+  mut _qcb0 = fn (r)
+    if (((_sg_watchSince.to_str) != "") and ((r.get "rev") != _sg_watchSince))
+      _sg_watchRev += 1
+      _sg_watchRev
+    _sg_watchSince = (r.get "rev")
+    _sg_watchSince
+    pollWatch
+  Async.get _sg_m path _qcb0 (fn () = watchRetry.start)
+
+pub def toast msg:String="" isError:String="" -> ()
+  if (_sg_toaster.is_truthy)
+    _sg_toaster msg (isError == true)
+
+pub def keyGuide service:String="" done:json.Json=json.null_val -> ()
+  if (_sg_keyGuider.is_truthy)
+    _sg_keyGuider service done
+
+pub def size b_in:f64=0.0 -> String
+  mut b = b_in
+  b = b
+  b
+  if (b >= 1.0e12)
+    return "${(_ben_fmt_float ((b / 1.0e12)) 1)} TB"
+  if (b >= 1.0e9)
+    return "${(_ben_fmt_float ((b / 1.0e9)) 1)} GB"
+  if (b >= 1.0e6)
+    return "${((trunc_i32 (((b / 1.0e6)) + 0.5)) as i64)} MB"
+  return "${((trunc_i32 (((b / 1.0e3)) + 0.5)) as i64)} KB"
+
+pub def img src:String="" w:String="" -> json.Json
+  return (if (((not src.is_empty) and (_sg_m.is_truthy))) == true then json.null_val else json.null_val)
+
+pub def clock s_in:f64=0.0 -> String
+  mut s = s_in
+  s = (((if (0 > ((trunc_i32 s) as i64)) == true then 0 else ((trunc_i32 s) as i64))) as f64)
+  s
+  h = ((trunc_i32 (s / 3600.0)) as i64)
+  mi = (((trunc_i32 (s / 60.0)) as i64) % 60)
+  se = (s % 60)
+  mut two = (fn (n) = "${((if (((n.to_i64) < 10)) == true then "0" else ""))}${(n.to_str)}")
+  return (if ((h > 0)) == true then "${h}:${()}:${()}" else "${mi}:${()}")
+
+pub def duration min_in:f64=0.0 -> String
+  mut min = min_in
+  min = ((((trunc_i32 ((min) + 0.5)) as i64)) as f64)
+  min
+  if (min <= 0.0)
+    return ""
+  return (if ((min >= 60.0)) == true then ("${((trunc_i32 (min / 60.0)) as i64)} h ${((if (((min % 60) != 0)) == true then "${((min % 60))} min" else ""))}") else "${min} min")
+
+pub def episodeCode s:i64=0 e:i64=0 -> String
+  return "S${((if ((s < 10)) == true then "0" else ""))}${s}E${((if ((e < 10)) == true then "0" else ""))}${e}"

@@ -1,0 +1,624 @@
+## Auto-ported from options.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import fs
+import path
+import leptos
+import qapi
+from lib import ctx
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub enum Kind
+  Bool
+  ## Whole number with limits and unit.
+  Int(i64, i64, String)
+  ## Bytes per second shown as KiB/s.
+  Speed
+  ## Bytes shown as MiB.
+  Mib
+  Float
+  Text
+  Password
+  Path
+  ## One entry per line (stored with \n).
+  Lines
+  ## Number stored, chosen from labels.
+  NumChoice(Array[(i64, String)])
+  ## Text stored, chosen from labels.
+  TextChoice(Array[(String, String)])
+  ## Network interface (filled from qBittorrent).
+  Interface
+  ## Read-only.
+  Info
+
+pub struct Field
+  pub key: String
+  pub label: String
+  pub help: String
+  pub kind: Kind
+  ## Shown only while this boolean preference is on.
+  pub when: Option[String]
+
+pub const def f key:String label:String kind:Kind -> Field
+  Field { key: key, label: label, help: "", kind: kind, when: None }
+
+pub const def fh key:String label:String help:String kind:Kind -> Field
+  Field { key: key, label: label, help: help, kind: kind, when: None }
+
+pub const def fw key:String label:String kind:Kind when:String -> Field
+  Field { key: key, label: label, help: "", kind: kind, when: Some when }
+
+pub const N: i64 = 9223372036854775807
+pub const DAYS: Array[(i64, String)] = [(0, "Every day"), (1, "Weekdays"), (2, "Weekends"), (3, "Monday"), (4, "Tuesday"), (5, "Wednesday"), (6, "Thursday"), (7, "Friday"), (8, "Saturday"), (9, "Sunday")]
+pub const SECTIONS: Array[(String, Array[Field])] = [("Downloads", [fh "torrent_content_layout" "Content layout" "How files are placed when a torrent is added" (Kind.TextChoice [("Original", "As the torrent has it"), ("Subfolder", "Always in a subfolder"), ("NoSubfolder", "Never in a subfolder")]), f "add_to_top_of_queue" "Add to the top of the queue" Kind.Bool, f "add_stopped_enabled" "Add torrents stopped" Kind.Bool, fh "torrent_stop_condition" "Stop when" "Stop new torrents automatically at this point" (Kind.TextChoice [("None", "Never"), ("MetadataReceived", "The file list arrives"), ("FilesChecked", "Files are checked")]), fh "merge_trackers" "Merge trackers of duplicates" "Adding a torrent you already have adds its trackers to the existing one" Kind.Bool, f "auto_delete_mode" "Delete .torrent files afterwards" (Kind.NumChoice [(0, "Never"), (1, "If added"), (2, "Always")]), f "preallocate_all" "Reserve disk space for all files" Kind.Bool, f "incomplete_files_ext" "Add .!qB to incomplete files" Kind.Bool, f "use_unwanted_folder" "Keep skipped files in an .unwanted folder" Kind.Bool, fh "auto_tmm_enabled" "Default torrent management" "Automatic: the category decides where files go" (Kind.NumChoice [(0, "Manual"), (1, "Automatic")]), fh "torrent_changed_tmm_enabled" "When a torrent's category changes" "" (Kind.NumChoice [(1, "Move its files"), (0, "Switch it to manual")]), fh "save_path_changed_tmm_enabled" "When the default save path changes" "" (Kind.NumChoice [(1, "Move affected torrents"), (0, "Switch them to manual")]), fh "category_changed_tmm_enabled" "When a category's save path changes" "" (Kind.NumChoice [(1, "Move affected torrents"), (0, "Switch them to manual")]), f "use_category_paths_in_manual_mode" "Use subcategory folders in manual mode" Kind.Bool, f "save_path" "Default save path" Kind.Path, f "temp_path_enabled" "Keep incomplete torrents elsewhere" Kind.Bool, fw "temp_path" "Incomplete torrents folder" Kind.Path "temp_path_enabled", fh "export_dir" "Copy .torrent files to" "Empty: don't" Kind.Path, fh "export_dir_fin" "Copy .torrent files of finished downloads to" "Empty: don't" Kind.Path, fh "scan_dirs" "Watched folders" "One per line: folder => where to save (\"default\" for the default save path). Torrent files dropped there are added." Kind.Lines, f "excluded_file_names_enabled" "Skip files by name" Kind.Bool, Field { key: "excluded_file_names", label: "File names to skip", help: "One pattern per line, e.g. *.exe or sample.*", kind: Kind.Lines, when: Some "excluded_file_names_enabled" }, f "mail_notification_enabled" "Email when a download finishes" Kind.Bool, fw "mail_notification_sender" "From" Kind.Text "mail_notification_enabled", fw "mail_notification_email" "To" Kind.Text "mail_notification_enabled", fw "mail_notification_smtp" "SMTP server" Kind.Text "mail_notification_enabled", fw "mail_notification_ssl_enabled" "Use SSL" Kind.Bool "mail_notification_enabled", fw "mail_notification_auth_enabled" "Server needs a login" Kind.Bool "mail_notification_enabled", fw "mail_notification_username" "SMTP user name" Kind.Text "mail_notification_auth_enabled", fw "mail_notification_password" "SMTP password" Kind.Password "mail_notification_auth_enabled", f "autorun_on_torrent_added_enabled" "Run a program when a torrent is added" Kind.Bool, Field { key: "autorun_on_torrent_added_program", label: "Program", help: "%N name, %L category, %G tags, %F content path, %R root, %D save path, %C files, %Z size, %T tracker, %I hash v1, %J hash v2, %K ID", kind: Kind.Text, when: Some "autorun_on_torrent_added_enabled" }, f "autorun_enabled" "Run a program when a torrent finishes" Kind.Bool, Field { key: "autorun_program", label: "Program", help: "Same placeholders as above", kind: Kind.Text, when: Some "autorun_enabled" }]), ("Connection", [f "bittorrent_protocol" "Peer protocol" (Kind.NumChoice [(0, "TCP and µTP"), (1, "TCP"), (2, "µTP")]), fh "listen_port" "Listening port" "Kept equal to the VPN's forwarded port by the port updater; changes here are overwritten." (Kind.Int 0 65535 ""), f "random_port" "Pick a random port at each start" Kind.Bool, fh "upnp" "UPnP / NAT-PMP port forwarding" "Not useful inside the VPN" Kind.Bool, f "ssl_enabled" "SSL torrents" Kind.Bool, fw "ssl_listen_port" "SSL port" (Kind.Int 0 65535 "") "ssl_enabled", fh "max_connec" "Connections in total" "-1 for no limit" (Kind.Int -1 N ""), fh "max_connec_per_torrent" "Connections per torrent" "-1 for no limit" (Kind.Int -1 N ""), fh "max_uploads" "Upload slots in total" "-1 for no limit" (Kind.Int -1 N ""), fh "max_uploads_per_torrent" "Upload slots per torrent" "-1 for no limit" (Kind.Int -1 N ""), f "i2p_enabled" "I2P (experimental)" Kind.Bool, fw "i2p_address" "I2P host" Kind.Text "i2p_enabled", fw "i2p_port" "I2P port" (Kind.Int 0 65535 "") "i2p_enabled", fw "i2p_mixed_mode" "Mixed mode" Kind.Bool "i2p_enabled", fw "i2p_inbound_quantity" "Inbound tunnels" (Kind.Int 1 16 "") "i2p_enabled", fw "i2p_outbound_quantity" "Outbound tunnels" (Kind.Int 1 16 "") "i2p_enabled", fw "i2p_inbound_length" "Inbound tunnel length" (Kind.Int 0 7 "") "i2p_enabled", fw "i2p_outbound_length" "Outbound tunnel length" (Kind.Int 0 7 "") "i2p_enabled", fh "proxy_type" "Proxy" "qBittorrent is already inside the VPN; a proxy is rarely needed" (Kind.TextChoice [("None", "None"), ("SOCKS4", "SOCKS4"), ("SOCKS5", "SOCKS5"), ("HTTP", "HTTP")]), f "proxy_ip" "Proxy host" Kind.Text, f "proxy_port" "Proxy port" (Kind.Int 0 65535 ""), f "proxy_auth_enabled" "Proxy needs a login" Kind.Bool, fw "proxy_username" "Proxy user name" Kind.Text "proxy_auth_enabled", fw "proxy_password" "Proxy password" Kind.Password "proxy_auth_enabled", f "proxy_hostname_lookup" "Look up host names through the proxy" Kind.Bool, f "proxy_bittorrent" "Use the proxy for BitTorrent" Kind.Bool, f "proxy_peer_connections" "Use the proxy for peer connections" Kind.Bool, f "proxy_rss" "Use the proxy for RSS" Kind.Bool, f "proxy_misc" "Use the proxy for everything else" Kind.Bool, f "ip_filter_enabled" "IP filter" Kind.Bool, fw "ip_filter_path" "Filter file (.dat, .p2p, .p2b)" Kind.Path "ip_filter_enabled", fw "ip_filter_trackers" "Apply to trackers" Kind.Bool "ip_filter_enabled", fh "banned_IPs" "Banned addresses" "One per line" Kind.Lines]), ("Speed", [fh "dl_limit" "Download limit" "0 for no limit" Kind.Speed, fh "up_limit" "Upload limit" "0 for no limit" Kind.Speed, fh "alt_dl_limit" "Alternative download limit" "Used while the turtle is on" Kind.Speed, fh "alt_up_limit" "Alternative upload limit" "Used while the turtle is on" Kind.Speed, f "limit_utp_rate" "Apply limits to µTP" Kind.Bool, f "limit_tcp_overhead" "Count protocol overhead in limits" Kind.Bool, f "limit_lan_peers" "Apply limits to the local network" Kind.Bool, fh "scheduler_enabled" "Use the alternative limits on a schedule" "Matinee's download windows replace this once you set them" Kind.Bool, fw "schedule_from_hour" "From hour" (Kind.Int 0 23 "") "scheduler_enabled", fw "schedule_from_min" "From minute" (Kind.Int 0 59 "") "scheduler_enabled", fw "schedule_to_hour" "To hour" (Kind.Int 0 23 "") "scheduler_enabled", fw "schedule_to_min" "To minute" (Kind.Int 0 59 "") "scheduler_enabled", fw "scheduler_days" "On" (Kind.NumChoice DAYS) "scheduler_enabled"]), ("BitTorrent", [f "dht" "DHT (find peers without trackers)" Kind.Bool, f "pex" "Peer exchange" Kind.Bool, f "lsd" "Local peer discovery" Kind.Bool, f "encryption" "Encryption" (Kind.NumChoice [(0, "Allow"), (1, "Require"), (2, "Disable")]), f "anonymous_mode" "Anonymous mode" Kind.Bool, f "max_active_checking_torrents" "Torrents checking at once" (Kind.Int 1 N ""), f "queueing_enabled" "Queue torrents" Kind.Bool, fw "max_active_downloads" "Active downloads" (Kind.Int -1 N "") "queueing_enabled", fw "max_active_uploads" "Active uploads" (Kind.Int -1 N "") "queueing_enabled", fw "max_active_torrents" "Active torrents" (Kind.Int -1 N "") "queueing_enabled", fw "dont_count_slow_torrents" "Don't count slow torrents" Kind.Bool "queueing_enabled", fw "slow_torrent_dl_rate_threshold" "Slow download below (KiB/s)" (Kind.Int 0 N "KiB/s") "dont_count_slow_torrents", fw "slow_torrent_ul_rate_threshold" "Slow upload below (KiB/s)" (Kind.Int 0 N "KiB/s") "dont_count_slow_torrents", fw "slow_torrent_inactive_timer" "After (seconds)" (Kind.Int 0 N "s") "dont_count_slow_torrents", f "max_ratio_enabled" "Stop seeding at ratio" Kind.Bool, fw "max_ratio" "Ratio" Kind.Float "max_ratio_enabled", f "max_seeding_time_enabled" "Stop seeding after" Kind.Bool, fw "max_seeding_time" "Minutes" (Kind.Int 0 N "min") "max_seeding_time_enabled", f "max_inactive_seeding_time_enabled" "Stop seeding after being inactive for" Kind.Bool, fw "max_inactive_seeding_time" "Minutes" (Kind.Int 0 N "min") "max_inactive_seeding_time_enabled", fh "max_ratio_act" "Then" "Keep it on Stop: Matinee's cleanup decides what gets deleted" (Kind.NumChoice [(0, "Stop the torrent"), (1, "Remove the torrent"), (2, "Super seed"), (3, "Remove the torrent and its files")]), f "add_trackers_enabled" "Add these trackers to new torrents" Kind.Bool, fw "add_trackers" "Trackers" Kind.Lines "add_trackers_enabled", f "add_trackers_from_url_enabled" "Add trackers from a list online" Kind.Bool, fw "add_trackers_url" "List URL" Kind.Text "add_trackers_from_url_enabled", fw "add_trackers_url_list" "Fetched list" Kind.Info "add_trackers_from_url_enabled"]), ("RSS", [f "rss_processing_enabled" "Fetch RSS feeds" Kind.Bool, fw "rss_refresh_interval" "Refresh every" (Kind.Int 1 N "min") "rss_processing_enabled", fw "rss_fetch_delay" "Wait between feeds on one site" (Kind.Int 0 N "s") "rss_processing_enabled", fw "rss_max_articles_per_feed" "Articles kept per feed" (Kind.Int 1 N "") "rss_processing_enabled", f "rss_auto_downloading_enabled" "Download automatically with rules" Kind.Bool, f "rss_download_repack_proper_episodes" "Download REPACK/PROPER episodes again" Kind.Bool, fh "rss_smart_episode_filters" "Smart episode filters" "Regular expressions, one per line" Kind.Lines]), ("Web UI", [Field { key: "web_ui_max_auth_fail_count", label: "Ban after this many failed logins", help: "", kind: Kind.Int 1 N "", when: None }, f "web_ui_ban_duration" "Ban for" (Kind.Int 1 N "s"), f "web_ui_session_timeout" "Session timeout" (Kind.Int 1 N "s"), f "web_ui_clickjacking_protection_enabled" "Clickjacking protection" Kind.Bool, f "web_ui_csrf_protection_enabled" "CSRF protection" Kind.Bool, f "web_ui_secure_cookie_enabled" "Secure cookie" Kind.Bool, f "web_ui_host_header_validation_enabled" "Check the Host header" Kind.Bool, fw "web_ui_domain_list" "Allowed domains" Kind.Text "web_ui_host_header_validation_enabled", f "web_ui_use_custom_http_headers_enabled" "Extra HTTP headers" Kind.Bool, fw "web_ui_custom_http_headers" "Headers" Kind.Lines "web_ui_use_custom_http_headers_enabled", f "web_ui_reverse_proxy_enabled" "Behind a reverse proxy" Kind.Bool, fw "web_ui_reverse_proxies_list" "Trusted proxies" Kind.Text "web_ui_reverse_proxy_enabled", f "alternative_webui_enabled" "Alternative web UI" Kind.Bool, fw "alternative_webui_path" "Its folder" Kind.Path "alternative_webui_enabled", f "dyndns_enabled" "Update a dynamic DNS name" Kind.Bool, fw "dyndns_service" "Service" (Kind.NumChoice [(0, "DynDNS"), (1, "No-IP")]) "dyndns_enabled", fw "dyndns_domain" "Domain" Kind.Text "dyndns_enabled", fw "dyndns_username" "User name" Kind.Text "dyndns_enabled", fw "dyndns_password" "Password" Kind.Password "dyndns_enabled"]), ("Logging and behavior", [f "file_log_enabled" "Write a log file" Kind.Bool, fw "file_log_path" "Log folder" Kind.Path "file_log_enabled", fw "file_log_backup_enabled" "Start a new file after" Kind.Bool "file_log_enabled", fw "file_log_max_size" "Size (KiB)" (Kind.Int 1 N "KiB") "file_log_backup_enabled", fw "file_log_delete_old" "Delete old logs" Kind.Bool "file_log_enabled", fw "file_log_age" "Older than" (Kind.Int 1 N "") "file_log_delete_old", fw "file_log_age_type" "Unit" (Kind.NumChoice [(0, "Days"), (1, "Months"), (2, "Years")]) "file_log_delete_old", f "performance_warning" "Log performance warnings" Kind.Bool, f "confirm_torrent_recheck" "Ask before rechecking" Kind.Bool, f "confirm_torrent_deletion" "Ask before removing" Kind.Bool, f "delete_torrent_content_files" "Also delete files by default when removing" Kind.Bool, f "status_bar_external_ip" "Show the external IP (qBittorrent's own UI)" Kind.Bool, fh "locale" "qBittorrent's language" "For qBittorrent's own UI and logs" Kind.Text]), ("Advanced", [f "resume_data_storage_type" "Resume data storage" (Kind.TextChoice [("Legacy", "Fastresume files"), ("SQLite", "SQLite database (experimental)")]), f "torrent_content_remove_option" "Removing files" (Kind.TextChoice [("Delete", "Delete them"), ("MoveToTrash", "Move them to the trash")]), f "memory_working_set_limit" "Memory limit" (Kind.Int 1 N "MiB"), fh "current_network_interface" "Network interface" "Must stay tun0 (the VPN) so a dropped tunnel stops traffic; Matinee's status page warns otherwise" Kind.Interface, f "current_interface_address" "Address to bind (empty: all)" Kind.Text, f "save_resume_data_interval" "Save resume data every" (Kind.Int 0 N "min"), f "save_statistics_interval" "Save statistics every" (Kind.Int 0 N "min"), f "torrent_file_size_limit" ".torrent file size limit" Kind.Mib, f "recheck_completed_torrents" "Recheck torrents when they finish" Kind.Bool, f "app_instance_name" "Instance name" Kind.Text, fh "refresh_interval" "Refresh every" "How often the torrent list updates (ms)" (Kind.Int 500 N "ms"), f "resolve_peer_countries" "Show peer countries" Kind.Bool, f "resolve_peer_host_names" "Resolve peer host names" Kind.Bool, f "reannounce_when_address_changed" "Reannounce when the address changes" Kind.Bool, f "enable_embedded_tracker" "Embedded tracker" Kind.Bool, fw "embedded_tracker_port" "Tracker port" (Kind.Int 0 65535 "") "enable_embedded_tracker", fw "embedded_tracker_port_forwarding" "Forward its port" Kind.Bool "enable_embedded_tracker", f "mark_of_the_web" "Mark downloaded files (Windows/macOS)" Kind.Bool, f "ignore_ssl_errors" "Ignore SSL errors" Kind.Bool, f "python_executable_path" "Python (for search plugins)" Kind.Path, f "bdecode_depth_limit" "Bdecode depth limit" (Kind.Int 0 N ""), f "bdecode_token_limit" "Bdecode token limit" (Kind.Int 0 N ""), f "async_io_threads" "Async I/O threads" (Kind.Int 1 1024 ""), f "hashing_threads" "Hashing threads" (Kind.Int 1 1024 ""), f "file_pool_size" "File pool size" (Kind.Int 1 N ""), f "checking_memory_use" "Memory for checking" (Kind.Int 1 1024 "MiB"), fh "disk_cache" "Disk cache" "-1 automatic, 0 off" (Kind.Int -1 N "MiB"), f "disk_cache_ttl" "Disk cache expiry" (Kind.Int 1 N "s"), f "disk_queue_size" "Disk queue size" (Kind.Int 1 N "bytes"), f "disk_io_type" "Disk I/O" (Kind.NumChoice [(0, "Default"), (1, "Memory-mapped"), (2, "POSIX")]), f "disk_io_read_mode" "Disk reads" (Kind.NumChoice [(0, "Through the OS cache"), (1, "Bypass the OS cache")]), f "disk_io_write_mode" "Disk writes" (Kind.NumChoice [(0, "Through the OS cache"), (1, "Bypass the OS cache"), (2, "Write-through")]), f "enable_coalesce_read_write" "Coalesce reads and writes" Kind.Bool, f "enable_piece_extent_affinity" "Piece extent affinity" Kind.Bool, f "enable_upload_suggestions" "Send upload piece suggestions" Kind.Bool, f "send_buffer_watermark" "Send buffer watermark" (Kind.Int 1 N "KiB"), f "send_buffer_low_watermark" "Send buffer low watermark" (Kind.Int 1 N "KiB"), f "send_buffer_watermark_factor" "Send buffer watermark factor" (Kind.Int 1 N "%"), f "connection_speed" "Outgoing connections per second" (Kind.Int 0 N ""), f "socket_send_buffer_size" "Socket send buffer" (Kind.Int 0 N "KiB"), f "socket_receive_buffer_size" "Socket receive buffer" (Kind.Int 0 N "KiB"), f "socket_backlog_size" "Socket backlog" (Kind.Int 1 N ""), f "outgoing_ports_min" "Outgoing ports from" (Kind.Int 0 65535 ""), f "outgoing_ports_max" "Outgoing ports to" (Kind.Int 0 65535 ""), f "upnp_lease_duration" "UPnP lease (0 = permanent)" (Kind.Int 0 N "s"), f "peer_tos" "Type of service (ToS) for peers" (Kind.Int 0 255 ""), f "utp_tcp_mixed_mode" "µTP–TCP mixed mode" (Kind.NumChoice [(0, "Prefer TCP"), (1, "Peer proportional")]), f "idn_support_enabled" "Internationalized domain names" Kind.Bool, f "enable_multi_connections_from_same_ip" "Allow several connections from one address" Kind.Bool, f "validate_https_tracker_certificate" "Check HTTPS tracker certificates" Kind.Bool, f "ssrf_mitigation" "Server-side request forgery protection" Kind.Bool, f "block_peers_on_privileged_ports" "Block peers on ports below 1024" Kind.Bool, f "upload_slots_behavior" "Upload slots" (Kind.NumChoice [(0, "Fixed"), (1, "By upload rate")]), f "upload_choking_algorithm" "Upload choking" (Kind.NumChoice [(0, "Round-robin"), (1, "Fastest upload"), (2, "Anti-leech")]), f "announce_to_all_trackers" "Announce to every tracker in a tier" Kind.Bool, f "announce_to_all_tiers" "Announce to every tier" Kind.Bool, f "announce_ip" "Announce this IP" Kind.Text, f "announce_port" "Announce this port (0 = listening port)" (Kind.Int 0 65535 ""), f "max_concurrent_http_announces" "HTTP announces at once" (Kind.Int 1 N ""), f "stop_tracker_timeout" "Stop-announce timeout" (Kind.Int 0 N "s"), f "peer_turnover" "Peer turnover" (Kind.Int 0 100 "%"), f "peer_turnover_cutoff" "Peer turnover cutoff" (Kind.Int 0 100 "%"), f "peer_turnover_interval" "Peer turnover interval" (Kind.Int 0 N "s"), f "request_queue_size" "Outstanding requests per peer" (Kind.Int 1 N ""), f "hostname_cache_ttl" "Host name cache" (Kind.Int 0 N "s"), fh "dht_bootstrap_nodes" "DHT bootstrap nodes" "Comma separated host:port" Kind.Text])]
+## Set by Matinee or by home-services; not changeable here.
+pub const LOCKED: Array[(String, String)] = [("web_ui_username", "Matinee signs in with this; change it in home-services' .env and Matinee's settings together."), ("web_ui_password", "Matinee signs in with this; change it in home-services' .env and Matinee's settings together."), ("web_ui_port", "Matinee and the port forwards reach qBittorrent on this port."), ("web_ui_address", "Matinee reaches qBittorrent on this address."), ("use_https", "Matinee talks to qBittorrent over plain HTTP inside Docker; HTTPS would cut it off."), ("web_ui_https_cert_path", "Only with HTTPS, which Matinee doesn't use for qBittorrent."), ("web_ui_https_key_path", "Only with HTTPS, which Matinee doesn't use for qBittorrent."), ("web_ui_api_key", "Matinee manages access."), ("bypass_local_auth", "Would let anything on the VPN network control qBittorrent."), ("bypass_auth_subnet_whitelist_enabled", "Would let other addresses skip the login."), ("bypass_auth_subnet_whitelist", "Would let other addresses skip the login."), ("web_ui_upnp", "Not useful inside the VPN."), ("current_interface_name", "Follows the network interface setting.")]
+pub def known key:String -> bool
+  call_res = SECTIONS.any fn (pair)
+    mut fs = pair.1
+    fs.any (fn (f) = f.key == key)
+  call_res or (LOCKED.any (fn (pair) = pair.0 == key))
+
+pub def Options -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Map[String, json.Json]] = None
+  mut original = leptos.RwSignal.new opt_val
+  mut rwd_val: Dict[String, json.Json] = Dict {}
+  mut edits = leptos.RwSignal.new rwd_val
+  mut vec_val: Array[(String, String)] = []
+  mut interfaces = leptos.RwSignal.new vec_val
+  mut section = leptos.RwSignal.new SECTIONS[0].0
+  helper = fn ()
+    task = fn ()
+      match qapi.get "app/preferences"
+        Ok(json.Json.Object(mut p)) -> original.set (Some p)
+        Ok(_) -> ()
+        Err(e) -> ctx.r_fail e
+      if let Ok(json.Json.Array(mut list)) = qapi.get "app/networkInterfaceList"
+        call_res = list.map fn (v)
+          (((v.get "value").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ((v.get "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")
+        interfaces.set call_res
+        ()
+      else
+        ()
+    spawn task
+  do
+    task_2 = fn ()
+      match qapi.get "app/preferences"
+        Ok(json.Json.Object(mut p)) -> original.set (Some p)
+        Ok(_) -> ()
+        Err(e) -> ctx.r_fail e
+      if let Ok(json.Json.Array(mut list)) = qapi.get "app/networkInterfaceList"
+        call_res_2 = list.map fn (v)
+          (((v.get "value").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ((v.get "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")
+        interfaces.set call_res_2
+        ()
+      else
+        ()
+    spawn task_2
+  helper_2 = fn (key:String) -> json.Json
+    call_res_3 = (edits.with (fn (e) = e.get key)).or_else fn ()
+      original.with fn (o)
+        o.and_then (fn (o) = o.get key)
+    call_res_3 ?? json.null_val
+  helper_3 = fn (_)
+    mut changes = edits.get_untracked
+    task_3 = fn ()
+      mut out = Dict {}
+      for (mut k, mut v) in changes
+        out.insert k (encode k v)
+      match qapi.set_prefs (json.from_map out)
+        Ok(()) ->
+          edits.set (Dict {})
+          ctx.say "Saved." true
+          do
+            task_4 = fn ()
+              match qapi.get "app/preferences"
+                Ok(json.Json.Object(mut p)) -> original.set (Some p)
+                Ok(_) -> ()
+                Err(e) -> ctx.r_fail e
+              if let Ok(json.Json.Array(mut list)) = qapi.get "app/networkInterfaceList"
+                call_res_4 = list.map fn (v)
+                  (((v.get "value").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", ((v.get "name").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "")
+                interfaces.set call_res_4
+                ()
+              else
+                ()
+            spawn task_4
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_3
+  mut save = helper_3
+  helper_4 = fn ()
+    original.with fn (o)
+      call_res_5 = o.map fn (o)
+        o.keys.filter (fn (k) = not (known k))
+      mut keys: Array[String] = call_res_5 ?? []
+      keys.sort
+      keys
+  call_res_6 = SECTIONS.map fn (pair)
+    mut name = pair.0
+    _on_click33 = fn (_)
+      section.set name
+    ui.Button text="$name" action="button:click"
+  _on_click35 = fn (_)
+    section.set "Other"
+  _on_click36 = fn (_)
+    section.set "Locked"
+  val = if (original.get.is_none) == true then Some (ui.Label text="Loading qBittorrent's options…") else None
+  call_res_7 = original.get.map fn (_)
+    mut name = section.get
+    if name == "Locked"
+      call_res_8 = LOCKED.map fn ((mut k, mut why))
+        arg_val = do
+          mut key: String = k
+          call_res_9 = (edits.with (fn (e) = e.get key)).or_else fn ()
+            original.with fn (o)
+              o.and_then (fn (o) = o.get key)
+          call_res_9 ?? json.null_val
+        ui.Column children=[ui.Label text="$k", ui.Label text="$why", ui.Label text="$arg_val" mono=true]
+      return (ui.Column children=[ui.Label text="These keep Matinee connected to qBittorrent safely, so they're read-only here.", ui.Label text="$call_res_8"]).into_any
+    if name == "Other"
+      arg_val_2 = do
+        original.with fn (o)
+          call_res_10 = o.map fn (o)
+            o.keys.filter (fn (k) = not (known k))
+          mut keys: Array[String] = call_res_10 ?? []
+          keys.sort
+          keys
+      return (ui.Column children=[ui.Label text="Options this qBittorrent has that Matinee doesn't describe yet.", ui.Column children=(arg_val_2.map (fn (k) = GenericField key=k edits=edits original=original))]).into_any
+    mut fields = ((SECTIONS.find (fn (pair) = pair.0 == name)).map (fn (pair) = pair.1)) ?? []
+    call_res_11 = fields.map fn (field)
+      helper_5 = fn ()
+        field.when.is_none_or fn (w)
+          arg_val_3 = do
+            mut key: String = w
+            call_res_12 = (edits.with (fn (e) = e.get key)).or_else fn ()
+              original.with fn (o)
+                o.and_then (fn (o) = o.get key)
+            call_res_12 ?? json.null_val
+          mut cond = (arg_val_3.as_bool ?? false)
+          if not cond
+            arg_val_4 = do
+              mut key: String = w
+              call_res_13 = (edits.with (fn (e) = e.get key)).or_else fn ()
+                original.with fn (o)
+                  o.and_then (fn (o) = o.get key)
+              call_res_13 ?? json.null_val
+            cond = ((arg_val_4.as_i64 ?? 0) != 0)
+          cond
+      arg_val_5 = do
+        field.when.is_none_or fn (w)
+          arg_val_6 = do
+            mut key: String = w
+            call_res_14 = (edits.with (fn (e) = e.get key)).or_else fn ()
+              original.with fn (o)
+                o.and_then (fn (o) = o.get key)
+            call_res_14 ?? json.null_val
+          mut cond_2 = (arg_val_6.as_bool ?? false)
+          if not cond_2
+            arg_val_7 = do
+              mut key: String = w
+              call_res_15 = (edits.with (fn (e) = e.get key)).or_else fn ()
+                original.with fn (o)
+                  o.and_then (fn (o) = o.get key)
+              call_res_15 ?? json.null_val
+            cond_2 = ((arg_val_7.as_i64 ?? 0) != 0)
+          cond_2
+      val_2 = if (arg_val_5) == true then Some (FieldRow field=field edits=edits original=original interfaces=interfaces) else None
+      ui.Label text="$val_2"
+    call_res_11.into_any
+  block_val = do
+    mut n = edits.with (fn (e) = e.length)
+    formatted = if (n == 1) == true then "" else "s"
+    "$n unsaved change$formatted"
+  _on_click60 = fn (_)
+    edits.set (Dict {})
+  _on_click61 = save
+  ui.Column children=[ui.Column children=[ui.Row children=[ui.Label text="$call_res_6", ui.Button text="Other" action="button:click", ui.Button text="Managed by Matinee" action="button:click"], ui.Column children=[ui.Label text="$val", ui.Label text="$call_res_7"]], ui.Row children=[ui.Label text=block_val, ui.Button text="Discard" action="button:click", ui.Button text="Save" primary=true action="button:click"]]
+
+## Turn the form's value back into what qBittorrent stores.
+pub def encode key:String v:json.Json -> json.Json
+  mut kind = ((SECTIONS.flat_map (fn (pair) = pair.1)).find (fn (f) = f.key == key)).map (fn (f) = f.kind)
+  scrutinee = (kind, v)
+  mut matched = false
+  mut match_result: Option[json.Json] = None
+  if not matched
+    if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == Kind.Speed)) and (scrutinee.1.as_f64.is_some))
+      mut n = (scrutinee.1.as_f64.unwrap)
+      matched = true
+      match_result = Some ((n.as_i64 ?? 0) * 1024)
+  if not matched
+    if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == Kind.Mib)) and (scrutinee.1.as_f64.is_some))
+      mut n = (scrutinee.1.as_f64.unwrap)
+      matched = true
+      match_result = Some (((n.as_i64 ?? 0) * 1024) * 1024)
+  if not matched
+    if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == Kind.Lines)) and (scrutinee.1.as_str.is_some))
+      mut s = (scrutinee.1.as_str.unwrap)
+      if (key == "scan_dirs")
+        matched = true
+        mut m: Dict[String, i64] = Dict {}
+        for line in ((str_lines s).map (fn (_s) = _s.trim)).filter (fn (l) = not l.is_empty)
+          split_src = line
+          delim = "=>"
+          split_idx = str_index_of split_src delim
+          mut (dir, target) = ((if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None).map (fn ((a, b)) = (a.trim, b.trim))) ?? (line, "default")
+          match_val = match target
+            "default" -> 1
+            "" -> 1
+            "watched" -> 0
+            _ ->
+              mut t = target
+              t
+          m.insert dir match_val
+        match_result = Some (json.from_map m)
+  if not matched
+    if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == Kind.Lines)) and (scrutinee.1.as_str.is_some))
+      mut s = (scrutinee.1.as_str.unwrap)
+      if (((((key == "banned_IPs") or (key == "excluded_file_names")) or (key == "add_trackers")) or (key == "rss_smart_episode_filters")) or (key == "web_ui_custom_http_headers"))
+        matched = true
+        match_result = Some (json.from_str s)
+  if not matched
+    mut v = scrutinee.1
+    matched = true
+    match_result = Some (v)
+  match_result.unwrap
+
+pub def shown_value field:Field v:json.Json -> json.Json
+  match field.kind
+    Kind.Speed -> (v.as_i64 ?? 0) / 1024
+    Kind.Mib -> ((v.as_i64 ?? 0) / 1024) / 1024
+    Kind.Lines if field.key == "scan_dirs" ->
+      call_res = v.as_object.map fn (m:Map[String, json.Json])
+        call_res_2 = m.map fn ((mut dir, mut t))
+          match_val = match t
+            json.Json.Number(mut n) if n.as_i64 == (Some 1) -> "default"
+            json.Json.Number(_) -> "watched"
+            json.Json.String(mut s) -> s
+            _ -> "default"
+          "$dir => $match_val"
+        call_res_2.join "\n"
+      json.from_str (call_res ?? "")
+    _ -> v
+
+pub def FieldRow field:Field edits:RwSignal[Map[String, json.Json]] original:RwSignal[Option[Map[String, json.Json]]] interfaces:RwSignal[Array[(String, String)]] -> ui.El
+  mut key = field.key
+  helper = fn ()
+    original.with fn (o)
+      ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+  mut orig = helper
+  helper_2 = fn ()
+    opt_val = edits.with (fn (e) = e.get key)
+    if (opt_val.is_some) == true then opt_val.unwrap else (orig ())
+  helper_3 = fn (v:json.Json)
+    edits.update fn (inout e)
+      arg_val = do
+        original.with fn (o)
+          ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+      if v == arg_val
+        _ = e.remove key
+        ()
+      else
+        e.insert key v
+        ()
+  helper_4 = fn ()
+    edits.with (fn (e) = e.contains_key key)
+  mut changed = helper_4
+  mut id = "opt-$key"
+  mut input = match field.kind
+    Kind.Bool ->
+      _on_change89 = fn (ev)
+        do
+          mut v: json.Json = event_target_checked ev
+          edits.update fn (inout e)
+            arg_val_2 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_2
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      arg_val_3 = do
+        opt_val_2 = edits.with (fn (e) = e.get key)
+        if (opt_val_2.is_some) == true then opt_val_2.unwrap else (orig ())
+      val = field.label
+      (ui.Row children=[ui.CheckBox checked=(arg_val_3.as_bool ?? false) action="input:change", ui.Label text="$val"]).into_any
+    Kind.Int(mut min, mut max, mut unit) ->
+      _on_input97 = fn (ev)
+        parsed = (event_target_value ev).parse[i64]
+        if let Ok(mut n) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+          do
+            mut v: json.Json = if (n < min) == true then min else (if (n > max) == true then max else n)
+            edits.update fn (inout e)
+              arg_val_4 = do
+                original.with fn (o)
+                  ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+              if v == arg_val_4
+                _ = e.remove key
+                ()
+              else
+                e.insert key v
+                ()
+        else
+          ()
+      arg_val_5 = do
+        opt_val_3 = edits.with (fn (e) = e.get key)
+        if (opt_val_3.is_some) == true then opt_val_3.unwrap else (orig ())
+      (ui.Column children=[ui.TextField text="$arg_val_5" action="input:input", ui.Label text="$unit"]).into_any
+    Kind.Speed ->
+      _on_input106 = fn (ev)
+        parsed_2 = (event_target_value ev).parse[i64]
+        if let Ok(mut n) = if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error"
+          max_val = 0
+          do
+            mut v: json.Json = if (n > max_val) == true then n else max_val
+            edits.update fn (inout e)
+              arg_val_6 = do
+                original.with fn (o)
+                  ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+              if v == arg_val_6
+                _ = e.remove key
+                ()
+              else
+                e.insert key v
+                ()
+        else
+          ()
+      arg_val_7 = do
+        opt_val_4 = edits.with (fn (e) = e.get key)
+        if (opt_val_4.is_some) == true then opt_val_4.unwrap else (orig ())
+      branch_val = do
+        if let Kind.Speed = field.kind
+          "KiB/s"
+        else
+          "MiB"
+      (ui.Column children=[ui.TextField text="$arg_val_7" action="input:input", ui.Label text=branch_val]).into_any
+    Kind.Mib ->
+      _on_input118 = fn (ev)
+        parsed_3 = (event_target_value ev).parse[i64]
+        if let Ok(mut n) = if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error"
+          max_val_2 = 0
+          do
+            mut v: json.Json = if (n > max_val_2) == true then n else max_val_2
+            edits.update fn (inout e)
+              arg_val_8 = do
+                original.with fn (o)
+                  ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+              if v == arg_val_8
+                _ = e.remove key
+                ()
+              else
+                e.insert key v
+                ()
+        else
+          ()
+      arg_val_9 = do
+        opt_val_5 = edits.with (fn (e) = e.get key)
+        if (opt_val_5.is_some) == true then opt_val_5.unwrap else (orig ())
+      branch_val_2 = do
+        if let Kind.Speed = field.kind
+          "KiB/s"
+        else
+          "MiB"
+      (ui.Column children=[ui.TextField text="$arg_val_9" action="input:input", ui.Label text=branch_val_2]).into_any
+    Kind.Float ->
+      _on_input130 = fn (ev)
+        parsed_4 = (event_target_value ev).parse[f64]
+        if let Ok(mut n) = if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error"
+          do
+            mut v: json.Json = n
+            edits.update fn (inout e)
+              arg_val_10 = do
+                original.with fn (o)
+                  ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+              if v == arg_val_10
+                _ = e.remove key
+                ()
+              else
+                e.insert key v
+                ()
+        else
+          ()
+      arg_val_11 = do
+        opt_val_6 = edits.with (fn (e) = e.get key)
+        if (opt_val_6.is_some) == true then opt_val_6.unwrap else (orig ())
+      (ui.TextField text="$arg_val_11" action="input:input").into_any
+    Kind.Text ->
+      _on_input139 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_12 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_12
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      arg_val_13 = do
+        opt_val_7 = edits.with (fn (e) = e.get key)
+        if (opt_val_7.is_some) == true then opt_val_7.unwrap else (orig ())
+      (ui.TextField text=(arg_val_13 ?? "") action="input:input").into_any
+    Kind.Path ->
+      _on_input146 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_14 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_14
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      arg_val_15 = do
+        opt_val_8 = edits.with (fn (e) = e.get key)
+        if (opt_val_8.is_some) == true then opt_val_8.unwrap else (orig ())
+      (ui.TextField text=(arg_val_15 ?? "") action="input:input").into_any
+    Kind.Password ->
+      _on_input153 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_16 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_16
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      call_res = edits.with fn (e)
+        (e.get key).and_then fn (v)
+          v.map (fn (_s) = "$_s")
+      (ui.TextField text=(call_res ?? "") placeholder="Unchanged" action="input:input").into_any
+    Kind.Lines ->
+      _on_input159 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_17 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_17
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      arg_val_18 = do
+        opt_val_9 = edits.with (fn (e) = e.get key)
+        if (opt_val_9.is_some) == true then opt_val_9.unwrap else (orig ())
+      (ui.TextArea text=(arg_val_18 ?? "") action="textarea:input").into_any
+    Kind.NumChoice(mut options) ->
+      _on_change166 = fn (ev)
+        parsed_5 = (event_target_value ev).parse[i64]
+        if let Ok(mut n) = if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error"
+          arg_val_19 = do
+            original.with fn (o)
+              ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+          mut as_bool = arg_val_19.is_boolean
+          do
+            mut v: json.Json = if (as_bool) == true then (n != 0) else n
+            edits.update fn (inout e)
+              arg_val_20 = do
+                original.with fn (o)
+                  ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+              if v == arg_val_20
+                _ = e.remove key
+                ()
+              else
+                e.insert key v
+                ()
+        else
+          ()
+      (ui.ComboBox action="select:change").into_any
+    Kind.TextChoice(mut options) ->
+      _on_change174 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_21 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_21
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      (ui.ComboBox action="select:change").into_any
+    Kind.Interface ->
+      _on_change179 = fn (ev)
+        do
+          mut v: json.Json = event_target_value ev
+          edits.update fn (inout e)
+            arg_val_22 = do
+              original.with fn (o)
+                ((o.and_then (fn (o) = o.get key)).map (fn (v) = shown_value field v)) ?? json.null_val
+            if v == arg_val_22
+              _ = e.remove key
+              ()
+            else
+              e.insert key v
+              ()
+      arg_val_23 = do
+        opt_val_10 = edits.with (fn (e) = e.get key)
+        if (opt_val_10.is_some) == true then opt_val_10.unwrap else (orig ())
+      val_2 = if ((arg_val_23 != (Some "tun0"))) == true then Some (ui.Label text="Not tun0: if the VPN drops, torrent traffic could leave with your home address.") else None
+      (ui.Column children=[ui.ComboBox action="select:change", ui.Label text="$val_2"]).into_any
+    Kind.Info ->
+      arg_val_24 = do
+        opt_val_11 = edits.with (fn (e) = e.get key)
+        if (opt_val_11.is_some) == true then opt_val_11.unwrap else (orig ())
+      (ui.Label text=(arg_val_24 ?? "") mono=true).into_any
+  mut is_bool = field.kind is Kind.Bool
+  val_3 = if ((not is_bool)) == true then Some (ui.Label text=field.label) else None
+  val_4 = if ((not field.help.is_empty)) == true then Some (ui.Label text=field.help) else None
+  ui.Column children=[ui.Label text="$val_3", ui.Label text="$input", ui.Label text="$val_4"]
+
+## An option Matinee doesn't describe, edited by its JSON type.
+pub def GenericField key:String edits:RwSignal[Map[String, json.Json]] original:RwSignal[Option[Map[String, json.Json]]] -> ui.El
+  mut k = key
+  helper = fn ()
+    call_res = original.with fn (o)
+      o.and_then (fn (o) = o.get k)
+    call_res ?? json.null_val
+  mut orig = helper
+  mut k2 = key
+  mut current = do
+    mut orig = orig
+    fn ()
+      opt_val = edits.with (fn (e) = e.get k2)
+      if (opt_val.is_some) == true then opt_val.unwrap else (orig ())
+  mut k3 = key
+  mut set = do
+    mut orig = orig
+    fn (v:json.Json)
+      mut o = do
+        call_res_2 = original.with fn (o)
+          o.and_then (fn (o) = o.get k)
+        call_res_2 ?? json.null_val
+      edits.update fn (inout e)
+        if v == o
+          _ = e.remove k3
+          ()
+        else
+          e.insert k3 v
+          ()
+      ()
+  mut input = do
+    arg_val = do
+      call_res_3 = original.with fn (o)
+        o.and_then (fn (o) = o.get k)
+      call_res_3 ?? json.null_val
+    match arg_val
+      json.Json.Bool(_) ->
+        mut (c, s) = (current, set)
+        _on_change206 = fn (ev) = s (event_target_checked ev)
+        (ui.CheckBox checked=(c.as_bool ?? false) action="input:change").into_any
+      json.Json.Number(_) ->
+        mut (c, s) = (current, set)
+        _on_input207 = fn (ev)
+          parsed = (event_target_value ev).parse[f64]
+          if let Ok(mut n) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+            s (if (n.fract == 0.0) == true then (trunc_i64 n) else n)
+          else
+            ()
+        (ui.TextField text="$c" action="input:input").into_any
+      json.Json.String(_) ->
+        mut (c, s) = (current, set)
+        _on_input210 = fn (ev) = s (event_target_value ev)
+        (ui.TextField text=(c ?? "") action="input:input").into_any
+      mut other -> (ui.Label text="$other" mono=true).into_any
+  ui.Column children=[ui.Label text=key, ui.Label text="$input"]

@@ -1,0 +1,196 @@
+## Auto-ported from torznab.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import datetime
+import regex
+import filters
+import premiumize
+import url
+from engine import keywords_for
+from engine import Query
+from engine import Release
+from regex import Regex
+from url import FormUrlEncoded, form_urlencoded
+
+pub def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub struct Torznab
+  pub id: i64
+  pub name: String
+  ## Base URL; "/api" is added unless it already ends in it.
+  pub url: String
+  pub api_key: String
+
+pub static mut ITEM: Regex = (Regex.new r"(?s)<item>(.*?)</item>").unwrap
+pub static mut ATTR: Regex = (Regex.new "<(?:torznab|newznab):attr\\s+name=\"([^\"]+)\"\\s+value=\"([^\"]*)\"").unwrap
+pub static mut ERROR: Regex = (Regex.new "<error\\s+code=\"(\\d+)\"\\s+description=\"([^\"]*)\"").unwrap
+pub def tag block:String name:String -> Option[String]
+  mut re = (Regex.new "(?s)<$name(?:\\s[^>]*)?>(.*?)</$name>").ok?
+  mut v = ((((re.captures block)?).get 1)?).as_str.trim
+  text = v
+  prefix_str = "<![CDATA["
+  call_res = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).and_then fn (x)
+    lhs_val = x
+    suffix_str = "]]>"
+    if (lhs_val.ends_with suffix_str) == true then Some lhs_val[0:(lhs_val.length - suffix_str.length)] else None
+  mut v = call_res ?? v
+  Some (filters.html_decode v)
+
+pub def enclosure block:String -> Option[String]
+  mut re = (Regex.new "<enclosure[^>]*\\surl=\"([^\"]+)\"").ok?
+  Some (filters.html_decode ((((re.captures block)?).get 1)?).as_str)
+
+## Parses a Torznab RSS reply into releases.
+pub def parse ix_id:i64 name:String xml:String -> Result[Array[Release], String]
+  if let Some(mut e) = ERROR.captures xml
+    return (Err "the indexer says: ${e[2]} (code ${e[1]})")
+  mut out = []
+  for c in ITEM.captures_iter xml
+    mut b = c[1]
+    mut attrs: Array[(String, String)] = (ATTR.captures_iter b).map (fn (a) = (a[1], filters.html_decode a[2]))
+    helper = fn (k:String)
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    mut link = (tag b "link").or_else (fn () = enclosure b)
+    match_val = do
+      arg_val = do
+        mut k: String = "magneturl"
+        (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+      match (arg_val, link)
+        (Some(mut m), mut d) -> (Some m, d.filter (fn (d) = not (d.starts_with "magnet:")))
+        (None, Some(mut d)) if d.starts_with "magnet:" -> (Some d, None)
+        (None, mut d) -> (None, d)
+        _ -> panic "non-exhaustive match"
+    mut (magnet, download) = match_val
+    arg_val_2 = do
+      mut k: String = "infohash"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    mut infohash = (arg_val_2.map (fn (h) = h.to_lower)).or_else (fn () = magnet.and_then premiumize.magnet_hash)
+    call_res = (tag b "comments").or_else fn ()
+      (tag b "guid").filter (fn (g:String) = g.starts_with "http")
+    arg_val_3 = do
+      mut k: String = "size"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    call_res_2 = (arg_val_3.or_else (fn () = tag b "size")).and_then fn (s)
+      parsed = s.parse[i64]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+    arg_val_4 = do
+      mut k: String = "seeders"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    call_res_3 = arg_val_4.and_then fn (s)
+      parsed_2 = s.parse[i64]
+      (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+    arg_val_5 = do
+      mut k: String = "peers"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    call_res_4 = arg_val_5.and_then fn (p)
+      parsed_3 = p.parse[i64]
+      (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error").ok
+    call_res_5 = call_res_4.map fn (p)
+      arg_val_6 = do
+        mut k: String = "seeders"
+        (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+      call_res_6 = arg_val_6.and_then fn (s)
+        parsed_4 = s.parse[i64]
+        (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error").ok
+      p - (call_res_6 ?? 0)
+    call_res_7 = call_res_5.map fn (l)
+      max_val = 0
+      if (l > max_val) == true then l else max_val
+    call_res_8 = (attrs.filter (fn (pair) = pair.0 == "category")).filter_map fn (pair)
+      mut v = pair.1
+      parsed_5 = v.parse[i64]
+      (if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error").ok
+    arg_val_7 = do
+      mut k: String = "imdbid"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    arg_val_8 = do
+      mut k: String = "imdb"
+      (attrs.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)
+    call_res_9 = ((arg_val_7.or_else (fn () = arg_val_8)).filter (fn (i) = (not i.is_empty) and (i != "0"))).map fn (i)
+      if i.starts_with "tt"
+        i
+      else
+        formatted = _ben_fmt_pad "$i" 7 "0" 1
+        "tt$formatted"
+    mut r = Release { indexer_id: ix_id, indexer: name, title: (tag b "title") ?? "", details: call_res, download: download, magnet: magnet, infohash: infohash, size: call_res_2 ?? 0, seeders: call_res_3, leechers: call_res_7, date: ((tag b "pubDate").and_then (fn (d:String) = (datetime.DateTime.parse_from_rfc2822 d).ok)).map (fn (d) = d.to_rfc3339), categories: call_res_8, imdb: call_res_9, needs_resolve: false }
+    if r.magnet.is_none
+      if let Some(mut h) = r.infohash
+        formatted_2 = (form_urlencoded.byte_serialize r.title.bytes).string.join ""
+        r.magnet = Some "magnet:?xt=urn:btih:$h&dn=$formatted_2"
+    if not r.title.is_empty
+      out.push r
+  Ok out
+
+pub def search http:Client ix:Torznab q:Query -> Result[Array[Release], String]
+  mut base = _ben_trim_end_matches ix.url "/"
+  mut api = if (base.ends_with "/api") == true then base else "$base/api"
+  mut t = match q.mode
+    "tv-search" -> "tvsearch"
+    "movie-search" -> "movie"
+    _ -> "search"
+  mut params: Array[(String, String)] = [("t", t), ("apikey", ix.api_key)]
+  mut words = if (t == "search") == true then (keywords_for q) else q.keywords
+  if not words.is_empty
+    params.push ("q", words)
+  if let Some(mut s) = q.season.filter (fn (_) = t == "tvsearch")
+    params.push ("season", "$s")
+  if let Some(mut e) = q.episode.filter (fn (_) = t == "tvsearch")
+    params.push ("ep", "$e")
+  if not q.categories.is_empty
+    params.push ("cat", (q.categories.map u32.to_string).join ",")
+  mut res = (((http.get api).query params).send.map_err (fn (e) = "can't reach the indexer (${e.without_url})"))?
+  if not res.status.is_success
+    return (Err "the indexer answered HTTP ${res.status.as_u16}")
+  parse ix.id ix.name (res.text?)
+
+@test
+pub def test_parses_torznab -> ()
+  mut xml = "<?xml version=\"1.0\"?><rss><channel>\n          <item><title>Show S01E02 1080p WEB-DL</title><guid>https://x/t/1</guid><link>https://x/dl/1.torrent</link>\n            <comments>https://x/t/1</comments><pubDate>Mon, 01 Dec 2025 10:00:00 +0000</pubDate>\n            <torznab:attr name=\"seeders\" value=\"12\"/><torznab:attr name=\"peers\" value=\"15\"/>\n            <torznab:attr name=\"infohash\" value=\"ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD\"/><torznab:attr name=\"size\" value=\"1500000000\"/>\n            <torznab:attr name=\"category\" value=\"5040\"/></item>\n        </channel></rss>"
+  mut r = (parse 3 "T" xml).unwrap
+  assert_eq r.length 1
+  assert_eq r[0].seeders (Some 12)
+  assert_eq r[0].leechers (Some 3)
+  assert_eq r[0].size 1500000000
+  assert_eq r[0].categories [5040]
+  assert (r[0].magnet.unwrap.contains "abcdef")
+  assert_eq r[0].download (Some "https://x/dl/1.torrent")
+  assert (parse 1 "T" "<error code=\"100\" description=\"Invalid API Key\"/>").is_err
+
+test "parses_torznab"
+  test_parses_torznab

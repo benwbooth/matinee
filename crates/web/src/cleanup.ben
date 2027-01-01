@@ -1,0 +1,294 @@
+## Auto-ported from cleanup.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import leptos
+import api
+import matinee_core
+from sources import size_text
+from system import SettingsTab
+from system import live_hit
+from lib import ctx
+from lib import when
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub def kind_word kind:String -> String
+  match kind
+    "movie" ->
+      "Movie"
+    "sports" ->
+      "Sports"
+    _ ->
+      "Episode"
+
+pub def policy_word policy:String -> String
+  match policy
+    "emergency" ->
+      "Low space"
+    "league" ->
+      "Delete after"
+    _ ->
+      "Watched"
+
+pub def CleanupTab -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[CleanupStatus] = None
+  mut status = leptos.RwSignal.new opt_val
+  mut filter = leptos.RwSignal.new ""
+  mut only_kept = leptos.RwSignal.new false
+  helper = fn ()
+    task = fn ()
+      match api.cleanup
+        Ok(mut s) ->
+          status.set (Some s)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  mut load = helper
+  mut hits = live_hit ctx ["cleanup.", "task."]
+  leptos.Effect.new fn (_)
+    hits.get
+    do
+      task_2 = fn ()
+        match api.cleanup
+          Ok(mut s) ->
+            status.set (Some s)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  helper_2 = fn (_)
+    task_3 = fn ()
+      match api.cleanup_run
+        Ok(mut m) ->
+          ctx.say (if (m == "Started") == true then "Clean-up started; this page updates when it's done." else "It's already running.") true
+          set_timeout load (2 * 1000)
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+  mut run = helper_2
+  helper_3 = fn (_)
+    task_4 = fn ()
+      match api.cleanup_import_legacy
+        Ok(mut m) ->
+          ctx.say m true
+          do
+            task_5 = fn ()
+              match api.cleanup
+                Ok(mut s) ->
+                  status.set (Some s)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_5
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_4
+  mut r_import = helper_3
+  helper_4 = fn (id:i64)
+    task_6 = fn ()
+      match api.recycle_restore id
+        Ok(mut p) ->
+          ctx.say "Put back $p" true
+          do
+            task_7 = fn ()
+              match api.cleanup
+                Ok(mut s) ->
+                  status.set (Some s)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_7
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_6
+  helper_5 = fn (id:i64)
+    task_8 = fn ()
+      match api.recycle_purge id
+        Ok(()) ->
+          do
+            task_9 = fn ()
+              match api.cleanup
+                Ok(mut s) ->
+                  status.set (Some s)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_9
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_8
+  call_res = status.get.map fn (st)
+    mut r = st.report ?? ""
+    arg_val = do
+      mut free: i64 = r.free_bytes
+      if (r.total_bytes > 0) == true then ((((trunc_i64 free) as f64) * 100.0) / ((trunc_i64 r.total_bytes) as f64)) else 0.0
+    mut used = 100.0 - arg_val
+    mut cond = (r.total_bytes > 0)
+    if cond
+      arg_val_2 = do
+        mut free: i64 = r.free_bytes
+        if (r.total_bytes > 0) == true then ((((trunc_i64 free) as f64) * 100.0) / ((trunc_i64 r.total_bytes) as f64)) else 0.0
+      cond = (arg_val_2 < ((trunc_i64 r.min_free_percent) as f64))
+    mut below = cond
+    mut reclaim: i64 = (r.queue.map (fn (q) = q.size)).sum
+    branch_val = do
+      if r.total_bytes > 0
+        max_val = r.free_bytes
+        max_val_2 = 0
+        arg_val_3 = do
+          mut free: i64 = r.free_bytes
+          if (r.total_bytes > 0) == true then ((((trunc_i64 free) as f64) * 100.0) / ((trunc_i64 r.total_bytes) as f64)) else 0.0
+        helper_6 = fn ()
+          arg_val_4 = do
+            mut free: i64 = r.free_after
+            if (r.total_bytes > 0) == true then ((((trunc_i64 free) as f64) * 100.0) / ((trunc_i64 r.total_bytes) as f64)) else 0.0
+          ui.Label text="After the queue: about ${_ben_fmt_float arg_val_4 0}% free."
+        arg_val_5 = do
+          mut free: i64 = r.free_after
+          if (r.total_bytes > 0) == true then ((((trunc_i64 free) as f64) * 100.0) / ((trunc_i64 r.total_bytes) as f64)) else 0.0
+        val = if ((r.queue.length > 0)) == true then Some (ui.Label text="After the queue: about ${_ben_fmt_float arg_val_5 0}% free.") else None
+        val_2 = if (r.short) == true then Some (ui.Label text="Below the floor, and nothing else is allowed to go. Free some space by hand, or allow unwatched episodes to go.") else None
+        (ui.Column children=[ui.Column children=[ui.Column children=[]], ui.Label text="${size_text (trunc_u64 (if (max_val > max_val_2) == true then max_val else max_val_2))} free of ${size_text (trunc_u64 r.total_bytes)} (${_ben_fmt_float arg_val_3 0}%). Floor: ${r.min_free_percent}%.", ui.Label text="$val", ui.Label text="$val_2"]).into_any
+      else
+        (ui.Label text="Not measured yet.").into_any
+    val_3 = if (r.dry_run) == true then (ui.Label text="Practice run").into_any else (ui.Label text="Deleting for real").into_any
+    match_val = match (r.finished_at, r.error)
+      (None, _) ->
+        (ui.Label text=(if (st.running) == true then "Running now…" else "Hasn't run yet.")).into_any
+      (Some(mut at), Some(mut e)) -> (ui.Label text="${when at}: stopped without deleting anything. $e").into_any
+      (Some(mut at), None) ->
+        branch_val_2 = do
+          if r.dry_run
+            max_val_3 = 0
+            formatted = if (r.queue.length == 1) == true then "" else "s"
+            "${when at}: ${r.queue.length} file$formatted would go (${size_text (trunc_u64 (if (reclaim > max_val_3) == true then reclaim else max_val_3))})."
+          else
+            max_val_4 = r.freed
+            max_val_5 = 0
+            formatted_2 = if (r.deleted == 1) == true then "" else "s"
+            formatted_3 = if (r.torrents_removed == 1) == true then "" else "s"
+            "${when at}: deleted ${r.deleted} file$formatted_2 (${size_text (trunc_u64 (if (max_val_4 > max_val_5) == true then max_val_4 else max_val_5))}), removed ${r.torrents_removed} download$formatted_3."
+        (ui.Label text=branch_val_2).into_any
+      _ -> panic "non-exhaustive match"
+    _on_click69 = run
+    _on_click70 = r_import
+    branch_val_3 = do
+      if r.queue.is_empty
+        (ui.Label text="Nothing to delete right now.").into_any
+      else
+        call_res_2 = r.queue.map fn (q)
+          val_4 = q.title
+          max_val_6 = q.size
+          max_val_7 = 0
+          val_5 = "${kind_word q.kind} · ${q.reason} · ${size_text (trunc_u64 (if (max_val_6 > max_val_7) == true then max_val_6 else max_val_7))}"
+          ui.Column children=[ui.Row children=[ui.Column children=[ui.Column children=[ui.Label text="$val_4"], ui.Label text=" ", ui.Label text="${q.label}"], ui.Column children=[ui.Label text="$val_5"]], ui.Label text=(policy_word q.policy)]
+        (ui.Column children=[ui.Label text="$call_res_2"]).into_any
+    _on_input82 = fn (ev)
+      filter.set (event_target_value ev)
+    _on_change83 = fn (ev)
+      only_kept.set (event_target_checked ev)
+    block_val = do
+      mut files = r.files
+      fn ()
+        mut q = filter.get.to_lower
+        mut kept = only_kept.get
+        mut shown: Array[CleanupFile] = (files.filter (fn (f) = (q.is_empty or (f.title.to_lower.contains q)) and ((not kept) or (not f.eligible)))).take 200
+        lhs_val = (files.filter (fn (f) = (q.is_empty or (f.title.to_lower.contains q)) and ((not kept) or (not f.eligible)))).length
+        lhs_val_2 = shown.length
+        mut more = if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0
+        call_res_3 = shown.map fn (f:CleanupFile)
+          val_6 = f.title
+          val_7 = if (f.eligible) == true then "Goes in the next clean-up" else (f.reasons.join " · ")
+          max_val_8 = f.size
+          max_val_9 = 0
+          formatted_4 = if (f.watched) == true then "Watched" else "Not watched"
+          formatted_5 = (f.last_played.map (fn (l) = " ${when l}")) ?? ""
+          formatted_6 = (f.emergency_rank.map (fn (n) = " · #$n if space runs low")) ?? ""
+          val_8 = "$formatted_4$formatted_5 · ${size_text (trunc_u64 (if (max_val_8 > max_val_9) == true then max_val_8 else max_val_9))}$formatted_6"
+          ui.Column children=[ui.Label text="", ui.Row children=[ui.Column children=[ui.Column children=[ui.Label text="$val_6"], ui.Label text=" ", ui.Label text="${f.label}"], ui.Column children=[ui.Label text="$val_7"], ui.Column children=[ui.Label text="$val_8"]]]
+        val_9 = if ((more > 0)) == true then Some (ui.Label text="$more more; type a title to narrow it down.") else None
+        ui.Column children=[ui.Column children=[ui.Label text="$call_res_3"], ui.Label text="$val_9"]
+    branch_val_4 = do
+      if st.recycle.is_empty
+        (ui.Label text="Empty. Set a recycle bin folder below to keep deleted files for a while before they're gone.").into_any
+      else
+        call_res_4 = st.recycle.map fn (b)
+          mut id = b.id
+          val_10 = if (b.title.is_empty) == true then ((b.path.rsplit "/").next ?? "") else b.title
+          max_val_10 = b.size
+          max_val_11 = 0
+          val_11 = "${b.reason} · ${size_text (trunc_u64 (if (max_val_10 > max_val_11) == true then max_val_10 else max_val_11))} · deleted ${when b.deleted_at} · emptied ${when b.purge_at}"
+          _on_click123 = fn (_)
+            do
+              mut id: i64 = id
+              task_10 = fn ()
+                match api.recycle_restore id
+                  Ok(mut p) ->
+                    ctx.say "Put back $p" true
+                    do
+                      task_11 = fn ()
+                        match api.cleanup
+                          Ok(mut s) ->
+                            status.set (Some s)
+                          Err(mut e) ->
+                            ctx.r_fail e
+                      spawn task_11
+                    ()
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_10
+          _on_click130 = fn (_)
+            do
+              mut id: i64 = id
+              task_12 = fn ()
+                match api.recycle_purge id
+                  Ok(()) ->
+                    do
+                      task_13 = fn ()
+                        match api.cleanup
+                          Ok(mut s) ->
+                            status.set (Some s)
+                          Err(mut e) ->
+                            ctx.r_fail e
+                      spawn task_13
+                  Err(e) -> ctx.r_fail e
+                  _ -> panic "non-exhaustive match"
+              spawn task_12
+          ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val_10"], ui.Column children=[ui.Label text="$val_11"]], ui.Button text="Put back" action="button:click", ui.Button text="Delete now" action="button:click"]
+        (ui.Column children=[ui.Label text="$call_res_4"]).into_any
+    branch_val_5 = do
+      if st.actions.is_empty
+        (ui.Label text="Nothing deleted yet.").into_any
+      else
+        call_res_5 = st.actions.map fn (a)
+          val_12 = a.message
+          val_13 = when a.at
+          ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val_12"], ui.Column children=[ui.Label text="$val_13"]]]
+        (ui.Column children=[ui.Label text="$call_res_5"]).into_any
+    ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="Free space" size=15 bold=true, ui.Label text="$branch_val"], ui.Column children=[ui.Label text=("Last pass" + "$val_3") size=15 bold=true, ui.Label text="$match_val", ui.Row children=[ui.Button text=(if (st.running) == true then "Running…" else "Run now") primary=true enabled=(not st.running) action="button:click", ui.Button text="Read the old apps again" action="button:click"]]], ui.Column children=[ui.Label text=("Going next") size=15 bold=true, ui.Label text="$branch_val_3"], ui.Column children=[ui.Label text="Why isn't this deleted?" size=15 bold=true, ui.Row children=[ui.TextField text=filter.get placeholder="Find a title" action="input:input", ui.Row children=[ui.CheckBox checked=only_kept.get action="input:change", ui.Label text=" Only what stays"]], ui.Label text="$block_val"], ui.Column children=[ui.Label text=("Recycle bin") size=15 bold=true, ui.Label text="$branch_val_4"], ui.Column children=[ui.Label text="Recent clean-up" size=15 bold=true, ui.Label text="$branch_val_5"]]
+  ui.Column children=[ui.Label text="$call_res", SettingsTab only=(Some "Clean-up")]

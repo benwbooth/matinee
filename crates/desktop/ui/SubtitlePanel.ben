@@ -1,0 +1,1588 @@
+## Auto-ported QML Component `SubtitlePanel` from SubtitlePanel.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import regex
+import App
+import Async
+import Theme
+import GLabel
+import GButton
+import GSlider
+import PushButton
+import GCombo
+import BusyDots
+import GTip
+import KineticWheel
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+pub def _qml_str_match s:String pat:String -> json.Json
+  if s.is_empty or pat.is_empty
+    return json.null_val
+  if let Some(caps) = regex.captures s pat
+    mut arr: Array[json.Json] = []
+    mut gi: i64 = 0
+    while gi < caps.starts.length
+      arr.push (json.from_str (caps.get_str gi))
+      gi += 1
+    return json.from_array arr
+  return json.null_val
+
+pub def _qml_rx p:String -> String = p
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct ChoiceProps
+  pub on: bool
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_clicked: String
+
+pub def default_Choice_props -> ChoiceProps
+  _outer_root = default_SubtitlePanel_props
+  mut _def_p = ChoiceProps
+    on: false
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_clicked: ""
+  _def_p.on = false
+  _def_p
+
+pub def emit_clicked props:ChoiceProps -> String
+  if not props.on_clicked.is_empty
+    return props.on_clicked
+  "Choice:clicked"
+
+pub def render_Choice props_in:ChoiceProps -> ui.El
+  _outer_root = default_SubtitlePanel_props
+  mut props = props_in
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp84 = GLabel.default_GLabel_props
+  _cp84.m = props.m
+  _cp84.width = 14
+  _cp84.text = (if (props.on) == true then "✓" else "")
+  _cp84.color = (_qml_parse_color "${Theme.accentBright}" ui.color_none)
+  mut _cel85 = GLabel.render_GLabel _cp84
+  if _cp84.visible
+    _cel85.anchor_vcenter = "parent.verticalCenter"
+  mut _cp86 = GLabel.default_GLabel_props
+  _cp86.m = props.m
+  _cp86.width = ((if (props.width > 0) == true then props.width else 120) - 40)
+  _cp86.text = props.text
+  _cp86.color = (ui.rgb 255 255 255)
+  mut _cel87 = GLabel.render_GLabel _cp86
+  if _cp86.visible
+    _cel87.anchor_vcenter = "parent.verticalCenter"
+  mut _rkids88: Array[ui.El] = [ui.Rectangle radius=8 bg=(if (props.on) == true then (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.35 * 255.0)) as i64)) else (if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.08 * 255.0)) as i64)) else ui.color_none)), ui.Row spacing=8 pad_left=8 children=[_cel85, _cel87]]
+  for _rk in props.children
+    _rkids88.push _rk
+  return (ui.Box id="ch" width=(if (props.width > 0) == true then props.width else 120) height=((trunc_i32 (((((32 * Theme.pt)) as f64)) + 0.5)) as i64) children=_rkids88 action=props.action)
+
+pub def render -> ui.El
+  return (render_Choice default_Choice_props)
+
+pub struct TimeButtonProps
+  pub tip: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_clicked: String
+
+pub def default_TimeButton_props -> TimeButtonProps
+  _outer_root = default_SubtitlePanel_props
+  mut _def_p = TimeButtonProps
+    tip: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_clicked: ""
+  _def_p.tip = ""
+  _def_p
+
+pub def emit_clicked props:TimeButtonProps -> String
+  if not props.on_clicked.is_empty
+    return props.on_clicked
+  "TimeButton:clicked"
+
+pub def render_TimeButton props_in:TimeButtonProps -> ui.El
+  _outer_root = default_SubtitlePanel_props
+  mut props = props_in
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp89 = GTip.default_GTip_props
+  _cp89.m = props.m
+  _cp89.visible = props.hovered
+  _cp89.text = props.tip
+  _cel90 = GTip.render_GTip _cp89
+  mut _cp91 = GLabel.default_GLabel_props
+  _cp91.m = props.m
+  _cp91.text = props.text
+  _cp91.color = (ui.rgb 255 255 255)
+  _cp91.horizontalAlignment = "AlignHCenter"
+  _cel92 = GLabel.render_GLabel _cp91
+  mut _rkids93: Array[ui.El] = [ui.Rectangle radius=8 bg=(_qml_parse_color "${(if (props.down) == true then Theme.accent else (if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.16 * 255.0)) as i64)) else (ui.rgba 255 255 255 ((trunc_i32 (0.08 * 255.0)) as i64))))}" ui.color_none), _cel92, _cel90]
+  for _rk in props.children
+    _rkids93.push _rk
+  return (ui.Box id="tb" width=((trunc_i32 (((((46 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 (((((30 * Theme.pt)) as f64)) + 0.5)) as i64) children=_rkids93 action=props.action)
+
+pub def render -> ui.El
+  return (render_TimeButton default_TimeButton_props)
+
+pub struct SubtitlePanelProps
+  pub player: json.Json
+  pub info: json.Json
+  pub tracks: json.Json
+  pub trackLabelFn: String
+  pub delay: f64
+  pub busy: bool
+  pub note: String
+  pub offers: json.Json
+  pub lang: String
+  pub subs: json.Json
+  pub audios: json.Json
+  pub sid: i64
+  pub aid: i64
+  pub current: json.Json
+  pub savedId: i64
+  pub onDrive: bool
+  pub grownUp: bool
+  pub saved: json.Json
+  pub subScale: f64
+  pub subPos: i64
+  pub embeddedIndex: i64
+  pub canSync: bool
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_closeRequested: String
+
+pub def default_SubtitlePanel_props -> SubtitlePanelProps
+  mut _def_p = SubtitlePanelProps
+    player: json.null_val
+    info: json.null_val
+    tracks: json.null_val
+    trackLabelFn: ""
+    delay: 0.0
+    busy: false
+    note: ""
+    offers: json.null_val
+    lang: ""
+    subs: json.null_val
+    audios: json.null_val
+    sid: 0
+    aid: 0
+    current: json.null_val
+    savedId: 0
+    onDrive: false
+    grownUp: false
+    saved: json.null_val
+    subScale: 0.0
+    subPos: 0
+    embeddedIndex: 0
+    canSync: false
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_closeRequested: ""
+  _def_p.player = json.null_val
+  _def_p.info = json.null_val
+  _def_p.tracks = json.empty_arr
+  _def_p.trackLabelFn = ""
+  _def_p.delay = ((0) as f64)
+  _def_p.busy = false
+  _def_p.note = ""
+  _def_p.offers = json.null_val
+  _def_p.lang = ""
+  _def_p.subs = (json.from_array (((_def_p.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "sub"))))
+  _def_p.audios = (json.from_array (((_def_p.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "audio"))))
+  _def_p.sid = ((if ((_def_p.player.is_truthy)) == true then (_def_p.player.get "sid") else (json.from_i64 0)).to_i64)
+  _def_p.aid = ((if ((_def_p.player.is_truthy)) == true then (_def_p.player.get "aid") else (json.from_i64 0)).to_i64)
+  _def_p.current = (if (((((_def_p.subs).items).find (fn (t) = (((t.get "id").to_i64) == _def_p.sid))) ?? json.null_val).is_truthy) == true then ((((_def_p.subs).items).find (fn (t) = (((t.get "id").to_i64) == _def_p.sid))) ?? json.null_val) else json.null_val)
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (_def_p.current.is_truthy)) or (not ((_def_p.current.get "external-filename").is_truthy)))
+      if not _qdn1
+        _qres0 = 0
+        _qdn1 = true
+    mut m = (_qml_str_match ((_def_p.current.get "external-filename").to_str) (_qml_rx "/api/subtitles/saved/(\\d+)/"))
+    if not _qdn1
+      _qres0 = (if ((m.is_truthy)) == true then (((m.at (1)).to_str).parse[i64] ?? 0) else (json.from_i64 0))
+      _qdn1 = true
+    _qres0
+  _def_p.savedId = _qdo2
+  _def_p.onDrive = ((((_def_p.info.to_str) != "") and true) and ((str_index_of ((if ((_def_p.info.get "url").is_truthy) == true then ((_def_p.info.get "url").to_str) else "")) "/api/stream/file/") >= 0))
+  _def_p.grownUp = ((App.role == "owner") or (App.role == "adult"))
+  _def_p.saved = (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}")
+  _def_p.subScale = ((_def_p.saved.get "sub_scale").to_f64)
+  _def_p.subPos = ((_def_p.saved.get "sub_pos").to_i64)
+  mut _qdo2 = do
+    mut _qres0: i64 = 0
+    mut _qdn1 = false
+    if (((not (_def_p.current.is_truthy)) or (not (_def_p.info.is_truthy))) or (not ((((_def_p.info.get "file_id").to_i64) > 0))))
+      if not _qdn1
+        _qres0 = (-1)
+        _qdn1 = true
+    if ((_def_p.current.get "external").is_truthy)
+      mut m = ((((((if ((_def_p.info.get "subtitles").is_truthy) == true then (_def_p.info.get "subtitles") else json.empty_arr))).items).find (fn (t) = (((t.get "url").is_truthy) and ((App.m.url (t.get "url")) == (_def_p.current.get "external-filename"))))) ?? json.null_val)
+      if not _qdn1
+        _qres0 = (if ((((m.is_truthy) and (not ((m.get "image").is_truthy))) and (((m.get "codec").to_str) != "saved"))) == true then (m.get "index") else (json.from_i64 (-1)))
+        _qdn1 = true
+    if ((_qml_arr_index_str ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"] ((_def_p.current.get "codec").to_str)) >= 0)
+      if not _qdn1
+        _qres0 = (-1)
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (str_index_of ((json.from_array (((_def_p.subs).items).filter (fn (t) = (not ((t.get "external").is_truthy))))).to_str) (_def_p.current.to_str))
+      _qdn1 = true
+    _qres0
+  _def_p.embeddedIndex = _qdo2
+  _def_p.canSync = ((_def_p.savedId > 0) or (_def_p.embeddedIndex >= 0))
+  _def_p
+
+pub def emit_closeRequested props:SubtitlePanelProps -> String
+  if not props.on_closeRequested.is_empty
+    return props.on_closeRequested
+  "SubtitlePanel:closeRequested"
+
+pub def label inout props:SubtitlePanelProps t:json.Json=json.null_val -> String
+  mut parts = ([(t.get "title"), (if (((t.get "lang").is_truthy)) == true then (((t.get "lang").to_str).to_upper) else "")].filter (fn (x) = x))
+  mut s = (if ((parts.length != 0)) == true then ((((parts).items).map (fn (_ji) = _ji.to_str)).string.join " · ") else ("${((if ((((t.get "type").to_str) == "sub")) == true then "Subtitles " else "Track "))}${((t.get "id").to_str)}"))
+  if ((t.get "forced").is_truthy)
+    s += " (forced)"
+  if ((((t.get "type").to_str) == "audio") and ((t.get "demux-channel-count").is_truthy))
+    s += " · ${((t.get "demux-channel-count").to_str)} ch"
+  return s
+
+pub def putStyle inout props:SubtitlePanelProps k:String="" v:String="" -> ()
+  mut n = Dict {}
+  n[k] = v
+  n[k]
+  App.m.saveSettings "{}"
+
+pub def applyStyle inout props:SubtitlePanelProps -> ()
+  if (not (props.player.is_truthy))
+    return ()
+  ()
+  ()
+
+pub def setScale inout props:SubtitlePanelProps v_in:f64=0.0 -> f64
+  mut v = v_in
+  v = (if (0.1 > (if (3.0 < ((((trunc_i32 (((v * 100.0)) + 0.5)) as i64) as f64) / 100.0)) == true then 3.0 else ((((trunc_i32 (((v * 100.0)) + 0.5)) as i64) as f64) / 100.0))) == true then 0.1 else (if (3.0 < ((((trunc_i32 (((v * 100.0)) + 0.5)) as i64) as f64) / 100.0)) == true then 3.0 else ((((trunc_i32 (((v * 100.0)) + 0.5)) as i64) as f64) / 100.0)))
+  v
+  ()
+  putStyle props "sub_scale" "${v}"
+  return v
+
+pub def setPos inout props:SubtitlePanelProps v_in:f64=0.0 -> ()
+  mut v = v_in
+  v = (if (0.0 > (if (100.0 < (((trunc_i32 ((v) + 0.5)) as i64) as f64)) == true then 100.0 else (((trunc_i32 ((v) + 0.5)) as i64) as f64))) == true then 0.0 else (if (100.0 < (((trunc_i32 ((v) + 0.5)) as i64) as f64)) == true then 100.0 else (((trunc_i32 ((v) + 0.5)) as i64) as f64)))
+  v
+  ()
+  putStyle props "sub_pos" "${v}"
+
+pub def setDelay inout props:SubtitlePanelProps d:f64=0.0 -> ()
+  props.delay = ((((trunc_i32 (((d * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+  props.delay
+  ()
+
+pub def saveTiming inout props:SubtitlePanelProps -> ()
+  if ((not (props.savedId != 0)) or (props.delay == 0))
+    return ()
+  props.busy = true
+  props.busy
+  mut _qcb0 = fn (msg)
+    props.busy = false
+    props.busy
+    ()
+    props.delay = ((0) as f64)
+    props.delay
+    ()
+    props.note = "Timing saved to the file. ${(msg.to_str)}"
+    props.note
+  mut _qcb1 = fn (e)
+    props.busy = false
+    props.busy
+    props.note = (e.to_str)
+    props.note
+  Async.send App.m "POST" "/api/subtitles/saved/${props.savedId}/shift" (Dict { "ms": "${((trunc_i32 (((((props.delay * 1000.0)) as f64)) + 0.5)) as i64)}" }) _qcb0 _qcb1
+
+pub def autoSync inout props:SubtitlePanelProps -> ()
+  if (props.savedId != 0)
+    syncSaved props "${props.savedId}" "${false}"
+    return ()
+  if ((props.embeddedIndex < 0) or (not (props.info.is_truthy)))
+    return ()
+  props.busy = true
+  props.busy
+  props.note = "Saving the track beside the file…"
+  props.note
+  mut file = (props.info.get "file_id")
+  mut title = (props.info.get "title_id")
+  lang = (if ((props.current.get "lang").is_truthy) == true then ((props.current.get "lang").to_str) else "").to_lower
+  mut _qcb2 = fn ()
+    mut _qcb0 = fn (files)
+      mut f = ((((((if (files.is_truthy) == true then files else json.empty_arr))).items).find (fn (x) = ((x.get "file_id") == file))) ?? json.null_val)
+      mut have = (json.from_array (((((if ((json.from_bool (((f.is_truthy) and ((f.get "have").is_truthy)))).is_truthy) == true then (json.from_bool (((f.is_truthy) and ((f.get "have").is_truthy)))) else json.empty_arr))).items).filter (fn (h) = (((((h.get "id").to_i64) > 0) and (not ((h.get "embedded").is_truthy))) and (((lang.is_empty) or (((h.get "language").to_str).to_lower == lang)))))))
+      mut pick = (if ((json.null_val.at (0)).is_truthy) == true then (json.null_val.at (0)) else (json.null_val.at (0)))
+      if (not (pick.is_truthy))
+        props.busy = false
+        props.busy
+        props.note = "Couldn't find the saved copy to sync."
+        props.note
+        return ()
+      syncSaved props ((pick.get "id").to_str) "${true}"
+    mut _qcb1 = fn (e)
+      props.busy = false
+      props.busy
+      props.note = (e.to_str)
+      props.note
+    Async.get App.m "/api/subtitles/title/${(title.to_str)}" _qcb0 _qcb1
+  mut _qcb3 = fn (e)
+    props.busy = false
+    props.busy
+    props.note = (e.to_str)
+    props.note
+  Async.send App.m "POST" "/api/subtitles/file/${(file.to_str)}/extract" (Dict { "track": "${props.embeddedIndex}" }) _qcb2 _qcb3
+
+pub def syncSaved inout props:SubtitlePanelProps id:String="" add:String="" -> ()
+  props.busy = true
+  props.busy
+  props.note = "Syncing to the speech… (a minute or two the first time)"
+  props.note
+  mut _qcb0 = fn (msg)
+    props.busy = false
+    props.busy
+    ()
+    props.delay = ((0) as f64)
+    props.delay
+    if (not add.is_empty)
+      ()
+    else
+      ()
+    props.note = (msg.to_str)
+    props.note
+  mut _qcb1 = fn (e)
+    props.busy = false
+    props.busy
+    props.note = (e.to_str)
+    props.note
+  Async.send App.m "POST" "/api/subtitles/saved/${id}/sync" "" _qcb0 _qcb1
+
+pub def search inout props:SubtitlePanelProps -> ()
+  props.offers = json.empty_arr
+  props.offers
+  props.busy = true
+  props.busy
+  props.note = ""
+  props.note
+  if props.onDrive
+    mut _qcb0 = fn (r)
+      props.busy = false
+      props.busy
+      props.offers = (if (r.is_truthy) == true then r else json.empty_arr)
+      props.offers
+    mut _qcb1 = fn (e)
+      props.busy = false
+      props.busy
+      props.offers = json.null_val
+      props.offers
+      props.note = (e.to_str)
+      props.note
+    Async.get App.m "/api/subtitles/file/${((props.info.get "file_id").to_str)}/offers?lang=${(json.null_val.to_str)}" _qcb0 _qcb1
+  else
+    mut _qcb2 = fn (r)
+      props.busy = false
+      props.busy
+      props.offers = ((((json.from_array (((((if (r.is_truthy) == true then r else json.empty_arr))).items).filter (fn (t) = ((props.lang.is_empty) or (((t.get "language").to_str) == props.lang)))))).items).map (fn (t) = ((json.from_entries [("key", (json.from_str "")), ("url", (t.get "url")), ("provider", (json.from_str "OpenSubtitles")), ("language", (t.get "language")), ("release", (t.get "title")), ("score", (json.from_i64 (-1)))]))))
+      props.offers
+    mut _qcb3 = fn (e)
+      props.busy = false
+      props.busy
+      props.offers = json.null_val
+      props.offers
+      props.note = (e.to_str)
+      props.note
+    Async.get App.m "/api/subtitles/search?session=${((props.info.get "session").to_str)}" _qcb2 _qcb3
+
+pub def use inout props:SubtitlePanelProps o:json.Json=json.null_val -> ()
+  if ((o.get "url").is_truthy)
+    ()
+    props.offers = json.null_val
+    props.offers
+    props.note = "Added."
+    props.note
+    return ()
+  props.busy = true
+  props.busy
+  mut _qcb2 = fn (msg)
+    mut _qcb0 = fn (files)
+      props.busy = false
+      props.busy
+      mut f = ((((((if (files.is_truthy) == true then files else json.empty_arr))).items).find (fn (x) = ((x.get "file_id") == (props.info.get "file_id")))) ?? json.null_val)
+      mut known = (((props.subs).items).map (fn (t) = (if ((t.get "external-filename").is_truthy) == true then ((t.get "external-filename").to_str) else "")))
+      mut fresh = (if ((f.is_truthy)) == true then (json.from_array ((((f.get "have")).items).filter (fn (h) = (((h.get "id").is_truthy) and (not (((known).items).any (fn (k) = ((str_index_of (k.to_str) "/saved/${((h.get "id").to_str)}/") >= 0)))))))) else json.empty_arr)
+      mut pick = (if (((((fresh).items).find (fn (h) = ((h.get "language") == (o.get "language")))) ?? json.null_val).is_truthy) == true then ((((fresh).items).find (fn (h) = ((h.get "language") == (o.get "language")))) ?? json.null_val) else (fresh.at (0)))
+      if (pick.is_truthy)
+        ()
+      props.offers = json.null_val
+      props.offers
+      props.note = (msg.to_str)
+      props.note
+    mut _qcb1 = fn (e)
+      props.busy = false
+      props.busy
+      props.note = (e.to_str)
+      props.note
+    Async.get App.m "/api/subtitles/title/${((props.info.get "title_id").to_str)}" _qcb0 _qcb1
+  mut _qcb3 = fn (e)
+    props.busy = false
+    props.busy
+    props.note = (e.to_str)
+    props.note
+  Async.send App.m "POST" "/api/subtitles/file/${((props.info.get "file_id").to_str)}/download" (json.from_entries [("key", (o.get "key"))]) _qcb2 _qcb3
+
+pub def on_SubtitlePanel_GButton_onclicked_184 inout props:SubtitlePanelProps m_in:json.Json=json.null_val iconName_in:String="" tint_in:String="" tip_in:String="" -> ()
+  mut m = m_in
+  mut iconName = iconName_in
+  mut tint = tint_in
+  mut tip = tip_in
+  emit_closeRequested props
+
+pub def on_SubtitlePanel_Choice_onclicked_191 inout props:SubtitlePanelProps m_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val on_in:bool=false -> ()
+  mut m = m_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut on = on_in
+  ()
+
+pub def on_SubtitlePanel_Choice_onclicked_196 inout props:SubtitlePanelProps m_in:json.Json=json.null_val on_in:bool=false -> ()
+  mut m = m_in
+  mut on = on_in
+  ()
+
+pub def on_SubtitlePanel_Choice_onclicked_199 inout props:SubtitlePanelProps m_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val on_in:bool=false -> ()
+  mut m = m_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut on = on_in
+  ()
+
+pub def on_SubtitlePanel_TimeButton_onclicked_210 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setScale props (((props.subScale - ((if ((props.subScale > 0.5)) == true then 0.1 else 0.05)))) as f64)
+
+pub def on_SubtitlePanel_GSlider_onmoved_219 inout props:SubtitlePanelProps m_in:json.Json=json.null_val r_from_in:String="" to_in:String="" stepSize_in:String="" value_in:String="" fill_in:String="" tip_in:String="" -> ()
+  mut m = m_in
+  mut r_from = r_from_in
+  mut to = to_in
+  mut stepSize = stepSize_in
+  mut value = value_in
+  mut fill = fill_in
+  mut tip = tip_in
+  setScale props (value.parse[f64] ?? 0.0)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_221 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setScale props (((props.subScale + ((if ((props.subScale >= 0.5)) == true then 0.1 else 0.05)))) as f64)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_236 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setPos props (((props.subPos - 2)) as f64)
+
+pub def on_SubtitlePanel_GSlider_onmoved_245 inout props:SubtitlePanelProps m_in:json.Json=json.null_val r_from_in:String="" to_in:String="" stepSize_in:String="" value_in:String="" fill_in:String="" tip_in:String="" -> ()
+  mut m = m_in
+  mut r_from = r_from_in
+  mut to = to_in
+  mut stepSize = stepSize_in
+  mut value = value_in
+  mut fill = fill_in
+  mut tip = tip_in
+  setPos props (value.parse[f64] ?? 0.0)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_247 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setPos props (((props.subPos + 2)) as f64)
+
+pub def on_SubtitlePanel_PushButton_onclicked_261 inout props:SubtitlePanelProps m_in:json.Json=json.null_val -> ()
+  mut m = m_in
+  setScale props ((1) as f64)
+  setPos props ((100) as f64)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_273 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setDelay props (((props.delay - 0.5)) as f64)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_274 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setDelay props (((props.delay - 0.1)) as f64)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_283 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setDelay props (((props.delay + 0.1)) as f64)
+
+pub def on_SubtitlePanel_TimeButton_onclicked_284 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  setDelay props (((props.delay + 0.5)) as f64)
+
+pub def on_SubtitlePanel_PushButton_onclicked_289 inout props:SubtitlePanelProps m_in:json.Json=json.null_val -> ()
+  mut m = m_in
+  setDelay props ((0) as f64)
+
+pub def on_SubtitlePanel_PushButton_onclicked_295 inout props:SubtitlePanelProps m_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut m = m_in
+  mut tip = tip_in
+  saveTiming props
+
+pub def on_SubtitlePanel_PushButton_onclicked_303 inout props:SubtitlePanelProps m_in:json.Json=json.null_val primary_in:String="" tip_in:String="" -> ()
+  mut m = m_in
+  mut primary = primary_in
+  mut tip = tip_in
+  autoSync props
+
+pub def on_SubtitlePanel_GCombo_onactivated_322 inout props:SubtitlePanelProps m_in:json.Json=json.null_val codes_in:Array[String]=[] tip_in:String="" model_in:String="" i:json.Json=json.null_val -> ()
+  mut m = m_in
+  mut codes = codes_in
+  mut tip = tip_in
+  mut model = model_in
+  props.lang = codes[(i.to_i64)]
+  props.lang
+
+pub def on_SubtitlePanel_PushButton_onclicked_324 inout props:SubtitlePanelProps m_in:json.Json=json.null_val codes_in:Array[String]=[] primary_in:String="" -> ()
+  mut m = m_in
+  mut codes = codes_in
+  mut primary = primary_in
+  search props
+
+pub def on_SubtitlePanel_ontapped_338 inout props:SubtitlePanelProps m_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val -> ()
+  mut m = m_in
+  mut index = index_in
+  mut modelData = modelData_in
+  use props props.modelData
+
+pub def on_SubtitlePanel_onsubscalechanged_72 inout props:SubtitlePanelProps m_in:json.Json=json.null_val -> ()
+  mut m = m_in
+  applyStyle props
+
+pub def on_SubtitlePanel_onsubposchanged_73 inout props:SubtitlePanelProps m_in:json.Json=json.null_val -> ()
+  mut m = m_in
+  applyStyle props
+
+pub def render_SubtitlePanel props_in:SubtitlePanelProps -> ui.El
+  mut props = props_in
+  props.subs = (json.from_array (((props.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "sub"))))
+  props.audios = (json.from_array (((props.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "audio"))))
+  props.sid = ((if ((props.player.is_truthy)) == true then (props.player.get "sid") else (json.from_i64 0)).to_i64)
+  props.aid = ((if ((props.player.is_truthy)) == true then (props.player.get "aid") else (json.from_i64 0)).to_i64)
+  props.current = (if (((((props.subs).items).find (fn (t) = (((t.get "id").to_i64) == props.sid))) ?? json.null_val).is_truthy) == true then ((((props.subs).items).find (fn (t) = (((t.get "id").to_i64) == props.sid))) ?? json.null_val) else json.null_val)
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (props.current.is_truthy)) or (not ((props.current.get "external-filename").is_truthy)))
+      if not _qdn1
+        _qres0 = 0
+        _qdn1 = true
+    mut m = (_qml_str_match ((props.current.get "external-filename").to_str) (_qml_rx "/api/subtitles/saved/(\\d+)/"))
+    if not _qdn1
+      _qres0 = (if ((m.is_truthy)) == true then (((m.at (1)).to_str).parse[i64] ?? 0) else (json.from_i64 0))
+      _qdn1 = true
+    _qres0
+  props.savedId = _qdo2
+  props.onDrive = ((((props.info.to_str) != "") and true) and ((str_index_of ((if ((props.info.get "url").is_truthy) == true then ((props.info.get "url").to_str) else "")) "/api/stream/file/") >= 0))
+  props.grownUp = ((App.role == "owner") or (App.role == "adult"))
+  props.saved = (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}")
+  props.subScale = ((props.saved.get "sub_scale").to_f64)
+  props.subPos = ((props.saved.get "sub_pos").to_i64)
+  mut _qdo2 = do
+    mut _qres0: i64 = 0
+    mut _qdn1 = false
+    if (((not (props.current.is_truthy)) or (not (props.info.is_truthy))) or (not ((((props.info.get "file_id").to_i64) > 0))))
+      if not _qdn1
+        _qres0 = (-1)
+        _qdn1 = true
+    if ((props.current.get "external").is_truthy)
+      mut m = ((((((if ((props.info.get "subtitles").is_truthy) == true then (props.info.get "subtitles") else json.empty_arr))).items).find (fn (t) = (((t.get "url").is_truthy) and ((App.m.url (t.get "url")) == (props.current.get "external-filename"))))) ?? json.null_val)
+      if not _qdn1
+        _qres0 = (if ((((m.is_truthy) and (not ((m.get "image").is_truthy))) and (((m.get "codec").to_str) != "saved"))) == true then (m.get "index") else (json.from_i64 (-1)))
+        _qdn1 = true
+    if ((_qml_arr_index_str ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"] ((props.current.get "codec").to_str)) >= 0)
+      if not _qdn1
+        _qres0 = (-1)
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (str_index_of ((json.from_array (((props.subs).items).filter (fn (t) = (not ((t.get "external").is_truthy))))).to_str) (props.current.to_str))
+      _qdn1 = true
+    _qres0
+  props.embeddedIndex = _qdo2
+  props.canSync = ((props.savedId > 0) or (props.embeddedIndex >= 0))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.width = (props.width - 30)
+  _cp0.text = "Audio & Subtitles"
+  _cp0.color = (ui.rgb 255 255 255)
+  _cel1 = GLabel.render_GLabel _cp0
+  mut _cp2 = GButton.default_GButton_props
+  _cp2.m = props.m
+  _cp2.iconName = "window-close"
+  _cp2.tint = (ui.rgb 255 255 255)
+  _cp2.tip = "Close"
+  _cp2.action = "SubtitlePanel:onclicked"
+  _cel3 = GButton.render_GButton _cp2
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.visible = (props.audios.length > 1)
+  _cp4.text = "AUDIO"
+  _cp4.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel5 = GLabel.render_GLabel _cp4
+  mut _rep6: Array[ui.El] = []
+  mut _ridx7: i64 = 0
+  for _rmd8 in ((if ((props.audios.length > 1)) == true then props.audios else json.empty_arr).items)
+    mut modelData = _rmd8
+    mut index = _ridx7
+    _ridx7 += 1
+    mut _cp9 = default_Choice_props
+    _cp9.m = props.m
+    _cp9.text = label props modelData
+    _cp9.on = (((modelData.get "id").to_i64) == props.aid)
+    mut on = (((modelData.get "id").to_i64) == props.aid)
+    _cp9.action = "SubtitlePanel:onclicked"
+    _cel10 = render_Choice _cp9
+    _rep6.push _cel10
+  mut _cp11 = GLabel.default_GLabel_props
+  _cp11.m = props.m
+  _cp11.text = "SUBTITLES"
+  _cp11.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp11.topPadding = 4
+  _cel12 = GLabel.render_GLabel _cp11
+  mut _cp13 = default_Choice_props
+  _cp13.m = props.m
+  _cp13.text = "Off"
+  _cp13.on = (props.sid <= 0)
+  mut on = (props.sid <= 0)
+  _cp13.action = "SubtitlePanel:onclicked"
+  _cel14 = render_Choice _cp13
+  mut _rep15: Array[ui.El] = []
+  mut _ridx16: i64 = 0
+  for _rmd17 in (props.subs.items)
+    mut modelData = _rmd17
+    mut index = _ridx16
+    _ridx16 += 1
+    mut _cp18 = default_Choice_props
+    _cp18.m = props.m
+    _cp18.text = "${label props modelData}${((if (((modelData.get "external").is_truthy)) == true then "  ·  saved" else ""))}"
+    _cp18.on = (((modelData.get "id").to_i64) == props.sid)
+    mut on = (((modelData.get "id").to_i64) == props.sid)
+    _cp18.action = "SubtitlePanel:onclicked"
+    _cel19 = render_Choice _cp18
+    _rep15.push _cel19
+  mut _cp20 = GLabel.default_GLabel_props
+  _cp20.m = props.m
+  _cp20.text = "SIZE"
+  _cp20.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp20.topPadding = 6
+  _cel21 = GLabel.render_GLabel _cp20
+  mut _cp22 = default_TimeButton_props
+  _cp22.m = props.m
+  _cp22.text = "A−"
+  _cp22.tip = "Smaller  ([)"
+  mut tip = "Smaller  ([)"
+  _cp22.action = "SubtitlePanel:onclicked"
+  _cel23 = render_TimeButton _cp22
+  mut _cp24 = GSlider.default_GSlider_props
+  _cp24.m = props.m
+  _cp24.id = "sizeSlider"
+  _cp24.width = ((trunc_i32 (((((props.width as f64) - (2.0 * (((trunc_i32 (((((46 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))) - ((if (props.width > 0) == true then props.width else 120) as f64)) - 18.0))) as i64)
+  _cp24.r_from = 0.1
+  _cp24.to = 2.5
+  _cp24.stepSize = 0.05
+  _cp24.value = props.subScale
+  _cp24.fill = Theme.accent
+  _cp24.tip = "Subtitle size, for every video"
+  _cp24.action = "SubtitlePanel:onmoved"
+  sizeSlider = _cp24
+  mut _cel25 = GSlider.render_GSlider _cp24
+  if _cp24.visible
+    _cel25.id = "sizeSlider"
+    _cel25.anchor_vcenter = "parent.verticalCenter"
+  mut _cp26 = default_TimeButton_props
+  _cp26.m = props.m
+  _cp26.text = "A+"
+  _cp26.tip = "Bigger  (])"
+  mut tip = "Bigger  (])"
+  _cp26.action = "SubtitlePanel:onclicked"
+  _cel27 = render_TimeButton _cp26
+  mut _cp28 = GLabel.default_GLabel_props
+  _cp28.m = props.m
+  _cp28.id = "sizeText"
+  _cp28.width = ((trunc_i32 (((((44 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cp28.horizontalAlignment = "AlignRight"
+  _cp28.text = "${((trunc_i32 (((((props.subScale * 100.0)) as f64)) + 0.5)) as i64)}%"
+  _cp28.color = (_qml_parse_color "${(if ((props.subScale == 1)) == true then Theme.fgSecondary else (ui.rgb 255 255 255))}" ui.color_none)
+  sizeText = _cp28
+  mut _cel29 = GLabel.render_GLabel _cp28
+  if _cp28.visible
+    _cel29.id = "sizeText"
+    _cel29.anchor_vcenter = "parent.verticalCenter"
+  mut _cp30 = GLabel.default_GLabel_props
+  _cp30.m = props.m
+  _cp30.text = "HEIGHT"
+  _cp30.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp30.topPadding = 4
+  _cel31 = GLabel.render_GLabel _cp30
+  mut _cp32 = default_TimeButton_props
+  _cp32.m = props.m
+  _cp32.text = "↑"
+  _cp32.tip = "Higher up the screen"
+  mut tip = "Higher up the screen"
+  _cp32.action = "SubtitlePanel:onclicked"
+  _cel33 = render_TimeButton _cp32
+  mut _cp34 = GSlider.default_GSlider_props
+  _cp34.m = props.m
+  _cp34.width = ((trunc_i32 (((((props.width as f64) - (2.0 * (((trunc_i32 (((((46 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))) - sizeText.width) - 18.0))) as i64)
+  _cp34.r_from = 0
+  _cp34.to = 100
+  _cp34.stepSize = 1
+  _cp34.value = props.subPos
+  _cp34.fill = Theme.accent
+  _cp34.tip = "Where the subtitles sit: left is the top of the screen, right the bottom"
+  _cp34.action = "SubtitlePanel:onmoved"
+  mut _cel35 = GSlider.render_GSlider _cp34
+  if _cp34.visible
+    _cel35.anchor_vcenter = "parent.verticalCenter"
+  mut _cp36 = default_TimeButton_props
+  _cp36.m = props.m
+  _cp36.text = "↓"
+  _cp36.tip = "Lower down the screen"
+  mut tip = "Lower down the screen"
+  _cp36.action = "SubtitlePanel:onclicked"
+  _cel37 = render_TimeButton _cp36
+  mut _cp38 = GLabel.default_GLabel_props
+  _cp38.m = props.m
+  _cp38.width = sizeText.width
+  _cp38.horizontalAlignment = "AlignRight"
+  _cp38.text = (if ((props.subPos == 100)) == true then "Bottom" else "${props.subPos}%")
+  _cp38.color = (_qml_parse_color "${(if ((props.subPos == 100)) == true then Theme.fgSecondary else (ui.rgb 255 255 255))}" ui.color_none)
+  mut _cel39 = GLabel.render_GLabel _cp38
+  if _cp38.visible
+    _cel39.anchor_vcenter = "parent.verticalCenter"
+  mut _cp40 = PushButton.default_PushButton_props
+  _cp40.m = props.m
+  _cp40.text = "Reset Size and Height"
+  _cp40.enabled = ((props.subScale != 1) or (props.subPos != 100))
+  _cp40.action = "SubtitlePanel:onclicked"
+  _cel41 = PushButton.render_PushButton _cp40
+  mut _cp42 = GLabel.default_GLabel_props
+  _cp42.m = props.m
+  _cp42.text = "TIMING"
+  _cp42.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp42.topPadding = 6
+  _cel43 = GLabel.render_GLabel _cp42
+  mut _cp44 = default_TimeButton_props
+  _cp44.m = props.m
+  _cp44.text = "−0.5"
+  _cp44.tip = "Show them half a second earlier"
+  mut tip = "Show them half a second earlier"
+  _cp44.action = "SubtitlePanel:onclicked"
+  _cel45 = render_TimeButton _cp44
+  mut _cp46 = default_TimeButton_props
+  _cp46.m = props.m
+  _cp46.text = "−0.1"
+  _cp46.tip = "A tenth of a second earlier"
+  mut tip = "A tenth of a second earlier"
+  _cp46.action = "SubtitlePanel:onclicked"
+  _cel47 = render_TimeButton _cp46
+  mut _cp48 = GLabel.default_GLabel_props
+  _cp48.m = props.m
+  _cp48.width = ((trunc_i32 (((((70 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cp48.horizontalAlignment = "AlignHCenter"
+  _cp48.text = "${((if ((props.delay > 0.0)) == true then "+" else ""))}${(_ben_fmt_float props.delay 1)} s"
+  _cp48.color = (_qml_parse_color "${(if ((props.delay == 0)) == true then Theme.fgSecondary else (ui.rgb 255 255 255))}" ui.color_none)
+  mut _cel49 = GLabel.render_GLabel _cp48
+  if _cp48.visible
+    _cel49.anchor_vcenter = "parent.verticalCenter"
+  mut _cp50 = default_TimeButton_props
+  _cp50.m = props.m
+  _cp50.text = "+0.1"
+  _cp50.tip = "A tenth of a second later"
+  mut tip = "A tenth of a second later"
+  _cp50.action = "SubtitlePanel:onclicked"
+  _cel51 = render_TimeButton _cp50
+  mut _cp52 = default_TimeButton_props
+  _cp52.m = props.m
+  _cp52.text = "+0.5"
+  _cp52.tip = "Half a second later"
+  mut tip = "Half a second later"
+  _cp52.action = "SubtitlePanel:onclicked"
+  _cel53 = render_TimeButton _cp52
+  mut _cp54 = PushButton.default_PushButton_props
+  _cp54.m = props.m
+  _cp54.text = "Reset"
+  _cp54.enabled = (props.delay != 0)
+  _cp54.action = "SubtitlePanel:onclicked"
+  _cel55 = PushButton.render_PushButton _cp54
+  mut _cp56 = PushButton.default_PushButton_props
+  _cp56.m = props.m
+  _cp56.text = "Save Timing"
+  _cp56.visible = props.grownUp
+  _cp56.enabled = (((props.savedId > 0) and (props.delay != 0)) and (not props.busy))
+  _cp56.tip = (if ((props.savedId > 0)) == true then "Write this timing into the subtitle file, for every device" else "Only for subtitles saved next to the file")
+  _cp56.action = "SubtitlePanel:onclicked"
+  _cel57 = PushButton.render_PushButton _cp56
+  mut _cp58 = PushButton.default_PushButton_props
+  _cp58.m = props.m
+  _cp58.primary = true
+  _cp58.text = "Auto Sync"
+  _cp58.visible = props.grownUp
+  _cp58.enabled = (props.canSync and (not props.busy))
+  _cp58.tip = (if (props.canSync) == true then "Line the subtitles up with the speech (and the words spoken) automatically" else "For text subtitles from the drive, or ones found online and saved (Find More)")
+  _cp58.action = "SubtitlePanel:onclicked"
+  _cel59 = PushButton.render_PushButton _cp58
+  mut _cp60 = GLabel.default_GLabel_props
+  _cp60.m = props.m
+  _cp60.text = "FIND MORE"
+  _cp60.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp60.topPadding = 6
+  _cel61 = GLabel.render_GLabel _cp60
+  mut codes = ["", "eng", "spa", "fre", "ger", "ita", "por", "dut", "jpn", "kor", "chi"]
+  mut _cp62 = GCombo.default_GCombo_props
+  _cp62.m = props.m
+  _cp62.id = "langPick"
+  _cp62.width = ((trunc_i32 (((((170 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cp62.tip = "Which language to look for"
+  _cp62.model = ["My languages", "English", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch", "Japanese", "Korean", "Chinese"]
+  _cp62.action = "SubtitlePanel:onactivated"
+  langPick = _cp62
+  mut _cel63 = GCombo.render_GCombo _cp62
+  if _cp62.visible
+    _cel63.id = "langPick"
+  mut _cp64 = PushButton.default_PushButton_props
+  _cp64.m = props.m
+  _cp64.primary = true
+  _cp64.text = "Search"
+  _cp64.enabled = (not props.busy)
+  _cp64.action = "SubtitlePanel:onclicked"
+  _cel65 = PushButton.render_PushButton _cp64
+  mut _cp66 = BusyDots.default_BusyDots_props
+  _cp66.m = props.m
+  _cp66.running = props.busy
+  _cel67 = BusyDots.render_BusyDots _cp66
+  mut _cp68 = GLabel.default_GLabel_props
+  _cp68.m = props.m
+  _cp68.width = props.width
+  _cp68.visible = (props.note != "")
+  _cp68.text = props.note
+  _cp68.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp68.wrapMode = true
+  _cp68.elide = "none"
+  _cel69 = GLabel.render_GLabel _cp68
+  mut _cp70 = GLabel.default_GLabel_props
+  _cp70.m = props.m
+  _cp70.visible = ((((props.offers.to_str) != "") and (props.offers.length == 0)) and (not props.busy))
+  _cp70.text = "Nothing found."
+  _cp70.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel71 = GLabel.render_GLabel _cp70
+  mut _rep72: Array[ui.El] = []
+  mut _ridx73: i64 = 0
+  for _rmd74 in ((if (props.offers.is_truthy) == true then props.offers else json.empty_arr).items)
+    mut modelData = _rmd74
+    mut index = _ridx73
+    _ridx73 += 1
+    mut _cp75 = GLabel.default_GLabel_props
+    _cp75.m = props.m
+    _cp75.text = ((((([(if ((modelData.get "language").is_truthy) == true then ((modelData.get "language").to_str) else "").to_upper, (if ((((modelData.get "score").to_i64) >= 0)) == true then "${((modelData.get "score").to_str)}%" else ""), (modelData.get "provider"), (if (((modelData.get "hi").is_truthy)) == true then "SDH" else ""), (if (((modelData.get "forced").is_truthy)) == true then "forced" else "")].filter (fn (x:String) = x))).items).map (fn (_ji) = _ji.to_str)).string.join " · ")
+    _cp75.color = (_qml_parse_color "${(if (((modelData.get "below_minimum").is_truthy)) == true then Theme.fgSecondary else (ui.rgb 255 255 255))}" ui.color_none)
+    _cel76 = GLabel.render_GLabel _cp75
+    mut _cp77 = GLabel.default_GLabel_props
+    _cp77.m = props.m
+    _cp77.width = props.width
+    _cp77.text = (if ((modelData.get "release").is_truthy) == true then ((modelData.get "release").to_str) else "")
+    _cp77.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+    _cp77.elide = "middle"
+    _cel78 = GLabel.render_GLabel _cp77
+    mut _cp79 = GTip.default_GTip_props
+    _cp79.m = props.m
+    _cp79.visible = props.hovered
+    _cp79.text = "Use these${((if ((((modelData.get "matches").is_truthy) and ((modelData.get "matches").length != 0))) == true then (" (matches ${(((((modelData.get "matches")).items).map (fn (_ji) = _ji.to_str)).string.join ", ")})") else ""))}"
+    _cel80 = GTip.render_GTip _cp79
+    _rep72.push (ui.Rectangle width=(if (props.width > 0) == true then props.width else 120) height=((if (props.height > 0) == true then props.height else 24) + 14) radius=8 bg=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.1 * 255.0)) as i64)) else (ui.rgba 255 255 255 ((trunc_i32 (0.05 * 255.0)) as i64))) children=[ui.MouseArea id="offerHover", ui.MouseArea action="SubtitlePanel:ontapped", ui.Column id="offerCol" pos_x=10 anchor_vcenter="parent.verticalCenter" width=(props.width - 20) spacing=2 children=[_cel76, _cel78], _cel80])
+  mut _cp81 = KineticWheel.default_KineticWheel_props
+  _cp81.m = props.m
+  _cp81.anchors_fill = "flick"
+  _cp81.flickable = ""
+  _cp81.notch = 80
+  mut _cel82 = KineticWheel.render_KineticWheel _cp81
+  if _cp81.visible
+    _cel82.anchors_fill = "flick"
+  mut _rkids83: Array[ui.El] = [ui.ScrollView id="flick" anchors_fill="parent" margin=16 clip=true children=[ui.Column id="col" width=(if (props.width > 0) == true then props.width else 120) spacing=10 children=[ui.Row width=props.width children=[_cel1, _cel3], _cel5, ui.Column children=_rep6, _cel12, _cel14, ui.Column children=_rep15, ui.Column width=props.width spacing=6 children=[_cel21, ui.Row width=props.width spacing=6 children=[_cel23, _cel25, _cel27, _cel29], _cel31, ui.Row width=props.width spacing=6 children=[_cel33, _cel35, _cel37, _cel39], _cel41], (if ((props.sid > 0)) == true then (ui.Column width=props.width spacing=8 children=[_cel43, ui.Row spacing=6 children=[_cel45, _cel47, _cel49, _cel51, _cel53], ui.Flow spacing=8 children=[_cel55, _cel57, _cel59]]) else (ui.Box width=0 height=0)), (if ((props.grownUp and ((props.info.to_str) != ""))) == true then (ui.Column width=props.width spacing=8 children=[_cel61, ui.Row spacing=8 children=[_cel63, _cel65], _cel67, _cel69, _cel71, ui.Column children=_rep72]) else (ui.Box width=0 height=0))]], _cel82]
+  for _rk in props.children
+    _rkids83.push _rk
+  return (ui.Rectangle id="sp" width=((trunc_i32 (((((380 * Theme.pt)) as f64)) + 0.5)) as i64) bg=(ui.rgba ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.07 * 255.0)) as i64) ((trunc_i32 (0.96 * 255.0)) as i64)) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.08 * 255.0)) as i64)) radius=14 action="SubtitlePanel:onsubposchanged" children=_rkids83)
+
+pub def render -> ui.El
+  return (render_SubtitlePanel default_SubtitlePanel_props)

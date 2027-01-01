@@ -1,0 +1,164 @@
+## Auto-ported from store.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import js_sys
+import web_sys
+import leptos
+import qapi
+from format import T
+from format import f
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+## Speed samples kept for the status bar graph.
+pub const HISTORY: i64 = 90
+pub struct Store
+  pub torrents: RwSignal[Dict[String, RwSignal[T]]]
+  ## Bumped on every update, for anything that depends on all torrents.
+  pub tick: RwSignal[u64]
+  pub categories: RwSignal[Map[String, json.Json]]
+  pub tags: RwSignal[Array[String]]
+  ## Tracker URL → torrent hashes.
+  pub trackers: RwSignal[Dict[String, Array[String]]]
+  pub server: RwSignal[T]
+  pub error: RwSignal[Option[String]]
+  pub loaded: RwSignal[bool]
+  pub speeds: RwSignal[Array[(f64, f64)]]
+  pub rid: StoredValue[i64]
+  pub alive: StoredValue[bool]
+
+pub def sleep ms:i32 -> ()
+  mut promise = js_sys.Promise.new fn (resolve, _)
+    if let Some(mut w) = web_sys.window
+      w.set_timeout_with_callback_and_timeout_and_arguments_0 resolve ms
+      ()
+    else
+      ()
+  (fn (_p) = Ok _p) promise
+
+impl Store
+  pub def new -> Store
+    Store { torrents: leptos.RwSignal.new (Dict {}), tick: leptos.RwSignal.new 0, categories: leptos.RwSignal.new (Dict {}), tags: leptos.RwSignal.new [], trackers: leptos.RwSignal.new (Dict {}), server: leptos.RwSignal.new (Dict {}), error: leptos.RwSignal.new None, loaded: leptos.RwSignal.new false, speeds: leptos.RwSignal.new [], rid: leptos.StoredValue.new 0, alive: leptos.StoredValue.new true }
+
+  ## Poll while the page is open, at qBittorrent's own refresh interval.
+  pub def run self -> ()
+    on_cleanup (fn () = self.alive.set_value false)
+    task = fn ()
+      while self.alive.get_value
+        mut rid = self.rid.get_value
+        match qapi.get "sync/maindata?rid=$rid"
+          Ok(mut data) ->
+            self.apply data
+            self.error.set None
+          Err(mut e) ->
+            self.rid.set_value 0
+            self.error.set (Some "$e")
+        mut interval = trunc_i32 (self.server.with_untracked (fn (s) = f s "refresh_interval"))
+        sleep (if (interval >= 500) == true then interval else 1500)
+      ()
+    spawn task
+
+  pub def apply self data:json.Json -> ()
+    mut full = ((data.get_opt "full_update").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+    self.rid.set_value (((data.get_opt "rid").and_then (fn (_jv:json.Json) = _jv.as_i64)) ?? 0)
+    mut added = []
+    call_res = ((data.get_opt "torrents_removed").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+      a.filter_map fn (v:json.Json)
+        v.as_str.map (fn (_s) = "$_s")
+    mut removed: Array[String] = call_res ?? []
+    if let Some(mut torrents) = (data.get_opt "torrents").and_then (fn (_jv:json.Json) = _jv.as_object)
+      mut existing = self.torrents.get_untracked
+      if (full and true)
+        removed.extend (existing.keys.filter (fn (h) = not (torrents.contains_key h)))
+      entries = torrents
+      for key in entries.keys
+        mut hash = key
+        mut delta = entries[key]
+        let Some(mut delta) = delta.as_object else
+          continue
+        match existing.get hash
+          Some(mut sig) ->
+            sig.update fn (inout t)
+              if (full and true)
+                t = delta
+              else
+                entries_2 = delta
+                for key_2 in entries_2.keys
+                  mut k = key_2
+                  mut v = entries_2[key_2]
+                  t.insert k v
+          None ->
+            added.push (hash, delta)
+    elif (full and true)
+      removed.extend (self.torrents.with_untracked (fn (m) = m.keys))
+    if (not added.is_empty) or (not removed.is_empty)
+      self.torrents.update fn (inout m)
+        for h in removed
+          _ = m.remove h
+        for (mut h, mut t) in added
+          m.insert h (leptos.RwSignal.new t)
+    if (full and true)
+      self.categories.set (Dict {})
+      self.tags.set []
+      self.trackers.set (Dict {})
+    if let Some(mut cats) = (data.get_opt "categories").and_then (fn (_jv:json.Json) = _jv.as_object)
+      self.categories.update fn (inout c)
+        entries_3 = cats
+        for key_3 in entries_3.keys
+          mut k = key_3
+          mut v = entries_3[key_3]
+          mut entry = (c.entry k).or_insert_with (fn () = json.from_map (Dict {}))
+          if let (Some(mut e), Some(mut d)) = (entry.as_object_mut, v.as_object)
+            entries_4 = d
+            for key_4 in entries_4.keys
+              mut dk = key_4
+              mut dv = entries_4[key_4]
+              e.insert dk dv
+    if let Some(mut gone) = (data.get_opt "categories_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
+      self.categories.update fn (inout c)
+        for g in gone.filter_map (fn (_jv:json.Json) = _jv.as_str)
+          _ = c.remove g
+    if let Some(mut tags) = (data.get_opt "tags").and_then (fn (_jv:json.Json) = _jv.as_array)
+      self.tags.update fn (inout t)
+        for tag in tags.filter_map (fn (_jv:json.Json) = _jv.as_str)
+          if not (t.any (fn (x:String) = x == tag))
+            t.push tag
+        t.sort_by_key (fn (x) = x.to_lower)
+    if let Some(mut gone) = (data.get_opt "tags_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
+      self.tags.update fn (inout t)
+        t.retain fn (x)
+          not (gone.any (fn (g:json.Json) = g.as_str == (Some x)))
+    if let Some(mut trackers) = (data.get_opt "trackers").and_then (fn (_jv:json.Json) = _jv.as_object)
+      self.trackers.update fn (inout m)
+        entries_5 = trackers
+        for key_5 in entries_5.keys
+          mut url = key_5
+          mut hashes = entries_5[key_5]
+          call_res_2 = hashes.as_array.map fn (a:Array[json.Json])
+            a.filter_map fn (h:json.Json)
+              h.as_str.map (fn (_s) = "$_s")
+          mut list = call_res_2 ?? ""
+          m.insert url list
+    if let Some(mut gone) = (data.get_opt "trackers_removed").and_then (fn (_jv:json.Json) = _jv.as_array)
+      self.trackers.update fn (inout m)
+        for g in gone.filter_map (fn (_jv:json.Json) = _jv.as_str)
+          _ = m.remove g
+    if let Some(mut ss) = (data.get_opt "server_state").and_then (fn (_jv:json.Json) = _jv.as_object)
+      self.server.update fn (inout s)
+        entries_6 = ss
+        for key_6 in entries_6.keys
+          mut k = key_6
+          mut v = entries_6[key_6]
+          s.insert k v
+    mut (dl, ul) = self.server.with_untracked (fn (s) = (f s "dl_info_speed", f s "up_info_speed"))
+    self.speeds.update fn (inout q)
+      q.push_back (dl, ul)
+      while q.length > HISTORY
+        q.pop_front
+    self.loaded.set true
+    self.tick.update fn (inout t)
+      t += 1
+
+  pub def get self hash:String -> Option[T]
+    self.torrents.with_untracked fn (m)
+      (m.get hash).map (fn (s) = s.get_untracked)

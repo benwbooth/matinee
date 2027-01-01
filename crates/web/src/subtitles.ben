@@ -1,0 +1,543 @@
+## Auto-ported from subtitles.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import leptos
+import api
+import matinee_core
+from lib import ctx
+from lib import when
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def lang_name code:String -> String
+  mut base = (code.split " ").next ?? code
+  mut name = match base
+    "eng" -> "English"
+    "spa" -> "Spanish"
+    "fre" -> "French"
+    "ger" -> "German"
+    "ita" -> "Italian"
+    "por" -> "Portuguese"
+    "dut" -> "Dutch"
+    "swe" -> "Swedish"
+    "dan" -> "Danish"
+    "nor" -> "Norwegian"
+    "fin" -> "Finnish"
+    "pol" -> "Polish"
+    "rus" -> "Russian"
+    "jpn" -> "Japanese"
+    "kor" -> "Korean"
+    "chi" -> "Chinese"
+    "ara" -> "Arabic"
+    "heb" -> "Hebrew"
+    "und" -> "Unknown language"
+    _ ->
+      mut other = base
+      other
+  if code.ends_with "(forced)"
+    "$name (forced)"
+  else
+    name
+
+pub def have_label h:SubtitleHave -> String
+  mut s = lang_name h.language
+  if h.hi
+    s += " SDH"
+  if h.forced
+    s += " (forced)"
+  s
+
+pub def have_detail h:SubtitleHave -> String
+  if h.embedded
+    formatted = if (h.image) == true then " (picture)" else ""
+    return "Inside the file · ${h.provider}$formatted"
+  match_val = do
+    scrutinee = h.provider
+    match scrutinee
+      "disk" -> "File next to the video"
+      "extracted" -> "Saved from the video"
+      _ ->
+        mut p = scrutinee
+        "From $p"
+  mut parts = [match_val]
+  if let Some(mut s) = h.score
+    parts.push "$s% match"
+  if h.synced
+    parts.push "synced"
+  if h.manual
+    parts.push "picked by hand"
+  parts.join " · "
+
+## The Subtitles panel on a title page: every video, what it has, what's missing.
+pub def TitleSubtitles title_id:i64 -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[FileSubtitles]] = None
+  mut files = leptos.RwSignal.new opt_val
+  mut open = leptos.RwSignal.new false
+  mut opt_val_2: Option[(i64, String, String)] = None
+  mut picking = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    task = fn ()
+      match api.title_subtitles title_id
+        Ok(mut f) ->
+          files.set (Some f)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  leptos.Effect.new fn (_)
+    if open.get and files.get_untracked.is_none
+      do
+        task_2 = fn ()
+          match api.title_subtitles title_id
+            Ok(mut f) ->
+              files.set (Some f)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_2
+      ()
+    else
+      ()
+  helper_2 = fn (fut:Result[String, api.ApiError])
+    task_3 = fn ()
+      match fut
+        Ok(mut m) ->
+          ctx.say m true
+        Err(mut e) ->
+          ctx.r_fail e
+      do
+        task_4 = fn ()
+          match api.title_subtitles title_id
+            Ok(mut f) ->
+              files.set (Some f)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+      ()
+    spawn task_3
+  _on_toggle18 = fn (ev)
+    open.set (event_target ev).open
+  call_res = files.get.map fn (f)
+    mut missing = (f.filter (fn (x) = not x.missing.is_empty)).length
+    if missing == 0
+      "  every file has them"
+    else
+      "  $missing of ${f.length} missing some"
+  val = call_res ?? ""
+  match_val = match files.get
+    None -> (ui.Label text="Looking\u{2026}").into_any
+    Some(mut list) if list.is_empty -> (ui.Label text="No files on the drive.").into_any
+    Some(mut list) ->
+      call_res_2 = list.map fn (f)
+        mut file = f.file_id
+        mut label = if (f.label.is_empty) == true then ((f.path.rsplit "/").next ?? "") else f.label
+        mut label2 = label
+        helper_3 = fn ()
+          formatted = (f.missing.map (fn (m) = lang_name m)).join ", "
+          val_2 = "Missing: $formatted"
+          ui.Column children=[ui.Label text="$val_2"]
+        formatted_2 = (f.missing.map (fn (m) = lang_name m)).join ", "
+        val_3 = "Missing: $formatted_2"
+        val_4 = if ((not f.missing.is_empty)) == true then Some (ui.Column children=[ui.Label text="$val_3"]) else None
+        call_res_3 = f.have.map fn (h)
+          mut id = h.id
+          mut track = h.track
+          mut text_track = h.embedded and (not h.image)
+          call_res_4 = id.map fn (id)
+            _on_click30 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_sync id
+                task_5 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_6 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_6
+                  ()
+                spawn task_5
+            _on_click36 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_shift id 500
+                task_7 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_8 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_8
+                  ()
+                spawn task_7
+            _on_click42 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_shift id -500
+                task_9 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_10 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_10
+                  ()
+                spawn task_9
+            _on_click48 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_fix id "hi"
+                task_11 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_12 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_12
+                  ()
+                spawn task_11
+            _on_click54 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_delete id true
+                task_13 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_14 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_14
+                  ()
+                spawn task_13
+            _on_click60 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_delete id false
+                task_15 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_16 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_16
+                  ()
+                spawn task_15
+            ui.Column children=[ui.Button text="Sync" action="button:click", ui.Button text="+0.5 s" action="button:click", ui.Button text="\u{2212}0.5 s" action="button:click", ui.Button text="No sound tags" action="button:click", ui.Column children=[ui.Label text="View"], ui.Button text="Wrong one" action="button:click", ui.Button text="Delete" action="button:click"]
+          call_res_5 = (if (text_track) == true then Some track else None).flatten.map fn (t)
+            _on_click67 = fn (_)
+              do
+                mut fut: Result[String, api.ApiError] = api.subtitle_extract file t
+                task_17 = fn ()
+                  match fut
+                    Ok(mut m) ->
+                      ctx.say m true
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  do
+                    task_18 = fn ()
+                      match api.title_subtitles title_id
+                        Ok(mut f) ->
+                          files.set (Some f)
+                        Err(mut e) ->
+                          ctx.r_fail e
+                    spawn task_18
+                  ()
+                spawn task_17
+            ui.Button text="Save as file" action="button:click"
+          ui.Column children=[ui.Label text=(have_label h), ui.Label text=" · ${have_detail h}", ui.Label text=("$call_res_4" + "$call_res_5")]
+        _on_click75 = fn (_)
+          do
+            mut fut: Result[String, api.ApiError] = api.subtitle_search file
+            task_19 = fn ()
+              match fut
+                Ok(mut m) ->
+                  ctx.say m true
+                Err(mut e) ->
+                  ctx.r_fail e
+              do
+                task_20 = fn ()
+                  match api.title_subtitles title_id
+                    Ok(mut f) ->
+                      files.set (Some f)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                spawn task_20
+              ()
+            spawn task_19
+        _on_click81 = fn (_)
+          picking.set (Some (file, label2, ""))
+        ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$label"], ui.Label text="$val_4", ui.Column children=[ui.Label text="$call_res_3"]], ui.Column children=[ui.Button text="Search" action="button:click", ui.Button text="Pick\u{2026}" action="button:click"]]
+      (ui.Column children=[ui.Label text="$call_res_2"]).into_any
+  call_res_6 = picking.get.map fn ((mut file, mut label, mut lang))
+    call_res_7 = leptos.Callback.new fn (_)
+      picking.set None
+      do
+        task_21 = fn ()
+          match api.title_subtitles title_id
+            Ok(mut f) ->
+              files.set (Some f)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_21
+      ()
+    PickSheet file=file label=label lang=lang on_close=call_res_7
+  ui.Column children=[ui.Column children=[ui.Label text="Subtitles" bold=true, ui.Label text="$val"], ui.Label text="$match_val", ui.Label text="$call_res_6"]
+
+## Bazarr's manual search: every offer with its score and what matched.
+pub def PickSheet file:i64 label:String lang:String on_close:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Result[Array[SubtitleOffer], String]] = None
+  mut offers = leptos.RwSignal.new opt_val
+  mut busy = leptos.RwSignal.new false
+  task = fn ()
+    offers.set (Some ((api.subtitle_offers file lang).map_err (fn (e) = e)))
+    ()
+  spawn task
+  helper = fn (key:String)
+    busy.set true
+    task_2 = fn ()
+      match api.subtitle_download file key
+        Ok(mut m) ->
+          ctx.say m true
+          on_close.run
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set false
+      ()
+    spawn task_2
+  _on_click94 = fn (_) = on_close.run
+  _on_click95 = fn (ev) = ev.stop_propagation
+  _on_click96 = fn (_) = on_close.run
+  match_val = match offers.get
+    None -> (ui.Label text="Searching\u{2026}").into_any
+    Some(Err(e)) -> (ui.Label text="$e").into_any
+    Some(Ok(mut list)) if list.is_empty -> (ui.Label text="Nothing found.").into_any
+    Some(Ok(mut list)) ->
+      call_res = list.map fn (o)
+        mut key = o.key
+        val = if (o.release.is_empty) == true then "(no release name)" else o.release
+        formatted = if (o.hi) == true then " · SDH" else ""
+        formatted_2 = if (o.forced) == true then " · forced" else ""
+        formatted_3 = if (o.uploader.is_empty) == true then "" else " · by ${o.uploader}"
+        val_2 = "${lang_name o.language} · ${o.provider}$formatted$formatted_2$formatted_3"
+        branch_val = do
+          if o.hash
+            "Made for this exact file"
+          else
+            formatted_4 = o.matches.join ", "
+            "Matches: $formatted_4"
+        _on_click109 = fn (_)
+          do
+            mut key: String = key
+            busy.set true
+            task_3 = fn ()
+              match api.subtitle_download file key
+                Ok(mut m) ->
+                  ctx.say m true
+                  on_close.run
+                Err(mut e) ->
+                  ctx.r_fail e
+              busy.set false
+              ()
+            spawn task_3
+        ui.Column children=[ui.Label text="${o.score}%", ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2"], ui.Column children=[ui.Label text="$branch_val"]], ui.Button text="Use this" enabled=(not busy.get) action="button:click"]
+      (ui.Column children=[ui.Label text="$call_res"]).into_any
+    _ -> panic "non-exhaustive match"
+  ui.Column children=[ui.Column children=[ui.Row children=[ui.Label text="Subtitles for $label" size=15 bold=true, ui.Button text="Close" action="button:click"], ui.Label text="Best match first. 100% means it was made from this very file. Ones below the minimum score wouldn't be picked automatically.", ui.Label text="$match_val"]]
+
+## Wanted › Subtitles: videos missing a language, from the last pass.
+pub def WantedSubtitles -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[SubtitleWanted]] = None
+  mut list = leptos.RwSignal.new opt_val
+  mut vec_val: Array[SubtitleBlacklisted] = []
+  mut black = leptos.RwSignal.new vec_val
+  mut busy = leptos.RwSignal.new false
+  helper = fn ()
+    task = fn ()
+      match api.subtitles_wanted
+        Ok(mut w) ->
+          list.set (Some w)
+        Err(mut e) ->
+          ctx.r_fail e
+      if let Ok(mut b) = api.subtitle_blacklist
+        black.set b
+        ()
+      else
+        ()
+    spawn task
+  do
+    task_2 = fn ()
+      match api.subtitles_wanted
+        Ok(mut w) ->
+          list.set (Some w)
+        Err(mut e) ->
+          ctx.r_fail e
+      if let Ok(mut b) = api.subtitle_blacklist
+        black.set b
+        ()
+      else
+        ()
+    spawn task_2
+  helper_2 = fn (_)
+    busy.set true
+    task_3 = fn ()
+      match api.run_task "subtitles"
+        Ok(()) -> ctx.say "Searching; this list updates when it's done." true
+        Err(e) -> ctx.r_fail e
+        _ -> ()
+      busy.set false
+      ()
+    spawn task_3
+  mut run = helper_2
+  helper_3 = fn (file:i64)
+    task_4 = fn ()
+      match api.subtitle_search file
+        Ok(mut m) ->
+          ctx.say m true
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_4
+  helper_4 = fn (id:i64)
+    task_5 = fn ()
+      match api.subtitle_unblacklist id
+        Ok(()) ->
+          do
+            task_6 = fn ()
+              match api.subtitles_wanted
+                Ok(mut w) ->
+                  list.set (Some w)
+                Err(mut e) ->
+                  ctx.r_fail e
+              if let Ok(mut b) = api.subtitle_blacklist
+                black.set b
+                ()
+              else
+                ()
+            spawn task_6
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_5
+  _on_click142 = run
+  match_val = match list.get
+    None -> (ui.Column children=[ui.Label text="Loading\u{2026}"]).into_any
+    Some(mut l) if l.is_empty ->
+      (ui.Column children=[ui.Label text="Nothing missing (or the subtitle search hasn't run yet)."]).into_any
+    Some(mut l) ->
+      call_res = (l.take 300).map fn (w)
+        mut file = w.file_id
+        val = w.title
+        formatted = if (w.label.is_empty) == true then "" else " · "
+        formatted_2 = (w.missing.map (fn (m) = lang_name m)).join ", "
+        val_2 = "${w.label}${formatted}Missing $formatted_2"
+        match_val_2 = match w.last_searched
+          Some(mut t) ->
+            formatted_3 = if (w.attempts == 1) == true then "" else "s"
+            "Searched ${w.attempts} time$formatted_3, last ${when t}"
+          None -> "Not searched yet"
+        _on_click153 = fn (_)
+          do
+            mut file: i64 = file
+            task_7 = fn ()
+              match api.subtitle_search file
+                Ok(mut m) ->
+                  ctx.say m true
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_7
+        ui.Row children=[ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2"], ui.Column children=[ui.Label text="$match_val_2"]], ui.Button text="Search" action="button:click"]
+      call_res.into_any
+  helper_5 = fn ()
+    call_res_2 = black.get.map fn (b)
+      mut id = b.id
+      formatted_4 = if (b.title.is_empty) == true then "?" else b.title
+      val_3 = "$formatted_4 · ${lang_name b.language}"
+      val_4 = "${b.provider} #${b.provider_id} · ${b.reason} · ${when b.at}"
+      _on_click162 = fn (_)
+        do
+          mut id: i64 = id
+          task_8 = fn ()
+            match api.subtitle_unblacklist id
+              Ok(()) ->
+                do
+                  task_9 = fn ()
+                    match api.subtitles_wanted
+                      Ok(mut w) ->
+                        list.set (Some w)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                    if let Ok(mut b) = api.subtitle_blacklist
+                      black.set b
+                      ()
+                    else
+                      ()
+                  spawn task_9
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_8
+      ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Label text="$val_4"]], ui.Button text="Allow" action="button:click"]
+    ui.Column children=[ui.Label text="Never use these" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_2"]]
+  call_res_3 = black.get.map fn (b)
+    mut id = b.id
+    formatted_5 = if (b.title.is_empty) == true then "?" else b.title
+    val_5 = "$formatted_5 · ${lang_name b.language}"
+    val_6 = "${b.provider} #${b.provider_id} · ${b.reason} · ${when b.at}"
+    _on_click178 = fn (_)
+      do
+        mut id: i64 = id
+        task_10 = fn ()
+          match api.subtitle_unblacklist id
+            Ok(()) ->
+              do
+                task_11 = fn ()
+                  match api.subtitles_wanted
+                    Ok(mut w) ->
+                      list.set (Some w)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                  if let Ok(mut b) = api.subtitle_blacklist
+                    black.set b
+                    ()
+                  else
+                    ()
+                spawn task_11
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task_10
+    ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val_5"], ui.Column children=[ui.Label text="$val_6"]], ui.Button text="Allow" action="button:click"]
+  val_7 = if ((not black.get.is_empty)) == true then Some (ui.Column children=[ui.Label text="Never use these" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_3"]]) else None
+  ui.Column children=[ui.Row children=[ui.Label text="Movies and episodes missing a subtitle language (Settings › Subtitles). Matinee keeps looking: every few hours at first, then daily, then weekly.", ui.Button text="Search now" enabled=(not busy.get) action="button:click"], ui.Column children=[ui.Label text="$match_val"], ui.Label text="$val_7"]

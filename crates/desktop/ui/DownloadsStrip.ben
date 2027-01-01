@@ -1,0 +1,473 @@
+## Auto-ported QML Component `DownloadsStrip` from DownloadsStrip.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import datetime
+import Async
+import App
+import Theme
+import GLabel
+import GTip
+import GButton
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_is_nan x:f64 -> bool
+  return (x != x) or (x < -9000000000000.0)
+
+pub def _qml_date_parse s:String -> i64
+  t = s.trim
+  if t.is_empty
+    return 0
+  n_opt = string.try_parse_i64 t
+  if n_opt.is_some
+    return n_opt.unwrap
+  dt_res = datetime.DateTime.parse_from_rfc3339 t
+  if dt_res.is_ok
+    return (dt_res.unwrap).timestamp_millis
+  return 0
+
+pub struct DownloadsStripProps
+  pub live: bool
+  pub open: bool
+  pub hidden: bool
+  pub queue: json.Json
+  pub items: json.Json
+  pub active: json.Json
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_showAll: String
+  pub on_openTitle: String
+
+pub def default_DownloadsStrip_props -> DownloadsStripProps
+  mut _def_p = DownloadsStripProps
+    live: false
+    open: false
+    hidden: false
+    queue: json.null_val
+    items: json.null_val
+    active: json.null_val
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: false
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_showAll: ""
+    on_openTitle: ""
+  _def_p.live = false
+  _def_p.open = false
+  _def_p.hidden = false
+  _def_p.queue = json.empty_arr
+  mut _qcb0 = fn (q)
+    if ((((q.get "state").to_str) == "downloading") or (((q.get "state").to_str) == "importing"))
+      return true
+    t = (_qml_date_parse ((q.get "updated_at").to_str))
+    return (((((((q.get "state").to_str) == "imported") or (((q.get "state").to_str) == "failed"))) and (not (_qml_is_nan ((t) as f64)))) and (((datetime.now_utc.timestamp_millis) - t) < 120000))
+  _def_p.items = (json.from_array (((_def_p.queue).items).filter _qcb0))
+  _def_p.active = (json.from_array (((_def_p.items).items).filter (fn (q) = ((((q.get "state").to_str) == "downloading") or (((q.get "state").to_str) == "importing")))))
+  _def_p.visible = (_def_p.live and (_def_p.items.length > 0))
+  _def_p
+
+pub def emit_showAll props:DownloadsStripProps -> String
+  if not props.on_showAll.is_empty
+    return props.on_showAll
+  "DownloadsStrip:showAll"
+
+pub def emit_openTitle props:DownloadsStripProps id:i64 -> String
+  base = if (not props.on_openTitle.is_empty) == true then props.on_openTitle else "DownloadsStrip:openTitle"
+  "$base:${id}"
+
+pub def reload inout props:DownloadsStripProps -> ()
+  if (not props.live)
+    return ()
+  mut _qcb0 = fn (r)
+    props.queue = (if (r.is_truthy) == true then r else json.empty_arr)
+    props.queue
+  mut _qcb1 = fn ()
+    ()
+  Async.get App.m "/api/acquire/queue" _qcb0 _qcb1
+
+pub def stateText inout props:DownloadsStripProps q:json.Json=json.null_val -> String
+  if (((q.get "state").to_str) == "downloading")
+    return "${((trunc_i32 (((((((q.get "progress").to_i64) * 100)) as f64)) + 0.5)) as i64)}%  ·  ${((if ((((q.get "route").to_str) == "premiumize")) == true then "Premiumize" else "qBittorrent"))}${((if (((q.get "message").is_truthy)) == true then "  ·  ${((q.get "message").to_str)}" else ""))}"
+  if (((q.get "state").to_str) == "importing")
+    return "Moving it into the library…"
+  if (((q.get "state").to_str) == "imported")
+    return "Done: in the library"
+  return "Failed: ${((if ((q.get "message").is_truthy) == true then ((q.get "message").to_str) else "trying another release"))}"
+
+pub def tone inout props:DownloadsStripProps q:json.Json=json.null_val -> ui.Color
+  return (if ((((q.get "state").to_str) == "failed")) == true then (ui.rgba 255 ((trunc_i32 (0.45 * 255.0)) as i64) ((trunc_i32 (0.45 * 255.0)) as i64) 255) else (if ((((q.get "state").to_str) == "imported")) == true then (ui.rgba ((trunc_i32 (0.45 * 255.0)) as i64) ((trunc_i32 (0.85 * 255.0)) as i64) ((trunc_i32 (0.5 * 255.0)) as i64) 255) else Theme.fgSecondary))
+
+pub def on_DownloadsStrip_ontriggered_34 inout props:DownloadsStripProps -> ()
+  reload props
+
+pub def on_DownloadsStrip_ontapped_68 inout props:DownloadsStripProps -> ()
+  props.hidden = false
+  props.hidden
+
+pub def on_DownloadsStrip_ontapped_100 inout props:DownloadsStripProps first_in:json.Json=json.null_val -> ()
+  mut first = first_in
+  props.open = (not props.open)
+  props.open
+
+pub def on_DownloadsStrip_ontapped_120 inout props:DownloadsStripProps -> ()
+  props.open = false
+  props.open
+  props.hidden = true
+  props.hidden
+
+pub def on_DownloadsStrip_ontapped_133 inout props:DownloadsStripProps index_in:i64=0 modelData_in:json.Json=json.null_val -> ()
+  mut index = index_in
+  mut modelData = modelData_in
+  if ((modelData.get "title_id").is_truthy)
+    emit_openTitle props (modelData.get "title_id")
+
+pub def on_DownloadsStrip_GButton_onclicked_151 inout props:DownloadsStripProps tip_in:String="" -> ()
+  mut tip = tip_in
+  emit_showAll props
+
+pub def on_DownloadsStrip_onitemschanged_25 inout props:DownloadsStripProps -> ()
+  if (props.items.length == 0)
+    props.hidden = false
+    props.hidden
+
+pub def on_DownloadsStrip_onlivechanged_33 inout props:DownloadsStripProps -> ()
+  if props.live
+    reload props
+
+pub def render_DownloadsStrip props_in:DownloadsStripProps -> ui.El
+  mut props = props_in
+  mut _qcb0 = fn (q)
+    if ((((q.get "state").to_str) == "downloading") or (((q.get "state").to_str) == "importing"))
+      return true
+    t = (_qml_date_parse ((q.get "updated_at").to_str))
+    return (((((((q.get "state").to_str) == "imported") or (((q.get "state").to_str) == "failed"))) and (not (_qml_is_nan ((t) as f64)))) and (((datetime.now_utc.timestamp_millis) - t) < 120000))
+  props.items = (json.from_array (((props.queue).items).filter _qcb0))
+  props.active = (json.from_array (((props.items).items).filter (fn (q) = ((((q.get "state").to_str) == "downloading") or (((q.get "state").to_str) == "importing")))))
+  if not props.visible
+    props.visible = (props.live and (props.items.length > 0))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.text = (if ((props.active.length != 0)) == true then "⬇ ${props.active.length}" else "✓")
+  _cp0.color = (ui.rgb 255 255 255)
+  _cel1 = GLabel.render_GLabel _cp0
+  mut _cp2 = GTip.default_GTip_props
+  _cp2.m = props.m
+  _cp2.visible = props.hovered
+  _cp2.text = "Show downloads"
+  _cel3 = GTip.render_GTip _cp2
+  mut first = (if ((if ((props.active.at (0)).is_truthy) == true then (props.active.at (0)) else (props.items.at (0))).is_truthy) == true then (if ((props.active.at (0)).is_truthy) == true then (props.active.at (0)) else (props.items.at (0))) else json.null_val)
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.text = "${((if ((props.active.length != 0)) == true then "⬇  ${props.active.length} downloading" else "✓  Downloads finished"))}${((if (((first.is_truthy) and (not props.open))) == true then (("   ·   ${((first.get "title").to_str)}${((if (((first.get "what").is_truthy)) == true then " ${((first.get "what").to_str)}" else ""))}${((if ((((first.get "state").to_str) == "downloading")) == true then ("  ${((trunc_i32 (((((((first.get "progress").to_i64) * 100)) as f64)) + 0.5)) as i64)}%".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0)))}").parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0)))}"
+  _cp4.color = (ui.rgb 255 255 255)
+  mut _cel5 = GLabel.render_GLabel _cp4
+  if _cp4.visible
+    _cel5.anchor_left = "parent.left"
+    _cel5.anchor_right = "chevron.left"
+    _cel5.margin_right = 8
+    _cel5.anchor_vcenter = "parent.verticalCenter"
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.id = "chevron"
+  _cp6.text = (if (props.open) == true then "▾" else "▴")
+  _cp6.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  chevron = _cp6
+  mut _cel7 = GLabel.render_GLabel _cp6
+  if _cp6.visible
+    _cel7.id = "chevron"
+    _cel7.anchor_right = "parent.right"
+    _cel7.anchor_vcenter = "parent.verticalCenter"
+  mut _cp8 = GLabel.default_GLabel_props
+  _cp8.m = props.m
+  _cp8.anchors_center_in = "parent"
+  _cp8.text = "×"
+  _cp8.color = (if (props.hovered) == true then (ui.rgb 255 255 255) else Theme.fgSecondary)
+  mut _cel9 = GLabel.render_GLabel _cp8
+  if _cp8.visible
+    _cel9.anchors_center_in = "parent"
+  mut _cp10 = GTip.default_GTip_props
+  _cp10.m = props.m
+  _cp10.visible = props.hovered
+  _cp10.text = "Hide downloads bar"
+  _cel11 = GTip.render_GTip _cp10
+  mut _rep12: Array[ui.El] = []
+  mut _ridx13: i64 = 0
+  for _rmd14 in ((if (props.open) == true then props.items else json.empty_arr).items)
+    mut modelData = _rmd14
+    mut index = _ridx13
+    _ridx13 += 1
+    mut _cp15 = GTip.default_GTip_props
+    _cp15.m = props.m
+    _cp15.visible = props.hovered
+    _cp15.text = "Open ${((modelData.get "title").to_str)}"
+    _cel16 = GTip.render_GTip _cp15
+    mut _cp17 = GLabel.default_GLabel_props
+    _cp17.m = props.m
+    _cp17.width = props.width
+    _cp17.text = "${((modelData.get "title").to_str)}${((if (((modelData.get "what").is_truthy)) == true then "  ${((modelData.get "what").to_str)}" else ""))}  ›"
+    _cp17.color = (_qml_parse_color "${(if (props.hovered) == true then Theme.accentBright else (ui.rgb 255 255 255))}" ui.color_none)
+    _cel18 = GLabel.render_GLabel _cp17
+    mut _cp19 = GLabel.default_GLabel_props
+    _cp19.m = props.m
+    _cp19.width = props.width
+    _cp19.text = ((modelData.get "release_title").to_str)
+    _cp19.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+    _cp19.elide = "middle"
+    _cel20 = GLabel.render_GLabel _cp19
+    mut _cp21 = GLabel.default_GLabel_props
+    _cp21.m = props.m
+    _cp21.width = props.width
+    _cp21.text = stateText props modelData
+    _cp21.color = tone props modelData
+    _cp21.wrapMode = true
+    _cp21.elide = "none"
+    _cel22 = GLabel.render_GLabel _cp21
+    _rep12.push (ui.Column id="qRow" width=(if (props.width > 0) == true then props.width else 120) spacing=3 children=[ui.MouseArea action="DownloadsStrip:ontapped", ui.MouseArea id="qHover", _cel16, _cel18, _cel20, (if ((((modelData.get "state").to_str) == "downloading")) == true then (ui.Rectangle width=props.width height=3 radius=((trunc_i32 (1.5)) as i64) bg=(_qml_parse_color "${Theme.field}" ui.color_none) children=[ui.Rectangle width=(props.width * (if (0 > (if (1 < ((modelData.get "progress").to_i64)) == true then 1 else ((modelData.get "progress").to_i64))) == true then 0 else (if (1 < ((modelData.get "progress").to_i64)) == true then 1 else ((modelData.get "progress").to_i64)))) height=props.height radius=((trunc_i32 (1.5)) as i64) bg=(_qml_parse_color "${Theme.accentBright}" ui.color_none)]) else (ui.Box width=0 height=0)), _cel22])
+  mut _cp23 = GButton.default_GButton_props
+  _cp23.m = props.m
+  _cp23.visible = props.open
+  _cp23.text = "Open Downloads"
+  _cp23.tip = "Everything Matinee is downloading or has downloaded"
+  _cp23.action = "DownloadsStrip:onclicked"
+  _cel24 = GButton.render_GButton _cp23
+  mut _rkids25: Array[ui.El] = [ui.Rectangle id="box" width=props.width height=(if (props.hidden) == true then (((if (props.height > 0) == true then props.height else 24) + 14)) else (((if (props.height > 0) == true then props.height else 24) + 20))) radius=(if (props.hidden) == true then (props.height / 2) else 12) bg=(ui.rgba ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.11 * 255.0)) as i64) ((trunc_i32 (0.96 * 255.0)) as i64)) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.12 * 255.0)) as i64)) children=[(if (props.hidden) == true then (ui.Row id="miniRow" anchors_center_in="parent" spacing=5 children=[_cel1]) else (ui.Box width=0 height=0)), (if (props.hidden) == true then (ui.Box anchors_fill="parent" children=[ui.MouseArea action="DownloadsStrip:ontapped", ui.MouseArea id="miniHover", _cel3]) else (ui.Box width=0 height=0)), (if ((not props.hidden)) == true then (ui.Column id="col" pos_x=12 pos_y=10 width=(props.width - 24) spacing=8 children=[ui.Box width=props.width height=((trunc_i32 (((((24 * Theme.pt)) as f64)) + 0.5)) as i64) children=[ui.Box anchor_left="parent.left" anchor_right="dismissBtn.left" margin_right=6 anchor_top="parent.top" anchor_bottom="parent.bottom" children=[_cel5, _cel7, ui.MouseArea action="DownloadsStrip:ontapped", (ui.MouseArea)], ui.Box id="dismissBtn" anchor_right="parent.right" anchor_vcenter="parent.verticalCenter" width=((trunc_i32 (((((22 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 (((((22 * Theme.pt)) as f64)) + 0.5)) as i64) children=[ui.Rectangle anchors_fill="parent" radius=(props.width / 2) bg=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.14 * 255.0)) as i64)) else ui.color_none), _cel9, ui.MouseArea action="DownloadsStrip:ontapped", ui.MouseArea id="dismissHover", _cel11]], ui.Column children=_rep12, _cel24]) else (ui.Box width=0 height=0))]]
+  for _rk in props.children
+    _rkids25.push _rk
+  return ((if ((props.live and (props.items.length > 0))) == true then (ui.Box id="ds" action="DownloadsStrip:onlivechanged" width=((trunc_i32 ((if (props.hidden) == true then ((((if (props.width > 0) == true then props.width else 120) + 20)) as f64) else (if ((props.width - 32) < (((trunc_i32 (((((460 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) == true then (props.width - 32) else (((trunc_i32 (((((460 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))))) as i64) height=(if (props.height > 0) == true then props.height else 24) children=_rkids25) else (ui.Box width=0 height=0)))
+
+pub def render -> ui.El
+  return (render_DownloadsStrip default_DownloadsStrip_props)

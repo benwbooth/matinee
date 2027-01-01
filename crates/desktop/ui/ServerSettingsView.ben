@@ -1,0 +1,945 @@
+## Auto-ported QML Component `ServerSettingsView` from ServerSettingsView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import regex
+import Async
+import App
+import Theme
+import GField
+import GTip
+import GLabel
+import GSwitch
+import KineticWheel
+import BusyDots
+import PushButton
+import GCombo
+import GButton
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+pub def _qml_is_nan x:f64 -> bool
+  return (x != x) or (x < -9000000000000.0)
+
+pub def _qml_rx p:String -> String = p
+
+pub struct SettingRowProps
+  pub setting: Dict[String, String]
+  pub view: json.Json
+  pub val: json.Json
+  pub changed: bool
+  pub kind: String
+  pub opts: json.Json
+  pub stacked: bool
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+
+pub def default_SettingRow_props -> SettingRowProps
+  _outer_root = default_ServerSettingsView_props
+  mut _def_p = SettingRowProps
+    setting: Dict {}
+    view: json.null_val
+    val: json.null_val
+    changed: false
+    kind: ""
+    opts: json.null_val
+    stacked: false
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+  _def_p.setting = (Dict {})
+  _def_p.view = json.null_val
+  _def_p.val = (if ((_def_p.view.is_truthy)) == true then json.null_val else json.null_val)
+  _def_p.changed = ("{}" != "{}")
+  _def_p.kind = "${(if ((not (_qml_dict_get _def_p.setting "kind" "").is_empty)) == true then ((_qml_dict_get _def_p.setting "kind" "").r_type or (not "".is_empty)) else "")}"
+  _def_p.opts = (json.from_str (_qml_dict_get _def_p.setting "kind" ""))
+  _def_p.stacked = ((_def_p.width as f64) < (((trunc_i32 (((((560 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))
+  _def_p
+
+pub def on_SettingRow_GField_ontextedited_228 inout props:SettingRowProps tip_in:String="" -> ()
+  _outer_root = default_ServerSettingsView_props
+  mut tip = tip_in
+  if (props.kind == "number")
+    mut n = (props.text.parse[i64] ?? 0)
+    if (not (_qml_is_nan (n.to_f64)))
+      ()
+  else
+    ()
+
+pub def on_SettingRow_PushButton_onclicked_238 inout props:SettingRowProps tip_in:String="" -> ()
+  _outer_root = default_ServerSettingsView_props
+  mut tip = tip_in
+  mut _qcb0 = fn (list)
+    list = list
+    list
+  App.keyGuide ((_qml_dict_get props.setting "key" "").string.split ".")[0] _qcb0
+
+pub def on_SettingRow_GSwitch_ontoggled_244 inout props:SettingRowProps -> ()
+  _outer_root = default_ServerSettingsView_props
+  ()
+
+pub def on_SettingRow_GCombo_onactivated_251 inout props:SettingRowProps model_in:String="" i:json.Json=json.null_val -> ()
+  _outer_root = default_ServerSettingsView_props
+  mut model = model_in
+  ()
+
+pub def on_SettingRow_ontextchanged_270 inout props:SettingRowProps -> ()
+  _outer_root = default_ServerSettingsView_props
+  if props.activeFocus
+    ()
+
+pub def on_SettingRow_GButton_onclicked_279 inout props:SettingRowProps tint_in:String="" tip_in:String="" -> ()
+  _outer_root = default_ServerSettingsView_props
+  mut tint = tint_in
+  mut tip = tip_in
+  ()
+
+pub def render_SettingRow props_in:SettingRowProps -> ui.El
+  _outer_root = default_ServerSettingsView_props
+  mut props = props_in
+  props.val = (if ((props.view.is_truthy)) == true then json.null_val else json.null_val)
+  props.changed = ("{}" != "{}")
+  props.kind = "${(if ((not (_qml_dict_get props.setting "kind" "").is_empty)) == true then ((_qml_dict_get props.setting "kind" "").r_type or (not "".is_empty)) else "")}"
+  props.opts = (json.from_str (_qml_dict_get props.setting "kind" ""))
+  props.stacked = ((props.width as f64) < (((trunc_i32 (((((560 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp41 = GLabel.default_GLabel_props
+  _cp41.m = props.m
+  _cp41.width = (if (props.implicitWidth < props.width) == true then props.implicitWidth else props.width)
+  _cp41.text = (_qml_dict_get props.setting "label" "")
+  _cp41.wrapMode = true
+  _cp41.elide = "none"
+  _cel42 = GLabel.render_GLabel _cp41
+  mut _cp43 = GLabel.default_GLabel_props
+  _cp43.m = props.m
+  _cp43.id = "chg"
+  _cp43.anchors_center_in = "parent"
+  _cp43.text = "Changed"
+  _cp43.color = (_qml_parse_color "${Theme.accentBright}" ui.color_none)
+  chg = _cp43
+  mut _cel44 = GLabel.render_GLabel _cp43
+  if _cp43.visible
+    _cel44.id = "chg"
+    _cel44.anchors_center_in = "parent"
+  mut _cp45 = GLabel.default_GLabel_props
+  _cp45.m = props.m
+  _cp45.id = "ret"
+  _cp45.anchors_center_in = "parent"
+  _cp45.text = "Retired app"
+  _cp45.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  ret = _cp45
+  mut _cel46 = GLabel.render_GLabel _cp45
+  if _cp45.visible
+    _cel46.id = "ret"
+    _cel46.anchors_center_in = "parent"
+  mut _cp47 = GLabel.default_GLabel_props
+  _cp47.m = props.m
+  _cp47.width = props.width
+  _cp47.text = (_qml_dict_get props.setting "help" "")
+  _cp47.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp47.wrapMode = true
+  _cp47.elide = "none"
+  _cel48 = GLabel.render_GLabel _cp47
+  mut _cp49 = GField.default_GField_props
+  _cp49.m = props.m
+  _cp49.visible = (((props.kind == "text") or (props.kind == "secret")) or (props.kind == "number"))
+  _cp49.width = props.width
+  _cp49.echoMode = (if ((props.kind == "secret")) == true then 2 else 0)
+  _cp49.placeholderText = (if ((props.kind == "secret")) == true then ((if (((_qml_dict_get props.setting "value" "") == "set")) == true then "Saved; type to replace" else "Not set")) else "")
+  _cp49.text = ((if ((props.kind == "secret")) == true then ((if (((props.view.is_truthy) and (json.null_val.is_truthy))) == true then props.val else json.null_val)) else (json.from_str (if ((((props.val.to_str) == "") or false)) == true then "" else (props.val.to_str)))).to_str)
+  _cp49.action = "SettingRow:ontextedited"
+  _cp49.tip = (if (((props.kind == "number") and (props.opts.is_truthy))) == true then ("From ${((props.opts.get "min").to_str)} to ${((props.opts.get "max").to_str)}${((if (((props.opts.get "unit").is_truthy)) == true then " ${((props.opts.get "unit").to_str)}" else ""))}") else "")
+  _cel50 = GField.render_GField _cp49
+  mut _cp51 = PushButton.default_PushButton_props
+  _cp51.m = props.m
+  _cp51.visible = (((_qml_dict_get props.setting "key" "") == "tmdb.api_key") or ((_qml_dict_get props.setting "key" "") == "omdb.api_key"))
+  _cp51.text = (if (((_qml_dict_get props.setting "value" "") == "set")) == true then "Change Key…" else "Get a Key…")
+  _cp51.tip = "Step by step: get a free key and check it works"
+  _cp51.action = "SettingRow:onclicked"
+  _cel52 = PushButton.render_PushButton _cp51
+  mut _cp53 = GLabel.default_GLabel_props
+  _cp53.m = props.m
+  _cp53.visible = (((props.kind == "number") and (props.opts.is_truthy)) and ((props.opts.get "unit").is_truthy))
+  _cp53.text = (if ((props.opts.is_truthy)) == true then (if ((props.opts.get "unit").is_truthy) == true then ((props.opts.get "unit").to_str) else "") else "")
+  _cp53.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+  _cel54 = GLabel.render_GLabel _cp53
+  mut _cp55 = GSwitch.default_GSwitch_props
+  _cp55.m = props.m
+  _cp55.visible = (props.kind == "toggle")
+  _cp55.checked = ((props.val.is_truthy) == true)
+  _cp55.action = "SettingRow:ontoggled"
+  _cel56 = GSwitch.render_GSwitch _cp55
+  mut _cp57 = GCombo.default_GCombo_props
+  _cp57.m = props.m
+  _cp57.visible = (props.kind == "choice")
+  _cp57.width = props.width
+  _cp57.model = (if ((((props.kind == "choice") and (props.opts.is_truthy)) and ((props.opts.get "options").is_truthy))) == true then ((((props.opts.get "options")).items).map (fn (o) = (o.at (1)))) else json.empty_arr)
+  _cp57.currentIndex = (if ((((props.kind == "choice") and (props.opts.is_truthy)) and ((props.opts.get "options").is_truthy))) == true then json.null_val else (json.from_i64 (-1)))
+  _cp57.action = "SettingRow:onactivated"
+  _cel58 = GCombo.render_GCombo _cp57
+  mut _cp59 = GButton.default_GButton_props
+  _cp59.m = props.m
+  _cp59.visible = props.changed
+  _cp59.text = "Reset"
+  _cp59.tint = (_qml_parse_color "${Theme.blue}" ui.color_none)
+  _cp59.tip = "Back to the default: ${(((_qml_dict_get props.setting "default" "empty")))}"
+  _cp59.action = "SettingRow:onclicked"
+  _cel60 = GButton.render_GButton _cp59
+  mut _rkids61: Array[ui.El] = [(if (props.changed) == true then (ui.Rectangle pos_x=(-16) width=3 height=(props.height - 10) pos_y=5 radius=((trunc_i32 (1.5)) as i64) bg=(_qml_parse_color "${Theme.accent}" ui.color_none)) else (ui.Box width=0 height=0)), ui.Column id="text" pos_y=11 width=(if (props.stacked) == true then props.width else ((props.width - (if (props.width > 0) == true then props.width else 120)) - 24)) spacing=3 children=[ui.Flow spacing=6 children=[_cel42, (if (props.changed) == true then (ui.Rectangle height=16 width=(chg.implicitWidth + 12) radius=8 bg=(ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.3 * 255.0)) as i64)) children=[_cel44]) else (ui.Box width=0 height=0)), (if (((props.view.is_truthy) and (json.null_val.is_truthy))) == true then (ui.Rectangle height=16 width=(ret.implicitWidth + 12) radius=8 bg=(_qml_parse_color "${Theme.field}" ui.color_none) children=[_cel46]) else (ui.Box width=0 height=0))], _cel48], ui.Column id="ctl" pos_x=(if (props.stacked) == true then 0 else (props.width - props.width)) pos_y=(if (props.stacked) == true then ((props.text.y + props.text.implicitHeight) + 8) else 11) width=((trunc_i32 ((if (props.stacked) == true then (props.width as f64) else (if ((((trunc_i32 (((((280 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) < (((trunc_i32 ((((props.width as f64) * 0.42)) + 0.5)) as i64) as f64)) == true then (((trunc_i32 (((((280 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) else (((trunc_i32 ((((props.width as f64) * 0.42)) + 0.5)) as i64) as f64))))) as i64) spacing=4 children=[_cel50, _cel52, _cel54, _cel56, _cel58, (if ((props.kind == "list")) == true then (ui.Rectangle width=props.width height=((trunc_i32 (((((90 * Theme.pt)) as f64)) + 0.5)) as i64) radius=8 bg=(_qml_parse_color "${Theme.field}" ui.color_none) children=[ui.ScrollView anchors_fill="parent" margin=4 children=[ui.TextArea text=(if ((props.val.is_array)) == true then ((((props.val).items).map (fn (_ji) = _ji.to_str)).string.join "\n") else (if (props.val.is_truthy) == true then (props.val.to_str) else "")) action="SettingRow:ontextchanged"]]) else (ui.Box width=0 height=0)), _cel60]]
+  for _rk in props.children
+    _rkids61.push _rk
+  return (ui.Box id="row" height=(if (props.stacked) == true then ((props.text.implicitHeight + (if (props.height > 0) == true then props.height else 24)) + 30) else ((if (props.text.implicitHeight > (if (props.height > 0) == true then props.height else 24)) == true then props.text.implicitHeight else (if (props.height > 0) == true then props.height else 24)) + 22)) children=_rkids61 action=props.action)
+
+pub def render -> ui.El
+  return (render_SettingRow default_SettingRow_props)
+
+pub struct ServerSettingsViewProps
+  pub list: json.Json
+  pub edits: Dict[String, String]
+  pub group: String
+  pub query: String
+  pub advanced: bool
+  pub editCount: i64
+  pub groups: json.Json
+  pub shown: json.Json
+  pub sections: json.Json
+  pub current: json.Json
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+
+pub def default_ServerSettingsView_props -> ServerSettingsViewProps
+  mut _def_p = ServerSettingsViewProps
+    list: json.null_val
+    edits: Dict {}
+    group: ""
+    query: ""
+    advanced: false
+    editCount: 0
+    groups: json.null_val
+    shown: json.null_val
+    sections: json.null_val
+    current: json.null_val
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+  _def_p.list = json.null_val
+  _def_p.edits = (Dict {})
+  _def_p.group = "general"
+  _def_p.query = ""
+  _def_p.advanced = false
+  _def_p.editCount = json.empty_arr.length
+  _def_p.groups = (json.from_array [(json.from_entries [("id", (json.from_str "general")), ("title", (json.from_str "General")), ("about", (json.from_str "The server's name and address, and notifications on your phone")), ("sections", (json.from_str "${["General", "Notifications"]}"))]), (json.from_entries [("id", (json.from_str "getting")), ("title", (json.from_str "Getting new things")), ("about", (json.from_str "How Matinee looks for and grabs what you add: how often, which sites, where details come from")), ("sections", (json.from_str "${["Acquisition", "Indexers", "Metadata"]}"))]), (json.from_entries [("id", (json.from_str "downloads")), ("title", (json.from_str "Downloads")), ("about", (json.from_str "Premiumize, qBittorrent, when downloads run and how fast")), ("sections", (json.from_str "${["Downloads", "Premiumize", "qBittorrent"]}"))]), (json.from_entries [("id", (json.from_str "streams")), ("title", (json.from_str "Streaming")), ("about", (json.from_str "How big and how sharp the streams you're offered are, on a phone and on a computer")), ("sections", (json.from_str "${["Streams"]}"))]), (json.from_entries [("id", (json.from_str "naming")), ("title", (json.from_str "File names")), ("about", (json.from_str "Where things go on the drive and how files and folders are named")), ("sections", (json.from_str "${["Naming"]}"))]), (json.from_entries [("id", (json.from_str "subtitles")), ("title", (json.from_str "Subtitles")), ("about", (json.from_str "Which languages, finding them, and syncing them to the speech")), ("sections", (json.from_str "${["Subtitles"]}"))]), (json.from_entries [("id", (json.from_str "cleanup")), ("title", (json.from_str "Clean-up")), ("about", (json.from_str "When watched files are deleted, and what happens when the drive fills up")), ("sections", (json.from_str "${["Clean-up"]}"))]), (json.from_entries [("id", (json.from_str "requests")), ("title", (json.from_str "Requests & Discover")), ("about", (json.from_str "What family members can ask for, and what Discover shows")), ("sections", (json.from_str "${["Requests", "Discover"]}"))]), (json.from_entries [("id", (json.from_str "library")), ("title", (json.from_str "Library")), ("about", (json.from_str "Where the library is and what Matinee reads into it")), ("sections", (json.from_str ("${["Library", "Library import"]}")))]), (json.from_entries [("id", (json.from_str "maintenance")), ("title", (json.from_str "Maintenance")), ("about", (json.from_str "Backups, history, logs, health checks and the VPN")), ("sections", (json.from_str "${["Backups", "History", "Logs", "Health", "VPN"]}"))])])
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (_def_p.list.is_truthy))
+      if not _qdn1
+        _qres0 = []
+        _qdn1 = true
+    q = _def_p.query.trim.to_lower
+    if not _qdn1
+      _qres0 = (json.from_array ((((json.from_array (((_def_p.list).items).filter (fn (s) = (_def_p.advanced or (not ((isAdvanced _def_p ((s.get "key").to_str)).is_truthy))))))).items).filter (fn (s) = (if ((not q.is_empty)) == true then ((str_index_of ("${((s.get "label").to_str)} ${((s.get "help").to_str)} ${((s.get "section").to_str)} ${((s.get "key").to_str)}").to_lower q) >= 0) else (((groupOf _def_p ((s.get "section").to_str)).to_str) == _def_p.group)))))
+      _qdn1 = true
+    _qres0
+  _def_p.shown = _qdo2
+  mut _qdo0 = do
+    mut out: Array[String] = []
+    for s in (_def_p.shown.items)
+      if ((_qml_arr_index_str out ((s.get "section").to_str)) < 0)
+        out.push (s.get "section")
+    out
+  _def_p.sections = _qdo0
+  _def_p.current = (if (((((_def_p.groups).items).find (fn (g) = (((g.get "id").to_str) == _def_p.group))) ?? json.null_val).is_truthy) == true then ((((_def_p.groups).items).find (fn (g) = (((g.get "id").to_str) == _def_p.group))) ?? json.null_val) else (_def_p.groups.at (0)))
+  _def_p
+
+pub def groupOf inout props:ServerSettingsViewProps section:String="" -> json.Json
+  for g in (props.groups.items)
+    if ((str_index_of ((g.get "sections").to_str) section) >= 0)
+      return (g.get "id")
+  return "general"
+
+pub def retired inout props:ServerSettingsViewProps k:String="" -> bool
+  return ((((regex.is_match k (_qml_rx "^library\\.(sonarr|radarr|sportarr)_")) or ((_qml_arr_index_str ["library.jellyfin_url", "library.jellyfin_username", "library.jellyfin_password", "requests.seerr_dir"] k) >= 0)) or (regex.is_match k (_qml_rx "^requests\\.(radarr|sonarr)_"))) or (regex.is_match k (_qml_rx "^acquire\\..*_mode\$")))
+
+pub def isAdvanced inout props:ServerSettingsViewProps k:String="" -> bool
+  return (((retired props k) or (regex.is_match k (_qml_rx "^(vpn|metadata|indexers)\\."))) or ((_qml_arr_index_str ["health.docker_url", "health.containers", "health.media_path", "qbit.url", "qbit.username", "qbit.password", "notify.ntfy_reply_url", "cleanup.legacy_dir", "cleanup.categories_movies", "cleanup.categories_shows", "cleanup.categories_sports", "downloads.debrid_dir", "downloads.debrid_retries", "downloads.debrid_lifetime_hours", "downloads.debrid_cleanup_minutes", "downloads.debrid_parallel", "subtitles.whisper_model", "subtitles.addons", "subtitles.searches_per_pass", "logs.level", "library.path_map", "library.stremio_storage", "library.jellyfin_db", "library.jellyfin_metadata", "acquire.searches_per_hour"] k) >= 0))
+
+pub def reload inout props:ServerSettingsViewProps -> ()
+  mut _qcb0 = fn (r)
+    props.list = (if (r.is_truthy) == true then r else json.empty_arr)
+    props.list
+    props.edits = (Dict {})
+    props.edits
+  Async.get App.m "/api/settings" _qcb0
+
+pub def valueOf inout props:ServerSettingsViewProps s:json.Json=json.null_val -> json.Json
+  return (if (()) == true then (json.from_str (_qml_dict_get props.edits ((s.get "key").to_str) "")) else (s.get "value"))
+
+pub def setValue inout props:ServerSettingsViewProps s:json.Json=json.null_val v:String="" -> ()
+  mut e = Dict {}
+  if ("{}" == (json.stringify (s.get "value")))
+    _ = e.remove (s.get "key")
+    true
+  else
+    mut _qjasgn0: json.Json = (json.from_str v)
+    _qjasgn0
+  props.edits = e
+  props.edits
+
+pub def save inout props:ServerSettingsViewProps -> ()
+  mut _qcb0 = fn (r)
+    props.list = r
+    props.list
+    props.edits = (Dict {})
+    props.edits
+    App.toast "Saved."
+  Async.send App.m "PATCH" "/api/settings" props.edits _qcb0
+
+pub def on_ServerSettingsView_GField_ontextchanged_78 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] iconName_in:String="" clearable_in:String="" -> ()
+  mut q = q_in
+  mut out = out_in
+  mut iconName = iconName_in
+  mut clearable = clearable_in
+  props.query = props.text
+  props.query
+
+pub def on_ServerSettingsView_onclicked_100 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] index_in:i64=0 modelData_in:json.Json=json.null_val on_in:bool=false changed_in:i64=0 -> ()
+  mut q = q_in
+  mut out = out_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut on = on_in
+  mut changed = changed_in
+  props.group = ((modelData.get "id").to_str)
+  props.group
+  props.query = ""
+  props.query
+
+pub def on_ServerSettingsView_GSwitch_ontoggled_110 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] tip_in:String="" -> ()
+  mut q = q_in
+  mut out = out_in
+  mut tip = tip_in
+  props.advanced = props.checked
+  props.advanced
+
+pub def on_ServerSettingsView_PushButton_onclicked_175 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] -> ()
+  mut q = q_in
+  mut out = out_in
+  props.edits = (Dict {})
+  props.edits
+
+pub def on_ServerSettingsView_PushButton_onclicked_176 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] primary_in:String="" -> ()
+  mut q = q_in
+  mut out = out_in
+  mut primary = primary_in
+  save props
+
+pub def on_ServerSettingsView_onvisiblechanged_42 inout props:ServerSettingsViewProps q_in:String="" out_in:Array[String]=[] -> ()
+  mut q = q_in
+  mut out = out_in
+  if (((props.visible and ((props.list.to_str) == "")) and App.m) and App.m.signedIn)
+    reload props
+
+pub def render_ServerSettingsView props_in:ServerSettingsViewProps -> ui.El
+  mut props = props_in
+  props.editCount = json.empty_arr.length
+  props.groups = (json.from_array [(json.from_entries [("id", (json.from_str "general")), ("title", (json.from_str "General")), ("about", (json.from_str "The server's name and address, and notifications on your phone")), ("sections", (json.from_str "${["General", "Notifications"]}"))]), (json.from_entries [("id", (json.from_str "getting")), ("title", (json.from_str "Getting new things")), ("about", (json.from_str "How Matinee looks for and grabs what you add: how often, which sites, where details come from")), ("sections", (json.from_str "${["Acquisition", "Indexers", "Metadata"]}"))]), (json.from_entries [("id", (json.from_str "downloads")), ("title", (json.from_str "Downloads")), ("about", (json.from_str "Premiumize, qBittorrent, when downloads run and how fast")), ("sections", (json.from_str "${["Downloads", "Premiumize", "qBittorrent"]}"))]), (json.from_entries [("id", (json.from_str "streams")), ("title", (json.from_str "Streaming")), ("about", (json.from_str "How big and how sharp the streams you're offered are, on a phone and on a computer")), ("sections", (json.from_str "${["Streams"]}"))]), (json.from_entries [("id", (json.from_str "naming")), ("title", (json.from_str "File names")), ("about", (json.from_str "Where things go on the drive and how files and folders are named")), ("sections", (json.from_str "${["Naming"]}"))]), (json.from_entries [("id", (json.from_str "subtitles")), ("title", (json.from_str "Subtitles")), ("about", (json.from_str "Which languages, finding them, and syncing them to the speech")), ("sections", (json.from_str "${["Subtitles"]}"))]), (json.from_entries [("id", (json.from_str "cleanup")), ("title", (json.from_str "Clean-up")), ("about", (json.from_str "When watched files are deleted, and what happens when the drive fills up")), ("sections", (json.from_str "${["Clean-up"]}"))]), (json.from_entries [("id", (json.from_str "requests")), ("title", (json.from_str "Requests & Discover")), ("about", (json.from_str "What family members can ask for, and what Discover shows")), ("sections", (json.from_str "${["Requests", "Discover"]}"))]), (json.from_entries [("id", (json.from_str "library")), ("title", (json.from_str "Library")), ("about", (json.from_str "Where the library is and what Matinee reads into it")), ("sections", (json.from_str ("${["Library", "Library import"]}")))]), (json.from_entries [("id", (json.from_str "maintenance")), ("title", (json.from_str "Maintenance")), ("about", (json.from_str "Backups, history, logs, health checks and the VPN")), ("sections", (json.from_str "${["Backups", "History", "Logs", "Health", "VPN"]}"))])])
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (props.list.is_truthy))
+      if not _qdn1
+        _qres0 = []
+        _qdn1 = true
+    q = props.query.trim.to_lower
+    if not _qdn1
+      _qres0 = (json.from_array ((((json.from_array (((props.list).items).filter (fn (s) = (props.advanced or (not ((isAdvanced props ((s.get "key").to_str)).is_truthy))))))).items).filter (fn (s) = (if ((not q.is_empty)) == true then ((str_index_of ("${((s.get "label").to_str)} ${((s.get "help").to_str)} ${((s.get "section").to_str)} ${((s.get "key").to_str)}").to_lower q) >= 0) else (((groupOf props ((s.get "section").to_str)).to_str) == props.group)))))
+      _qdn1 = true
+    _qres0
+  props.shown = _qdo2
+  mut _qdo0 = do
+    mut out: Array[String] = []
+    for s in (props.shown.items)
+      if ((_qml_arr_index_str out ((s.get "section").to_str)) < 0)
+        out.push (s.get "section")
+    out
+  props.sections = _qdo0
+  props.current = (if (((((props.groups).items).find (fn (g) = (((g.get "id").to_str) == props.group))) ?? json.null_val).is_truthy) == true then ((((props.groups).items).find (fn (g) = (((g.get "id").to_str) == props.group))) ?? json.null_val) else (props.groups.at (0)))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = GField.default_GField_props
+  _cp0.m = props.m
+  _cp0.width = props.width
+  _cp0.placeholderText = "Find a setting"
+  _cp0.iconName = "edit-find|system-search"
+  _cp0.clearable = true
+  _cp0.text = props.query
+  _cp0.action = "ServerSettingsView:ontextchanged"
+  _cel1 = GField.render_GField _cp0
+  mut _rep2: Array[ui.El] = []
+  mut _ridx3: i64 = 0
+  for _rmd4 in (props.groups.items)
+    mut modelData = _rmd4
+    mut index = _ridx3
+    _ridx3 += 1
+    mut on = ((props.group == ((modelData.get "id").to_str)) and (props.query.trim == ""))
+    mut changed = (if ((props.list.is_truthy)) == true then (json.from_array (((props.list).items).filter (fn (s) = (((groupOf props ((s.get "section").to_str)) == (modelData.get "id")) and ((json.stringify (s.get "value")) != (json.stringify (s.get "default"))))))).length else 0)
+    mut _cp5 = GTip.default_GTip_props
+    _cp5.m = props.m
+    _cp5.visible = props.hovered
+    _cp5.text = ((modelData.get "about").to_str)
+    _cel6 = GTip.render_GTip _cp5
+    mut _cp7 = GLabel.default_GLabel_props
+    _cp7.m = props.m
+    _cp7.x = 10
+    _cp7.text = ((modelData.get "title").to_str)
+    _cp7.color = (_qml_parse_color "${(if (((props.parent.get "on").is_truthy)) == true then Theme.accentBright else Theme.fg)}" ui.color_none)
+    mut _cel8 = GLabel.render_GLabel _cp7
+    if _cp7.visible
+      _cel8.pos_x = 10
+      _cel8.anchor_vcenter = "parent.verticalCenter"
+    mut _cp9 = GLabel.default_GLabel_props
+    _cp9.m = props.m
+    _cp9.id = "cnt"
+    _cp9.anchors_center_in = "parent"
+    _cp9.text = (((props.parent.get "parent").get "changed").to_str)
+    cnt = _cp9
+    mut _cel10 = GLabel.render_GLabel _cp9
+    if _cp9.visible
+      _cel10.id = "cnt"
+      _cel10.anchors_center_in = "parent"
+    _rep2.push (ui.Box width=(if (props.width > 0) == true then props.width else 120) height=(Theme.sidebarRow + 4) action="ServerSettingsView:onclicked" children=[ui.Rectangle radius=Theme.radius bg=(_qml_parse_color "${(if (on) == true then Theme.selectedInactive else (if (props.hovered) == true then Theme.hover else ui.color_none))}" ui.color_none), ui.Box children=[_cel8, (if ((((props.parent.get "changed").to_i64) > 0)) == true then (ui.Rectangle anchor_right="parent.right" margin_right=8 anchor_vcenter="parent.verticalCenter" width=(if (20 > (cnt.implicitWidth + 10)) == true then 20 else (cnt.implicitWidth + 10)) height=18 radius=9 bg=(_qml_parse_color "${Theme.field}" ui.color_none) children=[_cel10]) else (ui.Box width=0 height=0))], _cel6])
+  mut _cp11 = GSwitch.default_GSwitch_props
+  _cp11.m = props.m
+  _cp11.width = (if (props.width > 0) == true then props.width else 120)
+  _cp11.text = (if (props.advanced) == true then "Showing advanced" else "Show advanced")
+  _cp11.tip = "Addresses, folders, logins, tuning and settings for apps that are switched off"
+  _cp11.checked = props.advanced
+  _cp11.action = "ServerSettingsView:ontoggled"
+  _cel12 = GSwitch.render_GSwitch _cp11
+  mut _cp13 = GLabel.default_GLabel_props
+  _cp13.m = props.m
+  _cp13.text = ((if ((not props.query.trim.is_empty)) == true then (json.from_str "Settings matching “${props.query.trim}”") else (props.current.get "title")).to_str)
+  _cel14 = GLabel.render_GLabel _cp13
+  mut _cp15 = GLabel.default_GLabel_props
+  _cp15.m = props.m
+  _cp15.width = props.width
+  _cp15.text = ((if ((not props.query.trim.is_empty)) == true then (json.from_str ((if (props.advanced) == true then "" else "Advanced settings aren't searched while they're hidden."))) else (props.current.get "about")).to_str)
+  _cp15.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp15.wrapMode = true
+  _cp15.elide = "none"
+  _cp15.visible = (props.text != "")
+  _cel16 = GLabel.render_GLabel _cp15
+  mut _cp17 = GLabel.default_GLabel_props
+  _cp17.m = props.m
+  _cp17.visible = (((props.list.to_str) != "") and (props.shown.length == 0))
+  _cp17.text = "Nothing here."
+  _cp17.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel18 = GLabel.render_GLabel _cp17
+  mut _rep19: Array[ui.El] = []
+  mut _ridx20: i64 = 0
+  for _rmd21 in (props.sections.items)
+    mut modelData = _rmd21
+    mut index = _ridx20
+    _ridx20 += 1
+    mut _cp22 = GLabel.default_GLabel_props
+    _cp22.m = props.m
+    _cp22.text = ((modelData.to_str).to_upper)
+    _cp22.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+    _cp22.bottomPadding = 6
+    _cel23 = GLabel.render_GLabel _cp22
+    mut _rep24: Array[ui.El] = []
+    _smd25 = modelData
+    mut _ridx26: i64 = 0
+    for _rmd27 in ((json.from_array (((props.shown).items).filter (fn (s) = ((s.get "section") == modelData)))).items)
+      mut modelData = _rmd27
+      mut index = _ridx26
+      _ridx26 += 1
+      mut _cp28 = default_SettingRow_props
+      _cp28.m = props.m
+      _cp28.width = (if (props.width > 0) == true then props.width else 120)
+      _cp28.setting = modelData
+      mut setting = modelData
+      _cp28.view = json.empty_obj
+      mut view = json.empty_obj
+      _cel29 = render_SettingRow _cp28
+      _rep24.push _cel29
+    mut modelData = _smd25
+    _rep19.push (ui.Rectangle width=props.body.width height=((if (props.height > 0) == true then props.height else 24) + 24) radius=12 bg=(_qml_parse_color "${Theme.card}" ui.color_none) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.05 * 255.0)) as i64)) children=[ui.Column id="secCol" pos_x=16 pos_y=12 width=(props.width - 32) children=[_cel23, ui.Column children=_rep24]])
+  mut _cp30 = KineticWheel.default_KineticWheel_props
+  _cp30.m = props.m
+  _cp30.anchors_fill = "flick"
+  _cp30.flickable = ""
+  _cp30.notch = 120
+  mut _cel31 = KineticWheel.render_KineticWheel _cp30
+  if _cp30.visible
+    _cel31.anchors_fill = "flick"
+  mut _cp32 = BusyDots.default_BusyDots_props
+  _cp32.m = props.m
+  _cp32.anchors_center_in = "parent"
+  _cp32.running = ((props.list.to_str) == "")
+  mut _cel33 = BusyDots.render_BusyDots _cp32
+  if _cp32.visible
+    _cel33.anchors_center_in = "parent"
+  mut _cp34 = GLabel.default_GLabel_props
+  _cp34.m = props.m
+  _cp34.text = "${props.editCount}${((if ((props.editCount == 1)) == true then " unsaved change" else " unsaved changes"))}"
+  _cp34.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel35 = GLabel.render_GLabel _cp34
+  if _cp34.visible
+    _cel35.anchor_vcenter = "parent.verticalCenter"
+  mut _cp36 = PushButton.default_PushButton_props
+  _cp36.m = props.m
+  _cp36.text = "Discard"
+  _cp36.action = "ServerSettingsView:onclicked"
+  _cel37 = PushButton.render_PushButton _cp36
+  mut _cp38 = PushButton.default_PushButton_props
+  _cp38.m = props.m
+  _cp38.primary = true
+  _cp38.text = "Save"
+  _cp38.action = "ServerSettingsView:onclicked"
+  _cel39 = PushButton.render_PushButton _cp38
+  mut _rkids40: Array[ui.El] = [ui.Column id="nav" pos_x=20 pos_y=16 width=((trunc_i32 (((((220 * Theme.pt)) as f64)) + 0.5)) as i64) spacing=2 children=[_cel1, ui.Box width=1 height=8, ui.Column children=_rep2, ui.Box width=1 height=10, _cel12], ui.ScrollView id="flick" anchor_left="nav.right" margin_left=24 anchor_right="parent.right" anchor_top="parent.top" anchor_bottom="saveBar.visible?saveBar.top:parent.bottom" clip=true children=[ui.Column id="body" pos_y=16 width=((if (props.width > 0) == true then props.width else 120) - 24) spacing=14 children=[_cel14, _cel16, _cel18, ui.Column children=_rep19]], _cel31, _cel33, (if ((props.editCount > 0)) == true then (ui.Rectangle id="saveBar" anchor_bottom="parent.bottom" width=props.width height=56 bg=(_qml_parse_color "${Theme.toolbar}" ui.color_none) children=[ui.Rectangle width=props.width height=1 bg=(_qml_parse_color "${Theme.separator}" ui.color_none), ui.Row anchor_right="parent.right" margin_right=24 anchor_vcenter="parent.verticalCenter" spacing=10 children=[_cel35, _cel37, _cel39]]) else (ui.Box width=0 height=0))]
+  for _rk in props.children
+    _rkids40.push _rk
+  return (ui.Box id="sv" action="ServerSettingsView:onvisiblechanged" children=_rkids40)
+
+pub def render -> ui.El
+  return (render_ServerSettingsView default_ServerSettingsView_props)

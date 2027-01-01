@@ -1,0 +1,82 @@
+## Auto-ported from qbit.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import env
+import process
+import common
+from axum.body import Body
+from axum.app_http import Request
+from axum.app_http import StatusCode
+from axum.app_http import r_header
+from http_body_util import BodyExt
+from tower import ServiceExt
+
+## Against a real, throwaway qBittorrent (skipped unless MATINEE_TEST_QBIT_URL
+## and MATINEE_TEST_QBIT_PASSWORD are set). Run it on an isolated Docker
+## network: the torrent added here has no trackers and is added stopped.
+pub def bencode_torrent name:String -> Array[u8]
+  mut out = []
+  out.extend_from_slice [100, 52, 58, 105, 110, 102, 111, 100, 54, 58, 108, 101, 110, 103, 116, 104, 105, 49, 48, 50, 52, 101, 52, 58, 110, 97, 109, 101]
+  out.extend_from_slice "${name.length}:$name".bytes
+  out.extend_from_slice [49, 50, 58, 112, 105, 101, 99, 101, 32, 108, 101, 110, 103, 116, 104, 105, 49, 54, 51, 56, 52, 101, 54, 58, 112, 105, 101, 99, 101, 115, 50, 48, 58]
+  out.extend_from_slice [7; 20]
+  out.extend_from_slice [101, 101]
+  out
+
+pub def raw app:App cookie:String req:Request[Body] -> (StatusCode, Array[u8])
+  mut req = req
+  req.headers_mut.insert r_header.COOKIE cookie.parse[i64].unwrap
+  mut res = (app.app.oneshot req).unwrap
+  mut status = res.status
+  (status, res.into_body.unwrap.to_bytes.to_vec)
+
+@test
+pub def test_pass_through_and_sync_against_real_qbittorrent -> ()
+  let (Ok(mut url), Ok(mut password)) = (env.get "MATINEE_TEST_QBIT_URL", env.get "MATINEE_TEST_QBIT_PASSWORD") else
+    eprint "skipped: no test qBittorrent"
+    return ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "qbit.url": url, "qbit.username": "admin", "qbit.password": password }))
+  assert_eq s StatusCode.OK
+  mut (s, body) = raw app owner ((Request.get "/api/qbit/app/webapiVersion").body Body.empty).unwrap
+  assert_eq s StatusCode.OK
+  assert (body.starts_with "2")
+  mut name = "matinee-test-${process.id}"
+  mut boundary = "matineeboundary"
+  mut form = []
+  form.extend_from_slice "--$boundary\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n".bytes
+  form.extend_from_slice (bencode_torrent name)
+  form.extend_from_slice "\r\n--$boundary\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--$boundary--\r\n".bytes
+  mut (s, body) = raw app owner (((Request.post "/api/qbit/torrents/add").r_header r_header.CONTENT_TYPE "multipart/form-data; boundary=$boundary").body (Body.r_from form)).unwrap
+  assert s.is_success
+  mut hash = None
+  for _ in 0..50
+    mut data = (app.state.qbit.get_json app.state "sync/maindata" (Some "rid=0")).unwrap
+    app.state.qbit.apply data
+    helper = fn (s)
+      helper_2 = fn (pair)
+        mut t = pair.1
+        ((t.get "name").and_then (fn (n) = n)) == (Some name)
+      (s.torrents.find helper_2).map (fn (pair) = pair.0)
+    hash = app.state.qbit.with_snapshot fn (s)
+      helper_2 = fn (pair)
+        mut t = pair.1
+        ((t.get "name").and_then (fn (n) = n)) == (Some name)
+      (s.torrents.find helper_2).map (fn (pair) = pair.0)
+    if hash.is_some
+      break
+    tokio.time.sleep 100
+  mut hash = hash.expect "the added torrent shows up in maindata"
+  mut (s, _) = raw app owner (((Request.post "/api/qbit/app/setPreferences").r_header r_header.CONTENT_TYPE "application/x-www-form-urlencoded").body (Body.r_from "json=%7B%22web_ui_password%22%3A%22x%22%7D")).unwrap
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _) = raw app owner ((Request.post "/api/qbit/auth/logout").body Body.empty).unwrap
+  assert_eq s StatusCode.BAD_REQUEST
+  app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "kid", "display_name": "Kid", "role": "kid", "password": "kidpassword" }))
+  mut (_, _, kid) = app.call "POST" "/api/login" None (Some (Dict { "username": "kid", "password": "kidpassword" }))
+  mut (s, _) = raw app kid.unwrap ((Request.get "/api/qbit/torrents/info").body Body.empty).unwrap
+  assert_eq s StatusCode.FORBIDDEN
+  mut (s, _) = raw app owner (((Request.post "/api/qbit/torrents/delete").r_header r_header.CONTENT_TYPE "application/x-www-form-urlencoded").body (Body.r_from "hashes=$hash&deleteFiles=true")).unwrap
+  assert s.is_success
+
+test "pass_through_and_sync_against_real_qbittorrent"
+  test_pass_through_and_sync_against_real_qbittorrent

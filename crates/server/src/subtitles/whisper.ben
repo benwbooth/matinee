@@ -11,7 +11,7 @@ import subtitles
 from files import Video
 from text import Cue
 
-def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+pub def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
   if s.length >= width
     return s
   ch = if fill.is_empty == true then " " else fill[0:1]
@@ -43,21 +43,21 @@ def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
     rp += ch
     ri += 1
   lp + s + rp
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -78,13 +78,13 @@ def _ben_utf8_chars s:String -> Array[String]
   out
 @derive(Debug, Eq, Json, FromJson)
 pub struct Word
-  word: String
-  start_ms: i64
-  end_ms: i64
+  pub word: String
+  pub start_ms: i64
+  pub end_ms: i64
 
 ## One transcription at a time (the GPU is shared with playback).
-static mut ONE: Mutex[i64] = Mutex.new 0
-def whisper_cli -> String
+pub static mut ONE: Mutex[i64] = Mutex.new 0
+pub def whisper_cli -> String
   (env.var "MATINEE_WHISPER") ?? "whisper-cli"
 
 ## The model file, when there is one (Whisper is skipped without it).
@@ -148,7 +148,7 @@ pub def words text:String -> Array[String]
       ()
   ((cleaned.split (fn (c:String) = not (c.is_alphanumeric or (c == "'")))).map (fn (w) = (_ben_trim_end_matches (_ben_trim_start_matches w "'") "'").to_lower)).filter (fn (w) = not w.is_empty)
 
-def cache_file state:AppState video:Path model:Path translate:bool -> Result[Path, String]
+pub def cache_file state:AppState video:Path model:Path translate:bool -> Result[Path, String]
   mut meta = (fs.metadata video)?
   mut mtime = ((meta.modified.ok.and_then (fn (t) = (Ok (t - 0)).ok)).map (fn (d) = d.as_nanos)) ?? 0
   mut key = "${video.display}|${meta.length}|$mtime|${model.display}|$translate"
@@ -204,11 +204,11 @@ pub def transcript state:AppState v:Video language:Option[String] translate:bool
   (fs.write cache ((Ok (list.to_json))?))?
   Ok list
 
-const SHINGLE: i64 = 4
-const CHUNK: i64 = 120
+pub const SHINGLE: i64 = 4
+pub const CHUNK: i64 = 120
 ## The longest run of matching words, then recursively either side of it
 ## (Python's difflib matching blocks, which duet uses): (a, b, size).
-def blocks a:Array[String] b:Array[String] inout out:Array[(i64, i64, i64)] ao:i64 bo:i64 -> ()
+pub def blocks a:Array[String] b:Array[String] inout out:Array[(i64, i64, i64)] ao:i64 bo:i64 -> ()
   if a.is_empty or b.is_empty
     return ()
   mut best = (0, 0, 0)
@@ -409,11 +409,11 @@ pub def cues_from heard:Array[Word] -> Array[Cue]
   flush cur out
   out
 
-def heard_from text:String start:i64 step:i64 -> Array[Word]
+pub def heard_from text:String start:i64 step:i64 -> Array[Word]
   (text.split " ").enumerate.map (fn ((idx, item)) = Word { word: item, start_ms: start + ((trunc_i64 idx) * step), end_ms: ((start + ((trunc_i64 idx) * step)) + step) - 50 })
 
 @test
-def test_matches_lines_to_words_heard -> ()
+pub def test_matches_lines_to_words_heard -> ()
   helper = fn (i:i64)
     formatted = ["plain", "odd", "new", "dull", "wise"][i % 5]
     "line number $i says something rather $formatted"
@@ -456,7 +456,7 @@ test "matches_lines_to_words_heard"
   test_matches_lines_to_words_heard
 
 @test
-def test_writes_cues_from_words -> ()
+pub def test_writes_cues_from_words -> ()
   mut heard = heard_from "Hello there. This is a fairly long sentence that keeps going on and on for a while." 0 300
   mut c = cues_from heard
   assert ((c.length >= 2) and (c[0].text.starts_with "Hello there."))
@@ -470,7 +470,7 @@ test "writes_cues_from_words"
 ## By hand, on a real file: MATINEE_CHECK_SRT=subtitle.srt MATINEE_CHECK_JSON=whisper.json
 ## cargo test -p matinee-server --lib whisper::tests::real -- --ignored --nocapture
 @test
-def test_real -> ()
+pub def test_real -> ()
   mut srt = (fs.read_text (env.var "MATINEE_CHECK_SRT").unwrap).unwrap
   mut json: json.Json = (json.try_parse (fs.read_bytes (env.var "MATINEE_CHECK_JSON").unwrap).unwrap).unwrap
   mut heard: Array[Word] = json["transcription"].as_array.unwrap.filter_map fn (s:json.Json)

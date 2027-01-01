@@ -1,0 +1,1779 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import ui
+import json
+import js_sys
+import web_sys
+import leptos
+import wasm_bindgen
+import alldownloads
+import api
+import calendar
+import cleanup
+import discover
+import downloads
+import family
+import indexers
+import library
+import player
+import quality
+import requests
+import sources
+import subtitles
+import system
+import torrents
+import wanted
+import matinee_core
+from api import ApiError
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub static mut RUNNING: bool = false
+
+## Matinee's web UI: a Leptos single-page app over the server's JSON API, with
+## a desktop layout (sidebar) and a mobile one (bottom tabs), chosen by width
+## or forced per device.
+pub def start -> ()
+  fn () = ()
+  leptos.mount_to_body App
+
+## Narrower than this, "Automatic" picks the mobile layout.
+pub const MOBILE_MAX_WIDTH: f64 = 760.0
+pub const LAYOUT_KEY: String = "matinee.layout"
+## What a phone's bottom bar shows (in this order) when there are too many pages.
+pub const PHONE_BAR: Array[Page] = [Page.Home, Page.Search, Page.Discover, Page.Requests, Page.Calendar]
+## Where the sign-in page is shown (see the Effect in App).
+pub const LOGIN_PATH: String = "/matinee/login"
+@derive(Eq)
+pub enum Stage
+  Checking
+  Setup
+  SignedOut
+  SignedIn
+
+@derive(Eq)
+pub enum Page
+  Home
+  Search
+  Discover
+  Calendar
+  Requests
+  Downloads
+  Account
+  System
+
+impl Page
+  pub def label self -> String
+    match self
+      Page.Home ->
+        "Home"
+      Page.Search ->
+        "Library"
+      Page.Discover ->
+        "Discover"
+      Page.Calendar ->
+        "Calendar"
+      Page.Requests ->
+        "Requests"
+      Page.Downloads ->
+        "Downloads"
+      Page.Account ->
+        "Profile"
+      Page.System ->
+        "System"
+
+  pub def tip self -> String
+    match self
+      Page.Home ->
+        "Continue watching, up next and what's new"
+      Page.Search ->
+        "Movies, shows and sports: browse and search"
+      Page.Discover ->
+        "Popular, coming soon and well rated, here or not: request or ask for it"
+      Page.Calendar ->
+        "Upcoming episodes, movie releases and events"
+      Page.Requests ->
+        "Ask for something to watch, and answer requests"
+      Page.Downloads ->
+        "What's downloading and what's kept on disk"
+      Page.Account ->
+        "Your name, picture, password, PIN and devices"
+      Page.System ->
+        "Status, family accounts, tasks, history, backups and settings"
+
+  ## SVG path data (24x24, stroked).
+  pub def icon self -> String
+    match self
+      Page.Home ->
+        "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"
+      Page.Search ->
+        "M4 5h4v14H4zM10 5h4v14h-4zM16.5 5.5l3.8-1 3.4 13.5-3.8 1z"
+      Page.Discover ->
+        "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.5l-2 5-5 2 2-5z"
+      Page.Calendar ->
+        "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5"
+      Page.Requests ->
+        "M4 5h16v11H4zM4 16l3 4h10l3-4M8 9h8M8 12h5"
+      Page.Downloads ->
+        "M12 4v11M7 10l5 5 5-5M5 20h14"
+      Page.Account ->
+        "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"
+      Page.System ->
+        "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01M12 8h5M12 16h5"
+
+  pub def for_role role:Role -> Array[Page]
+    mut pages = [Page.Home, Page.Search]
+    if role != Role.Guest
+      pages.push Page.Discover
+    pages.push Page.Calendar
+    if role != Role.Guest
+      pages.push Page.Requests
+    if role == Role.Owner
+      pages.push Page.Downloads
+    pages.push Page.Account
+    if role == Role.Owner
+      pages.push Page.System
+    pages
+
+
+@derive(Eq)
+pub enum LayoutPref
+  Auto
+  Desktop
+  Mobile
+
+impl LayoutPref
+  pub def key self -> String
+    match self
+      LayoutPref.Auto ->
+        "auto"
+      LayoutPref.Desktop ->
+        "desktop"
+      LayoutPref.Mobile ->
+        "mobile"
+
+  pub def load -> LayoutPref
+    match storage.and_then (fn (s:Storage) = (s.get_item LAYOUT_KEY).ok.flatten)
+      Some("desktop") -> LayoutPref.Desktop
+      Some("mobile") -> LayoutPref.Mobile
+      _ -> LayoutPref.Auto
+
+  pub def save self -> ()
+    if let Some(mut s) = storage
+      s.set_item LAYOUT_KEY self.key
+
+
+pub def storage -> Option[Storage]
+  (web_sys.window?).local_storage.ok.flatten
+
+pub def window_width -> f64
+  ((web_sys.window.and_then (fn (w) = w.inner_width.ok)).and_then (fn (v) = v.as_f64)) ?? 1024.0
+
+## "Firefox on Linux", for the account's device list.
+pub def device_label -> String
+  mut ua = (web_sys.window.and_then (fn (w) = w.navigator.user_agent.ok)) ?? ""
+  mut browser = do
+    if ua.contains "Firefox/"
+      "Firefox"
+    elif ua.contains "Edg/"
+      "Edge"
+    elif ua.contains "Chrome/"
+      "Chrome"
+    elif ua.contains "Safari/"
+      "Safari"
+    else
+      "Browser"
+  mut os = do
+    if ua.contains "iPhone"
+      "iPhone"
+    elif ua.contains "iPad"
+      "iPad"
+    elif ua.contains "Android"
+      "Android"
+    elif ua.contains "Windows"
+      "Windows"
+    elif ua.contains "Mac OS"
+      "Mac"
+    elif ua.contains "Linux"
+      "Linux"
+    else
+      "unknown system"
+  "$browser on $os"
+
+pub def avatar_emoji name:String -> String
+  match name
+    "ticket" ->
+      "🎟️"
+    "reel" ->
+      "🎞️"
+    "star" ->
+      "⭐"
+    "rocket" ->
+      "🚀"
+    "cat" ->
+      "🐱"
+    "dog" ->
+      "🐶"
+    "fox" ->
+      "🦊"
+    "owl" ->
+      "🦉"
+    "whale" ->
+      "🐳"
+    "dino" ->
+      "🦖"
+    "robot" ->
+      "🤖"
+    _ ->
+      "🍿"
+
+## "2026-11-28T10:00:00+00:00" as "Nov 28, 10:00" in the browser's time zone.
+pub def when iso:String -> String
+  mut date = js_sys_date iso
+  date ?? iso
+
+pub def js_sys_date iso:String -> Option[String]
+  mut d = js_sys.Date.new (JsValue.from_str iso)
+  fnan_val = d.get_time
+  if fnan_val != fnan_val
+    return None
+  mut opts = js_sys.Object.new
+  for (mut k, mut v) in [("month", "short"), ("day", "numeric"), ("hour", "numeric"), ("minute", "2-digit")]
+    js_sys.Reflect.set opts k v
+  Some ((d.to_locale_string "default" opts).as_string?)
+
+## App-wide state, provided as context.
+pub struct Ctx
+  pub stage: RwSignal[Stage]
+  pub me: RwSignal[Option[Me]]
+  pub page: RwSignal[Page]
+  pub layout: RwSignal[LayoutPref]
+  pub narrow: RwSignal[bool]
+  pub toast: RwSignal[Option[(String, bool)]]
+  pub picker: RwSignal[bool]
+  ## The newest event from the server's live feed (owners only); pages
+  ## showing related data reload when it changes.
+  pub live: RwSignal[Option[Event]]
+  ## What the full-screen player is playing, if open.
+  pub player: RwSignal[Option[player.Target]]
+  ## Bumped whenever this person's resume points or watched marks change
+  ## (on any device): Home and title pages reload on it.
+  pub watch_rev: RwSignal[u64]
+
+impl Ctx
+  pub def say self text:String ok:bool -> ()
+    mut text = text
+    self.toast.set (Some (text, ok))
+    callback = fn ()
+      if self.toast.get_untracked.is_some_and (fn (pair) = pair.0 == text)
+        self.toast.set None
+        ()
+      else
+        ()
+    set_timeout callback (4 * 1000)
+
+  pub def signed_in self me:Me -> ()
+    mut pages = Page.for_role me.role
+    if (not (pages.contains self.page.get_untracked)) or ((self.page.get_untracked == Page.Downloads) and (not (pages.contains Page.Downloads)))
+      self.page.set Page.Home
+    mut owner = me.role == Role.Owner
+    self.me.set (Some me)
+    self.stage.set Stage.SignedIn
+    follow_watch self
+    if (owner and true)
+      system.connect_live self
+
+  pub def signed_out self -> ()
+    self.me.set None
+    self.picker.set false
+    self.stage.set Stage.SignedOut
+
+  ## An API error: sign-in screen when the session ended, a toast otherwise.
+  pub def r_fail self e:ApiError -> ()
+    match e
+      ApiError.Unauthorized ->
+        self.signed_out
+      _ ->
+        mut e = e
+        self.say "$e" false
+
+  pub def is_kid self -> bool
+    self.me.with_untracked fn (m)
+      m.is_some_and (fn (m) = m.role == Role.Kid)
+
+  pub def is_owner self -> bool
+    self.me.with_untracked fn (m)
+      m.is_some_and (fn (m) = m.role == Role.Owner)
+
+  pub def mobile self -> bool
+    match self.layout.get
+      LayoutPref.Auto ->
+        self.narrow.get
+      LayoutPref.Desktop ->
+        false
+      LayoutPref.Mobile ->
+        true
+
+
+## Keeps a long poll open on /api/watch/changes while signed in, so what's
+## watched on another device shows here within a second. Started once.
+pub def follow_watch ctx:Ctx -> ()
+  call_res = RUNNING.with fn (r_in)
+    mut r = r_in
+    prev_val = r
+    r = true
+    prev_val
+  if (call_res and true)
+    return ()
+  task = fn ()
+    mut since: Option[u64] = None
+    while true
+      if ctx.stage.get_untracked != Stage.SignedIn
+        torrents.store.sleep 2000
+        since = None
+        continue
+      mut url = match since
+        Some(mut r) ->
+          "/api/watch/changes?since=$r"
+        None -> "/api/watch/changes"
+      match (api.get[json.Json] url).ok.and_then (fn (v) = v["rev"].as_u64)
+        Some(mut rev) ->
+          if since.is_some_and (fn (s:u64) = s != rev)
+            ctx.watch_rev.update fn (inout n)
+              n += 1
+          since = Some rev
+        None ->
+          torrents.store.sleep 5000
+    ()
+  spawn task
+
+pub def ctx -> Ctx
+  expect_context
+
+pub def App -> ui.El
+  mut ctx = Ctx { stage: leptos.RwSignal.new Stage.Checking, me: leptos.RwSignal.new None, page: leptos.RwSignal.new Page.Home, layout: leptos.RwSignal.new LayoutPref.load, narrow: leptos.RwSignal.new (window_width < MOBILE_MAX_WIDTH), toast: leptos.RwSignal.new None, picker: leptos.RwSignal.new false, live: leptos.RwSignal.new None, player: leptos.RwSignal.new None, watch_rev: leptos.RwSignal.new 0 }
+  provide_context ctx
+  mut _resize = window_event_listener "resize" fn (_)
+    mut narrow = window_width < MOBILE_MAX_WIDTH
+    if ctx.narrow.get_untracked != narrow
+      ctx.narrow.set narrow
+      ()
+    else
+      ()
+  if (web_sys.window.and_then (fn (w) = w.location.pathname.ok)) == (Some "/add")
+    ctx.page.set Page.Downloads
+  task = fn ()
+    match api.setup_state
+      Ok(mut s) if s.needs_setup -> ctx.stage.set Stage.Setup
+      Ok(_) ->
+        match api.me
+          Ok(mut me) -> ctx.signed_in me
+          Err(ApiError.Unauthorized) -> ctx.signed_out
+          Err(e) ->
+            ctx.signed_out
+            ctx.say "$e" false
+            ()
+      Err(e) ->
+        ctx.signed_out
+        ctx.say "$e" false
+        ()
+  spawn task
+  leptos.Effect.new fn (_)
+    mut stage = ctx.stage.get
+    let Some(mut w) = web_sys.window else
+      return ()
+    mut loc = w.location
+    mut path = loc.pathname ?? ""
+    mut target = match stage
+      Stage.SignedOut if path != LOGIN_PATH and path != "/add" -> LOGIN_PATH
+      Stage.SignedIn if path == LOGIN_PATH -> "/"
+      Stage.Setup if path == LOGIN_PATH -> "/"
+      _ -> return ()
+    formatted = loc.hash ?? ""
+    mut url = "$target$formatted"
+    if let Ok(mut h) = w.history
+      h.replace_state_with_url wasm_bindgen.JsValue.NULL "" (Some url)
+      ()
+    else
+      ()
+  match_val = match ctx.stage.get
+    Stage.Checking -> (ui.Column children=[Logo big=true]).into_any
+    Stage.Setup -> Setup.into_any
+    Stage.SignedOut -> Login.into_any
+    Stage.SignedIn -> Shell.into_any
+  call_res = ctx.toast.get.map fn ((mut text, mut ok))
+    ui.Column children=[ui.Label text="$text"]
+  ui.Column children=[ui.Label text="$match_val", ui.Label text="$call_res"]
+
+pub def Logo big:bool -> ui.El
+  ui.Column children=[ui.Column children=[], ui.Column children=[ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[], ui.Column children=[]]]
+
+pub def Icon path:String -> ui.El
+  ui.Column children=[ui.Column children=[]]
+
+pub def Setup -> ui.El
+  mut ctx = ctx
+  mut display_name = leptos.RwSignal.new ""
+  mut username = leptos.RwSignal.new ""
+  mut password = leptos.RwSignal.new ""
+  mut again = leptos.RwSignal.new ""
+  mut busy = leptos.RwSignal.new false
+  mut opt_val: Option[String] = None
+  mut error = leptos.RwSignal.new opt_val
+  helper = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    if password.get_untracked != again.get_untracked
+      error.set (Some "The two passwords don't match.")
+      return ()
+    busy.set true
+    error.set None
+    mut req = SetupRequest { username: username.get_untracked, display_name: display_name.get_untracked, password: password.get_untracked }
+    task = fn ()
+      match api.setup req
+        Ok(mut me) ->
+          ctx.signed_in me
+        Err(mut e) ->
+          error.set (Some "$e")
+      busy.set false
+      ()
+    spawn task
+    ()
+  mut submit = helper
+  mut typed_username = leptos.RwSignal.new false
+  _on_submit41 = submit
+  _on_input42 = fn (ev)
+    mut v = event_target_value ev
+    if not typed_username.get_untracked
+      call_res = (_ben_utf8_chars v.to_lower).filter fn (c:String)
+        ch = c
+        (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 122))
+      username.set (call_res.string.join "")
+    display_name.set v
+    ()
+  _on_input45 = fn (ev)
+    typed_username.set true
+    username.set (event_target_value ev)
+    ()
+  _on_input46 = fn (ev)
+    password.set (event_target_value ev)
+  _on_input47 = fn (ev)
+    again.set (event_target_value ev)
+  ui.Column flex=1 children=[ui.Row action="form:submit" children=[Logo big=true, ui.Label text="Welcome to Matinee" size=22 bold=true, ui.Label text=("Make the owner account first. The owner adds the rest of the family, " + "approves kids' requests and changes settings."), ui.Label text="Your name", ui.TextField text=display_name.get placeholder="Ben" action="input:input", ui.Label text="User name", ui.TextField text=username.get action="input:input", ui.Label text="Password", ui.TextField text=password.get action="input:input", ui.Label text="Password again", ui.TextField text=again.get action="input:input", ui.Label text="At least $MIN_PASSWORD_CHARS characters.", ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Button text=(if (busy.get) == true then "Creating…" else "Create owner account") primary=true enabled=(not busy.get)]]
+
+pub def Login -> ui.El
+  mut ctx = ctx
+  mut username = leptos.RwSignal.new ""
+  mut password = leptos.RwSignal.new ""
+  mut busy = leptos.RwSignal.new false
+  mut opt_val: Option[String] = None
+  mut error = leptos.RwSignal.new opt_val
+  helper = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    busy.set true
+    error.set None
+    mut req = LoginRequest { username: username.get_untracked, password: password.get_untracked, device: device_label }
+    task = fn ()
+      match api.login req
+        Ok(mut me) ->
+          password.set ""
+          ctx.signed_in me
+        Err(mut e) ->
+          error.set (Some "$e")
+      busy.set false
+      ()
+    spawn task
+    ()
+  mut submit = helper
+  _on_submit52 = submit
+  _on_input53 = fn (ev)
+    username.set (event_target_value ev)
+  _on_input54 = fn (ev)
+    password.set (event_target_value ev)
+  ui.Column flex=1 children=[ui.Row action="form:submit" children=[Logo big=true, ui.Label text="Matinee" size=22 bold=true, ui.Label text="Sign in once on this device. After that, everyone in the family can pick their own profile.", ui.Label text="User name", ui.TextField text=username.get action="input:input", ui.Label text="Password", ui.TextField text=password.get action="input:input", ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Button text=(if (busy.get) == true then "Signing in…" else "Sign in") primary=true enabled=(not busy.get)]]
+
+pub def Shell -> ui.El
+  mut ctx = ctx
+  mut grown = ctx.me.with_untracked fn (m)
+    m.is_some_and fn (m)
+      scrutinee = m.role
+      not ((scrutinee == Role.Kid) or (scrutinee == Role.Guest))
+  mut title = leptos.RwSignal.new library.title_from_hash
+  helper = fn ()
+    if let Some("#requests" | "#issues") = web_sys.window.and_then (fn (w) = w.location.hash.ok)
+      ctx.page.set Page.Requests
+      ()
+    else
+      ()
+  do
+    if let Some("#requests" | "#issues") = web_sys.window.and_then (fn (w) = w.location.hash.ok)
+      ctx.page.set Page.Requests
+      ()
+    else
+      ()
+  mut _hash = window_event_listener "hashchange" fn (_)
+    title.set library.title_from_hash
+    do
+      if let Some("#requests" | "#issues") = web_sys.window.and_then (fn (w) = w.location.hash.ok)
+        ctx.page.set Page.Requests
+        ()
+      else
+        ()
+    ()
+  helper_2 = fn ()
+    ctx.me.with fn (m)
+      (m.map (fn (m) = Page.for_role m.role)) ?? ""
+  mut badge = leptos.RwSignal.new 0
+  helper_3 = fn ()
+    task = fn ()
+      if let Ok(mut b) = api.badges
+        badge.set (b.pending_requests + b.open_issues)
+        ()
+      else
+        ()
+    spawn task
+  mut refresh_badge = helper_3
+  do
+    task_2 = fn ()
+      if let Ok(mut b) = api.badges
+        badge.set (b.pending_requests + b.open_issues)
+        ()
+      else
+        ()
+    spawn task_2
+  mut badge_timer = (set_interval_with_handle refresh_badge (60 * 1000)).ok
+  on_cleanup fn ()
+    if let Some(mut t) = badge_timer
+      t.clear
+      ()
+    else
+      ()
+  leptos.Effect.new fn (_)
+    ctx.page.track
+    do
+      task_3 = fn ()
+        if let Ok(mut b) = api.badges
+          badge.set (b.pending_requests + b.open_issues)
+          ()
+        else
+          ()
+      spawn task_3
+    ()
+  mut _badges = window_event_listener ((fn (_ev:String) = _ev) "matinee-badges") fn (_)
+    do
+      task_4 = fn ()
+        if let Ok(mut b) = api.badges
+          badge.set (b.pending_requests + b.open_issues)
+          ()
+        else
+          ()
+      spawn task_4
+  mut more_open = leptos.RwSignal.new false
+  helper_4 = fn ()
+    mut all = do
+      ctx.me.with fn (m)
+        (m.map (fn (m) = Page.for_role m.role)) ?? ""
+    if ctx.mobile and (all.length > 5)
+      (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+    else
+      all
+  helper_5 = fn ()
+    mut all = do
+      ctx.me.with fn (m)
+        (m.map (fn (m) = Page.for_role m.role)) ?? ""
+    if ctx.mobile and (all.length > 5)
+      all.filter fn (p)
+        arg_val = do
+          mut all = do
+            ctx.me.with fn (m)
+              (m.map (fn (m) = Page.for_role m.role)) ?? ""
+          if ctx.mobile and (all.length > 5)
+            (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+          else
+            all
+        not (arg_val.contains p)
+    else
+      []
+  helper_6 = fn (p:Page)
+    more_open.set false
+    ctx.page.set p
+    if title.get_untracked.is_some
+      if let Some(mut w) = web_sys.window
+        w.location.set_hash ""
+        ()
+      else
+        ()
+    else
+      ()
+  helper_7 = fn ()
+    arg_val_2 = do
+      mut all = do
+        ctx.me.with fn (m)
+          (m.map (fn (m) = Page.for_role m.role)) ?? ""
+      if ctx.mobile and (all.length > 5)
+        (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+      else
+        all
+    arg_val_2.map fn (p)
+      _on_click90 = fn (_)
+        do
+          mut p: Page = p
+          more_open.set false
+          ctx.page.set p
+          if title.get_untracked.is_some
+            if let Some(mut w) = web_sys.window
+              w.location.set_hash ""
+              ()
+            else
+              ()
+          else
+            ()
+      ui.Button text="nav-item" action="button:click"
+  mut nav = helper_7
+  helper_8 = fn ()
+    mut rest = do
+      mut all = do
+        ctx.me.with fn (m)
+          (m.map (fn (m) = Page.for_role m.role)) ?? ""
+      if ctx.mobile and (all.length > 5)
+        all.filter fn (p)
+          arg_val_3 = do
+            mut all = do
+              ctx.me.with fn (m)
+                (m.map (fn (m) = Page.for_role m.role)) ?? ""
+            if ctx.mobile and (all.length > 5)
+              (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+            else
+              all
+          not (arg_val_3.contains p)
+      else
+        []
+    helper_9 = fn ()
+      mut in_rest = rest
+      mut rest_badge = rest.contains Page.Requests
+      _on_click100 = fn (_)
+        more_open.update fn (inout o)
+          o = not o
+      ui.Button text="nav-item" action="button:click"
+    block_val = do
+      mut in_rest = rest
+      mut rest_badge = rest.contains Page.Requests
+      _on_click102 = fn (_)
+        more_open.update fn (inout o)
+          o = not o
+      ui.Button text="nav-item" action="button:click"
+    if ((not rest.is_empty)) == true then Some block_val else None
+  mut more_button = helper_8
+  helper_10 = fn ()
+    helper_11 = fn ()
+      _on_click106 = fn (_)
+        more_open.set false
+      _on_click107 = fn (ev) = ev.stop_propagation
+      arg_val_4 = do
+        mut all = do
+          ctx.me.with fn (m)
+            (m.map (fn (m) = Page.for_role m.role)) ?? ""
+        if ctx.mobile and (all.length > 5)
+          all.filter fn (p)
+            arg_val_5 = do
+              mut all = do
+                ctx.me.with fn (m)
+                  (m.map (fn (m) = Page.for_role m.role)) ?? ""
+              if ctx.mobile and (all.length > 5)
+                (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+              else
+                all
+            not (arg_val_5.contains p)
+        else
+          []
+      call_res = arg_val_4.map fn (p)
+        _on_click113 = fn (_)
+          do
+            mut p: Page = p
+            more_open.set false
+            ctx.page.set p
+            if title.get_untracked.is_some
+              if let Some(mut w) = web_sys.window
+                w.location.set_hash ""
+                ()
+              else
+                ()
+            else
+              ()
+        ui.Button text="more-item" action="button:click"
+      ui.Column children=[ui.Column children=[ui.Label text="$call_res"]]
+    _on_click118 = fn (_)
+      more_open.set false
+    _on_click119 = fn (ev) = ev.stop_propagation
+    arg_val_6 = do
+      mut all = do
+        ctx.me.with fn (m)
+          (m.map (fn (m) = Page.for_role m.role)) ?? ""
+      if ctx.mobile and (all.length > 5)
+        all.filter fn (p)
+          arg_val_7 = do
+            mut all = do
+              ctx.me.with fn (m)
+                (m.map (fn (m) = Page.for_role m.role)) ?? ""
+            if ctx.mobile and (all.length > 5)
+              (PHONE_BAR.filter (fn (p) = all.contains p)).take 4
+            else
+              all
+          not (arg_val_7.contains p)
+      else
+        []
+    call_res_2 = arg_val_6.map fn (p)
+      _on_click125 = fn (_)
+        do
+          mut p: Page = p
+          more_open.set false
+          ctx.page.set p
+          if title.get_untracked.is_some
+            if let Some(mut w) = web_sys.window
+              w.location.set_hash ""
+              ()
+            else
+              ()
+          else
+            ()
+      ui.Button text="more-item" action="button:click"
+    if (more_open.get) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="$call_res_2"]]) else None
+  mut more_sheet = helper_10
+  mut menu_open = leptos.RwSignal.new false
+  helper_12 = fn (on:bool)
+    task_5 = fn ()
+      match api.set_private on
+        Ok(mut me) ->
+          ctx.me.set (Some me)
+          ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_5
+  helper_13 = fn ()
+    ctx.me.get.map fn (me)
+      mut on = me.private
+      mut may = me.role is Role.Owner | Role.Adult
+      helper_14 = fn ()
+        _on_click135 = fn (_)
+          do
+            mut on: bool = false
+            task_6 = fn ()
+              match api.set_private on
+                Ok(mut me) ->
+                  ctx.me.set (Some me)
+                  ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_6
+        ui.Button text="private-badge" action="button:click"
+      _on_click140 = fn (_)
+        do
+          mut on: bool = false
+          task_7 = fn ()
+            match api.set_private on
+              Ok(mut me) ->
+                ctx.me.set (Some me)
+                ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_7
+      val = if (on) == true then Some (ui.Button text="private-badge" action="button:click") else None
+      _on_click145 = fn (_)
+        menu_open.update fn (inout o)
+          o = not o
+      helper_15 = fn ()
+        _on_click146 = fn (_)
+          menu_open.set false
+        _on_click147 = fn (_)
+          menu_open.set false
+        helper_16 = fn ()
+          _on_click148 = fn (_)
+            do
+              mut on: bool = not on
+              task_8 = fn ()
+                match api.set_private on
+                  Ok(mut me) ->
+                    ctx.me.set (Some me)
+                    ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_8
+          ui.Column children=[ui.Button text="" action="button:click", (ui.Divider)]
+        _on_click153 = fn (_)
+          do
+            mut on: bool = not on
+            task_9 = fn ()
+              match api.set_private on
+                Ok(mut me) ->
+                  ctx.me.set (Some me)
+                  ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_9
+        val_2 = if (may) == true then Some (ui.Column children=[ui.Button text="" action="button:click", (ui.Divider)]) else None
+        _on_click158 = fn (_)
+          ctx.page.set Page.Account
+        _on_click159 = fn (_)
+          ctx.picker.set true
+        _on_click160 = fn (_)
+          task_10 = fn ()
+            api.logout
+            ctx.signed_out
+            ()
+          spawn task_10
+        ui.Column children=[ui.Column children=[], ui.Column children=[ui.Label text="$val_2", ui.Button text="Profile and devices" action="button:click", ui.Button text="Switch profile" action="button:click", (ui.Divider), ui.Button text="Sign out" action="button:click"]]
+      _on_click163 = fn (_)
+        menu_open.set false
+      _on_click164 = fn (_)
+        menu_open.set false
+      helper_17 = fn ()
+        _on_click165 = fn (_)
+          do
+            mut on: bool = not on
+            task_11 = fn ()
+              match api.set_private on
+                Ok(mut me) ->
+                  ctx.me.set (Some me)
+                  ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_11
+        ui.Column children=[ui.Button text="" action="button:click", (ui.Divider)]
+      _on_click170 = fn (_)
+        do
+          mut on: bool = not on
+          task_12 = fn ()
+            match api.set_private on
+              Ok(mut me) ->
+                ctx.me.set (Some me)
+                ctx.say (if (on) == true then "Incognito is on: nothing you watch here is saved." else "Incognito is off: watching is saved again.") true
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_12
+      val_3 = if (may) == true then Some (ui.Column children=[ui.Button text="" action="button:click", (ui.Divider)]) else None
+      _on_click175 = fn (_)
+        ctx.page.set Page.Account
+      _on_click176 = fn (_)
+        ctx.picker.set true
+      _on_click177 = fn (_)
+        task_13 = fn ()
+          api.logout
+          ctx.signed_out
+          ()
+        spawn task_13
+      val_4 = if (menu_open.get) == true then Some (ui.Column children=[ui.Column children=[], ui.Column children=[ui.Label text="$val_3", ui.Button text="Profile and devices" action="button:click", ui.Button text="Switch profile" action="button:click", (ui.Divider), ui.Button text="Sign out" action="button:click"]]) else None
+      ui.Column children=[ui.Label text="$val", ui.Column children=[ui.Button text="me-button" action="button:click", ui.Label text="$val_4"]]
+  mut me_button = helper_13
+  helper_18 = fn ()
+    match ctx.page.get
+      Page.Home -> Home.into_any
+      Page.Search -> library.Library.into_any
+      Page.Calendar -> calendar.Calendar.into_any
+      Page.Requests -> requests.Requests.into_any
+      Page.Discover -> discover.Discover.into_any
+      Page.Downloads -> downloads.Downloads.into_any
+      Page.Account -> Account.into_any
+      Page.System -> system.System.into_any
+  match_val = match ctx.page.get
+    Page.Home -> Home.into_any
+    Page.Search -> library.Library.into_any
+    Page.Calendar -> calendar.Calendar.into_any
+    Page.Requests -> requests.Requests.into_any
+    Page.Discover -> discover.Discover.into_any
+    Page.Downloads -> downloads.Downloads.into_any
+    Page.Account -> Account.into_any
+    Page.System -> system.System.into_any
+  val_5 = if (title.get.is_none) == true then Some match_val else None
+  val_6 = if (ctx.picker.get) == true then Some ProfilePicker else None
+  ui.Column children=[ui.Row children=[ui.Column children=[Logo, ui.Label text="Matinee"], ui.Column children=[], ui.Label text="$me_button"], ui.Row children=[ui.Label text="$nav", ui.Label text="$more_button"], ui.Label text="$more_sheet", ui.Column flex=1 children=[ui.Column children=((title.get.filter (fn (_) = grown or ctx.is_kid)).map (fn (id) = library.TitlePage id=id)), ui.Label text="$val_5"], ui.Label text="$val_6", ui.Column children=(ctx.player.get.map (fn (t) = player.Player target=t))]
+
+pub def Home -> ui.El
+  mut ctx = ctx
+  helper = fn ()
+    ctx.me.with fn (m)
+      (m.map (fn (m) = m.display_name)) ?? ""
+  helper_2 = fn ()
+    ctx.me.with fn (m)
+      m.is_some_and (fn (m) = m.role != Role.Guest)
+  mut kid = ctx.is_kid
+  arg_val = do
+    ctx.me.with fn (m)
+      (m.map (fn (m) = m.display_name)) ?? ""
+  arg_val_2 = do
+    ctx.me.with fn (m)
+      m.is_some_and (fn (m) = m.role != Role.Guest)
+  val = if (arg_val_2) == true then Some library.HomeRows else None
+  helper_3 = fn ()
+    _on_click193 = fn (_)
+      ctx.page.set Page.Requests
+    ui.Column children=[ui.Label text="Want something that isn't here? Ask for it, and a grown-up gets a message.", ui.Button text="Ask for something" primary=true action="button:click"]
+  _on_click195 = fn (_)
+    ctx.page.set Page.Requests
+  val_2 = if (kid) == true then Some (ui.Column children=[ui.Label text="Want something that isn't here? Ask for it, and a grown-up gets a message.", ui.Button text="Ask for something" primary=true action="button:click"]) else None
+  val_3 = if ((not kid)) == true then Some (ui.Column children=[ui.Label text="Coming next" size=18 bold=true, ui.Column children=[Plan title="Ready ahead of time" phase=7 text="Follow a show and new episodes download overnight, in the window you choose.", Plan title="Calendar" phase=9 text="What's coming this week, here and in Hearth's menu bar."]]) else None
+  ui.Column children=[ui.Label text="Hi, $arg_val" size=22 bold=true, ui.Label text="$val", ui.Label text="$val_2", ui.Label text="$val_3"]
+
+pub def Plan title:String phase:u8 text:String -> ui.El
+  ui.Column children=[ui.Label text="Phase $phase", ui.Label text=title size=15 bold=true, ui.Label text=text]
+
+## Full-screen "Who's watching?" chooser.
+pub def ProfilePicker -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[Profile]] = None
+  mut profiles = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[Profile] = None
+  mut asking = leptos.RwSignal.new opt_val_2
+  mut secret = leptos.RwSignal.new ""
+  mut opt_val_3: Option[String] = None
+  mut error = leptos.RwSignal.new opt_val_3
+  mut busy = leptos.RwSignal.new false
+  task = fn ()
+    match api.profiles
+      Ok(mut p) ->
+        profiles.set (Some p)
+      Err(mut e) ->
+        ctx.r_fail e
+  spawn task
+  helper = fn ()
+    ctx.me.with fn (m)
+      m.map (fn (m) = m.id)
+  helper_2 = fn (p:Profile, secret_value:String)
+    busy.set true
+    error.set None
+    task_2 = fn ()
+      match api.switch p.id secret_value
+        Ok(mut me) ->
+          ctx.picker.set false
+          ctx.signed_in me
+        Err(ApiError.Unauthorized) -> ctx.signed_out
+        Err(e) -> error.set (Some "$e")
+      busy.set false
+      ()
+    spawn task_2
+    ()
+  helper_3 = fn (p:Profile)
+    arg_val = do
+      ctx.me.with fn (m)
+        m.map (fn (m) = m.id)
+    if (Some p.id) == arg_val
+      ctx.picker.set false
+      ()
+    elif p.locked
+      secret.set ""
+      error.set None
+      asking.set (Some p)
+      ()
+    else
+      do
+        mut p: Profile = p
+        mut secret_value: String = ""
+        busy.set true
+        error.set None
+        task_3 = fn ()
+          match api.switch p.id secret_value
+            Ok(mut me) ->
+              ctx.picker.set false
+              ctx.signed_in me
+            Err(ApiError.Unauthorized) -> ctx.signed_out
+            Err(e) -> error.set (Some "$e")
+          busy.set false
+          ()
+        spawn task_3
+        ()
+      ()
+  helper_4 = fn (_)
+    task_4 = fn ()
+      api.logout
+      ctx.signed_out
+      ()
+    spawn task_4
+    ()
+  mut sign_out = helper_4
+  _on_keydown218 = fn (ev)
+    if ev.key == "Escape"
+      ctx.picker.set false
+    else
+      ()
+  match_val = match asking.get
+    None ->
+      call_res = profiles.get.map fn (list)
+        list.map fn (p)
+          mut q = p
+          _on_click220 = fn (_)
+            do
+              mut p: Profile = p
+              arg_val_2 = do
+                ctx.me.with fn (m)
+                  m.map (fn (m) = m.id)
+              if (Some p.id) == arg_val_2
+                ctx.picker.set false
+                ()
+              elif p.locked
+                secret.set ""
+                error.set None
+                asking.set (Some p)
+                ()
+              else
+                do
+                  mut p: Profile = p
+                  mut secret_value: String = ""
+                  busy.set true
+                  error.set None
+                  task_5 = fn ()
+                    match api.switch p.id secret_value
+                      Ok(mut me) ->
+                        ctx.picker.set false
+                        ctx.signed_in me
+                      Err(ApiError.Unauthorized) -> ctx.signed_out
+                      Err(e) -> error.set (Some "$e")
+                    busy.set false
+                    ()
+                  spawn task_5
+                  ()
+                ()
+          ui.Button text="profile" action="button:click"
+      _on_click230 = fn (_)
+        ctx.picker.set false
+      _on_click231 = sign_out
+      (ui.Column children=[ui.Label text="Who's watching?" size=22 bold=true, ui.Column children=[ui.Label text="$call_res"], ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Sign out of this device" action="button:click"]]).into_any
+    Some(mut p) ->
+      mut target = p
+      mut ref_val: leptos.NodeRef[leptos.Input] = leptos.NodeRef.new
+      mut field = ref_val
+      leptos.Effect.new fn (_)
+        if let Some(mut el) = field.get
+          el.focus
+          ()
+        else
+          ()
+      _on_submit234 = fn (ev)
+        ev.prevent_default
+        do
+          mut p: Profile = target
+          mut secret_value: String = secret.get_untracked
+          busy.set true
+          error.set None
+          task_6 = fn ()
+            match api.switch p.id secret_value
+              Ok(mut me) ->
+                ctx.picker.set false
+                ctx.signed_in me
+              Err(ApiError.Unauthorized) -> ctx.signed_out
+              Err(e) -> error.set (Some "$e")
+            busy.set false
+            ()
+          spawn task_6
+          ()
+        ()
+      _on_input240 = fn (ev)
+        secret.set (event_target_value ev)
+      _on_click241 = fn (_)
+        asking.set None
+      (ui.Column children=[ui.Label text=(avatar_emoji p.avatar), ui.Label text="Enter ${p.display_name}'s PIN" size=18 bold=true, ui.Label text="Or their password, if they haven't set a PIN.", ui.TextField text=secret.get action="input:input", ui.Column children=(error.get.map (fn (e) = ui.Label text="$e")), ui.Row children=[ui.Button text="Back" action="button:click", ui.Button text="Switch" primary=true enabled=(not busy.get)]]).into_any
+  ui.Column children=[ui.Column children=[ui.Label text="$match_val"]]
+
+pub def AvatarChoice selected:RwSignal[String] -> ui.El
+  call_res = AVATARS.map fn (a)
+    _on_click243 = fn (_)
+      selected.set a
+    ui.Button text=(avatar_emoji a) action="button:click"
+  ui.Column children=[ui.Label text="$call_res"]
+
+pub def HistoryCard may_clear:bool -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[PlayRecord]] = None
+  mut list = leptos.RwSignal.new opt_val
+  mut shown = leptos.RwSignal.new 20
+  helper = fn ()
+    task = fn ()
+      match api.my_history
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.my_history
+        Ok(mut l) ->
+          list.set (Some l)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  helper_2 = fn (id:i64)
+    task_3 = fn ()
+      match api.forget_play id
+        Ok(()) ->
+          list.update fn (inout l)
+            if let Some(mut l) = l
+              l.retain (fn (p) = p.id != id)
+            else
+              ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_3
+  helper_3 = fn (_)
+    mut ok = (web_sys.window.and_then (fn (w) = (w.confirm_with_message "Clear your whole history? Continue Watching is emptied too; what you've marked as watched stays. This can't be undone.").ok)) ?? false
+    if not ok
+      return ()
+    task_4 = fn ()
+      match api.clear_history
+        Ok(()) ->
+          list.set (Some [])
+          ctx.say "History cleared." true
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_4
+    ()
+  mut clear = helper_3
+  mut cond = may_clear
+  if cond
+    cond = list.with fn (l)
+      l.is_some_and (fn (l) = not l.is_empty)
+  helper_4 = fn ()
+    _on_click270 = clear
+    ui.Button text="Clear history" action="button:click"
+  _on_click272 = clear
+  val = if (cond) == true then Some (ui.Button text="Clear history" action="button:click") else None
+  match_val = match list.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut l) if l.is_empty -> (ui.Label text="Nothing in your history.").into_any
+    Some(mut l) ->
+      mut total = l.length
+      call_res = (l.take shown.get).map fn (p)
+        mut id = p.id
+        mut tid = p.title_id
+        match_val_2 = match tid
+          Some(mut t) ->
+            val_2 = p.title
+            (ui.Column children=[ui.Label text="$val_2"]).into_any
+          None -> (ui.Label text="${p.title}").into_any
+        val_3 = p.episode.map (fn (e) = ui.Label text=" · $e")
+        helper_5 = fn ()
+          _on_click280 = fn (_)
+            do
+              mut id: i64 = id
+              task_5 = fn ()
+                match api.forget_play id
+                  Ok(()) ->
+                    list.update fn (inout l)
+                      if let Some(mut l) = l
+                        l.retain (fn (p) = p.id != id)
+                      else
+                        ()
+                  Err(e) -> ctx.r_fail e
+                  _ -> panic "non-exhaustive match"
+              spawn task_5
+          ui.Button text="×" action="button:click"
+        _on_click292 = fn (_)
+          do
+            mut id: i64 = id
+            task_6 = fn ()
+              match api.forget_play id
+                Ok(()) ->
+                  list.update fn (inout l)
+                    if let Some(mut l) = l
+                      l.retain (fn (p) = p.id != id)
+                    else
+                      ()
+                Err(e) -> ctx.r_fail e
+                _ -> panic "non-exhaustive match"
+            spawn task_6
+        val_4 = if (may_clear) == true then Some (ui.Button text="×" action="button:click") else None
+        ui.Column children=[ui.Label text="${p.poster.map (fn (i) = ui.Image path=(library.img i 100))}", ui.Label text=("$match_val_2" + "$val_3"), ui.Label text="$val_4"]
+      helper_6 = fn ()
+        _on_click305 = fn (_)
+          shown.update fn (inout n)
+            n += 50
+        ui.Row children=[ui.Button text="Show more" action="button:click"]
+      _on_click307 = fn (_)
+        shown.update fn (inout n)
+          n += 50
+      val_5 = if ((total > shown.get)) == true then Some (ui.Row children=[ui.Button text="Show more" action="button:click"]) else None
+      (ui.Column children=[ui.Column children=[ui.Label text="$call_res"], ui.Label text="$val_5"]).into_any
+  ui.Column children=[ui.Row children=[ui.Label text="Your history" size=15 bold=true, ui.Label text="$val"], ui.Label text="What you watched, newest first. Nothing watched in Incognito shows here.", ui.Label text="$match_val"]
+
+pub def Account -> ui.El
+  mut ctx = ctx
+  mut me = ctx.me.get_untracked.expect "signed in"
+  mut role = me.role
+  mut name = leptos.RwSignal.new me.display_name
+  mut avatar = leptos.RwSignal.new me.avatar
+  helper = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut updated = UserUpdate.default
+    updated.display_name = Some name.get_untracked
+    updated.avatar = Some avatar.get_untracked
+    mut update = updated
+    task = fn ()
+      match api.update_me update
+        Ok(mut me) ->
+          ctx.me.set (Some me)
+          ctx.say "Saved." true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  mut save_profile = helper
+  mut can_manage_secrets = not ((role == Role.Kid) or (role == Role.Guest))
+  _on_submit314 = save_profile
+  _on_input315 = fn (ev)
+    name.set (event_target_value ev)
+  val = if (can_manage_secrets) == true then Some PrivateCard else None
+  val_2 = if (can_manage_secrets) == true then Some (ui.Column children=[PasswordCard, PinCard has_pin=me.has_pin, system.TokensCard]) else None
+  _on_click318 = fn (_)
+    ctx.picker.set true
+  _on_click319 = fn (_)
+    task_2 = fn ()
+      api.logout
+      ctx.signed_out
+      ()
+    spawn task_2
+  ui.Column children=[ui.Label text="Profile" size=22 bold=true, ui.Column children=[ui.Label text="Name and picture" size=15 bold=true, ui.Label text="Name", ui.TextField text=name.get action="input:input", ui.Label text="Picture", AvatarChoice selected=avatar, ui.Row children=[ui.Button text="Save" primary=true]], ui.Label text="$val", HistoryCard may_clear=((role == Role.Owner) or (role == Role.Adult)), LayoutCard, family.NotificationsCard, ui.Label text="$val_2", SessionsCard, ui.Column children=[ui.Label text="Sign out" size=15 bold=true, ui.Label text="Signs this device out completely. To hand it to someone else in the family, use Switch profile instead.", ui.Row children=[ui.Button text="Switch profile" action="button:click", ui.Button text="Sign out" action="button:click"]]]
+
+pub const EYE_OFF: String = "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24M1 1l22 22"
+## Private mode for this device (owners and adults): nothing watched is saved.
+pub def PrivateCard -> ui.El
+  mut ctx = ctx
+  helper = fn ()
+    ctx.me.with fn (m)
+      m.is_some_and (fn (m) = m.private)
+  mut private = helper
+  helper_2 = fn (on:bool)
+    task = fn ()
+      match api.set_private on
+        Ok(mut me) ->
+          ctx.me.set (Some me)
+          ctx.say (if (on) == true then "Private mode on. Nothing you watch here is saved." else "Private mode off. Watching is saved again.") true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  _on_click325 = fn (_)
+    do
+      mut on: bool = false
+      task_2 = fn ()
+        match api.set_private on
+          Ok(mut me) ->
+            ctx.me.set (Some me)
+            ctx.say (if (on) == true then "Private mode on. Nothing you watch here is saved." else "Private mode off. Watching is saved again.") true
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+      ()
+  _on_click329 = fn (_)
+    do
+      mut on: bool = true
+      task_3 = fn ()
+        match api.set_private on
+          Ok(mut me) ->
+            ctx.me.set (Some me)
+            ctx.say (if (on) == true then "Private mode on. Nothing you watch here is saved." else "Private mode off. Watching is saved again.") true
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_3
+      ()
+  ui.Column children=[ui.Label text="Private mode" size=15 bold=true, ui.Label text=("While it's on, nothing you watch on this device is saved: no resume points, nothing marked watched, " + "nothing in Continue watching, and nothing in the activity history. Playback works as usual. " + "It stays on for this device until you turn it off, switch profile or sign out."), ui.Column children=[ui.Button text="Save my watching" action="button:click", ui.Button text="Private" action="button:click"]]
+
+pub def LayoutCard -> ui.El
+  mut ctx = ctx
+  helper = fn (pref:LayoutPref, label:String, tip:String)
+    _on_click333 = fn (_)
+      pref.save
+      ctx.layout.set pref
+      ()
+    ui.Button text=label action="button:click"
+  arg_val = do
+    mut pref: LayoutPref = LayoutPref.Auto
+    mut label: String = "Automatic"
+    mut tip: String = "Phone layout on narrow screens, desktop layout on wide ones"
+    _on_click335 = fn (_)
+      pref.save
+      ctx.layout.set pref
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_2 = do
+    mut pref: LayoutPref = LayoutPref.Desktop
+    mut label: String = "Desktop"
+    mut tip: String = "Sidebar on the left, more on screen"
+    _on_click337 = fn (_)
+      pref.save
+      ctx.layout.set pref
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_3 = do
+    mut pref: LayoutPref = LayoutPref.Mobile
+    mut label: String = "Mobile"
+    mut tip: String = "Big touch targets and tabs at the bottom"
+    _on_click339 = fn (_)
+      pref.save
+      ctx.layout.set pref
+      ()
+    ui.Button text=label action="button:click"
+  ui.Column children=[ui.Label text="Layout on this device" size=15 bold=true, ui.Column children=[ui.Label text="$arg_val", ui.Label text="$arg_val_2", ui.Label text="$arg_val_3"]]
+
+pub def PasswordCard -> ui.El
+  mut ctx = ctx
+  mut current = leptos.RwSignal.new ""
+  mut new = leptos.RwSignal.new ""
+  helper = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut change = PasswordChange { current: current.get_untracked, new: new.get_untracked }
+    task = fn ()
+      match api.change_password change
+        Ok(()) ->
+          current.set ""
+          new.set ""
+          ctx.say "Password changed. Your other devices need to sign in again." true
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  mut submit = helper
+  _on_submit347 = submit
+  call_res = ctx.me.with fn (m)
+    (m.map (fn (m) = m.username)) ?? ""
+  _on_input349 = fn (ev)
+    current.set (event_target_value ev)
+  _on_input350 = fn (ev)
+    new.set (event_target_value ev)
+  ui.Column children=[ui.Label text="Password" size=15 bold=true, ui.TextField text=call_res, ui.Label text="Current password", ui.TextField text=current.get action="input:input", ui.Label text="New password", ui.TextField text=new.get action="input:input", ui.Row children=[ui.Button text="Change password" primary=true]]
+
+pub def PinCard has_pin:bool -> ui.El
+  mut ctx = ctx
+  mut has = leptos.RwSignal.new has_pin
+  mut pin = leptos.RwSignal.new ""
+  helper = fn (value:String)
+    task = fn ()
+      match api.change_pin value
+        Ok(()) ->
+          has.set (not value.is_empty)
+          pin.set ""
+          ctx.say (if (value.is_empty) == true then "PIN removed." else "PIN set.") true
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  _on_submit357 = fn (ev)
+    ev.prevent_default
+    do
+      mut value: String = pin.get_untracked
+      task_2 = fn ()
+        match api.change_pin value
+          Ok(()) ->
+            has.set (not value.is_empty)
+            pin.set ""
+            ctx.say (if (value.is_empty) == true then "PIN removed." else "PIN set.") true
+            ()
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_2
+      ()
+    ()
+  _on_input364 = fn (ev)
+    pin.set (event_target_value ev)
+  helper_2 = fn ()
+    _on_click365 = fn (_)
+      do
+        mut value: String = ""
+        task_3 = fn ()
+          match api.change_pin value
+            Ok(()) ->
+              has.set (not value.is_empty)
+              pin.set ""
+              ctx.say (if (value.is_empty) == true then "PIN removed." else "PIN set.") true
+              ()
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task_3
+        ()
+    ui.Button text="Remove PIN" action="button:click"
+  _on_click373 = fn (_)
+    do
+      mut value: String = ""
+      task_4 = fn ()
+        match api.change_pin value
+          Ok(()) ->
+            has.set (not value.is_empty)
+            pin.set ""
+            ctx.say (if (value.is_empty) == true then "PIN removed." else "PIN set.") true
+            ()
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_4
+      ()
+  val = if (has.get) == true then Some (ui.Button text="Remove PIN" action="button:click") else None
+  ui.Column children=[ui.Label text="Profile PIN" size=15 bold=true, ui.Label text=("Asked for when someone switches to your profile on a shared device, so the kids can't. " + "Without a PIN your password is asked instead."), ui.Label text=(if (has.get) == true then "New PIN" else "PIN (4 to 6 digits)"), ui.TextField text=pin.get action="input:input", ui.Row children=[ui.Button text=(if (has.get) == true then "Change PIN" else "Set PIN") primary=true, ui.Label text="$val"]]
+
+pub def SessionsCard -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[SessionRow]] = None
+  mut sessions = leptos.RwSignal.new opt_val
+  helper = fn ()
+    task = fn ()
+      match api.sessions
+        Ok(mut s) ->
+          sessions.set (Some s)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.sessions
+        Ok(mut s) ->
+          sessions.set (Some s)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  call_res = sessions.get.map fn (list)
+    list.map fn (s)
+      mut id = s.id
+      val = if (s.device.is_empty) == true then "Unknown device" else s.device
+      val_2 = if (s.current) == true then Some (ui.Label text="This device") else None
+      val_3 = "Last used ${when s.last_seen}"
+      helper_2 = fn ()
+        _on_click391 = fn (_)
+          task_3 = fn ()
+            match api.end_session id
+              Ok(()) ->
+                do
+                  task_4 = fn ()
+                    match api.sessions
+                      Ok(mut s) ->
+                        sessions.set (Some s)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  spawn task_4
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_3
+        ui.Button text="Sign out" action="button:click"
+      _on_click401 = fn (_)
+        task_5 = fn ()
+          match api.end_session id
+            Ok(()) ->
+              do
+                task_6 = fn ()
+                  match api.sessions
+                    Ok(mut s) ->
+                      sessions.set (Some s)
+                    Err(mut e) ->
+                      ctx.r_fail e
+                spawn task_6
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task_5
+      val_4 = if ((not s.current)) == true then Some (ui.Button text="Sign out" action="button:click") else None
+      ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="$val", ui.Label text="$val_2"], ui.Column children=[ui.Label text="$val_3"]], ui.Label text="$val_4"]
+  ui.Column children=[ui.Label text="Signed-in devices" size=15 bold=true, ui.Column children=[ui.Label text="$call_res"]]
+
+pub def Accounts -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[UserRow]] = None
+  mut users = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[i64] = None
+  mut editing = leptos.RwSignal.new opt_val_2
+  mut opt_val_3: Option[i64] = None
+  mut family = leptos.RwSignal.new opt_val_3
+  mut adding = leptos.RwSignal.new false
+  helper = fn ()
+    task = fn ()
+      match api.users
+        Ok(mut u) ->
+          users.set (Some u)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.users
+        Ok(mut u) ->
+          users.set (Some u)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  _on_click422 = fn (_)
+    adding.set true
+  helper_2 = fn ()
+    call_res = leptos.Callback.new fn (added:bool)
+      adding.set false
+      if (added and true)
+        do
+          task_3 = fn ()
+            match api.users
+              Ok(mut u) ->
+                users.set (Some u)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_3
+      else
+        ()
+    NewUserCard done=call_res
+  call_res_2 = leptos.Callback.new fn (added:bool)
+    adding.set false
+    if (added and true)
+      do
+        task_4 = fn ()
+          match api.users
+            Ok(mut u) ->
+              users.set (Some u)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+    else
+      ()
+  val = if (adding.get) == true then Some (NewUserCard done=call_res_2) else None
+  call_res_3 = users.get.map fn (list)
+    list.map fn (u)
+      mut id = u.id
+      mut row = u
+      val_2 = u.display_name
+      val_3 = u.role.label
+      val_4 = if (u.disabled) == true then Some " · disabled" else None
+      val_5 = if ((not u.has_password)) == true then Some " · profile picker only" else None
+      val_6 = if (u.has_pin) == true then Some " · PIN" else None
+      helper_3 = fn ()
+        _on_click438 = fn (_)
+          family.set (if (family.get_untracked == (Some id)) == true then None else (Some id))
+        ui.Button text=(if (u.role == Role.Kid) == true then "Family rules" else "Requests") action="button:click"
+      _on_click440 = fn (_)
+        family.set (if (family.get_untracked == (Some id)) == true then None else (Some id))
+      val_7 = if (((u.role != Role.Owner) and (u.role != Role.Guest))) == true then Some (ui.Button text=(if (u.role == Role.Kid) == true then "Family rules" else "Requests") action="button:click") else None
+      _on_click442 = fn (_)
+        editing.set (if (editing.get_untracked == (Some id)) == true then None else (Some id))
+      block_val = do
+        mut (r, n) = (u.role, u.display_name)
+        fn ()
+          helper_4 = fn ()
+            mut n = n
+            ui.Row children=[family.FamilyPanel user_id=id role=r name=n]
+          block_val_2 = do
+            mut n = n
+            ui.Row children=[family.FamilyPanel user_id=id role=r name=n]
+          if ((family.get == (Some id))) == true then Some block_val_2 else None
+      helper_5 = fn ()
+        call_res_4 = leptos.Callback.new fn (_)
+          editing.set None
+          do
+            task_5 = fn ()
+              match api.users
+                Ok(mut u) ->
+                  users.set (Some u)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_5
+          ()
+        ui.Row children=[EditUser user=row done=call_res_4]
+      call_res_5 = leptos.Callback.new fn (_)
+        editing.set None
+        do
+          task_6 = fn ()
+            match api.users
+              Ok(mut u) ->
+                users.set (Some u)
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_6
+        ()
+      val_8 = if ((editing.get == (Some id))) == true then Some (ui.Row children=[EditUser user=row done=call_res_5]) else None
+      ui.Column children=[ui.Column children=[ui.Label text=(avatar_emoji u.avatar), ui.Row children=[ui.Column children=[ui.Label text="$val_2", ui.Label text=" ", ui.Label text="@${u.username}"], ui.Column children=[ui.Label text="$val_3", ui.Label text="$val_4", ui.Label text="$val_5", ui.Label text="$val_6"]], ui.Label text="$val_7", ui.Button text="Edit" action="button:click"], ui.Label text="$block_val", ui.Label text="$val_8"]
+  ui.Column children=[ui.Row children=[ui.Label text="People" size=18 bold=true, ui.Button text="Add person" primary=true action="button:click"], ui.Label text="$val", ui.Column children=[ui.Column children=[ui.Label text="$call_res_3"]], ui.Label text=("Kids see only titles you approve once family rules arrive (phase 3). " + "A kid without a password can only be picked from Switch profile on a device someone already signed in to.")]
+
+pub def RoleChoice selected:RwSignal[Role] -> ui.El
+  call_res = Role.ALL.map fn (r)
+    _on_click458 = fn (_)
+      selected.set r
+    ui.Button text="${r.label}" action="button:click"
+  ui.Column children=[ui.Column children=[ui.Label text="$call_res"], ui.Label text="${selected.get.describe}"]
+
+pub def NewUserCard done:Callback[bool] -> ui.El
+  mut ctx = ctx
+  mut display_name = leptos.RwSignal.new ""
+  mut username = leptos.RwSignal.new ""
+  mut typed_username = leptos.RwSignal.new false
+  mut role = leptos.RwSignal.new Role.Kid
+  mut password = leptos.RwSignal.new ""
+  mut pin = leptos.RwSignal.new ""
+  mut avatar = leptos.RwSignal.new AVATARS[5]
+  helper = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut user = NewUser { username: username.get_untracked, display_name: display_name.get_untracked, role: role.get_untracked, password: password.get_untracked, pin: pin.get_untracked, avatar: avatar.get_untracked }
+    task = fn ()
+      match api.create_user user
+        Ok(mut u) ->
+          ctx.say "Added ${u.display_name}." true
+          done.run true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  mut submit = helper
+  _on_submit463 = submit
+  _on_input464 = fn (ev)
+    mut v = event_target_value ev
+    if not typed_username.get_untracked
+      call_res = (_ben_utf8_chars v.to_lower).filter fn (c:String)
+        ch = c
+        (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90)) or (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 97) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 122))
+      username.set (call_res.string.join "")
+    display_name.set v
+    ()
+  _on_input467 = fn (ev)
+    typed_username.set true
+    username.set (event_target_value ev)
+    ()
+  _on_input468 = fn (ev)
+    password.set (event_target_value ev)
+  _on_input469 = fn (ev)
+    pin.set (event_target_value ev)
+  _on_click470 = fn (_) = done.run false
+  ui.Column children=[ui.Label text="Add person" size=15 bold=true, ui.Label text="Name", ui.TextField text=display_name.get action="input:input", ui.Label text="User name", ui.TextField text=username.get action="input:input", ui.Label text="Role", RoleChoice selected=role, ui.Label text=(if (role.get.needs_pin_to_switch) == true then "Password" else "Password (optional)"), ui.TextField text=password.get action="input:input", ui.Label text="Lets them sign in on their own devices. Leave it empty for a young kid who only uses shared screens.", ui.Label text="PIN (optional)", ui.TextField text=pin.get action="input:input", ui.Label text="Asked for when switching to this profile.", ui.Label text="Picture", AvatarChoice selected=avatar, ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Add" primary=true]]
+
+pub def EditUser user:UserRow done:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut id = user.id
+  mut role = leptos.RwSignal.new user.role
+  mut display_name = leptos.RwSignal.new user.display_name
+  mut password = leptos.RwSignal.new ""
+  mut pin = leptos.RwSignal.new ""
+  mut avatar = leptos.RwSignal.new user.avatar
+  helper = fn (update:UserUpdate, message:String)
+    task = fn ()
+      match api.update_user id update
+        Ok(_) ->
+          ctx.say message true
+          done.run
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  mut name = user.display_name
+  helper_2 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut p = password.get_untracked
+    mut n = pin.get_untracked
+    mut updated = UserUpdate.default
+    updated.display_name = Some display_name.get_untracked
+    updated.role = Some role.get_untracked
+    updated.avatar = Some avatar.get_untracked
+    updated.password = if ((not p.is_empty)) == true then Some p else None
+    updated.pin = if ((not n.is_empty)) == true then Some n else None
+    updated.disabled = None
+    do
+      mut update: UserUpdate = updated
+      mut message: String = "Saved."
+      task_2 = fn ()
+        match api.update_user id update
+          Ok(_) ->
+            ctx.say message true
+            done.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+      ()
+    ()
+  mut submit = helper_2
+  mut disabled = user.disabled
+  mut remove_name = name
+  _on_submit479 = submit
+  _on_input480 = fn (ev)
+    display_name.set (event_target_value ev)
+  _on_input481 = fn (ev)
+    password.set (event_target_value ev)
+  _on_input482 = fn (ev)
+    pin.set (event_target_value ev)
+  helper_3 = fn ()
+    _on_click483 = fn (_)
+      mut updated_2 = UserUpdate.default
+      updated_2.pin = Some ""
+      do
+        mut update: UserUpdate = updated_2
+        mut message: String = "PIN removed."
+        task_3 = fn ()
+          match api.update_user id update
+            Ok(_) ->
+              ctx.say message true
+              done.run
+              ()
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_3
+        ()
+    ui.Button text="Remove PIN" action="button:click"
+  _on_click489 = fn (_)
+    mut updated_3 = UserUpdate.default
+    updated_3.pin = Some ""
+    do
+      mut update: UserUpdate = updated_3
+      mut message: String = "PIN removed."
+      task_4 = fn ()
+        match api.update_user id update
+          Ok(_) ->
+            ctx.say message true
+            done.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_4
+      ()
+  val = if (user.has_pin) == true then Some (ui.Button text="Remove PIN" action="button:click") else None
+  _on_click495 = fn (_)
+    mut updated_4 = UserUpdate.default
+    updated_4.disabled = Some (not disabled)
+    do
+      mut update: UserUpdate = updated_4
+      mut message: String = if (disabled) == true then "Enabled." else "Disabled; their devices are signed out."
+      task_5 = fn ()
+        match api.update_user id update
+          Ok(_) ->
+            ctx.say message true
+            done.run
+            ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_5
+      ()
+  _on_click500 = fn (_)
+    mut ok = (web_sys.window.and_then (fn (w) = (w.confirm_with_message "Delete $remove_name's account and history? This can't be undone.").ok)) ?? false
+    if (ok and true)
+      task_6 = fn ()
+        match api.delete_user id
+          Ok(()) ->
+            ctx.say "Deleted." true
+            done.run
+            ()
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_6
+      ()
+    else
+      ()
+  ui.Column children=[ui.Label text="Name", ui.TextField text=display_name.get action="input:input", ui.Label text="Role", RoleChoice selected=role, ui.Label text=(if (user.has_password) == true then "New password" else "Set a password"), ui.TextField text=password.get placeholder="Leave empty to keep" action="input:input", ui.Label text=(if (user.has_pin) == true then "New PIN" else "Set a PIN"), ui.TextField text=pin.get placeholder="Leave empty to keep" action="input:input", ui.Label text="Picture", AvatarChoice selected=avatar, ui.Row children=[ui.Button text="Save" primary=true, ui.Label text="$val", ui.Button text=(if (disabled) == true then "Enable" else "Disable") action="button:click", ui.Button text="Delete" action="button:click"]]

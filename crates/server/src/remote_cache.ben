@@ -9,28 +9,28 @@ from axum import HeaderMap
 from axum import StatusCode
 from axum import Response
 
-const BLOCK: u64 = 1 << 20
+pub const BLOCK: u64 = 1 << 20
 ## Blocks fetched in one upstream request (and kept ahead of the reader).
-const RUN: u64 = 8
+pub const RUN: u64 = 8
 ## Blocks kept per file (oldest go first).
-const KEEP: i64 = 96
+pub const KEEP: i64 = 96
 ## Files kept at once.
-const FILES: i64 = 3
-struct Inner
-  blocks: Dict[u64, Bytes]
-  order: Array[u64]
-  inflight: Set[u64]
+pub const FILES: i64 = 3
+pub struct Inner
+  pub blocks: Dict[u64, Bytes]
+  pub order: Array[u64]
+  pub inflight: Set[u64]
   ## Blocks whose fetch failed (cleared when retried).
-  failed: Set[u64]
+  pub failed: Set[u64]
 
 pub struct RemoteFile
-  url: String
-  http: Client
-  size: u64
-  inner: Mutex[Inner]
-  notify: Notify
+  pub url: String
+  pub http: Client
+  pub size: u64
+  pub inner: Mutex[Inner]
+  pub notify: Notify
 
-static mut FILES_OPEN: Mutex[Array[RemoteFile]] = Mutex.new ([])
+pub static mut FILES_OPEN: Mutex[Array[RemoteFile]] = Mutex.new ([])
 ## The cached file for `url` (its size asked of the CDN the first time).
 pub def open url:String http:Client -> Result[RemoteFile, String]
   if let Some(mut f) = FILES_OPEN.get.find (fn (f:RemoteFile) = f.url == url)
@@ -66,10 +66,10 @@ pub def open url:String http:Client -> Result[RemoteFile, String]
   Ok f
 
 impl RemoteFile
-  def blocks self -> u64
+  pub def blocks self -> u64
     self.size.div_ceil BLOCK
 
-  def store self n:u64 b:Bytes -> ()
+  pub def store self n:u64 b:Bytes -> ()
     lock = self.inner
     mut i = lock.raw_lock
     mut lock_held = true
@@ -91,11 +91,11 @@ impl RemoteFile
 
   ## Starts fetching blocks from `n` on (up to RUN of them, stopping at one
   ## already here or on its way) in one upstream request.
-  def fetch_from self n:u64 -> ()
+  pub def fetch_from self n:u64 -> ()
     self.fetch_run n RUN
 
   ## The same, up to `run` blocks.
-  def fetch_run self n:u64 run:u64 -> ()
+  pub def fetch_run self n:u64 run:u64 -> ()
     mut last = self.blocks
     block_val = do
       lock = self.inner
@@ -163,7 +163,7 @@ impl RemoteFile
     spawn task
 
   ## Block `n`, fetched if need be; the next few start coming too.
-  def block self n:u64 -> Result[Bytes, String]
+  pub def block self n:u64 -> Result[Bytes, String]
     mut deadline = os_monotonic_ms + (60 * 1000)
     mut retried = false
     while true
@@ -205,7 +205,7 @@ impl RemoteFile
       _ = self.notify.notified_timeout wait_ms
     Err "Premiumize took too long"
 
-  def has self n:u64 -> bool
+  pub def has self n:u64 -> bool
     lock = self.inner
     mut i = lock.raw_lock
     mut lock_held = true

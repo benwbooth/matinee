@@ -1,0 +1,88 @@
+## Auto-ported from downloads.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import js_sys
+import web_sys
+import leptos
+import wasm_bindgen
+import wanted
+import indexers
+from alldownloads import AllDownloads
+from torrents import TorrentsPage
+from torrents.extra import AddRequest
+from torrents.extra import Cookies
+from torrents.extra import Creator
+from torrents.extra import Log
+from torrents.extra import Rss
+from torrents.extra import Statistics
+from torrents.options import Options
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+
+pub def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+@derive(Eq)
+pub enum Tab
+  All
+  Wanted
+  Queue
+  Shadow
+  Torrents
+  Search
+  Rss
+  Statistics
+  Log
+  Creator
+  Cookies
+  Options
+
+pub const TABS: Array[(Tab, String, String)] = [(Tab.All, "All", "qBittorrent and Premiumize together; add, speed and space"), (Tab.Wanted, "Wanted", "Missing episodes and movies, and files that could be better"), (Tab.Queue, "Queue", "Matinee's own downloads, from grab to library, and releases it won't take again"), (Tab.Shadow, "Shadow", "What Matinee would download, next to what Sonarr, Radarr and Sportarr did"), (Tab.Torrents, "Torrents", "Everything qBittorrent is downloading and seeding"), (Tab.Search, "Search", "Search every indexer and send a release to Premiumize or qBittorrent"), (Tab.Rss, "RSS", "Feeds, and rules that download from them automatically"), (Tab.Statistics, "Statistics", "All-time totals, cache and versions"), (Tab.Log, "Log", "qBittorrent's messages and blocked addresses"), (Tab.Creator, "Create", "Make a .torrent from files"), (Tab.Cookies, "Cookies", "Cookies for private trackers and feeds"), (Tab.Options, "Options", "Every qBittorrent setting")]
+pub def Downloads -> ui.El
+  mut incoming = magnet_from_url
+  mut tab = leptos.RwSignal.new Tab.All
+  mut add = AddRequest (leptos.RwSignal.new None)
+  provide_context add
+  leptos.Effect.new fn (_)
+    if add.0.get.is_some
+      tab.set Tab.Torrents
+      ()
+    else
+      ()
+  call_res = TABS.map fn ((mut t, mut label, mut tip))
+    _on_click0 = fn (_)
+      tab.set t
+    ui.Button text="$label" action="button:click"
+  match_val = match tab.get
+    Tab.All -> (AllDownloads prefill=(incoming ?? "")).into_any
+    Tab.Wanted -> wanted.Wanted.into_any
+    Tab.Queue -> wanted.Queue.into_any
+    Tab.Shadow -> wanted.Shadow.into_any
+    Tab.Torrents -> TorrentsPage.into_any
+    Tab.Search -> indexers.SearchSites.into_any
+    Tab.Rss -> Rss.into_any
+    Tab.Statistics -> Statistics.into_any
+    Tab.Log -> Log.into_any
+    Tab.Creator -> Creator.into_any
+    Tab.Cookies -> Cookies.into_any
+    Tab.Options -> Options.into_any
+  ui.Column children=[ui.Column children=[ui.Label text="$call_res"], ui.Column children=[ui.Label text="$match_val"]]
+
+## The link from `/add?link=…` (the magnet handler), once; the address goes back to `/`.
+pub def magnet_from_url -> Option[String]
+  mut w = web_sys.window?
+  mut loc = w.location
+  if (loc.pathname.ok?) != "/add"
+    return None
+  mut search = loc.search.ok?
+  call_res = ((_ben_trim_start_matches search "?").split "&").find_map fn (kv)
+    text = kv
+    prefix_str = "link="
+    if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+  mut link = call_res?
+  mut link = ((js_sys.decode_uri_component link).ok?).as_string?
+  if let Ok(mut h) = w.history
+    h.replace_state_with_url wasm_bindgen.JsValue.NULL "" (Some "/")
+  Some link

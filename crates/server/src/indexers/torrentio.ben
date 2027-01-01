@@ -1,0 +1,124 @@
+## Auto-ported from torrentio.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import reqwest
+import url
+from engine import Release
+from url import FormUrlEncoded, form_urlencoded
+
+pub def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+## One client per proxy address (the setting can change while running).
+pub static mut HTTP: Mutex[Option[(String, Client)]] = Mutex.new (None)
+pub def client state:AppState -> Result[Client, String]
+  mut proxy = state.settings.text "vpn.proxy_url"
+  lock = HTTP
+  mut slot = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store slot
+      lock.unlock
+  if let Some(entry) = slot.filter (fn (pair) = pair.0 == proxy)
+    mut c = entry.1
+    return Ok c
+  mut c = (((reqwest.Client.builder.proxy ((vpn_proxy state)?)).user_agent USER_AGENT).timeout (8 * 1000)).build?
+  slot = Some (proxy, c)
+  Ok c
+
+## Releases for a movie, or an episode (season and episode numbers).
+pub def search state:AppState imdb:String episode:Option[(i64, i64)] -> Result[Array[Release], String]
+  mut base = state.settings.text "indexers.torrentio_url"
+  mut base = _ben_trim_end_matches base.trim "/"
+  if base.is_empty or (not (imdb.starts_with "tt"))
+    return Ok []
+  mut url = match episode
+    Some((mut s, mut e)) -> "$base/stream/series/$imdb:$s:$e.json"
+    None -> "$base/stream/movie/$imdb.json"
+    _ -> panic "non-exhaustive match"
+  mut v: json.Json = (((((client state)?).get url).send?).error_for_status?).json?
+  Ok (((v.get_opt "streams").and_then (fn (_jv:json.Json) = _jv.as_array)).flatten.filter_map release_of)
+
+## One Torrentio stream: `title` is "Release.Name\n[file in a pack\n]👤 12 💾 4.5 GB ⚙️ ThePirateBay".
+pub def release_of s:json.Json -> Option[Release]
+  mut hash = (((s.get_opt "infoHash").and_then (fn (_jv:json.Json) = _jv.as_str))?).to_lower
+  mut text = ((s.get_opt "title").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut lines = str_lines text
+  mut name = (lines.next ?? "").trim
+  if name.is_empty
+    return None
+  mut info = ((str_lines text).find (fn (l:String) = (l.contains "👤") or (l.contains "💾"))) ?? ""
+  helper = fn (mark:String)
+    ((info.split mark).nth 1).map (fn (x) = ((x.trim.split ["👤", "💾", "⚙"]).next ?? []).trim)
+  arg_val = do
+    mut mark: String = "👤"
+    ((info.split mark).nth 1).map (fn (x) = ((x.trim.split ["👤", "💾", "⚙"]).next ?? []).trim)
+  mut seeders = arg_val.and_then fn (x)
+    x.split_whitespace.next.and_then fn (n)
+      parsed = n.parse[i64]
+      (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  arg_val_2 = do
+    mut mark: String = "💾"
+    ((info.split mark).nth 1).map (fn (x) = ((x.trim.split ["👤", "💾", "⚙"]).next ?? []).trim)
+  mut size = (arg_val_2.map (fn (x) = size_of x)) ?? 0
+  arg_val_3 = do
+    mut mark: String = "⚙️"
+    ((info.split mark).nth 1).map (fn (x) = ((x.trim.split ["👤", "💾", "⚙"]).next ?? []).trim)
+  call_res = arg_val_3.or_else fn ()
+    do
+      mut mark: String = "⚙"
+      ((info.split mark).nth 1).map (fn (x) = ((x.trim.split ["👤", "💾", "⚙"]).next ?? []).trim)
+  mut site = (call_res.map (fn (x) = (_ben_trim_start_matches x "\u{fe0f}").trim)) ?? ""
+  mut dn: String = form_urlencoded.byte_serialize name.bytes
+  mut updated = Release.default
+  updated.indexer_id = 0
+  updated.indexer = if (site.is_empty) == true then "Torrentio" else "Torrentio · $site"
+  updated.title = name
+  updated.magnet = Some "magnet:?xt=urn:btih:$hash&dn=$dn"
+  updated.infohash = Some hash
+  updated.size = size
+  updated.seeders = seeders
+  Some updated
+
+## "4.5 GB", "700 MB" → bytes.
+pub def size_of s:String -> u64
+  mut it = s.split_whitespace
+  call_res = it.next.and_then fn (n_in)
+    mut n = n_in
+    parsed = (n.replace "," ".").parse[f64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  mut n: f64 = call_res ?? 0.0
+  mut mult = match (it.next ?? "").to_upper
+    "TB" -> 1.0e12
+    "GB" -> 1.0e9
+    "MB" -> 1.0e6
+    "KB" -> 1.0e3
+    _ -> 1.0
+  trunc_u64 (trunc_i32 (n * mult))
+
+@test
+pub def test_reads_a_stream -> ()
+  mut v: json.Json = Dict { "name": "Torrentio\n4k HDR", "title": "The.Show.S01E02.2160p.WEB-DL.DDP5.1.HDR.H.265-GRP\n👤 45 💾 4.52 GB ⚙️ ThePirateBay", "infoHash": "ABCDEF0123456789ABCDEF0123456789ABCDEF01", "fileIdx": 0 }
+  mut r = (release_of v).unwrap
+  assert_eq r.title "The.Show.S01E02.2160p.WEB-DL.DDP5.1.HDR.H.265-GRP"
+  assert_eq r.seeders (Some 45)
+  assert_eq r.size 4520000000
+  assert_eq r.indexer "Torrentio · ThePirateBay"
+  assert_eq r.infohash (Some "abcdef0123456789abcdef0123456789abcdef01")
+  assert (r.magnet.unwrap.starts_with "magnet:?xt=urn:btih:abcdef")
+  mut p = (release_of (Dict { "title": "Show.S01.1080p\nShow.S01E02.mkv\n👤 7 💾 700 MB ⚙️ 1337x", "infoHash": "aa" })).unwrap
+  assert_eq (p.title, p.seeders, p.size) ("Show.S01.1080p", Some 7, 700000000)
+
+test "reads_a_stream"
+  test_reads_a_stream

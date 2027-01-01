@@ -1,0 +1,121 @@
+## Auto-ported from accounts.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import common
+import axum
+from axum import StatusCode
+
+## The accounts API end to end, against a throwaway database.
+@test
+pub def test_first_run_setup_happens_once -> ()
+  mut app = app
+  mut (_, state, _) = app.call "GET" "/api/setup" None None
+  assert_eq state["needs_setup"] true
+  setup_owner app
+  mut (_, state, _) = app.call "GET" "/api/setup" None None
+  assert_eq state["needs_setup"] false
+  mut (s, _, _) = app.call "POST" "/api/setup" None (Some (Dict { "username": "evil", "display_name": "E", "password": "longpassword" }))
+  assert_eq s StatusCode.FORBIDDEN
+
+test "first_run_setup_happens_once"
+  test_first_run_setup_happens_once
+
+@test
+pub def test_login_logout_and_throttle -> ()
+  mut app = app
+  setup_owner app
+  mut (s, _, _) = app.call "GET" "/api/me" None None
+  assert_eq s StatusCode.UNAUTHORIZED
+  mut (s, me, cookie) = app.call "POST" "/api/login" None (Some (Dict { "username": "BEN", "password": "longpassword" }))
+  assert_eq s StatusCode.OK
+  assert_eq me["username"] "ben"
+  mut cookie = cookie.unwrap
+  mut (s, _, _) = app.call "GET" "/api/me" (Some cookie) None
+  assert_eq s StatusCode.OK
+  mut (s, _, _) = app.call "POST" "/api/logout" (Some cookie) None
+  assert_eq s StatusCode.NO_CONTENT
+  mut (s, _, _) = app.call "GET" "/api/me" (Some cookie) None
+  assert_eq s StatusCode.UNAUTHORIZED
+  for _ in 0..5
+    mut (s, _, _) = app.call "POST" "/api/login" None (Some (Dict { "username": "ben", "password": "wrong" }))
+    assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "POST" "/api/login" None (Some (Dict { "username": "ben", "password": "longpassword" }))
+  assert_eq s StatusCode.TOO_MANY_REQUESTS
+
+test "login_logout_and_throttle"
+  test_login_logout_and_throttle
+
+@test
+pub def test_owner_manages_accounts_and_kids_switch_freely -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, _, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "mom", "display_name": "Mom", "role": "adult" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, kid, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "ryan", "display_name": "Ryan", "role": "kid", "avatar": "dino" }))
+  assert_eq s StatusCode.OK
+  mut kid_id = kid["id"].as_i64.unwrap
+  mut (s, _, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "ryan", "display_name": "R2", "role": "kid" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, me, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": kid_id }))
+  assert_eq s StatusCode.OK
+  assert_eq me["role"] "kid"
+  mut (s, _, _) = app.call "GET" "/api/users" (Some owner) None
+  assert_eq s StatusCode.FORBIDDEN
+  mut (_, profiles, _) = app.call "GET" "/api/profiles" (Some owner) None
+  mut owner_id = (profiles.as_array.unwrap.find (fn (p:json.Json) = p["role"] == "owner")).unwrap["id"].as_i64.unwrap
+  assert_eq (profiles.as_array.unwrap.find (fn (p:json.Json) = p["id"] == owner_id)).unwrap["locked"] true
+  mut (s, _, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": owner_id, "secret": "nope" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": owner_id, "secret": "longpassword" }))
+  assert_eq s StatusCode.OK
+  mut (s, _, _) = app.call "POST" "/api/me/pin" (Some owner) (Some (Dict { "pin": "2468" }))
+  assert_eq s StatusCode.NO_CONTENT
+  app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": kid_id }))
+  mut (s, _, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": owner_id, "secret": "longpassword" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": owner_id, "secret": "2468" }))
+  assert_eq s StatusCode.OK
+  mut (s, _, _) = app.call "PATCH" "/api/users/$owner_id" (Some owner) (Some (Dict { "role": "adult" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "PATCH" "/api/users/$owner_id" (Some owner) (Some (Dict { "disabled": true }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "DELETE" "/api/users/$owner_id" (Some owner) None
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, row, _) = app.call "PATCH" "/api/users/$kid_id" (Some owner) (Some (Dict { "disabled": true }))
+  assert_eq s StatusCode.OK
+  assert_eq row["disabled"] true
+  mut (_, profiles, _) = app.call "GET" "/api/profiles" (Some owner) None
+  assert_eq profiles.as_array.unwrap.length 1
+  mut (s, _, _) = app.call "DELETE" "/api/users/$kid_id" (Some owner) None
+  assert_eq s StatusCode.NO_CONTENT
+
+test "owner_manages_accounts_and_kids_switch_freely"
+  test_owner_manages_accounts_and_kids_switch_freely
+
+@test
+pub def test_password_change_signs_out_other_devices -> ()
+  mut app = app
+  mut first = setup_owner app
+  mut (_, _, second) = app.call "POST" "/api/login" None (Some (Dict { "username": "ben", "password": "longpassword", "device": "Phone" }))
+  mut second = second.unwrap
+  mut (_, sessions, _) = app.call "GET" "/api/me/sessions" (Some first) None
+  assert_eq sessions.as_array.unwrap.length 2
+  mut (s, _, _) = app.call "POST" "/api/me/password" (Some first) (Some (Dict { "current": "wrong", "new": "anotherpassword" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "POST" "/api/me/password" (Some first) (Some (Dict { "current": "longpassword", "new": "anotherpassword" }))
+  assert_eq s StatusCode.NO_CONTENT
+  mut (s, _, _) = app.call "GET" "/api/me" (Some first) None
+  assert_eq s StatusCode.OK
+  mut (s, _, _) = app.call "GET" "/api/me" (Some second) None
+  assert_eq s StatusCode.UNAUTHORIZED
+
+test "password_change_signs_out_other_devices"
+  test_password_change_signs_out_other_devices
+
+@test
+pub def test_unknown_api_paths_are_404 -> ()
+  mut app = app
+  mut (s, _, _) = app.call "GET" "/api/nope" None None
+  assert_eq s StatusCode.NOT_FOUND
+
+test "unknown_api_paths_are_404"
+  test_unknown_api_paths_are_404

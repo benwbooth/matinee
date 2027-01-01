@@ -19,28 +19,28 @@ from datetime import Utc
 from regex import Regex
 from sqlx import Row
 
-static mut DAILY: Regex = (Regex.new r"\b((?:19|20)\d{2})[.\- _](\d{2})[.\- _](\d{2})\b").unwrap
+pub static mut DAILY: Regex = (Regex.new r"\b((?:19|20)\d{2})[.\- _](\d{2})[.\- _](\d{2})\b").unwrap
 @derive(Debug)
 pub struct Title
-  id: i64
+  pub id: i64
   ## series, movie or sports
-  kind: String
-  title: String
-  year: Option[i64]
-  series_type: String
-  monitored: bool
-  runtime: Option[i64]
-  poster: Option[String]
-  profile_id: Option[i64]
-  imdb: Option[String]
-  tvdb: Option[i64]
-  tmdb: Option[i64]
+  pub kind: String
+  pub title: String
+  pub year: Option[i64]
+  pub series_type: String
+  pub monitored: bool
+  pub runtime: Option[i64]
+  pub poster: Option[String]
+  pub profile_id: Option[i64]
+  pub imdb: Option[String]
+  pub tvdb: Option[i64]
+  pub tmdb: Option[i64]
   ## Movies: available (released, like Radarr's "Released").
-  available: bool
+  pub available: bool
   ## The title's folder in the library.
-  path: Option[String]
+  pub path: Option[String]
   ## A league's card parts followed ("Main Card").
-  monitored_parts: Option[String]
+  pub monitored_parts: Option[String]
 
 impl Title
   ## Its folder, or where a new one goes (root + the naming format).
@@ -55,40 +55,40 @@ impl Title
 
 @derive(Debug)
 pub struct Episode
-  id: i64
-  title_id: i64
-  season: i64
-  number: i64
-  absolute: Option[i64]
-  name: String
-  air_date: Option[String]
-  aired: bool
+  pub id: i64
+  pub title_id: i64
+  pub season: i64
+  pub number: i64
+  pub absolute: Option[i64]
+  pub name: String
+  pub air_date: Option[String]
+  pub aired: bool
   ## Not aired yet, but worth looking for: the episode before it in the
   ## season has aired (or it's due within a week — a premiere, a whole
   ## season at once). Episodes often come out before their listed air time
   ## (Dexter: Resurrection lands on Fridays, listed for Sunday night).
-  early: bool
-  monitored: bool
-  runtime: Option[i64]
-  file_path: Option[String]
+  pub early: bool
+  pub monitored: bool
+  pub runtime: Option[i64]
+  pub file_path: Option[String]
   ## Sports: Sportarr's event id, the event type and the parts wanted.
-  event_id: Option[String]
-  event_type: Option[String]
-  monitored_parts: Option[String]
+  pub event_id: Option[String]
+  pub event_type: Option[String]
+  pub monitored_parts: Option[String]
 
 @derive(Debug)
 pub struct File
-  title_id: Option[i64]
-  episode_id: Option[i64]
-  path: String
-  size: u64
-  quality: String
+  pub title_id: Option[i64]
+  pub episode_id: Option[i64]
+  pub path: String
+  pub size: u64
+  pub quality: String
   ## Sports: which card part.
-  part: Option[String]
+  pub part: Option[String]
   ## The release it was downloaded as, when known: the renamed file
   ## ("…S02E06 - Panic Attack WEBDL-2160p") drops what custom formats look
   ## at ("DV", "HDR", the group), so a DV-only file never scored as one.
-  release: Option[String]
+  pub release: Option[String]
 
 ## Why something is wanted.
 @derive(Debug, Eq)
@@ -98,23 +98,23 @@ pub enum Want
   Upgrade(ReleaseDecision)
 
 pub struct Catalog
-  titles: Dict[i64, Title]
-  episodes: Dict[i64, Episode]
-  by_title: Dict[i64, Array[i64]]
-  files_by_episode: Dict[i64, File]
-  files_by_path: Dict[String, File]
-  files_by_part: Dict[(i64, String), File]
-  files_by_title: Dict[i64, File]
-  names: Dict[String, Array[i64]]
-  setup: QualitySetup
-  rules: Rules
+  pub titles: Dict[i64, Title]
+  pub episodes: Dict[i64, Episode]
+  pub by_title: Dict[i64, Array[i64]]
+  pub files_by_episode: Dict[i64, File]
+  pub files_by_path: Dict[String, File]
+  pub files_by_part: Dict[(i64, String), File]
+  pub files_by_title: Dict[i64, File]
+  pub names: Dict[String, Array[i64]]
+  pub setup: QualitySetup
+  pub rules: Rules
 
-def now_aired air_utc:Option[String] air:Option[String] now:datetime.DateTime -> bool
+pub def now_aired air_utc:Option[String] air:Option[String] now:datetime.DateTime -> bool
   if let Some(mut t) = air_utc.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)
     return t.to_utc <= now
   (air.and_then (fn (d:String) = (datetime.NaiveDate.parse_from_str d "%Y-%m-%d").ok)).is_some_and (fn (d) = d < now.date_naive)
 
-def date_passed d:Option[String] now:datetime.DateTime plus_days:i64 -> bool
+pub def date_passed d:Option[String] now:datetime.DateTime plus_days:i64 -> bool
   call_res = d.and_then fn (t:String)
     ((datetime.DateTime.parse_from_rfc3339 t).ok.map (fn (x) = x.to_utc)).or_else fn ()
       ((datetime.NaiveDate.parse_from_str ((t.get 0..10)?) "%Y-%m-%d").ok.and_then (fn (n) = n.and_hms_opt 0 0 0)).map (fn (n) = n.and_utc)
@@ -350,14 +350,14 @@ impl Catalog
     d.meets_cutoff = engine.meets_cutoff profile d
     Some d
 
-  def episode_file self e:Episode -> Option[File]
+  pub def episode_file self e:Episode -> Option[File]
     (self.files_by_episode.get e.id).or_else fn ()
       e.file_path.and_then (fn (p:String) = self.files_by_path.get p)
 
   ## Is a file worth upgrading? `any_better`: a better score is enough (what
   ## new releases are judged by); otherwise only a quality below the cutoff
   ## rung counts (Sonarr's and Radarr's Wanted › Cutoff Unmet).
-  def upgrade self t:Title f:File runtime:Option[i64] any_better:bool -> Option[Want]
+  pub def upgrade self t:Title f:File runtime:Option[i64] any_better:bool -> Option[Want]
     mut p = (self.profile t)?
     if not p.upgrade_allowed
       return None
@@ -384,7 +384,7 @@ impl Catalog
     self.movie_want_any t any_better
 
   ## Also when it isn't out yet (Radarr's Wanted page lists those too).
-  def movie_want_any self t:Title any_better:bool -> Option[Want]
+  pub def movie_want_any self t:Title any_better:bool -> Option[Want]
     if (t.kind != "movie") or (not t.monitored)
       return None
     match self.files_by_title.get t.id

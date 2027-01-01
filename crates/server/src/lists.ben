@@ -23,11 +23,11 @@ from events import EventInput
 pub def routes -> Router[AppState]
   ((((Router.new.route "/api/watchlist" ((get list_watch).post add_watch)).route "/api/watchlist/{id}" (delete remove_watch)).route "/api/watchlist/title/{title_id}" (delete remove_watch_title)).route "/api/blocklist" ((get list_block).post add_block)).route "/api/blocklist/{id}" (delete remove_block)
 
-def entry r:SqliteRow -> ListEntry
+pub def entry r:SqliteRow -> ListEntry
   ListEntry { id: r.get_int_by "id", kind: r.get_text_by "kind", title_id: r.get_opt_int_by "title_id", tmdb_id: r.get_opt_int_by "tmdb_id", tvdb_id: r.get_opt_int_by "tvdb_id", imdb_id: r.get_opt_text_by "imdb_id", name: r.get_text_by "name", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", reason: (r.get_opt_text_by "reason") ?? "", added_by: r.get_opt_text_by "added_by_name", added_at: r.get_text_by "added_at" }
 
 ## Fills in name/year/poster/ids from the catalog when it's a library title.
-def complete state:AppState e_in:ListEntry -> AppResult[ListEntry]
+pub def complete state:AppState e_in:ListEntry -> AppResult[ListEntry]
   mut e = e_in
   if let Some(mut t) = e.title_id
     let Some(mut r) = (((sqlx.query "SELECT kind, title, year, poster FROM titles WHERE id = ?").bind t).fetch_optional state.db)? else
@@ -73,12 +73,12 @@ pub def watchlist_items state:AppState uid:i64 -> AppResult[Array[DiscoverItem]]
     updated
   Ok call_res
 
-def list_watch arg:State[AppState] user:User -> AppResult[Json[Array[ListEntry]]]
+pub def list_watch arg:State[AppState] user:User -> AppResult[Json[Array[ListEntry]]]
   mut state = arg.inner
   mut rows = (((sqlx.query "SELECT * FROM watchlist WHERE user_id = ? ORDER BY added_at DESC").bind user.id).fetch_all state.db)?
   Ok (Json (rows.map entry))
 
-def add_watch arg:State[AppState] user:User arg_2:Json[ListEntry] -> AppResult[Json[ListEntry]]
+pub def add_watch arg:State[AppState] user:User arg_2:Json[ListEntry] -> AppResult[Json[ListEntry]]
   mut state = arg.inner
   mut e = arg_2.inner
   (family.viewer state user)?
@@ -87,24 +87,24 @@ def add_watch arg:State[AppState] user:User arg_2:Json[ListEntry] -> AppResult[J
   mut r = (((sqlx.query "SELECT * FROM watchlist WHERE id = ?").bind id).fetch_one state.db)?
   Ok (Json (entry r))
 
-def remove_watch arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove_watch arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   ((((sqlx.query "DELETE FROM watchlist WHERE id = ? AND user_id = ?").bind id).bind user.id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def remove_watch_title arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove_watch_title arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut title_id = arg_2.inner
   ((((sqlx.query "DELETE FROM watchlist WHERE title_id = ? AND user_id = ?").bind title_id).bind user.id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def list_block arg:State[AppState] unused:Owner -> AppResult[Json[Array[ListEntry]]]
+pub def list_block arg:State[AppState] unused:Owner -> AppResult[Json[Array[ListEntry]]]
   mut state = arg.inner
   mut rows = ((sqlx.query "SELECT b.*, u.display_name AS added_by_name FROM blocklist b LEFT JOIN users u ON u.id = b.added_by ORDER BY b.added_at DESC").fetch_all state.db)?
   Ok (Json (rows.map entry))
 
-def add_block arg:State[AppState] arg_2:Owner arg_3:Json[ListEntry] -> AppResult[Json[ListEntry]]
+pub def add_block arg:State[AppState] arg_2:Owner arg_3:Json[ListEntry] -> AppResult[Json[ListEntry]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut e = arg_3.inner
@@ -115,7 +115,7 @@ def add_block arg:State[AppState] arg_2:Owner arg_3:Json[ListEntry] -> AppResult
   mut r = (((sqlx.query "SELECT b.*, u.display_name AS added_by_name FROM blocklist b LEFT JOIN users u ON u.id = b.added_by WHERE b.id = ?").bind id).fetch_one state.db)?
   Ok (Json (entry r))
 
-def remove_block arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove_block arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM blocklist WHERE id = ?").bind id).execute state.db)?

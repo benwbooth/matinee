@@ -1,0 +1,363 @@
+## Auto-ported from retention.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import sync
+import datetime
+import common
+import axum.extract as AxPath
+import matinee_server.retention as retention
+import matinee_server.library
+from axum.extract import Form
+from axum.routing import get
+from axum.routing import post
+from axum import Json
+from axum import Router
+from datetime import TimeDelta
+from datetime import Utc
+from matinee_server import AppState
+from matinee_server.retention import FileInfo
+from matinee_server.retention import Inputs
+from matinee_server.retention import Rules
+from matinee_server.retention import Torrent
+from matinee_server.retention.legacy import Link
+from stdlib.net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## Clean-up, in a temporary media folder with a fake Jellyfin and a fake
+## qBittorrent (never a real drive or a real client).
+pub def rules -> Rules
+  Rules { enabled: true, movies: true, shows: true, sports: true, require_ended: false, min_age_days: 14, min_ratio: 2.0, emergency: true, emergency_unwatched: true, min_free_percent: 10, movie_categories: ["radarr", "matinee-movies"], show_categories: ["sonarr", "matinee-tv"], sports_categories: ["sportarr", "matinee-sports"] }
+
+pub def file id:i64 kind:String path:String days_old:i64 -> FileInfo
+  mut updated = FileInfo.default
+  updated.id = id
+  updated.title_id = id
+  updated.kind = kind
+  updated.title = "T$id"
+  updated.path = path
+  updated.size = 100
+  updated.added_at = (datetime.Utc.now - (TimeDelta.days days_old)).to_rfc3339
+  updated.episode_ids = if (kind == "movie") == true then [] else [id * 10]
+  updated
+
+pub def qb hash:String cat:String ratio:f64 days_old:i64 -> Torrent
+  Torrent { hash: hash, category: cat, ratio: ratio, added_on: (datetime.Utc.now - (TimeDelta.days days_old)).timestamp, content_path: "/dl/$hash" }
+
+pub def link hash:String client:String cat:String -> Link
+  mut updated = Link.default
+  updated.hash = hash
+  updated.client = client
+  updated.category = cat
+  updated.content_path = Some "/dl/$hash"
+  updated.added_at = Some (datetime.Utc.now - (TimeDelta.days 30)).to_rfc3339
+  updated
+
+@test
+pub def test_rules_match_the_janitor -> ()
+  mut updated = Inputs.default
+  updated.now = datetime.Utc.now
+  updated.watcher = "admin"
+  mut inp = updated
+  mut cases = [(1, "series", "ok", 30, Some ("a", "qbittorrent", "sonarr", 2.5, 30)), (2, "series", "low ratio", 30, Some ("b", "qbittorrent", "sonarr", 1.2, 30)), (3, "series", "young file", 3, Some ("c", "qbittorrent", "sonarr", 3.0, 30)), (4, "series", "young torrent", 30, Some ("d", "qbittorrent", "sonarr", 3.0, 2)), (5, "series", "no link", 30, None), (6, "movie", "wrong category", 30, Some ("f", "qbittorrent", "roms", 3.0, 30)), (7, "movie", "debrid needs no ratio", 30, Some ("g", "rdtclient", "radarr", 0.0, 30)), (8, "series", "unwatched", 30, Some ("h", "qbittorrent", "sonarr", 3.0, 30)), (9, "series", "kept", 30, Some ("i", "qbittorrent", "sonarr", 3.0, 30)), (10, "movie", "playing", 30, Some ("j", "qbittorrent", "radarr", 3.0, 30)), (11, "sports", "watched sports", 30, Some ("k", "qbittorrent", "sportarr", 3.0, 30)), (12, "sports", "unwatched sports", 30, Some ("l", "qbittorrent", "sportarr", 3.0, 30))]
+  mut torrents = Dict {}
+  for (mut id, mut kind, mut name, mut age, mut l) in cases
+    mut path = "/m/$name.mkv"
+    mut f = file id kind path age
+    f.keep = name == "kept"
+    inp.files.push f
+    if not (name.starts_with "unwatched")
+      inp.watched.insert path (true, Some "2026-0${(id % 9) + 1}-01")
+    if let Some((mut h, mut client, mut cat, mut ratio, mut tage)) = l
+      inp.links.insert path [link h client cat]
+      if client == "qbittorrent"
+        torrents.insert h (qb h cat ratio tage)
+  inp.torrents = Some torrents
+  inp.playing_titles.insert 10
+  mut (files, queue, order) = retention.plan inp rules
+  helper = fn (id:i64)
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  mut going: Array[i64] = queue.map (fn (q) = q.file_id)
+  assert_eq going [1, 7, 11]
+  arg_val = do
+    mut id: i64 = 2
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val.contains "Seed ratio 1.20 (needs 2.0)")
+  arg_val_2 = do
+    mut id: i64 = 3
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  mut cond = (arg_val_2.contains "Arrived 2 days ago (needs 14 days)")
+  if not cond
+    arg_val_3 = do
+      mut id: i64 = 3
+      (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+    cond = (arg_val_3.contains "Arrived 3 days ago (needs 14 days)")
+  assert cond
+  arg_val_4 = do
+    mut id: i64 = 4
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_4.contains "Its download started 2 days ago")
+  arg_val_5 = do
+    mut id: i64 = 5
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_5.contains "No record of which download")
+  arg_val_6 = do
+    mut id: i64 = 6
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_6.contains "category \"roms\"")
+  arg_val_7 = do
+    mut id: i64 = 8
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_7.contains "Not watched yet by admin")
+  arg_val_8 = do
+    mut id: i64 = 9
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_8.contains "Keep is on")
+  arg_val_9 = do
+    mut id: i64 = 10
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_9.contains "Playing right now")
+  arg_val_10 = do
+    mut id: i64 = 12
+    (files.find (fn (f) = f.file_id == id)).unwrap.reasons.join "; "
+  assert (arg_val_10.contains "Not watched yet")
+  mut ranked: Array[i64] = order.map (fn (o) = o.file_id)
+  assert (not (ranked.any (fn (id) = [1, 6, 7, 9, 10, 11, 12].contains id)))
+  assert_eq ranked.last.unwrap 8
+  assert ((ranked.contains 2) and (ranked.contains 5))
+  mut (pick, short) = retention.emergency_prefix order 250
+  assert_eq (pick.length, short) (3, false)
+  assert (retention.emergency_prefix order 10000).1
+  assert_eq (retention.needed 50 1000 10) 50
+  mut r = rules
+  r.emergency_unwatched = false
+  assert (not ((retention.plan inp r).2.any (fn (o) = o.file_id == 8)))
+  mut f12 = (inp.files.find (fn (f) = f.id == 12)).unwrap
+  f12.delete_after_days = 7
+  ts_val = (datetime.Utc.now - (TimeDelta.days 8)).format "%Y-%m-%d"
+  f12.air_date = Some "$ts_val"
+  mut (_, queue, _) = retention.plan inp rules
+  assert_eq ((queue.find (fn (q) = q.file_id == 12)).map (fn (q) = q.policy)) (Some "league")
+  mut r = rules
+  r.enabled = false
+  assert (retention.plan inp r).1.is_empty
+
+test "rules_match_the_janitor"
+  test_rules_match_the_janitor
+
+## One clean-up pass at a time in the whole program, so these tests take turns.
+pub static TURN: Mutex[()] = tokio.sync.Mutex.const_new ()
+@derive(Default)
+pub struct Fake
+  pub deleted: Array[(String, String)]
+
+impl Fake
+  pub def default -> Fake
+    Fake
+      deleted: []
+  pub def default_val -> Fake = Fake.default
+
+pub def servers played:Array[String] torrents:json.Json fake:Mutex[Fake] -> (String, String)
+  call_res = post fn ()
+    Json (Dict { "AccessToken": "t" })
+  call_res_2 = get fn ()
+    Json (Dict {})
+  call_res_3 = get fn ()
+    Json [Dict { "Name": "admin", "Id": "u1" }, Dict { "Name": "kid", "Id": "u2" }]
+  call_res_4 = get fn (pair:AxPath[String])
+    mut p = played
+    mut items: Array[json.Json] = if (id == "u1") == true then (p.map (fn (p) = Dict { "Path": p, "UserData": Dict { "Played": true, "LastPlayedDate": "2026-10-01T00:00:00Z" } })) else []
+    Json (Dict { "Items": items })
+  call_res_5 = get fn ()
+    Json []
+  mut jf = ((((Router.new.route "/Users/AuthenticateByName" call_res).route "/Users/Me" call_res_2).route "/Users" call_res_3).route "/Users/{id}/Items" call_res_4).route "/Sessions" call_res_5
+  mut f2 = fake
+  call_res_6 = post fn ()
+    ([("set-cookie", "SID=x; path=/")], "Ok.")
+  call_res_7 = get fn ()
+    mut t = torrents
+    Json t
+  call_res_8 = post fn (pair:Form[Dict[String, String]])
+    mut fake = f2
+    fake.get.deleted.push (f["hashes"], f["deleteFiles"])
+    ""
+  mut qb = ((Router.new.route "/api/v2/auth/login" call_res_6).route "/api/v2/torrents/info" call_res_7).route "/api/v2/torrents/delete" call_res_8
+  mut urls = []
+  for r in [jf, qb]
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    urls.push "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+  (urls.remove 0, urls.remove 0)
+
+pub def set state:AppState pairs:Array[(String, json.Json)] -> ()
+  mut s = Dict {}
+  for (mut k, mut v) in pairs
+    s.insert k v
+  (state.settings.update state.db s None).unwrap
+
+pub def write p:Path -> ()
+  (fs.mkdir_p (Some (p.parent)).unwrap).unwrap
+  (fs.write_text p [1; 1000]).unwrap
+
+pub def add_file state:AppState title:i64 ep:Option[i64] path:Path -> i64
+  mut id: i64 = (((((sqlx.query_scalar "INSERT INTO media_files (title_id, episode_id, path, size, added_at) VALUES (?, ?, ?, 1000, '2026-01-01T00:00:00Z') RETURNING id").bind title).bind ep).bind "${path.to_string_lossy}").fetch_one state.db).unwrap
+  if let Some(mut e) = ep
+    ((((sqlx.query "UPDATE episodes SET file_path = ? WHERE id = ?").bind "${path.to_string_lossy}").bind e).execute state.db).unwrap
+  id
+
+pub def add_link state:AppState path:Path hash:String client:String cat:String content:Option[Path] -> ()
+  (((((((sqlx.query "INSERT INTO file_downloads (path, hash, client, category, content_path, added_at, source, at) VALUES (?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', 'sonarr', '2026-01-01')").bind "${path.to_string_lossy}").bind hash).bind client).bind cat).bind (content.map (fn (c) = "${c.to_string_lossy}"))).execute state.db).unwrap
+
+@test
+pub def test_deletes_watched_files_and_their_downloads -> ()
+  mut _turn = TURN.get
+  mut app = app
+  mut state = app.state
+  mut media = tempfile.tempdir.unwrap
+  mut m = media.path
+  (fs.write_text (m.join ".matinee-media") "").unwrap
+  mut show = m.join "Media/TV/Show"
+  mut (e1p, e2p, e3p) = (show.join "S01E01.mkv", show.join "S01E02.mkv", show.join "S01E03.mkv")
+  mut pack = m.join "Downloads/sonarr/Show.S01"
+  mut rdt = m.join "Downloads/debrid-premiumize/sonarr/Show.S01E03"
+  for p in [e1p, e2p, e3p, pack.join "e1.mkv", pack.join "e2.mkv", rdt.join "e3.mkv"]
+    write p
+  mut t: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, monitored, path, added_at, updated_at, source, source_id) VALUES ('series', 'Show', 'show', 1, ?, '2026', '2026', 'test', 1) RETURNING id").bind "${show.to_string_lossy}").fetch_one state.db).unwrap
+  mut eps = []
+  for n in 1..=3
+    mut e: i64 = (((((sqlx.query_scalar "INSERT INTO episodes (title_id, season, number, monitored, source_id) VALUES (?, 1, ?, 1, ?) RETURNING id").bind t).bind n).bind n).fetch_one state.db).unwrap
+    eps.push e
+  add_file state t (Some eps[0]) e1p
+  add_file state t (Some eps[1]) e2p
+  add_file state t (Some eps[2]) e3p
+  add_link state e1p "pack" "qbittorrent" "sonarr" None
+  add_link state e2p "pack" "qbittorrent" "sonarr" None
+  add_link state e3p "rdt3" "rdtclient" "sonarr" (Some rdt)
+  mut old = (datetime.Utc.now - (TimeDelta.days 30)).timestamp
+  mut torrents = [Dict { "hash": "pack", "category": "sonarr", "ratio": 2.4, "added_on": old, "content_path": pack.to_string_lossy }]
+  mut fake = Mutex.new Fake.default_val
+  mut (jf, qbit) = servers [e1p.to_string_lossy, e3p.to_string_lossy] torrents fake
+  mut bin = m.join "Recycle"
+  set state [("health.media_path", m.to_string_lossy), ("library.jellyfin_url", jf), ("library.jellyfin_username", "admin"), ("library.path_map", []), ("qbit.url", qbit), ("cleanup.legacy_dir", (m.join "none").to_string_lossy), ("cleanup.recycle_bin", bin.to_string_lossy)]
+  mut msg = (retention.run state).unwrap
+  assert (msg.starts_with "Practice run: 2 would go")
+  assert (e1p.exists and e3p.exists)
+  mut report = (retention.latest state).unwrap.unwrap
+  assert (report.ok and report.dry_run)
+  mut e2 = (report.files.find (fn (f) = f.path == e2p.to_string_lossy)).unwrap
+  assert (e2.reasons.any (fn (r) = r.contains "Not watched yet by admin"))
+  set state [("cleanup.dry_run", false)]
+  mut msg = (retention.run state).unwrap
+  assert (msg.starts_with "Deleted 2 files")
+  assert (((not e1p.exists) and (not e3p.exists)) and e2p.exists)
+  mut monitored: Array[i64] = (((sqlx.query_scalar "SELECT monitored FROM episodes WHERE title_id = ? ORDER BY number").bind t).fetch_all state.db).unwrap
+  assert_eq monitored [0, 1, 0]
+  assert fake.get.deleted.is_empty
+  assert pack.exists
+  assert (not rdt.exists)
+  mut (rid, binned) = (((sqlx.query_as "SELECT id, bin_path FROM recycle_bin WHERE path = ?").bind "${e1p.to_string_lossy}").fetch_one state.db).unwrap
+  assert ((Path binned).exists and (binned.starts_with bin.to_string_lossy))
+  (retention.restore state rid).unwrap
+  assert e1p.exists
+  mut present: i64 = (((sqlx.query_scalar "SELECT present FROM media_files WHERE path = ?").bind "${e1p.to_string_lossy}").fetch_one state.db).unwrap
+  assert_eq present 1
+  (((sqlx.query "DELETE FROM media_files WHERE path = ?").bind "${e1p.to_string_lossy}").execute state.db).unwrap
+  (fs.remove_file e1p).unwrap
+  mut torrents = [Dict { "hash": "pack", "category": "sonarr", "ratio": 2.4, "added_on": old, "content_path": pack.to_string_lossy }]
+  mut (jf, qbit) = servers [e2p.to_string_lossy] torrents fake
+  set state [("library.jellyfin_url", jf), ("qbit.url", qbit)]
+  state.qbit.reset
+  mut msg = (retention.run state).unwrap
+  assert (msg.starts_with "Deleted 1 files")
+  assert_eq fake.get.deleted [("pack", "true")]
+
+test "deletes_watched_files_and_their_downloads"
+  test_deletes_watched_files_and_their_downloads
+
+@test
+pub def test_fails_closed -> ()
+  mut _turn = TURN.get
+  mut app = app
+  mut state = app.state
+  mut dir = tempfile.tempdir.unwrap
+  set state [("health.media_path", dir.path.to_string_lossy), ("cleanup.legacy_dir", "/nonexistent")]
+  mut e = (retention.run state).unwrap_err
+  assert ("$e".contains "isn't mounted")
+  (fs.write_text (dir.path.join ".matinee-media") "").unwrap
+  set state [("library.jellyfin_url", "http://127.0.0.1:9")]
+  assert (retention.run state).is_err
+  mut r = (retention.latest state).unwrap.unwrap
+  assert ((not r.ok) and r.error.is_some)
+
+test "fails_closed"
+  test_fails_closed
+
+@test
+pub def test_reads_the_old_apps -> ()
+  mut app = app
+  mut state = app.state
+  mut root = tempfile.tempdir.unwrap
+  mut legacy = root.path.join "arr"
+  (fs.mkdir_p (legacy.join "sonarr")).unwrap
+  mut lib = root.path.join "Media/TV/Show/S01E01.mkv"
+  write lib
+  mut t: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('series', 'Show', 'show', '2026', '2026', 'matinee', 5) RETURNING id").fetch_one state.db).unwrap
+  (((sqlx.query "INSERT INTO external_ids (title_id, kind, value) VALUES (?, 'sonarr', '7')").bind t).execute state.db).unwrap
+  add_file state t None lib
+  formatted = (legacy.join "sonarr/sonarr.db").display
+  mut url = "sqlite://$formatted?mode=rwc"
+  mut db = (sqlx.SqlitePool.connect url).unwrap
+  for q in ["CREATE TABLE History (Id INTEGER PRIMARY KEY, EventType INTEGER, DownloadId TEXT, Data TEXT, Date TEXT, SourceTitle TEXT)", "CREATE TABLE Tags (Id INTEGER, Label TEXT)", "CREATE TABLE Series (Id INTEGER, Tags TEXT)", "INSERT INTO Tags VALUES (11, 'keep')", "INSERT INTO Series VALUES (7, '[\n  11\n]')"]
+    ((sqlx.query q).execute db).unwrap
+  for (mut hash, mut client, mut date) in [("OLDHASH", "qBittorrent via PIA", "2026-01-01"), ("NEWHASH", "Premiumize via RDTClient", "2026-02-01")]
+    mut data = Dict { "importedPath": "/data/Media/TV/Show/S01E01.mkv", "downloadClientName": client, "droppedPath": "/data/Downloads/debrid-premiumize/sonarr/Show.S01E01/x.mkv" }
+    (((((sqlx.query "INSERT INTO History (EventType, DownloadId, Data, Date) VALUES (3, ?, ?, ?)").bind hash).bind "$data").bind date).execute db).unwrap
+  db.close
+  mut m = "${root.path.to_string_lossy}"
+  set state [("cleanup.legacy_dir", legacy.to_string_lossy), ("library.path_map", ["/data => $m"])]
+  mut msg = (retention.legacy.r_import state).unwrap
+  assert ((msg.contains "1 of 1 library files linked") and (msg.contains "1 titles kept"))
+  mut (hash, client, content) = ((sqlx.query_as "SELECT hash, client, content_path FROM file_downloads").fetch_one state.db).unwrap
+  assert_eq (hash, client) ("newhash", "rdtclient")
+  assert_eq content.as_deref (Some "$m/Downloads/debrid-premiumize/sonarr/Show.S01E01")
+  mut keep: i64 = (((sqlx.query_scalar "SELECT keep FROM titles WHERE id = ?").bind t).fetch_one state.db).unwrap
+  assert_eq keep 1
+
+test "reads_the_old_apps"
+  test_reads_the_old_apps
+
+## Jellyfin retired: its database (a copy) gives the watching from before,
+## for the owner and for clean-up, and never overwrites Matinee's own.
+@test
+pub def test_reads_retired_jellyfins_database -> ()
+  mut _turn = TURN.get
+  mut app = app
+  mut state = app.state
+  setup_owner app
+  mut root = tempfile.tempdir.unwrap
+  mut (a, b, c) = (root.path.join "Movies/A.mkv", root.path.join "Movies/B.mkv", root.path.join "Movies/C.mkv")
+  mut titles = []
+  for (mut i, mut p) in [a, b, c].enumerate
+    write p
+    mut t: i64 = (((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', ?, ?, '2026', '2026', 'test', ?) RETURNING id").bind "M$i").bind "m$i").bind (100 + (trunc_i64 i))).fetch_one state.db).unwrap
+    add_file state t None p
+    titles.push t
+  mut jf = root.path.join "jellyfin.db"
+  mut db = (sqlx.SqlitePool.connect "sqlite://${jf.display}?mode=rwc").unwrap
+  for q in ["CREATE TABLE Users (Id TEXT PRIMARY KEY, Username TEXT NOT NULL)", "CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Path TEXT)", "CREATE TABLE UserData (ItemId TEXT, UserId TEXT, CustomDataKey TEXT, IsFavorite INTEGER, LastPlayedDate TEXT, PlayCount INTEGER, PlaybackPositionTicks INTEGER, Played INTEGER)", "INSERT INTO Users VALUES ('u1', 'admin')", "INSERT INTO BaseItems VALUES ('i1', '/data/Movies/A.mkv'), ('i2', '/data/Movies/B.mkv'), ('i3', '/data/Movies/C.mkv'), ('s1', NULL)", "INSERT INTO UserData VALUES ('i1', 'u1', 'k', 0, '2026-11-21 06:11:04.374618', 1, 0, 1)", "INSERT INTO UserData VALUES ('i2', 'u1', 'k', 0, NULL, 0, 6000000000, 0)", "INSERT INTO UserData VALUES ('i3', 'u1', 'k', 0, NULL, 0, 9000000000, 0)", "INSERT INTO UserData VALUES ('s1', 'u1', 'k', 0, NULL, 0, 0, 1)"]
+    ((sqlx.query q).execute db).unwrap
+  db.close
+  set state [("library.jellyfin_url", ""), ("library.jellyfin_db", jf.to_string_lossy), ("qbit.url", ""), ("library.path_map", ["/data => ${root.path.display}"])]
+  (((sqlx.query "INSERT INTO watch_state (user_id, title_id, played, position) VALUES (1, ?, 0, 42)").bind titles[2]).execute state.db).unwrap
+  assert_eq (matinee_server.library.jellyfin_db.r_import state).unwrap 2
+  mut rows: Array[(i64, bool, i64, Option[String])] = ((sqlx.query_as "SELECT title_id, played, position, last_played FROM watch_state WHERE user_id = 1 ORDER BY title_id").fetch_all state.db).unwrap
+  assert_eq rows[0] (titles[0], true, 0, Some "2026-11-21T06:11:04.374618Z")
+  assert_eq (rows[1].0, rows[1].1, rows[1].2) (titles[1], false, 600)
+  assert_eq (rows[2].0, rows[2].2) (titles[2], 42)
+  assert_eq (matinee_server.library.jellyfin_db.r_import state).unwrap 0
+  mut inp = (retention.gather state).unwrap
+  assert_eq inp.watcher "admin"
+  assert (inp.watched.contains_key "${a.to_string_lossy}")
+  assert (not (inp.watched.contains_key "${b.to_string_lossy}"))
+
+test "reads_retired_jellyfins_database"
+  test_reads_retired_jellyfins_database

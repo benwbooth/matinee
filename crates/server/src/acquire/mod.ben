@@ -44,7 +44,7 @@ from sqlx import Row
 from naming import Naming
 from sports import SportsNaming
 
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -67,11 +67,11 @@ pub def start state:AppState -> ()
   if let Err(mut e) = store.seed state
     log.warn "couldn't set up the quality profiles: $e"
 
-def setup arg:State[AppState] unused:Owner -> AppResult[Json[QualitySetup]]
+pub def setup arg:State[AppState] unused:Owner -> AppResult[Json[QualitySetup]]
   mut state = arg.inner
   Ok (Json ((store.load state)?))
 
-def save_qualities arg:State[AppState] unused:Owner arg_2:Json[Array[QualityDef]] -> AppResult[StatusCode]
+pub def save_qualities arg:State[AppState] unused:Owner arg_2:Json[Array[QualityDef]] -> AppResult[StatusCode]
   mut state = arg.inner
   mut list = arg_2.inner
   for q in list
@@ -80,7 +80,7 @@ def save_qualities arg:State[AppState] unused:Owner arg_2:Json[Array[QualityDef]
     (((((((sqlx.query "UPDATE quality_defs SET title = ?, min_mb_min = ?, preferred_mb_min = ?, max_mb_min = ? WHERE name = ?").bind (if (q.title.trim.is_empty) == true then q.name else q.title.trim)).bind q.min_mb_min).bind q.preferred_mb_min).bind (q.max_mb_min.filter (fn (m) = m > 0.0))).bind q.name).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def check_format f:CustomFormat -> AppResult[()]
+pub def check_format f:CustomFormat -> AppResult[()]
   if f.name.trim.is_empty
     return Err (bad "Give the format a name.")
   if f.conditions.is_empty
@@ -91,14 +91,14 @@ def check_format f:CustomFormat -> AppResult[()]
         return Err (bad "${if (c.name.is_empty) == true then c.value else c.name}: that pattern isn't a valid regular expression")
   Ok ()
 
-def create_format arg:State[AppState] unused:Owner arg_2:Json[CustomFormat] -> AppResult[Json[i64]]
+pub def create_format arg:State[AppState] unused:Owner arg_2:Json[CustomFormat] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut f = arg_2.inner
   (check_format f)?
   mut id: i64 = ((((((sqlx.query_scalar "INSERT INTO custom_formats (name, include_in_rename, conditions) VALUES (?, ?, ?) RETURNING id").bind f.name.trim).bind f.include_in_rename).bind (((Ok (f.conditions.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).map_err (fn (_) = bad "A format with that name exists."))?
   Ok (Json id)
 
-def update_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[CustomFormat] -> AppResult[StatusCode]
+pub def update_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[CustomFormat] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   mut f = arg_3.inner
@@ -106,7 +106,7 @@ def update_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_
   ((((((sqlx.query "UPDATE custom_formats SET name = ?, include_in_rename = ?, conditions = ? WHERE id = ?").bind f.name.trim).bind f.include_in_rename).bind (((Ok (f.conditions.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)).bind id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def delete_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def delete_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM custom_formats WHERE id = ?").bind id).execute state.db)?
@@ -118,13 +118,13 @@ def delete_format arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> A
   Ok StatusCode.NO_CONTENT
 
 @derive(FromJson)
-struct ImportQuery
+pub struct ImportQuery
   ## sonarr or radarr: TRaSH's files are per app (their source numbers differ).
   @serde(default)
-  app: String
+  pub app: String
 
 ## Sonarr's and Radarr's numbers for sources, flags and languages.
-def source_name app:String n:i64 -> Option[(String, String)]
+pub def source_name app:String n:i64 -> Option[(String, String)]
   if app == "radarr"
     match_val = match n
       1 -> ("source", "cam")
@@ -150,10 +150,10 @@ def source_name app:String n:i64 -> Option[(String, String)]
       _ -> return None
     Some match_val_2
 
-def language_name n:i64 -> String
+pub def language_name n:i64 -> String
   (["Unknown", "English", "French", "Spanish", "German", "Italian", "Danish", "Dutch", "Japanese", "Icelandic", "Chinese", "Russian", "Polish", "Vietnamese", "Swedish", "Norwegian", "Finnish", "Turkish", "Portuguese", "Flemish", "Greek", "Korean", "Hungarian", "Hebrew", "Lithuanian", "Czech", "Hindi", "Romanian", "Thai", "Bulgarian"].get (trunc_i64 n)) ?? "Unknown"
 
-def flag_name app:String n:i64 -> String
+pub def flag_name app:String n:i64 -> String
   if app == "radarr"
     match n
       1 ->
@@ -188,7 +188,7 @@ def flag_name app:String n:i64 -> String
         "other"
 
 ## One Sonarr/Radarr/TRaSH custom format (JSON) as Matinee's.
-def convert_format app:String v:json.Json -> Option[CustomFormat]
+pub def convert_format app:String v:json.Json -> Option[CustomFormat]
   mut name = ((v.get_opt "name")?).as_str?
   mut conditions: Array[FormatCondition] = []
   for s in ((v.get_opt "specifications")?).as_array?
@@ -295,7 +295,7 @@ def convert_format app:String v:json.Json -> Option[CustomFormat]
   if ((not conditions.is_empty)) == true then Some (CustomFormat { id: 0, name: name, include_in_rename: ((v.get_opt "includeCustomFormatWhenRenaming").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false, conditions: conditions }) else None
 
 ## Imports custom formats exported from Sonarr/Radarr or TRaSH's guides (one or a list).
-def import_formats arg:State[AppState] unused:Owner q:Query[ImportQuery] arg_2:Json[json.Json] -> AppResult[Json[String]]
+pub def import_formats arg:State[AppState] unused:Owner q:Query[ImportQuery] arg_2:Json[json.Json] -> AppResult[Json[String]]
   mut state = arg.inner
   mut v = arg_2.inner
   mut app = if (q.app == "radarr") == true then "radarr" else "sonarr"
@@ -321,7 +321,7 @@ def import_formats arg:State[AppState] unused:Owner q:Query[ImportQuery] arg_2:J
   formatted = if (skipped > 0) == true then " ($skipped skipped)" else ""
   Ok (Json "Imported $added new and $updated changed formats$formatted")
 
-def check_profile p:QualityProfile -> AppResult[()]
+pub def check_profile p:QualityProfile -> AppResult[()]
   if p.name.trim.is_empty
     return Err (bad "Give the profile a name.")
   if not (p.items.any (fn (i) = i.allowed))
@@ -330,14 +330,14 @@ def check_profile p:QualityProfile -> AppResult[()]
     return Err (bad "Pick where upgrades stop.")
   Ok ()
 
-def create_profile arg:State[AppState] unused:Owner arg_2:Json[QualityProfile] -> AppResult[Json[i64]]
+pub def create_profile arg:State[AppState] unused:Owner arg_2:Json[QualityProfile] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut p = arg_2.inner
   (check_profile p)?
   p.id = 0
   Ok (Json (((store.save_profile state p).map_err (fn (_) = bad "A profile with that name exists."))?))
 
-def update_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[QualityProfile] -> AppResult[StatusCode]
+pub def update_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[QualityProfile] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   mut p = arg_3.inner
@@ -346,7 +346,7 @@ def update_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg
   (store.save_profile state p)?
   Ok StatusCode.NO_CONTENT
 
-def delete_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def delete_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   mut left: i64 = (((sqlx.query_scalar "SELECT COUNT(*) FROM quality_profiles WHERE id != ?").bind id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
@@ -355,7 +355,7 @@ def delete_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> 
   (((sqlx.query "DELETE FROM quality_profiles WHERE id = ?").bind id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def save_release_profile state:AppState id:Option[i64] p:ReleaseProfile -> AppResult[i64]
+pub def save_release_profile state:AppState id:Option[i64] p:ReleaseProfile -> AppResult[i64]
   if p.name.trim.is_empty
     return Err (bad "Give it a name.")
   helper = fn (v:Array[String])
@@ -400,19 +400,19 @@ def save_release_profile state:AppState id:Option[i64] p:ReleaseProfile -> AppRe
       (((((((sqlx.query_scalar "INSERT INTO release_profiles (name, enabled, required, ignored, tags) VALUES (?, ?, ?, ?, ?) RETURNING id").bind p.name.trim).bind p.enabled).bind arg_val_7).bind arg_val_8).bind arg_val_9).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   Ok match_val
 
-def create_release_profile arg:State[AppState] unused:Owner arg_2:Json[ReleaseProfile] -> AppResult[Json[i64]]
+pub def create_release_profile arg:State[AppState] unused:Owner arg_2:Json[ReleaseProfile] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut p = arg_2.inner
   Ok (Json ((save_release_profile state None p)?))
 
-def update_release_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[ReleaseProfile] -> AppResult[StatusCode]
+pub def update_release_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[ReleaseProfile] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   mut p = arg_3.inner
   (save_release_profile state (Some id) p)?
   Ok StatusCode.NO_CONTENT
 
-def delete_release_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def delete_release_profile arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM release_profiles WHERE id = ?").bind id).execute state.db)?
@@ -429,7 +429,7 @@ pub def default_profile setup:QualitySetup kind:String -> Option[QualityProfile]
   call_res.or_else (fn () = setup.profiles.first)
 
 ## "Try a release": what the engine makes of a title.
-def try_release arg:State[AppState] unused:Owner arg_2:Json[TryRelease] -> AppResult[Json[ReleaseDecision]]
+pub def try_release arg:State[AppState] unused:Owner arg_2:Json[TryRelease] -> AppResult[Json[ReleaseDecision]]
   mut state = arg.inner
   mut t = arg_2.inner
   if t.title.trim.is_empty
@@ -460,7 +460,7 @@ def try_release arg:State[AppState] unused:Owner arg_2:Json[TryRelease] -> AppRe
 ## below their HDR10 copies (even uncached against cached) and above the
 ## next resolution down; DV with HDR10, and Blu-ray DV, are untouched.
 @test
-def test_dolby_vision_without_hdr10_ranks_lower -> ()
+pub def test_dolby_vision_without_hdr10_ranks_lower -> ()
   mut formats: Array[CustomFormat] = (store.any_formats.chain store.matinee_formats).enumerate.map fn (pair)
     mut i = pair.0
     mut f = (pair.1).0
@@ -643,7 +643,7 @@ test "dolby_vision_without_hdr10_ranks_lower"
 ## Matinee's engine against what live Sonarr and Radarr decided for the
 ## same 309 releases (tests/fixtures/arr_decisions.json).
 @test
-def test_matches_sonarr_and_radarr -> ()
+pub def test_matches_sonarr_and_radarr -> ()
   mut fixtures: Array[json.Json] = (json.try_parse @embed_str("../../tests/fixtures/arr_decisions.json")).unwrap
   mut formats: Array[CustomFormat] = store.any_formats.enumerate.map fn (pair)
     mut i = pair.0
@@ -691,17 +691,17 @@ test "matches_sonarr_and_radarr"
   test_matches_sonarr_and_radarr
 
 @derive(FromJson)
-struct WantedQuery
+pub struct WantedQuery
   ## missing or upgrade (empty: both)
   @serde(default)
-  reason: String
+  pub reason: String
   @serde(default)
-  kind: String
+  pub kind: String
   @serde(default)
-  limit: Option[i64]
+  pub limit: Option[i64]
 
 ## Sonarr's and Radarr's Wanted pages: missing, and below the cutoff.
-def wanted arg:State[AppState] unused:Owner q:Query[WantedQuery] -> AppResult[Json[WantedReply]]
+pub def wanted arg:State[AppState] unused:Owner q:Query[WantedQuery] -> AppResult[Json[WantedReply]]
   mut state = arg.inner
   mut cat = (catalog.load state)?
   mut searched_rows = ((sqlx.query "SELECT target, last_search FROM acquire_searched").fetch_all state.db)?
@@ -740,11 +740,11 @@ def wanted arg:State[AppState] unused:Owner q:Query[WantedQuery] -> AppResult[Js
   Ok (Json (WantedReply { items: items, missing: missing, upgrades: upgrades }))
 
 @derive(FromJson)
-struct ShadowQuery
+pub struct ShadowQuery
   @serde(default)
-  verdict: String
+  pub verdict: String
   @serde(default)
-  limit: Option[i64]
+  pub limit: Option[i64]
 
 pub def what_of eps:Array[(i64, i64)] -> String
   match eps
@@ -757,7 +757,7 @@ pub def what_of eps:Array[(i64, i64)] -> String
       (many.map (fn ((a, b)) = "S${_ben_fmt_dec (a as i64) 2}E${_ben_fmt_dec (b as i64) 2}")).join " "
 
 ## Matinee's picks next to what the apps grabbed (and grabs Matinee had no pick for).
-def shadow arg:State[AppState] unused:Owner q:Query[ShadowQuery] -> AppResult[Json[Array[ShadowDecision]]]
+pub def shadow arg:State[AppState] unused:Owner q:Query[ShadowQuery] -> AppResult[Json[Array[ShadowDecision]]]
   mut state = arg.inner
   clamped_in = q.limit ?? 200
   mut limit = if (clamped_in < 1) == true then 1 else (if (clamped_in > 1000) == true then 1000 else clamped_in)
@@ -826,7 +826,7 @@ def shadow arg:State[AppState] unused:Owner q:Query[ShadowQuery] -> AppResult[Js
     out.truncate (trunc_i64 limit)
   Ok (Json out)
 
-def summary arg:State[AppState] unused:Owner -> AppResult[Json[ShadowSummary]]
+pub def summary arg:State[AppState] unused:Owner -> AppResult[Json[ShadowSummary]]
   mut state = arg.inner
   mut since = (datetime.Utc.now.sub_duration (datetime.TimeDelta.days 14)).to_rfc3339
   mut verdicts: Array[(String, i64)] = (((sqlx.query_as "SELECT verdict, COUNT(*) FROM acquire_decisions WHERE at > ? GROUP BY verdict ORDER BY 2 DESC").bind since).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_int 1)))?
@@ -835,7 +835,7 @@ def summary arg:State[AppState] unused:Owner -> AppResult[Json[ShadowSummary]]
   Ok (Json (ShadowSummary { verdicts: verdicts, arr_only: arr_only, modes: modes, last_rss: app_sync.LAST_RSS.get }))
 
 ## Runs the RSS check, the search or the comparison now.
-def run_now arg:State[AppState] unused:Owner arg_2:axum.AxumPath[String] -> AppResult[Json[String]]
+pub def run_now arg:State[AppState] unused:Owner arg_2:axum.AxumPath[String] -> AppResult[Json[String]]
   mut state = arg.inner
   mut job = arg_2.inner
   mut r = match job
@@ -901,7 +901,7 @@ pub def naming_check_report state:AppState -> Result[NamingCheck, String]
       out.differences.push (actual, expected)
   Ok out
 
-def naming_check arg:State[AppState] unused:Owner -> AppResult[Json[NamingCheck]]
+pub def naming_check arg:State[AppState] unused:Owner -> AppResult[Json[NamingCheck]]
   mut state = arg.inner
   Ok (Json ((naming_check_report state)?))
 

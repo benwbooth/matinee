@@ -34,7 +34,7 @@ from matinee_core import VpnStatus
 from qbit import num
 from qbit import text
 
-def _ben_fmt_float val:f64 prec:i64 -> String
+pub def _ben_fmt_float val:f64 prec:i64 -> String
   mut neg = false
   mut v = val
   if v < 0.0
@@ -59,14 +59,14 @@ def _ben_fmt_float val:f64 prec:i64 -> String
   while fs.length < prec
     fs = "0$fs"
   "$sgn$w_out.$fs"
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -74,18 +74,18 @@ def _ben_trim_end_matches s:String pat:String -> String
     cur = cur[0:(cur.length - pat.length)]
   cur
 ## How often the VPN proxy is tried (it makes a real request through the VPN).
-const PROXY_EVERY: TimeDelta = TimeDelta.minutes 10
+pub const PROXY_EVERY: TimeDelta = TimeDelta.minutes 10
 ## pia-vpn rewrites its status at least every port bind (15 minutes).
-const VPN_STATUS_STALE: TimeDelta = TimeDelta.minutes 20
+pub const VPN_STATUS_STALE: TimeDelta = TimeDelta.minutes 20
 @derive(Default)
-struct Inner
-  checks: Array[HealthCheck]
-  disks: Array[DiskUsage]
-  containers: Array[ContainerState]
-  vpn: Option[VpnStatus]
-  proxy_checked: Option[(datetime.DateTime, Result[ExitInfo, String])]
+pub struct Inner
+  pub checks: Array[HealthCheck]
+  pub disks: Array[DiskUsage]
+  pub containers: Array[ContainerState]
+  pub vpn: Option[VpnStatus]
+  pub proxy_checked: Option[(datetime.DateTime, Result[ExitInfo, String])]
   ## This home's own public address (checked directly, with the proxy check).
-  home_ip: Option[String]
+  pub home_ip: Option[String]
 
 impl Inner
   pub def default -> Inner
@@ -101,10 +101,10 @@ impl Inner
 ## Where the VPN proxy (and so qBittorrent, in the same network namespace)
 ## meets the internet.
 @derive(Debug, Default)
-struct ExitInfo
-  ip: String
-  country: Option[String]
-  city: Option[String]
+pub struct ExitInfo
+  pub ip: String
+  pub country: Option[String]
+  pub city: Option[String]
 
 impl ExitInfo
   pub def default -> ExitInfo
@@ -116,7 +116,7 @@ impl ExitInfo
 
 @derive(Default)
 pub struct Health
-  inner: Mutex[Inner]
+  pub inner: Mutex[Inner]
 
 impl Health
   pub def default -> Health
@@ -136,19 +136,19 @@ impl Health
     HealthReport { level: (inner.checks.map (fn (c:HealthCheck) = c.level)).max ?? Level.Info, checks: inner.checks, disks: inner.disks, containers: inner.containers, vpn: inner.vpn }
 
 
-struct Outcome
-  name: String
-  label: String
-  level: Level
-  message: String
+pub struct Outcome
+  pub name: String
+  pub label: String
+  pub level: Level
+  pub message: String
 
-def ok name:String label:String message:String -> Outcome
+pub def ok name:String label:String message:String -> Outcome
   Outcome { name: name, label: label, level: Level.Info, message: message }
 
-def warn name:String label:String message:String -> Outcome
+pub def warn name:String label:String message:String -> Outcome
   Outcome { name: name, label: label, level: Level.Warning, message: message }
 
-def err name:String label:String message:String -> Outcome
+pub def err name:String label:String message:String -> Outcome
   Outcome { name: name, label: label, level: Level.Error, message: message }
 
 pub def human_bytes n:u64 -> String
@@ -163,7 +163,7 @@ pub def human_bytes n:u64 -> String
   else
     "${_ben_fmt_float v 1} ${units[i]}"
 
-def disk label:String path:String -> Option[DiskUsage]
+pub def disk label:String path:String -> Option[DiskUsage]
   mut st = (fs.statvfs path).ok?
   Some (DiskUsage { label: label, path: path, total_bytes: st.f_blocks * st.f_frsize, free_bytes: st.f_bavail * st.f_frsize })
 
@@ -176,7 +176,7 @@ pub def is_mount_point path:String -> bool
     (str_lines info).any (fn (l:String) = ((l.split " ").nth 4) == (Some path))
   call_res ?? false
 
-def check_media state:AppState inout disks:Array[DiskUsage] -> Array[Outcome]
+pub def check_media state:AppState inout disks:Array[DiskUsage] -> Array[Outcome]
   mut path = state.settings.text "health.media_path"
   mut out: Array[Outcome] = []
   mut mounted = (Path path).is_dir and (is_mount_point path)
@@ -203,7 +203,7 @@ def check_media state:AppState inout disks:Array[DiskUsage] -> Array[Outcome]
     disks.push d
   out
 
-def check_data_dir state:AppState inout disks:Array[DiskUsage] -> Outcome
+pub def check_data_dir state:AppState inout disks:Array[DiskUsage] -> Outcome
   mut dir = state.config.data_dir
   match disk "Matinee data" dir
     Some(mut d) ->
@@ -221,22 +221,22 @@ def check_data_dir state:AppState inout disks:Array[DiskUsage] -> Outcome
       err "data_space" "Matinee data" "Can't read $dir"
 
 @derive(FromJson)
-struct StatusFile
-  state: String
-  server: Option[String]
-  region: Option[String]
-  port: Option[u16]
-  kill_switch_verified_at: Option[String]
-  updated_at: Option[String]
+pub struct StatusFile
+  pub state: String
+  pub server: Option[String]
+  pub region: Option[String]
+  pub port: Option[u16]
+  pub kill_switch_verified_at: Option[String]
+  pub updated_at: Option[String]
 
-def read_vpn_status dir:String -> Option[VpnStatus]
+pub def read_vpn_status dir:String -> Option[VpnStatus]
   mut file: StatusFile = (json.try_parse ((fs.read_text ((Path dir).join "status.json")).ok?)).ok?
   Some (VpnStatus { state: file.state, server: file.server, region: file.region, port: file.port, kill_switch_verified_at: file.kill_switch_verified_at, updated_at: file.updated_at, exit_ip: None })
 
-def age ts:Option[String] -> Option[TimeDelta]
+pub def age ts:Option[String] -> Option[TimeDelta]
   (ts.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = datetime.Utc.now.signed_duration_since t.to_utc)
 
-def check_vpn state:AppState -> (Array[Outcome], Option[VpnStatus])
+pub def check_vpn state:AppState -> (Array[Outcome], Option[VpnStatus])
   mut dir = state.settings.text "vpn.status_dir"
   let Some(mut status) = read_vpn_status dir else
     mut port = (fs.read_text ((Path dir).join "forwarded_port")) ?? ""
@@ -266,7 +266,7 @@ def check_vpn state:AppState -> (Array[Outcome], Option[VpnStatus])
     out.push match_val_3
   (out, Some status)
 
-def check_proxy state:AppState -> (Outcome, Option[String])
+pub def check_proxy state:AppState -> (Outcome, Option[String])
   mut previous = state.health.inner.get.proxy_checked
   mut result = match previous
     Some((mut at, mut r)) if (datetime.Utc.now.signed_duration_since at) < PROXY_EVERY -> r
@@ -309,7 +309,7 @@ pub def proxy_works state:AppState -> bool
       ok
 
 ## Indexers: none on, some resting after failures, some failing for hours.
-def check_indexers state:AppState -> Array[Outcome]
+pub def check_indexers state:AppState -> Array[Outcome]
   mut rows: Array[(String, bool, Option[String], Option[String], i64)] = ((sqlx.query_as "SELECT name, enabled, disabled_until, failing_since, long_fail_told FROM indexers ORDER BY name").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_bool 1, _row.get_opt_text 2, _row.get_opt_text 3, _row.get_int 4))) ?? []
   mut now = datetime.Utc.now
   mut on = rows.filter (fn (r:(String, bool, Option[String], Option[String], i64)) = r.1)
@@ -364,7 +364,7 @@ def check_indexers state:AppState -> Array[Outcome]
 
 ## The exit address (and its place) through the VPN proxy: ipinfo.io, or
 ## just the address from ipify when ipinfo doesn't answer.
-def proxy_exit proxy:String -> Result[ExitInfo, String]
+pub def proxy_exit proxy:String -> Result[ExitInfo, String]
   mut p = match reqwest.all proxy
     Ok(v) -> v
     Err(e) -> return Err "$e"
@@ -396,21 +396,21 @@ def proxy_exit proxy:String -> Result[ExitInfo, String]
 
 ## This home's own public address (directly, not through the VPN), to make
 ## sure the VPN's exit isn't it.
-def home_ip -> Option[String]
+pub def home_ip -> Option[String]
   mut client = (reqwest.Client.builder.timeout (10 * 1000)).build.ok?
   mut ip = (((client.get "https://api.ipify.org").send.ok?).error_for_status.ok?).text.ok?
   (Some ip.trim).filter (fn (s:String) = not s.is_empty)
 
 @derive(FromJson)
-struct DockerContainer
+pub struct DockerContainer
   @serde(rename = "Names")
-  names: Array[String]
+  pub names: Array[String]
   @serde(rename = "State")
-  state: String
+  pub state: String
   @serde(rename = "Status")
-  status: String
+  pub status: String
 
-def systemd_unit_for name:String -> String
+pub def systemd_unit_for name:String -> String
   match name
     "pia_vpn" -> "pia-vpn@pia.service"
     "pia-vpn" -> "pia-vpn@pia.service"
@@ -426,7 +426,7 @@ def systemd_unit_for name:String -> String
       else
         "${name.replace "_" "-"}.service"
 
-def check_systemd_units wanted:Array[String] -> Option[(Outcome, Array[ContainerState])]
+pub def check_systemd_units wanted:Array[String] -> Option[(Outcome, Array[ContainerState])]
   mut states: Array[ContainerState] = []
   mut problems: Array[String] = []
   mut loaded_count: i64 = 0
@@ -453,7 +453,7 @@ def check_systemd_units wanted:Array[String] -> Option[(Outcome, Array[Container
   mut outcome = if problems.is_empty then (ok "containers" "Services" "All ${wanted.length} running") else (err "containers" "Services" (problems.join "; "))
   Some (outcome, states)
 
-def check_containers state:AppState -> (Outcome, Array[ContainerState])
+pub def check_containers state:AppState -> (Outcome, Array[ContainerState])
   mut wanted = state.settings.list "health.containers"
   if wanted.is_empty
     return (ok "containers" "Containers" "None watched", [])
@@ -494,7 +494,7 @@ def check_containers state:AppState -> (Outcome, Array[ContainerState])
   mut outcome = if (problems.is_empty) == true then (ok "containers" "Containers" "All ${wanted.length} running") else (err "containers" "Containers" (problems.join "; "))
   (outcome, states)
 
-def check_qbit state:AppState vpn_port:Option[u16] -> Array[Outcome]
+pub def check_qbit state:AppState vpn_port:Option[u16] -> Array[Outcome]
   mut snap = state.qbit.snapshot
   if not snap.connected
     formatted = (snap.error) ?? "not connected yet"
@@ -536,7 +536,7 @@ def check_qbit state:AppState vpn_port:Option[u16] -> Array[Outcome]
   out.push (if (limits_on and ((action == 1) or (action == 3))) == true then (warn "qbit_share" "qBittorrent seeding limits" "qBittorrent removes torrents itself when a seeding limit is reached; set the action to Stop so only Matinee's cleanup decides") else (ok "qbit_share" "qBittorrent seeding limits" (if (limits_on) == true then "Limits stop torrents; nothing is removed behind Matinee's back" else "No global seeding limits")))
   out
 
-def check_premiumize state:AppState -> Option[Outcome]
+pub def check_premiumize state:AppState -> Option[Outcome]
   mut key = debrid.key state
   if key.is_empty
     return None
@@ -564,7 +564,7 @@ def check_premiumize state:AppState -> Option[Outcome]
         None -> ok "premiumize" "Premiumize" "Signed in"
   Some match_val
 
-def check_backups state:AppState -> Outcome
+pub def check_backups state:AppState -> Outcome
   max_val = state.settings.number "backup.every_hours"
   max_val_2 = 1
   mut every = TimeDelta.hours (if (max_val > max_val_2) == true then max_val else max_val_2)
@@ -578,7 +578,7 @@ def check_backups state:AppState -> Outcome
     None -> warn "backups" "Backups" "No backups yet"
 
 ## The janitor's probe: the clean-up ran, worked, and isn't stuck (3 hours).
-def check_cleanup state:AppState -> Outcome
+pub def check_cleanup state:AppState -> Outcome
   if (not (state.settings.bool "cleanup.enabled")) and (not (state.settings.bool "cleanup.emergency"))
     return ok "cleanup" "Clean-up" "Off"
   match retention.latest state
@@ -599,7 +599,7 @@ def check_cleanup state:AppState -> Outcome
     Err(e) -> warn "cleanup" "Clean-up" "$e"
     _ -> panic "non-exhaustive match"
 
-def check_tasks state:AppState -> Outcome
+pub def check_tasks state:AppState -> Outcome
   mut failed: Array[String] = (state.scheduler.failures.filter (fn (pair) = pair.0 != "Check health")).map (fn (pair) = "${pair.0}: ${pair.1}")
   if failed.is_empty
     ok "tasks" "Tasks" "No failures"
@@ -693,7 +693,7 @@ pub def routes -> Router[AppState]
   ((Router.new.route "/api/health" (get report)).route "/api/health/summary" (get summary)).route "/api/health/vpn" (get torrent_vpn)
 
 ## The full report: the owner, or an access token of the owner's (for the updater).
-def report arg:State[AppState] user:User -> AppResult[Json[HealthReport]]
+pub def report arg:State[AppState] user:User -> AppResult[Json[HealthReport]]
   mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
@@ -701,7 +701,7 @@ def report arg:State[AppState] user:User -> AppResult[Json[HealthReport]]
 
 ## Is torrent traffic protected? The VPN's last status (from the health
 ## run) and qBittorrent's side right now. Owner only, like Downloads.
-def torrent_vpn arg:State[AppState] user:User -> AppResult[Json[TorrentVpn]]
+pub def torrent_vpn arg:State[AppState] user:User -> AppResult[Json[TorrentVpn]]
   mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden
@@ -768,13 +768,13 @@ pub def torrent_vpn_now state:AppState -> TorrentVpn
 
 ## Just the overall level and which checks aren't fine; no details. For
 ## container health checks and the Hearth widget before sign-in.
-def summary arg:State[AppState] -> Json[json.Json]
+pub def summary arg:State[AppState] -> Json[json.Json]
   mut state = arg.inner
   mut r = state.health.report
   Json (Dict { "level": r.level, "problems": (r.checks.filter (fn (c) = c.level > Level.Info)).map (fn (c) = c.name) })
 
 @test
-def test_bytes_read_well -> ()
+pub def test_bytes_read_well -> ()
   assert_eq (human_bytes 512) "512 B"
   assert_eq (human_bytes 1500000) "1.5 MB"
   assert_eq (human_bytes 18200000000000) "18.2 TB"
@@ -783,7 +783,7 @@ test "bytes_read_well"
   test_bytes_read_well
 
 @test
-def test_root_is_a_mount_point_and_a_plain_folder_is_not -> ()
+pub def test_root_is_a_mount_point_and_a_plain_folder_is_not -> ()
   assert (is_mount_point "/")
   mut dir = fs.TempDir.new.unwrap
   assert (not (is_mount_point (dir.path.join "x")))

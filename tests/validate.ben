@@ -11,37 +11,37 @@ import fs
 import process
 import string
 
-struct CmdResult
-  rc: i64
-  out: String
+pub struct CmdResult
+  pub rc: i64
+  pub out: String
 
-struct ByteBuf
-  ptr: i64
-  size: i64
+pub struct ByteBuf
+  pub ptr: i64
+  pub size: i64
 
-struct PpmImage
-  ok: bool
-  w: i64
-  h: i64
-  data_off: i64
-  buf: ByteBuf
-  err: String
+pub struct PpmImage
+  pub ok: bool
+  pub w: i64
+  pub h: i64
+  pub data_off: i64
+  pub buf: ByteBuf
+  pub err: String
 
-struct Counters
-  passed: i64
-  failed: i64
-  skipped: i64
+pub struct Counters
+  pub passed: i64
+  pub failed: i64
+  pub skipped: i64
 
-def proj_dir -> String
+pub def proj_dir -> String
   "/home/ben/src/matinee"
 
-def orig_dir -> String
+pub def orig_dir -> String
   "/home/ben/src/matinee"
 
-def ben_bin -> String
+pub def ben_bin -> String
   "/home/ben/src/benos/out/ben"
 
-def run_sh_capture cmd:String -> CmdResult
+pub def run_sh_capture cmd:String -> CmdResult
   tmp_out = "/tmp/matinee_val_cmd.out"
   full = "($cmd) > '$tmp_out' 2>&1; printf '%d' \$?"
   res = proc_exec "/bin/sh" ["-c", full]
@@ -52,24 +52,24 @@ def run_sh_capture cmd:String -> CmdResult
   _ = fs.remove_file tmp_out
   CmdResult { rc: rc, out: out }
 
-def first_line s:String -> String
+pub def first_line s:String -> String
   for line in s.lines
     t = line.trim
     if not t.is_empty
       return t
   ""
 
-def abs_i64 x:i64 -> i64
+pub def abs_i64 x:i64 -> i64
   if x < 0
     return 0 - x
   x
 
-def fmt_tenths v:i64 -> String
+pub def fmt_tenths v:i64 -> String
   whole = v / 10
   frac = abs_i64 (v % 10)
   "$whole.$frac"
 
-def read_file_bytes path:String -> ByteBuf
+pub def read_file_bytes path:String -> ByteBuf
   if not (fs.path_exists path)
     return ByteBuf { ptr: 0, size: 0 }
   mut ptr: i64 = 0
@@ -103,16 +103,16 @@ def read_file_bytes path:String -> ByteBuf
         _ = ffi.call1 fn_close fd
   ByteBuf { ptr: ptr, size: total }
 
-def free_byte_buf b:ByteBuf -> ()
+pub def free_byte_buf b:ByteBuf -> ()
   if b.ptr != 0
     unsafe
       ffi.free b.ptr
   ()
 
-def is_ws b:i64 -> bool
+pub def is_ws b:i64 -> bool
   b == 32 or b == 10 or b == 13 or b == 9
 
-def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
+pub def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
   mut pos = pos_in
   unsafe
     while pos < size
@@ -129,7 +129,7 @@ def skip_ws_and_comments ptr:i64 size:i64 pos_in:i64 -> i64
         break
   pos
 
-def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
+pub def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
   mut pos = skip_ws_and_comments ptr size pos_in
   mut val: i64 = 0
   mut digits: i64 = 0
@@ -146,7 +146,7 @@ def parse_ppm_int ptr:i64 size:i64 pos_in:i64 -> Array[i64]
     return [0, pos]
   [val, pos]
 
-def load_ppm path:String -> PpmImage
+pub def load_ppm path:String -> PpmImage
   buf = read_file_bytes path
   if buf.ptr == 0 or buf.size < 12
     free_byte_buf buf
@@ -178,7 +178,7 @@ def load_ppm path:String -> PpmImage
     return PpmImage { ok: false, w: w, h: h, data_off: pos, buf: ByteBuf { ptr: 0, size: 0 }, err: "truncated PPM: got $sz bytes, expected $expected" }
   PpmImage { ok: true, w: w, h: h, data_off: pos, buf: buf, err: "" }
 
-def count_non_bg_pixels img:PpmImage -> i64
+pub def count_non_bg_pixels img:PpmImage -> i64
   if not img.ok
     return 0
   mut non_bg: i64 = 0
@@ -202,7 +202,7 @@ def count_non_bg_pixels img:PpmImage -> i64
       i += 1
   non_bg
 
-def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
+pub def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
   if (not img.ok) or (not ref.ok)
     return [1000, 1000]
   mut total_samples: i64 = 0
@@ -240,7 +240,7 @@ def compute_ppm_diff_tenths img:PpmImage ref:PpmImage -> Array[i64]
   mean_tenths = (sum_abs_err * 1000) / (total_samples * 3 * 255)
   [diff_tenths, mean_tenths]
 
-def record_case inout ctr:Counters ok:bool label:String msg:String -> ()
+pub def record_case inout ctr:Counters ok:bool label:String msg:String -> ()
   if ok
     ctr = Counters { passed: ctr.passed + 1, failed: ctr.failed, skipped: ctr.skipped }
     print "[PASS] $label: $msg"
@@ -249,12 +249,12 @@ def record_case inout ctr:Counters ok:bool label:String msg:String -> ()
     print "[FAIL] $label: $msg"
   ()
 
-def pick_str cond:bool a:String b:String -> String
+pub def pick_str cond:bool a:String b:String -> String
   if cond
     return a
   b
 
-def run_validate -> i64
+pub def run_validate -> i64
   pdir = proj_dir
   bbin = ben_bin
   app_bin = "$pdir/out/matinee_ben"

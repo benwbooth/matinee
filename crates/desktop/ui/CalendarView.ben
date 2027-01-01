@@ -1,0 +1,1070 @@
+## Auto-ported QML Component `CalendarView` from CalendarView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import datetime
+import Async
+import App
+import Theme
+import Segmented
+import GButton
+import GLabel
+import KineticWheel
+import BusyDots
+import GTip
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+pub def _qml_pad_str s:String width:i64 left:bool -> String
+  if s.length >= width
+    return s
+  pad = " ".string.repeat (width - s.length)
+  return if left == true then "$pad$s" else "$s$pad"
+
+pub struct ChipProps
+  pub ev: Dict[String, String]
+  pub compact: bool
+  pub posterW: f64
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+
+pub def default_Chip_props -> ChipProps
+  _outer_root = default_CalendarView_props
+  mut _def_p = ChipProps
+    ev: Dict {}
+    compact: false
+    posterW: 0.0
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+  _def_p.ev = (Dict {})
+  _def_p.compact = false
+  _def_p.posterW = ((((trunc_i32 (((((((if (_def_p.compact) == true then 22 else 30)) * Theme.pt)) as f64)) + 0.5)) as i64)) as f64)
+  _def_p
+
+pub def on_Chip_ontapped_129 inout props:ChipProps -> ()
+  _outer_root = default_CalendarView_props
+  ()
+
+pub def render_Chip props_in:ChipProps -> ui.El
+  _outer_root = default_CalendarView_props
+  mut props = props_in
+  props.posterW = ((((trunc_i32 (((((((if (props.compact) == true then 22 else 30)) * Theme.pt)) as f64)) + 0.5)) as i64)) as f64)
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp70 = GLabel.default_GLabel_props
+  _cp70.m = props.m
+  _cp70.width = props.width
+  _cp70.text = (_qml_dict_get props.ev "title" "")
+  _cp70.wrapMode = true
+  _cp70.elide = "none"
+  _cel71 = GLabel.render_GLabel _cp70
+  mut _cp72 = GLabel.default_GLabel_props
+  _cp72.m = props.m
+  _cp72.visible = (props.text != "")
+  _cp72.width = props.width
+  _cp72.text = (if (props.compact) == true then () else (([(), (_qml_dict_get props.ev "subtitle" "")].filter (fn (x) = x)).string.join " · "))
+  _cp72.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp72.wrapMode = true
+  _cp72.elide = "none"
+  _cel73 = GLabel.render_GLabel _cp72
+  mut _cp74 = GTip.default_GTip_props
+  _cp74.m = props.m
+  _cp74.visible = props.hovered
+  _cp74.text = "${(_qml_dict_get props.ev "title" "")}${((if ((not (_qml_dict_get props.ev "subtitle" "").is_empty)) == true then " · ${(_qml_dict_get props.ev "subtitle" "")}" else ""))}\n${()}${((if (()) == true then " · ${()}" else ""))}"
+  _cel75 = GTip.render_GTip _cp74
+  mut _rkids76: Array[ui.El] = [ui.MouseArea id="chipHover", ui.MouseArea action="Chip:ontapped", ui.Rectangle width=3 height=(props.height - 6) pos_y=3 pos_x=3 radius=((trunc_i32 (1.5)) as i64) bg=(_qml_parse_color "${()}" ui.color_none), (if ((not ((_qml_dict_get props.ev "poster" "").is_empty))) == true then (ui.Rectangle id="poster" pos_x=9 anchor_vcenter="parent.verticalCenter" width=((trunc_i32 (props.posterW)) as i64) height=((trunc_i32 (((((props.posterW * 1.5)) as f64)) + 0.5)) as i64) radius=3 bg=(_qml_parse_color "${Theme.field}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path="${(if ((not (_qml_dict_get props.ev "poster" "").is_empty)) == true then (App.img (_qml_dict_get props.ev "poster" "") 90) else "")}" fill_mode="crop"]) else (ui.Box width=0 height=0)), ui.Column id="chipCol" pos_x=((trunc_i32 ((((0 + (if (props.width > 0) == true then props.width else 120)) as f64) + 6.0))) as i64) anchor_vcenter="parent.verticalCenter" width=((props.width - props.x) - 4) children=[_cel71, _cel73], _cel75]
+  for _rk in props.children
+    _rkids76.push _rk
+  return (ui.Rectangle id="chip" width=props.width height=((if ((if (props.height > 0) == true then props.height else 24) > (if (props.height > 0) == true then props.height else 24)) == true then (if (props.height > 0) == true then props.height else 24) else (if (props.height > 0) == true then props.height else 24)) + ((if (props.compact) == true then 6 else 10))) radius=6 bg=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.1 * 255.0)) as i64)) else (ui.rgba 255 255 255 ((trunc_i32 (0.05 * 255.0)) as i64))) children=_rkids76 action=props.action)
+
+pub def render -> ui.El
+  return (render_Chip default_Chip_props)
+
+pub struct CalendarViewProps
+  pub mode: String
+  pub anchor: String
+  pub events: json.Json
+  pub range: json.Json
+  pub heading: String
+  pub days: json.Json
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_openTitle: String
+
+pub def default_CalendarView_props -> CalendarViewProps
+  mut _def_p = CalendarViewProps
+    mode: ""
+    anchor: ""
+    events: json.null_val
+    range: json.null_val
+    heading: ""
+    days: json.null_val
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_openTitle: ""
+  _def_p.mode = "week"
+  _def_p.anchor = "${(datetime.now_utc.timestamp_millis)}"
+  _def_p.events = json.null_val
+  mut _qdo2 = do
+    mut _qres0: Dict[String, String] = Dict {}
+    mut _qdn1 = false
+    if (_def_p.mode == "day")
+      if not _qdn1
+        _qres0 = Dict { "from": "${(_def_p.anchor.getFullYear as i64)}", "days": "${1}" }
+        _qdn1 = true
+    if (_def_p.mode == "week")
+      if not _qdn1
+        _qres0 = Dict { "from": "${weekStart _def_p (json.from_str _def_p.anchor)}", "days": "${7}" }
+        _qdn1 = true
+    if (_def_p.mode == "month")
+      if not _qdn1
+        _qres0 = Dict { "from": "${monthGridStart _def_p (json.from_str _def_p.anchor)}", "days": "${42}" }
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = Dict { "from": "${addDays _def_p (json.from_i64 (datetime.now_utc.timestamp_millis)) "${(-7)}"}", "days": "${36}" }
+      _qdn1 = true
+    _qres0
+  _def_p.range = _qdo2
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (_def_p.mode == "day")
+      if not _qdn1
+        _qres0 = Qt.formatDate _def_p.anchor "dddd d MMMM yyyy"
+        _qdn1 = true
+    if (_def_p.mode == "week")
+      mut a = (_def_p.range.get "from")
+      mut b = addDays _def_p a "${6}"
+      if not _qdn1
+        _qres0 = "${Qt.formatDate a "d MMM"} – ${Qt.formatDate b (if ((json.null_val == json.null_val)) == true then "d MMM yyyy" else "d MMM yyyy")}"
+        _qdn1 = true
+    if (_def_p.mode == "month")
+      if not _qdn1
+        _qres0 = Qt.formatDate _def_p.anchor "MMMM yyyy"
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = "Coming up"
+      _qdn1 = true
+    _qres0
+  _def_p.heading = "${_qdo2}"
+  mut _qdo0 = do
+    mut out: Array[String] = []
+    for e in ((if (_def_p.events.is_truthy) == true then _def_p.events else json.empty_arr).items)
+      mut d = dayOf _def_p e
+      mut g = (out.find (fn (x:String) = (x.day == d)))
+      if (not (g.is_truthy))
+        g = (json.from_entries [("day", d), ("items", json.empty_arr)])
+        g
+        out.push g
+      (g.get "items").push e
+    out
+    out
+  _def_p.days = _qdo0
+  _def_p
+
+pub def emit_openTitle props:CalendarViewProps id:i64 -> String
+  base = if (not props.on_openTitle.is_empty) == true then props.on_openTitle else "CalendarView:openTitle"
+  "$base:${id}"
+
+pub def iso inout props:CalendarViewProps d:json.Json=json.null_val -> String
+  return "${(json.null_val.to_str)}-${(_qml_pad_str "${((json.null_val.to_i64) + 1)}" 2 true)}-${(_qml_pad_str (json.null_val.to_str) 2 true)}"
+
+pub def addDays inout props:CalendarViewProps d:json.Json=json.null_val n:String="" -> i64
+  x = (json.null_val as i64)
+  x.setDate "${x.getDate}${n}"
+  return x
+
+pub def weekStart inout props:CalendarViewProps d:json.Json=json.null_val -> i64
+  x = (json.null_val as i64)
+  x.setDate (x.getDate - ((((x.getDay + 6)) % 7)))
+  return x
+
+pub def monthGridStart inout props:CalendarViewProps d:json.Json=json.null_val -> i64
+  return weekStart props (json.from_i64 (json.null_val as i64))
+
+pub def reload inout props:CalendarViewProps -> ()
+  mut r_from = (props.range.get "from")
+  mut to = addDays props (props.range.get "from") ((props.range.get "days").to_str)
+  want = "${iso props r_from}${iso props to}"
+  mut _qcb1 = fn (r)
+    if ((((iso props (props.range.get "from")).to_i64) + ((iso props (addDays props (props.range.get "from") ((props.range.get "days").to_str))).to_i64)) != want)
+      return ()
+    props.events = (if (r.is_truthy) == true then r else json.empty_arr)
+    props.events
+    if (props.mode == "agenda")
+      mut _qcb0 = fn ()
+        today = iso props (json.from_i64 (datetime.now_utc.timestamp_millis))
+        mut i = json.null_val
+        if ((i.to_i64) >= 0)
+          ()
+      ()
+  Async.get App.m "/api/calendar?start=${iso props r_from}&end=${iso props to}" _qcb1
+
+pub def step inout props:CalendarViewProps dir:String="" -> ()
+  if (props.mode == "day")
+    props.anchor = "${addDays props (json.from_str props.anchor) dir}"
+    props.anchor
+  elif (props.mode == "week")
+    props.anchor = "${addDays props (json.from_str props.anchor) "${(7 * (dir.parse[i64] ?? 0))}"}"
+    props.anchor
+  elif (props.mode == "month")
+    props.anchor = "${(props.anchor.getFullYear as i64)}"
+    props.anchor
+
+pub def dayOf inout props:CalendarViewProps e:json.Json=json.null_val -> json.Json
+  return (if (((e.get "all_day").is_truthy)) == true then ((e.get "start").slice 0 10) else (iso props (json.from_i64 ((e.get "start") as i64))))
+
+pub def on inout props:CalendarViewProps day:String="" -> json.Json
+  return json.null_val
+
+pub def dayLabel inout props:CalendarViewProps d:String="" -> String
+  today = iso props (json.from_i64 (datetime.now_utc.timestamp_millis))
+  if (d == today)
+    return "Today"
+  if (d == (iso props (json.from_i64 (addDays props (json.from_i64 (datetime.now_utc.timestamp_millis)) "${1}"))))
+    return "Tomorrow"
+  return Qt.formatDate ("${d}T12:00:00" as i64) "dddd d MMMM"
+
+pub def stateColor inout props:CalendarViewProps s:String="" live:String="" -> bool
+  return (if ((not live.is_empty)) == true then Theme.accentBright else (if ((s == "downloaded")) == true then Theme.good else (if ((s == "missing")) == true then Theme.danger else (if ((s == "airing")) == true then Theme.blue else Theme.fgTertiary))))
+
+pub def stateText inout props:CalendarViewProps s:String="" live:String="" -> String
+  return (if ((not live.is_empty)) == true then "Live now" else (_qml_dict_get (Dict { "downloaded": "On the drive", "missing": "Missing", "upcoming": "Coming", "airing": "On air", "unmonitored": "Not followed" }) s s))
+
+pub def timeOf inout props:CalendarViewProps e:json.Json=json.null_val -> json.Json
+  return (if (((e.get "all_day").is_truthy)) == true then json.null_val else (Qt.formatTime ((e.get "start") as i64) "h:mm AP"))
+
+pub def on_CalendarView_Segmented_onpicked_84 inout props:CalendarViewProps out_in:Array[String]=[] model_in:String="" current_in:bool=false i:json.Json=json.null_val -> ()
+  mut out = out_in
+  mut model = model_in
+  mut current = current_in
+  props.mode = "${["day", "week", "month", "agenda"][(i.to_i64)]}"
+  props.mode
+
+pub def on_CalendarView_GButton_onclicked_89 inout props:CalendarViewProps out_in:Array[String]=[] iconName_in:String="" flat_in:String="" tip_in:String="" -> ()
+  mut out = out_in
+  mut iconName = iconName_in
+  mut flat = flat_in
+  mut tip = tip_in
+  step props "${(-1)}"
+
+pub def on_CalendarView_GButton_onclicked_90 inout props:CalendarViewProps out_in:Array[String]=[] flat_in:String="" tip_in:String="" -> ()
+  mut out = out_in
+  mut flat = flat_in
+  mut tip = tip_in
+  props.anchor = "${(datetime.now_utc.timestamp_millis)}"
+  props.anchor
+
+pub def on_CalendarView_GButton_onclicked_91 inout props:CalendarViewProps out_in:Array[String]=[] iconName_in:String="" flat_in:String="" tip_in:String="" -> ()
+  mut out = out_in
+  mut iconName = iconName_in
+  mut flat = flat_in
+  mut tip = tip_in
+  step props "${1}"
+
+pub def on_CalendarView_ontapped_172 inout props:CalendarViewProps out_in:Array[String]=[] modelData_in:json.Json=json.null_val index_in:i64=0 -> ()
+  mut out = out_in
+  mut modelData = modelData_in
+  mut index = index_in
+  emit_openTitle props (props.modelData.get "title_id")
+
+pub def on_CalendarView_ondoubletapped_237 inout props:CalendarViewProps out_in:Array[String]=[] index_in:i64=0 modelData_in:json.Json=json.null_val day_in:String="" today_in:bool=false -> ()
+  mut out = out_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut day = day_in
+  mut today = today_in
+  props.anchor = day
+  props.anchor
+  props.mode = "day"
+  props.mode
+
+pub def on_CalendarView_ondoubletapped_315 inout props:CalendarViewProps out_in:Array[String]=[] cellW_in:f64=0.0 baseH_in:f64=0.0 index_in:i64=0 modelData_in:json.Json=json.null_val tallest_in:f64=0.0 day_in:String="" inMonth_in:bool=false today_in:bool=false evs_in:json.Json=json.null_val needed_in:f64=0.0 -> ()
+  mut out = out_in
+  mut cellW = cellW_in
+  mut baseH = baseH_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut tallest = tallest_in
+  mut day = day_in
+  mut inMonth = inMonth_in
+  mut today = today_in
+  mut evs = evs_in
+  mut needed = needed_in
+  props.anchor = day
+  props.anchor
+  props.mode = "day"
+  props.mode
+
+pub def on_CalendarView_onneededchanged_296 inout props:CalendarViewProps out_in:Array[String]=[] cellW_in:f64=0.0 baseH_in:f64=0.0 index_in:i64=0 modelData_in:json.Json=json.null_val tallest_in:f64=0.0 day_in:String="" inMonth_in:bool=false today_in:bool=false evs_in:json.Json=json.null_val needed_in:f64=0.0 -> ()
+  mut out = out_in
+  mut cellW = cellW_in
+  mut baseH = baseH_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut tallest = tallest_in
+  mut day = day_in
+  mut inMonth = inMonth_in
+  mut today = today_in
+  mut evs = evs_in
+  mut needed = needed_in
+  ()
+
+pub def on_CalendarView_component_oncompleted_297 inout props:CalendarViewProps out_in:Array[String]=[] cellW_in:f64=0.0 baseH_in:f64=0.0 index_in:i64=0 modelData_in:json.Json=json.null_val tallest_in:f64=0.0 day_in:String="" inMonth_in:bool=false today_in:bool=false evs_in:json.Json=json.null_val needed_in:f64=0.0 -> ()
+  mut out = out_in
+  mut cellW = cellW_in
+  mut baseH = baseH_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut tallest = tallest_in
+  mut day = day_in
+  mut inMonth = inMonth_in
+  mut today = today_in
+  mut evs = evs_in
+  mut needed = needed_in
+  ()
+
+pub def on_CalendarView_onrangechanged_44 inout props:CalendarViewProps out_in:Array[String]=[] -> ()
+  mut out = out_in
+  if ((props.visible and App.m) and App.m.signedIn)
+    reload props
+
+pub def on_CalendarView_onvisiblechanged_45 inout props:CalendarViewProps out_in:Array[String]=[] -> ()
+  mut out = out_in
+  if ((props.visible and App.m) and App.m.signedIn)
+    reload props
+
+pub def render_CalendarView props_in:CalendarViewProps -> ui.El
+  mut props = props_in
+  mut _qdo2 = do
+    mut _qres0: Dict[String, String] = Dict {}
+    mut _qdn1 = false
+    if (props.mode == "day")
+      if not _qdn1
+        _qres0 = Dict { "from": "${(props.anchor.getFullYear as i64)}", "days": "${1}" }
+        _qdn1 = true
+    if (props.mode == "week")
+      if not _qdn1
+        _qres0 = Dict { "from": "${weekStart props (json.from_str props.anchor)}", "days": "${7}" }
+        _qdn1 = true
+    if (props.mode == "month")
+      if not _qdn1
+        _qres0 = Dict { "from": "${monthGridStart props (json.from_str props.anchor)}", "days": "${42}" }
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = Dict { "from": "${addDays props (json.from_i64 (datetime.now_utc.timestamp_millis)) "${(-7)}"}", "days": "${36}" }
+      _qdn1 = true
+    _qres0
+  props.range = _qdo2
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (props.mode == "day")
+      if not _qdn1
+        _qres0 = Qt.formatDate props.anchor "dddd d MMMM yyyy"
+        _qdn1 = true
+    if (props.mode == "week")
+      mut a = (props.range.get "from")
+      b = addDays props a "${6}"
+      if not _qdn1
+        _qres0 = "${Qt.formatDate a "d MMM"} – ${Qt.formatDate b (if ((json.null_val == b.getFullYear)) == true then "d MMM yyyy" else "d MMM yyyy")}"
+        _qdn1 = true
+    if (props.mode == "month")
+      if not _qdn1
+        _qres0 = Qt.formatDate props.anchor "MMMM yyyy"
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = "Coming up"
+      _qdn1 = true
+    _qres0
+  props.heading = "${_qdo2}"
+  mut _qdo0 = do
+    mut out: Array[String] = []
+    for e in ((if (props.events.is_truthy) == true then props.events else json.empty_arr).items)
+      mut d = dayOf props e
+      mut g = (out.find (fn (x:String) = (x.day == d)))
+      if (not (g.is_truthy))
+        g = (json.from_entries [("day", d), ("items", json.empty_arr)])
+        g
+        out.push g
+      (g.get "items").push e
+    out
+    out
+  props.days = _qdo0
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = Segmented.default_Segmented_props
+  _cp0.m = props.m
+  _cp0.model = [Dict { "text": "Day", "tip": "One day" }, Dict { "text": "Week", "tip": "Monday to Sunday" }, Dict { "text": "Month", "tip": "The whole month" }, Dict { "text": "Agenda", "tip": "A list of what's coming, from last week on" }]
+  _cp0.current = (_qml_arr_index_str ["day", "week", "month", "agenda"] props.mode)
+  _cp0.action = "CalendarView:onpicked"
+  _cel1 = Segmented.render_Segmented _cp0
+  mut _cp2 = GButton.default_GButton_props
+  _cp2.m = props.m
+  _cp2.iconName = "go-previous"
+  _cp2.flat = false
+  _cp2.tip = "Back"
+  _cp2.action = "CalendarView:onclicked"
+  _cel3 = GButton.render_GButton _cp2
+  mut _cp4 = GButton.default_GButton_props
+  _cp4.m = props.m
+  _cp4.text = "Today"
+  _cp4.flat = false
+  _cp4.tip = "Back to today"
+  _cp4.action = "CalendarView:onclicked"
+  _cel5 = GButton.render_GButton _cp4
+  mut _cp6 = GButton.default_GButton_props
+  _cp6.m = props.m
+  _cp6.iconName = "go-next"
+  _cp6.flat = false
+  _cp6.tip = "On"
+  _cp6.action = "CalendarView:onclicked"
+  _cel7 = GButton.render_GButton _cp6
+  mut _cp8 = GLabel.default_GLabel_props
+  _cp8.m = props.m
+  _cp8.height = Theme.controlHeight
+  _cp8.leftPadding = 6
+  _cp8.rightPadding = 18
+  _cp8.text = props.heading
+  _cp8.verticalAlignment = "AlignVCenter"
+  _cp8.elide = "none"
+  _cel9 = GLabel.render_GLabel _cp8
+  mut _rep10: Array[ui.El] = []
+  mut _ridx11: i64 = 0
+  for _rmd12 in [["downloaded", "On the drive"], ["missing", "Missing"], ["upcoming", "Coming"], ["airing", "On air"]]
+    mut modelData = _rmd12
+    mut index = _ridx11
+    _ridx11 += 1
+    mut _cp13 = GLabel.default_GLabel_props
+    _cp13.m = props.m
+    _cp13.text = ((modelData.at (1)).to_str)
+    _cp13.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+    _cp13.elide = "none"
+    _cel14 = GLabel.render_GLabel _cp13
+    _rep10.push (ui.Row spacing=5 anchor_vcenter="parent.verticalCenter" children=[ui.Rectangle width=9 height=9 radius=((trunc_i32 (4.5)) as i64) bg=(_qml_parse_color ((stateColor props ((modelData.at (0)).to_str) "${false}").to_str) ui.color_none) anchor_vcenter="parent.verticalCenter", _cel14])
+  mut _cp15 = GLabel.default_GLabel_props
+  _cp15.m = props.m
+  _cp15.width = props.width
+  _cp15.text = ((modelData.get "title").to_str)
+  _cel16 = GLabel.render_GLabel _cp15
+  mut _cp17 = GLabel.default_GLabel_props
+  _cp17.m = props.m
+  _cp17.width = props.width
+  _cp17.text = ((modelData.get "subtitle").to_str)
+  _cp17.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel18 = GLabel.render_GLabel _cp17
+  mut _cp19 = GLabel.default_GLabel_props
+  _cp19.m = props.m
+  _cp19.text = (if ((timeOf props modelData).is_truthy) == true then ((timeOf props modelData).to_str) else "All day")
+  mut _cel20 = GLabel.render_GLabel _cp19
+  if _cp19.visible
+    _cel20.anchor_right = "parent.right"
+  mut _cp21 = GLabel.default_GLabel_props
+  _cp21.m = props.m
+  _cp21.text = ((stateText props ((modelData.get "status").to_str) ((modelData.get "live").to_str)).to_str)
+  _cp21.color = (_qml_parse_color ((stateColor props ((modelData.get "status").to_str) ((modelData.get "live").to_str)).to_str) ui.color_none)
+  mut _cel22 = GLabel.render_GLabel _cp21
+  if _cp21.visible
+    _cel22.anchor_right = "parent.right"
+  mut _cp23 = KineticWheel.default_KineticWheel_props
+  _cp23.m = props.m
+  _cp23.anchors_fill = "dayList"
+  _cp23.flickable = ""
+  _cp23.notch = 100
+  _cp23.visible = true
+  mut _cel24 = KineticWheel.render_KineticWheel _cp23
+  if _cp23.visible
+    _cel24.anchors_fill = "dayList"
+  mut _cp25 = GLabel.default_GLabel_props
+  _cp25.m = props.m
+  _cp25.anchors_center_in = "parent"
+  _cp25.visible = (((props.mode == "day") and ((props.events.to_str) != "")) and (0 == 0))
+  _cp25.text = "Nothing on this day."
+  _cp25.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel26 = GLabel.render_GLabel _cp25
+  if _cp25.visible
+    _cel26.anchors_center_in = "parent"
+  mut _rep27: Array[ui.El] = []
+  for _cidx28 in 0..((if ((props.mode == "week")) == true then 7 else 0))
+    mut index = _cidx28
+    mut modelData = json.from_i64 _cidx28
+    mut day = ((addDays props (props.range.get "from") "${index}").to_str)
+    mut today = ((iso props (json.from_str day)) == (iso props (json.from_i64 (datetime.now_utc.timestamp_millis))))
+    mut _cp29 = GLabel.default_GLabel_props
+    _cp29.m = props.m
+    _cp29.text = (((Qt.formatDate (props.parent.get "day") "ddd").to_str).to_upper)
+    _cp29.color = (_qml_parse_color "${(if (((props.parent.get "today").is_truthy)) == true then Theme.accentBright else Theme.fgSecondary)}" ui.color_none)
+    _cel30 = GLabel.render_GLabel _cp29
+    mut _cp31 = GLabel.default_GLabel_props
+    _cp31.m = props.m
+    _cp31.text = (json.null_val.to_str)
+    _cp31.color = (_qml_parse_color "${(if (((props.parent.get "today").is_truthy)) == true then Theme.accentBright else Theme.fg)}" ui.color_none)
+    _cel32 = GLabel.render_GLabel _cp31
+    mut _cp33 = default_Chip_props
+    _cp33.m = props.m
+    _cp33.ev = modelData
+    mut ev = modelData
+    _cp33.width = (if (props.width > 0) == true then props.width else 120)
+    _cel34 = render_Chip _cp33
+    mut _cp35 = KineticWheel.default_KineticWheel_props
+    _cp35.m = props.m
+    _cp35.anchors_fill = "wList"
+    _cp35.flickable = ""
+    _cp35.notch = 60
+    mut _cel36 = KineticWheel.render_KineticWheel _cp35
+    if _cp35.visible
+      _cel36.anchors_fill = "wList"
+    _rep27.push (ui.Rectangle width=((((if (props.width > 0) == true then props.width else 120) - 36)) / 7) height=(if (props.height > 0) == true then props.height else 24) radius=10 bg=(if (today) == true then (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.12 * 255.0)) as i64)) else Theme.card) has_border=true border_width=(if (today) == true then 1 else 0) border=(ui.rgba ((trunc_i32 (0.88 * 255.0)) as i64) ((trunc_i32 (0.14 * 255.0)) as i64) ((trunc_i32 (0.25 * 255.0)) as i64) ((trunc_i32 (0.5 * 255.0)) as i64)) children=[ui.Column id="wHead" pos_x=10 pos_y=8 children=[_cel30, _cel32], ui.ListView id="wList" anchor_top="wHead.bottom" margin_top=8 anchor_bottom="parent.bottom" margin_bottom=6 pos_x=6 width=(props.width - 12) clip=true spacing=4 children=[_cel34], _cel36, ui.MouseArea action="CalendarView:ondoubletapped"])
+  mut cellW = ((((((if (props.width > 0) == true then props.width else 120) - 24)) / 7)) as f64)
+  mut baseH = (if ((((trunc_i32 (((((90 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) > (((((if (props.height > 0) == true then props.height else 24) - 30)) / 6) as f64)) == true then (((trunc_i32 (((((90 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) else (((((if (props.height > 0) == true then props.height else 24) - 30)) / 6) as f64))
+  mut _rep37: Array[ui.El] = []
+  mut _ridx38: i64 = 0
+  for _rmd39 in (["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map (fn (_rmds:String) = json.from_str _rmds))
+    mut modelData = _rmd39
+    mut index = _ridx38
+    _ridx38 += 1
+    mut _cp40 = GLabel.default_GLabel_props
+    _cp40.m = props.m
+    _cp40.width = ((trunc_i32 (cellW)) as i64)
+    _cp40.text = (modelData.to_str)
+    _cp40.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+    _cp40.horizontalAlignment = "AlignHCenter"
+    _cel41 = GLabel.render_GLabel _cp40
+    _rep37.push _cel41
+  mut _rep42: Array[ui.El] = []
+  for _cidx43 in 0..((if ((props.mode == "month")) == true then 6 else 0))
+    mut index = _cidx43
+    mut modelData = json.from_i64 _cidx43
+    mut tallest = ((0) as f64)
+    mut _rep44: Array[ui.El] = []
+    _smd45 = modelData
+    for _cidx46 in 0..(7)
+      mut index = _cidx46
+      mut modelData = json.from_i64 _cidx46
+      mut day = ((addDays props (props.range.get "from") "${((index * 7) + index)}").to_str)
+      mut inMonth = (day.getMonth == props.anchor.getMonth)
+      mut today = ((iso props (json.from_str day)) == (iso props (json.from_i64 (datetime.now_utc.timestamp_millis))))
+      mut evs = on props (iso props (json.from_str day))
+      mut needed = ((((if (props.height > 0) == true then props.height else 24) + 30)) as f64)
+      mut _cp47 = GLabel.default_GLabel_props
+      _cp47.m = props.m
+      _cp47.x = 8
+      _cp47.y = 5
+      _cp47.text = day.getDate
+      _cp47.color = (_qml_parse_color "${(if (today) == true then Theme.accentBright else (if (inMonth) == true then Theme.fg else Theme.fgTertiary))}" ui.color_none)
+      mut _cel48 = GLabel.render_GLabel _cp47
+      if _cp47.visible
+        _cel48.pos_x = 8
+        _cel48.pos_y = 5
+      mut _rep49: Array[ui.El] = []
+      _smd50 = modelData
+      mut _ridx51: i64 = 0
+      for _rmd52 in ((props.parent.get "evs").items)
+        mut modelData = _rmd52
+        mut index = _ridx51
+        _ridx51 += 1
+        mut _cp53 = default_Chip_props
+        _cp53.m = props.m
+        _cp53.ev = modelData
+        mut ev = modelData
+        _cp53.compact = true
+        mut compact = true
+        _cp53.width = (if (props.width > 0) == true then props.width else 120)
+        _cel54 = render_Chip _cp53
+        _rep49.push _cel54
+      mut modelData = _smd50
+      _rep44.push (ui.Rectangle action="CalendarView:component_oncompleted" width=((trunc_i32 (cellW)) as i64) height=(if (props.height > 0) == true then props.height else 24) radius=8 bg=(if (today) == true then (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.14 * 255.0)) as i64)) else (if (inMonth) == true then Theme.card else (ui.rgba 255 255 255 ((trunc_i32 (0.015 * 255.0)) as i64)))) has_border=true border_width=(if (today) == true then 1 else 0) border=(ui.rgba ((trunc_i32 (0.88 * 255.0)) as i64) ((trunc_i32 (0.14 * 255.0)) as i64) ((trunc_i32 (0.25 * 255.0)) as i64) ((trunc_i32 (0.5 * 255.0)) as i64)) children=[_cel48, ui.Column id="chips" pos_x=4 pos_y=24 width=(props.width - 8) spacing=2 children=[ui.Column children=_rep49], ui.MouseArea action="CalendarView:ondoubletapped"])
+    mut modelData = _smd45
+    _rep42.push (ui.Row id="weekRow" spacing=4 height=((trunc_i32 ((if (baseH > tallest) == true then baseH else tallest))) as i64) children=[ui.Column children=_rep44])
+  mut _cp55 = KineticWheel.default_KineticWheel_props
+  _cp55.m = props.m
+  _cp55.anchors_fill = "monthFlick"
+  _cp55.flickable = ""
+  _cp55.notch = 80
+  mut _cel56 = KineticWheel.render_KineticWheel _cp55
+  if _cp55.visible
+    _cel56.anchors_fill = "monthFlick"
+  mut _cp57 = GLabel.default_GLabel_props
+  _cp57.m = props.m
+  _cp57.text = ((dayLabel props ((modelData.get "day").to_str)).to_str)
+  _cp57.color = (_qml_parse_color "${(if ((((modelData.get "day").to_str) == (iso props (json.from_i64 (datetime.now_utc.timestamp_millis))))) == true then Theme.accentBright else Theme.fg)}" ui.color_none)
+  _cel58 = GLabel.render_GLabel _cp57
+  mut _rep59: Array[ui.El] = []
+  _smd60 = modelData
+  mut _ridx61: i64 = 0
+  for _rmd62 in ((modelData.get "items").items)
+    mut modelData = _rmd62
+    mut index = _ridx61
+    _ridx61 += 1
+    mut _cp63 = default_Chip_props
+    _cp63.m = props.m
+    _cp63.ev = modelData
+    mut ev = modelData
+    _cp63.width = props.width
+    _cp63.height = ((trunc_i32 (((((46 * Theme.pt)) as f64)) + 0.5)) as i64)
+    _cel64 = render_Chip _cp63
+    _rep59.push _cel64
+  mut modelData = _smd60
+  mut _cp65 = KineticWheel.default_KineticWheel_props
+  _cp65.m = props.m
+  _cp65.anchors_fill = "agenda"
+  _cp65.flickable = ""
+  _cp65.notch = 120
+  _cp65.visible = true
+  mut _cel66 = KineticWheel.render_KineticWheel _cp65
+  if _cp65.visible
+    _cel66.anchors_fill = "agenda"
+  mut _cp67 = BusyDots.default_BusyDots_props
+  _cp67.m = props.m
+  _cp67.anchors_center_in = "parent"
+  _cp67.running = ((props.events.to_str) == "")
+  mut _cel68 = BusyDots.render_BusyDots _cp67
+  if _cp67.visible
+    _cel68.anchors_center_in = "parent"
+  mut _rkids69: Array[ui.El] = [ui.Flow id="bar" spacing=10 children=[_cel1, (if ((props.mode != "agenda")) == true then (ui.Row spacing=6 children=[_cel3, _cel5, _cel7]) else (ui.Box width=0 height=0)), _cel9, ui.Row height=Theme.controlHeight spacing=14 children=[ui.Column children=_rep10]], ui.Box id="body" anchor_top="bar.bottom" margin_top=14 anchor_bottom="parent.bottom" anchor_left="parent.left" anchor_right="parent.right" children=[(if ((props.mode == "day")) == true then (ui.ListView id="dayList" anchors_fill="parent" clip=true spacing=8 children=[ui.Rectangle width=((if (props.width > 0) == true then props.width else 120) - 48) height=((trunc_i32 (((((84 * Theme.pt)) as f64)) + 0.5)) as i64) radius=12 bg=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.07 * 255.0)) as i64)) else Theme.card) children=[ui.MouseArea id="dHover", ui.MouseArea action="CalendarView:ontapped", ui.Rectangle width=4 height=(props.height - 20) pos_y=10 pos_x=8 radius=2 bg=(_qml_parse_color ((stateColor props ((modelData.get "status").to_str) ((modelData.get "live").to_str)).to_str) ui.color_none), ui.Rectangle id="dArt" pos_x=22 anchor_vcenter="parent.verticalCenter" width=((trunc_i32 (((((44 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 ((((props.width as f64) * 1.5)) + 0.5)) as i64) radius=6 bg=(_qml_parse_color "${Theme.field}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path=((App.img (modelData.get "poster") 185).to_str) fill_mode="crop"], ui.Column anchor_left="dArt.right" margin_left=16 anchor_right="dWhen.left" margin_right=12 anchor_vcenter="parent.verticalCenter" spacing=3 children=[_cel16, _cel18], ui.Column id="dWhen" anchor_right="parent.right" margin_right=18 anchor_vcenter="parent.verticalCenter" children=[_cel20, _cel22]]]) else (ui.Box width=0 height=0)), _cel24, _cel26, (if ((props.mode == "week")) == true then (ui.Row id="week" pos_x=24 width=(props.width - 48) height=(props.height - 16) spacing=6 children=[ui.Column children=_rep27]) else (ui.Box width=0 height=0)), (if ((props.mode == "month")) == true then (ui.Column id="month" pos_x=24 width=(props.width - 48) height=(props.height - 16) spacing=4 children=[ui.Row spacing=4 children=[ui.Column children=_rep37], ui.Box width=props.width height=(props.height - 24) children=[ui.ScrollView id="monthFlick" anchors_fill="parent" clip=true children=[ui.Column id="weeks" width=props.width spacing=4 children=[ui.Column children=_rep42]], _cel56]]) else (ui.Box width=0 height=0)), (if ((props.mode == "agenda")) == true then (ui.ListView id="agenda" anchors_fill="parent" clip=true spacing=18 children=[ui.Column width=((if (props.width > 0) == true then props.width else 120) - 48) spacing=6 children=[_cel58, ui.Column children=_rep59]]) else (ui.Box width=0 height=0)), _cel66], _cel68]
+  for _rk in props.children
+    _rkids69.push _rk
+  return (ui.Box id="cv" action="CalendarView:onvisiblechanged" children=_rkids69)
+
+pub def render -> ui.El
+  return (render_CalendarView default_CalendarView_props)

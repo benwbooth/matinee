@@ -1,0 +1,1589 @@
+## Auto-ported QML Component `TitleView` from TitleView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import datetime
+import App
+import Async
+import Theme
+import Sheet
+import PushButton
+import GLabel
+import GButton
+import GTip
+import KineticWheel
+import RowArrows
+import GCombo
+import EpisodeRow
+import StreamsPanel
+import BusyDots
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_dict_to_json d:Dict[String, String] -> json.Json
+  mut pairs: Array[(String, json.Json)] = []
+  for (k, v) in d
+    pairs.push (k, json.from_str v)
+  return json.from_entries pairs
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+pub def _qml_hex_digit n:i64 -> String
+  v = n & 15
+  if v < 10
+    return str_from_byte (48 + v)
+  return str_from_byte (87 + v)
+
+pub def _qml_hex_pair b:i64 -> String
+  v = if b < 0 then 0 else (if b > 255 then 255 else b)
+  return "${_qml_hex_digit (v >> 4)}${_qml_hex_digit (v & 15)}"
+
+pub def _qml_color_hex c:ui.Color -> String
+  return "#${_qml_hex_pair c.r}${_qml_hex_pair c.g}${_qml_hex_pair c.b}"
+
+pub def _qml_char_at s:String idx:i64 -> String
+  if idx < 0 or idx >= s.length
+    return ""
+  b0 = str_byte_at s idx
+  mut w: i64 = 1
+  if b0 >= 240
+    w = 4
+  elif b0 >= 224
+    w = 3
+  elif b0 >= 192
+    w = 2
+  mut en = idx + w
+  if en > s.length
+    en = s.length
+  return s[idx:en]
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct TitleViewProps
+  pub titleId: i64
+  pub detail: json.Json
+  pub about: json.Json
+  pub season: i64
+  pub autoStream: bool
+  pub grownUp: bool
+  pub sidePanel: bool
+  pub panelWidth: i64
+  pub streamEpisode: json.Json
+  pub streamNext: json.Json
+  pub upNextEpisode: json.Json
+  pub streamTarget: json.Json
+  pub restoreSeason: i64
+  pub allWatched: bool
+  pub seasonWatched: bool
+  pub card: json.Json
+  pub isShow: bool
+  pub seasons: json.Json
+  pub episodes: json.Json
+  pub nextEpisode: json.Json
+  pub hasFile: bool
+  pub playText: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_play: String
+  pub on_back: String
+  pub on_sources: String
+
+pub def default_TitleView_props -> TitleViewProps
+  mut _def_p = TitleViewProps
+    titleId: 0
+    detail: json.null_val
+    about: json.null_val
+    season: 0
+    autoStream: false
+    grownUp: false
+    sidePanel: false
+    panelWidth: 0
+    streamEpisode: json.null_val
+    streamNext: json.null_val
+    upNextEpisode: json.null_val
+    streamTarget: json.null_val
+    restoreSeason: 0
+    allWatched: false
+    seasonWatched: false
+    card: json.null_val
+    isShow: false
+    seasons: json.null_val
+    episodes: json.null_val
+    nextEpisode: json.null_val
+    hasFile: false
+    playText: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_play: ""
+    on_back: ""
+    on_sources: ""
+  _def_p.titleId = 0
+  _def_p.detail = json.null_val
+  _def_p.about = json.null_val
+  _def_p.season = (-1)
+  _def_p.autoStream = false
+  _def_p.grownUp = ((App.role == "owner") or (App.role == "adult"))
+  _def_p.sidePanel = (_def_p.grownUp and (_def_p.width >= 940))
+  _def_p.panelWidth = ((trunc_i32 ((if (_def_p.sidePanel) == true then (((trunc_i32 (((if (420.0 < ((_def_p.width as f64) * 0.36)) == true then 420.0 else ((_def_p.width as f64) * 0.36))) + 0.5)) as i64) as f64) else 0.0))) as i64)
+  _def_p.streamEpisode = json.null_val
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (_def_p.detail.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    today = (datetime.now_utc.timestamp_millis).toISOString[0:10]
+    mut aired = (json.from_array (((((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = ((((e.get "season").to_i64) > 0) and (((not ((e.get "air_date").is_truthy)) or (((e.get "air_date").to_i64) <= today)))))))
+    if not _qdn1
+      _qres0 = (if ((if ((if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (aired.at ((aired.length - 1)))).is_truthy) == true then (if ((if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (aired.at ((aired.length - 1)))) else json.null_val)
+      _qdn1 = true
+    _qres0
+  _def_p.streamNext = _qdo2
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (_def_p.detail.is_truthy)) or (not _def_p.isShow))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) > 0))))
+    mut inProg = ((((eps).items).find (fn (e) = ((((e.get "position").to_i64) > 0) and (not ((e.get "played").is_truthy))))) ?? json.null_val)
+    if (inProg.is_truthy)
+      if not _qdn1
+        _qres0 = inProg
+        _qdn1 = true
+    mut lastWatched = (-1)
+    mut i = 0
+    while (i < eps.length)
+      if (((eps.at (i)).get "played").is_truthy)
+        lastWatched = i
+        lastWatched
+      i += 1
+    mut i = (lastWatched + 1)
+    while (i < eps.length)
+      if (not (((eps.at (i)).get "played").is_truthy))
+        if not _qdn1
+          _qres0 = (eps.at (i))
+          _qdn1 = true
+      i += 1
+    if not _qdn1
+      _qres0 = (if (((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val) else json.null_val)
+      _qdn1 = true
+    _qres0
+  _def_p.upNextEpisode = _qdo2
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (_def_p.detail.is_truthy)) or (not _def_p.grownUp))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    if (not _def_p.isShow)
+      if not _qdn1
+        _qres0 = Dict { "title_id": "${_def_p.titleId}", "label": "${((_def_p.card.get "title").to_str)}${((if (((_def_p.card.get "year").is_truthy)) == true then " (${((_def_p.card.get "year").to_str)})" else ""))}", "onDrive": "${_def_p.hasFile}", "file": "${((((_def_p.detail.is_truthy) and ((((((if ((_def_p.detail.get "files").is_truthy) == true then (_def_p.detail.get "files") else json.empty_arr))).items).find (fn (f) = (f.get "present"))) ?? json.null_val))) or (not "".is_empty))}" }
+        _qdn1 = true
+    mut onDrive = (if (((_def_p.nextEpisode.is_truthy) and (((((_def_p.nextEpisode.get "position").to_i64) > 0) or (not ((_def_p.nextEpisode.get "played").is_truthy)))))) == true then _def_p.nextEpisode else json.null_val)
+    mut e = (if ((if (_def_p.streamEpisode.is_truthy) == true then _def_p.streamEpisode else onDrive).is_truthy) == true then (if (_def_p.streamEpisode.is_truthy) == true then _def_p.streamEpisode else onDrive) else _def_p.streamNext)
+    if (not (e.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (json.from_entries [("title_id", (json.from_i64 _def_p.titleId)), ("episode_id", (e.get "id")), ("label", (json.from_str ("${((App.episodeCode (e.get "season") (e.get "number")).to_str)}${((if (((e.get "name").is_truthy)) == true then " · ${((e.get "name").to_str)}" else ""))}"))), ("onDrive", (json.from_bool ((((e.get "file").is_truthy)) and ((((e.get "file").get "present").is_truthy) != false)))), ("file", (if ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false))) == true then (e.get "file") else json.null_val))])
+      _qdn1 = true
+    _qres0
+  _def_p.streamTarget = _qdo2
+  _def_p.restoreSeason = (-1)
+  mut _qdo2 = do
+    mut _qres0: bool = false
+    mut _qdn1 = false
+    if (not (_def_p.detail.is_truthy))
+      if not _qdn1
+        _qres0 = false
+        _qdn1 = true
+    if (not _def_p.isShow)
+      if not _qdn1
+        _qres0 = (((_def_p.detail.get "played").is_truthy) == true)
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) > 0))))
+    if not _qdn1
+      _qres0 = ((eps.length > 0) and ((((eps).items).all (fn (e) = (e.get "played"))).is_truthy))
+      _qdn1 = true
+    _qres0
+  _def_p.allWatched = _qdo2
+  _def_p.seasonWatched = ((_def_p.episodes.length > 0) and ((((_def_p.episodes).items).all (fn (e) = (e.get "played"))).is_truthy))
+  _def_p.card = (if ((_def_p.detail.is_truthy)) == true then (_def_p.detail.get "card") else (_qml_dict_to_json (Dict {})))
+  _def_p.isShow = (((_def_p.detail.to_str) != "") and (((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr)).length > 0))
+  mut _qdo2 = do
+    mut _qres0: Array[String] = []
+    mut _qdn1 = false
+    if (not (_def_p.detail.is_truthy))
+      if not _qdn1
+        _qres0 = []
+        _qdn1 = true
+    mut s: Array[String] = []
+    for e in ((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr).items)
+      if ((_qml_arr_index_str s ((e.get "season").to_str)) < 0)
+        s.push (e.get "season")
+    s
+    if not _qdn1
+      _qres0 = s
+      _qdn1 = true
+    _qres0
+  _def_p.seasons = _qdo2
+  _def_p.episodes = (if ((_def_p.detail.is_truthy)) == true then (json.from_array (((((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) == _def_p.season)))) else json.empty_arr)
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (_def_p.detail.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((_def_p.detail.get "episodes").is_truthy) == true then (_def_p.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false)) and (((e.get "season").to_i64) > 0)))))
+    if not _qdn1
+      _qres0 = (if ((if ((if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (eps.at ((eps.length - 1)))).is_truthy) == true then (if ((if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (eps.at ((eps.length - 1)))) else json.null_val)
+      _qdn1 = true
+    _qres0
+  _def_p.nextEpisode = _qdo2
+  _def_p.hasFile = ((((_def_p.detail.is_truthy) and (((((if ((_def_p.detail.get "files").is_truthy) == true then (_def_p.detail.get "files") else json.empty_arr))).items).any (fn (f) = (f.get "present"))))) or ((_def_p.nextEpisode.to_str) != ""))
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if _def_p.isShow
+      if (not (_def_p.nextEpisode.is_truthy))
+        if not _qdn1
+          _qres0 = "Play"
+          _qdn1 = true
+      mut code = App.episodeCode (_def_p.nextEpisode.get "season") (_def_p.nextEpisode.get "number")
+      if not _qdn1
+        _qres0 = "${((if ((((_def_p.nextEpisode.get "position").to_i64) > 0)) == true then "Resume " else "Play "))}${(code.to_str)}"
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (if (((_def_p.detail.is_truthy) and (((_def_p.detail.get "position").to_i64) > 0))) == true then "Resume" else "Play")
+      _qdn1 = true
+    _qres0
+  _def_p.playText = "${_qdo2}"
+  _def_p
+
+pub def emit_play props:TitleViewProps req:json.Json -> String
+  base = if (not props.on_play.is_empty) == true then props.on_play else "TitleView:play"
+  "$base:${req}"
+
+pub def emit_back props:TitleViewProps -> String
+  if not props.on_back.is_empty
+    return props.on_back
+  "TitleView:back"
+
+pub def emit_sources props:TitleViewProps target:json.Json -> String
+  base = if (not props.on_sources.is_empty) == true then props.on_sources else "TitleView:sources"
+  "$base:${target}"
+
+pub def load inout props:TitleViewProps -> ()
+  props.detail = json.null_val
+  props.detail
+  props.about = json.null_val
+  props.about
+  if (props.titleId != 0)
+    aid = props.titleId
+    mut _qcb0 = fn (a)
+      if (aid == props.titleId)
+        props.about = a
+        props.about
+    mut _qcb1 = fn ()
+      ()
+    Async.get App.m "/api/titles/${aid}/about" _qcb0 _qcb1
+  props.streamEpisode = json.null_val
+  props.streamEpisode
+  if (not (props.titleId != 0))
+    return ()
+  id = props.titleId
+  mut _qcb2 = fn (d)
+    if (id != props.titleId)
+      return ()
+    props.detail = d
+    props.detail
+    mut eps = (if ((d.get "episodes").is_truthy) == true then (d.get "episodes") else json.empty_arr)
+    mut there = (json.from_array (((eps).items).filter (fn (e) = ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false)) and (((e.get "season").to_i64) > 0)))))
+    mut next = (if (((((there).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val).is_truthy) == true then ((((there).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val) else (there.at ((there.length - 1))))
+    if ((props.restoreSeason != (-1)) and ((str_index_of (props.seasons.to_str) "${props.restoreSeason}") >= 0))
+      props.season = props.restoreSeason
+      props.season
+    else
+      props.season = ((if ((next.is_truthy)) == true then (next.get "season") else ((if ((props.seasons.length != 0)) == true then (props.seasons.at (0)) else (json.from_i64 (-1))))).to_i64)
+      props.season
+    props.restoreSeason = (-1)
+    props.restoreSeason
+    if ((props.autoStream and ((((d.get "card").get "kind").to_str) == "movie")) and props.grownUp)
+      props.autoStream = false
+      props.autoStream
+      streamMovie props
+  Async.get App.m "/api/titles/${id}" _qcb2
+
+pub def refresh inout props:TitleViewProps -> ()
+  if ((not (props.titleId != 0)) or (not (props.detail.is_truthy)))
+    return ()
+  id = props.titleId
+  mut _qcb0 = fn (d)
+    if (id == props.titleId)
+      props.detail = d
+      props.detail
+  mut _qcb1 = fn ()
+    ()
+  Async.get App.m "/api/titles/${id}" _qcb0 _qcb1
+
+pub def manageEpisode inout props:TitleViewProps e:json.Json=json.null_val action:String="" -> ()
+  mut code = (if ((e.is_truthy)) == true then (App.episodeCode (e.get "season") (e.get "number")) else (json.from_str ((if ((props.card.get "title").is_truthy) == true then ((props.card.get "title").to_str) else ""))))
+  if (action == "search")
+    App.toast "Searching for ${(code.to_str)}…"
+    mut _qcb0 = fn (r)
+      if ((r.get "took").is_truthy)
+        App.toast "${(code.to_str)}: downloading ${((r.get "took").to_str)}"
+        App.downloadsOpen
+      else
+        App.toast "${(code.to_str)}: ${((r.get "message").to_str)}"
+      refresh props
+    Async.send App.m "POST" "/api/acquire/search-now" (Dict { "title_id": "${props.titleId}", "episode_ids": "${(if ((e.is_truthy)) == true then [(e.get "id")] else [])}" }) _qcb0 (fn (err) = App.toast "${(code.to_str)}: the search failed: ${(err.to_str)}" true)
+    return ()
+  ()
+  ()
+  ()
+
+pub def mark inout props:TitleViewProps body:String="" -> ()
+  Async.send App.m "POST" "/api/watched" body (fn () = refresh props)
+
+pub def streamMovie inout props:TitleViewProps -> ()
+  if ((not (props.detail.is_truthy)) or props.sidePanel)
+    return ()
+  _ = emit_sources props (Dict { "title_id": "${props.titleId}", "label": "${((props.card.get "title").to_str)}${((if (((props.card.get "year").is_truthy)) == true then " (${((props.card.get "year").to_str)})" else ""))}", "onDrive": "${props.hasFile}", "file": "${((((props.detail.is_truthy) and ((((((if ((props.detail.get "files").is_truthy) == true then (props.detail.get "files") else json.empty_arr))).items).find (fn (f) = (f.get "present"))) ?? json.null_val))) or (not "".is_empty))}" })
+  ()
+
+pub def add inout props:TitleViewProps -> ()
+  mut _qcb0 = fn ()
+    App.toast (if ((App.role == "owner")) == true then "Added: Matinee is looking for it." else "Asked.")
+    load props
+  Async.send App.m "POST" "/api/requests" (Dict { "title_id": "${props.titleId}" }) _qcb0
+
+pub def playMain inout props:TitleViewProps -> ()
+  if (props.isShow and (props.nextEpisode.is_truthy))
+    _ = emit_play props (json.from_entries [("episode_id", (props.nextEpisode.get "id")), ("title_id", (json.from_i64 props.titleId))])
+    ()
+  elif (not props.isShow)
+    _ = emit_play props (Dict { "title_id": "${props.titleId}" })
+    ()
+
+pub def on_TitleView_onWatchRevChanged inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  refresh props
+
+pub def on_TitleView_PushButton_onclicked_116 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  ()
+
+pub def on_TitleView_PushButton_onclicked_120 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" primary_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut primary = primary_in
+  mut e = ep
+  replace = replace
+  code = name
+  ()
+  mut body = (if ((e.is_truthy)) == true then (json.from_entries [("episode_id", (e.get "id")), ("blocklist", (json.from_bool replace)), ("search", (json.from_bool replace))]) else (_qml_dict_to_json (Dict { "title_id": "${props.titleId}", "blocklist": "${replace}", "search": "${replace}" })))
+  mut _qcb0 = fn (r)
+    App.toast "${code}: ${((r.get "message").to_str)}"
+    if replace
+      App.downloadsOpen
+    refresh props
+  Async.send App.m "POST" "/api/acquire/delete-file" body _qcb0 (fn (err) = App.toast err true)
+
+pub def on_TitleView_PushButton_onclicked_267 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" primary_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut primary = primary_in
+  mut tip = tip_in
+  playMain props
+
+pub def on_TitleView_PushButton_onclicked_273 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tip = tip_in
+  emit_play props (Dict { "title_id": "${props.titleId}", "start": "${0}" })
+
+pub def on_TitleView_PushButton_onclicked_280 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" primary_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut primary = primary_in
+  mut tip = tip_in
+  streamMovie props
+
+pub def on_TitleView_PushButton_onclicked_287 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tip = tip_in
+  mark props "${Dict { "title_id": "${props.titleId}", "played": "${(not props.allWatched)}" }}"
+
+pub def on_TitleView_PushButton_onclicked_293 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tip = tip_in
+  add props
+
+pub def on_TitleView_PushButton_onclicked_299 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tip = tip_in
+  manageEpisode props props.upNextEpisode "search"
+
+pub def on_TitleView_PushButton_onclicked_305 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tip = tip_in
+  manageEpisode props json.null_val "search"
+
+pub def on_TitleView_GButton_onclicked_316 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" flat_in:String="" iconName_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut flat = flat_in
+  mut iconName = iconName_in
+  mut tip = tip_in
+  movieMenu.openBelow ""
+
+pub def on_TitleView_onclicked_358 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" index_in:i64=0 modelData_in:json.Json=json.null_val tone_in:ui.Color=ui.color_none -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut tone = tone_in
+  if ((modelData.get "url").is_truthy)
+    ()
+
+pub def on_TitleView_GButton_onclicked_394 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" tint_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut tint = tint_in
+  mut tip = tip_in
+  ()
+
+pub def on_TitleView_ontapped_480 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:Array[String]=[] ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  App.keyGuide (if (((str_index_of ((props.about.get "missing_keys").to_str) "tmdb") >= 0)) == true then "tmdb" else "omdb") (fn () = load props)
+
+pub def on_TitleView_GCombo_onactivated_493 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val model_in:String="" tip_in:String="" i:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut model = model_in
+  mut tip = tip_in
+  props.season = ((props.seasons.at (i)).to_i64)
+  props.season
+
+pub def on_TitleView_PushButton_onclicked_499 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut tip = tip_in
+  mark props "${Dict { "title_id": "${props.titleId}", "season": "${props.season}", "played": "${(not props.seasonWatched)}" }}"
+
+pub def on_TitleView_EpisodeRow_onplay_512 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  emit_play props (json.from_entries [("episode_id", (e.get "id")), ("title_id", (json.from_i64 props.titleId))])
+
+pub def on_TitleView_EpisodeRow_onplayfromstart_513 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  emit_play props (json.from_entries [("episode_id", (e.get "id")), ("title_id", (json.from_i64 props.titleId)), ("start", (json.from_i64 0))])
+
+pub def on_TitleView_EpisodeRow_onmanage_518 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" action:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  manageEpisode props e (action.to_str)
+
+pub def on_TitleView_EpisodeRow_onmark_519 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" played:json.Json=json.null_val upTo:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  mark props ((json.from_entries [("episode_id", (e.get "id")), ("played", played), ("up_to", upTo)]).to_str)
+
+pub def on_TitleView_EpisodeRow_onpicked_521 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  if props.sidePanel
+    props.streamEpisode = e
+    props.streamEpisode
+  elif (((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false))
+    emit_play props (json.from_entries [("episode_id", (e.get "id")), ("title_id", (json.from_i64 props.titleId))])
+
+pub def on_TitleView_EpisodeRow_onstream_522 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" people_in:json.Json=json.null_val index_in:i64=0 modelData_in:json.Json=json.null_val canStream_in:String="" canMark_in:String="" canManage_in:String="" isUpNext_in:String="" selected_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut people = people_in
+  mut index = index_in
+  mut modelData = modelData_in
+  mut canStream = canStream_in
+  mut canMark = canMark_in
+  mut canManage = canManage_in
+  mut isUpNext = isUpNext_in
+  mut selected = selected_in
+  props.streamEpisode = e
+  (if (props.sidePanel) == true then (props.streamEpisode) else (emit_sources props (json.from_entries [("episode_id", (e.get "id")), ("title_id", (json.from_i64 props.titleId)), ("file", (if ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false))) == true then (e.get "file") else json.null_val)), ("label", (json.from_str ("${((props.card.get "title").to_str)} ${((App.episodeCode (e.get "season") (e.get "number")).to_str)}${((if (((e.get "name").is_truthy)) == true then " · ${((e.get "name").to_str)}" else ""))}")))])))
+
+pub def on_TitleView_StreamsPanel_onstream_542 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" target_in:String="" req:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut target = target_in
+  emit_play props req
+
+pub def on_TitleView_StreamsPanel_onplayfile_543 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" target_in:String="" req:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut target = target_in
+  emit_play props (json.from_entries [("title_id", (req.get "title_id")), ("episode_id", (req.get "episode_id"))])
+
+pub def on_TitleView_GButton_onclicked_551 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val ep_in:json.Json=json.null_val replace_in:bool=false name_in:String="" flat_in:String="" iconName_in:String="" tip_in:String="" -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  mut ep = ep_in
+  mut replace = replace_in
+  mut name = name_in
+  mut flat = flat_in
+  mut iconName = iconName_in
+  mut tip = tip_in
+  emit_back props
+
+pub def on_TitleView_ontitleidchanged_77 inout props:TitleViewProps today_in:String="" aired_in:json.Json=json.null_val eps_in:json.Json=json.null_val inProg_in:json.Json=json.null_val lastWatched_in:i64=0 onDrive_in:json.Json=json.null_val e_in:json.Json=json.null_val s_in:json.Json=json.null_val -> ()
+  mut today = today_in
+  mut aired = aired_in
+  mut eps = eps_in
+  mut inProg = inProg_in
+  mut lastWatched = lastWatched_in
+  mut onDrive = onDrive_in
+  mut e = e_in
+  mut s = s_in
+  load props
+
+pub def render_TitleView props_in:TitleViewProps -> ui.El
+  mut props = props_in
+  props.grownUp = ((App.role == "owner") or (App.role == "adult"))
+  props.sidePanel = (props.grownUp and (props.width >= 940))
+  props.panelWidth = ((trunc_i32 ((if (props.sidePanel) == true then (((trunc_i32 (((if (420.0 < ((props.width as f64) * 0.36)) == true then 420.0 else ((props.width as f64) * 0.36))) + 0.5)) as i64) as f64) else 0.0))) as i64)
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (props.detail.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    today = (datetime.now_utc.timestamp_millis).toISOString[0:10]
+    mut aired = (json.from_array (((((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = ((((e.get "season").to_i64) > 0) and (((not ((e.get "air_date").is_truthy)) or (((e.get "air_date").to_i64) <= today)))))))
+    if not _qdn1
+      _qres0 = (if ((if ((if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (aired.at ((aired.length - 1)))).is_truthy) == true then (if ((if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((aired).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((aired).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (aired.at ((aired.length - 1)))) else json.null_val)
+      _qdn1 = true
+    _qres0
+  props.streamNext = _qdo2
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (props.detail.is_truthy)) or (not props.isShow))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) > 0))))
+    mut inProg = ((((eps).items).find (fn (e) = ((((e.get "position").to_i64) > 0) and (not ((e.get "played").is_truthy))))) ?? json.null_val)
+    if (inProg.is_truthy)
+      if not _qdn1
+        _qres0 = inProg
+        _qdn1 = true
+    mut lastWatched = (-1)
+    mut i = 0
+    while (i < eps.length)
+      if (((eps.at (i)).get "played").is_truthy)
+        lastWatched = i
+        lastWatched
+      i += 1
+    mut i = (lastWatched + 1)
+    while (i < eps.length)
+      if (not (((eps.at (i)).get "played").is_truthy))
+        if not _qdn1
+          _qres0 = (eps.at (i))
+          _qdn1 = true
+      i += 1
+    if not _qdn1
+      _qres0 = (if (((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val) else json.null_val)
+      _qdn1 = true
+    _qres0
+  props.upNextEpisode = _qdo2
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if ((not (props.detail.is_truthy)) or (not props.grownUp))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    if (not props.isShow)
+      if not _qdn1
+        _qres0 = Dict { "title_id": "${props.titleId}", "label": "${((props.card.get "title").to_str)}${((if (((props.card.get "year").is_truthy)) == true then " (${((props.card.get "year").to_str)})" else ""))}", "onDrive": "${props.hasFile}", "file": "${((((props.detail.is_truthy) and ((((((if ((props.detail.get "files").is_truthy) == true then (props.detail.get "files") else json.empty_arr))).items).find (fn (f) = (f.get "present"))) ?? json.null_val))) or (not "".is_empty))}" }
+        _qdn1 = true
+    mut onDrive = (if (((props.nextEpisode.is_truthy) and (((((props.nextEpisode.get "position").to_i64) > 0) or (not ((props.nextEpisode.get "played").is_truthy)))))) == true then props.nextEpisode else json.null_val)
+    mut e = (if ((if (props.streamEpisode.is_truthy) == true then props.streamEpisode else onDrive).is_truthy) == true then (if (props.streamEpisode.is_truthy) == true then props.streamEpisode else onDrive) else props.streamNext)
+    if (not (e.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (json.from_entries [("title_id", (json.from_i64 props.titleId)), ("episode_id", (e.get "id")), ("label", (json.from_str ("${((App.episodeCode (e.get "season") (e.get "number")).to_str)}${((if (((e.get "name").is_truthy)) == true then " · ${((e.get "name").to_str)}" else ""))}"))), ("onDrive", (json.from_bool ((((e.get "file").is_truthy)) and ((((e.get "file").get "present").is_truthy) != false)))), ("file", (if ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false))) == true then (e.get "file") else json.null_val))])
+      _qdn1 = true
+    _qres0
+  props.streamTarget = _qdo2
+  mut _qdo2 = do
+    mut _qres0: bool = false
+    mut _qdn1 = false
+    if (not (props.detail.is_truthy))
+      if not _qdn1
+        _qres0 = false
+        _qdn1 = true
+    if (not props.isShow)
+      if not _qdn1
+        _qres0 = (((props.detail.get "played").is_truthy) == true)
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) > 0))))
+    if not _qdn1
+      _qres0 = ((eps.length > 0) and ((((eps).items).all (fn (e) = (e.get "played"))).is_truthy))
+      _qdn1 = true
+    _qres0
+  props.allWatched = _qdo2
+  props.seasonWatched = ((props.episodes.length > 0) and ((((props.episodes).items).all (fn (e) = (e.get "played"))).is_truthy))
+  props.card = (if ((props.detail.is_truthy)) == true then (props.detail.get "card") else (_qml_dict_to_json (Dict {})))
+  props.isShow = (((props.detail.to_str) != "") and (((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr)).length > 0))
+  mut _qdo2 = do
+    mut _qres0: Array[String] = []
+    mut _qdn1 = false
+    if (not (props.detail.is_truthy))
+      if not _qdn1
+        _qres0 = []
+        _qdn1 = true
+    mut s: Array[String] = []
+    for e in ((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr).items)
+      if ((_qml_arr_index_str s ((e.get "season").to_str)) < 0)
+        s.push (e.get "season")
+    s
+    if not _qdn1
+      _qres0 = s
+      _qdn1 = true
+    _qres0
+  props.seasons = _qdo2
+  props.episodes = (if ((props.detail.is_truthy)) == true then (json.from_array (((((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = (((e.get "season").to_i64) == props.season)))) else json.empty_arr)
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if (not (props.detail.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut eps = (json.from_array (((((if ((props.detail.get "episodes").is_truthy) == true then (props.detail.get "episodes") else json.empty_arr))).items).filter (fn (e) = ((((e.get "file").is_truthy) and ((((e.get "file").get "present").is_truthy) != false)) and (((e.get "season").to_i64) > 0)))))
+    if not _qdn1
+      _qres0 = (if ((if ((if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (eps.at ((eps.length - 1)))).is_truthy) == true then (if ((if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)).is_truthy) == true then (if (((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val).is_truthy) == true then ((((eps).items).find (fn (e) = (((e.get "position").to_i64) > 0))) ?? json.null_val) else ((((eps).items).find (fn (e) = (not ((e.get "played").is_truthy)))) ?? json.null_val)) else (eps.at ((eps.length - 1)))) else json.null_val)
+      _qdn1 = true
+    _qres0
+  props.nextEpisode = _qdo2
+  props.hasFile = ((((props.detail.is_truthy) and (((((if ((props.detail.get "files").is_truthy) == true then (props.detail.get "files") else json.empty_arr))).items).any (fn (f) = (f.get "present"))))) or ((props.nextEpisode.to_str) != ""))
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if props.isShow
+      if (not (props.nextEpisode.is_truthy))
+        if not _qdn1
+          _qres0 = "Play"
+          _qdn1 = true
+      mut code = App.episodeCode (props.nextEpisode.get "season") (props.nextEpisode.get "number")
+      if not _qdn1
+        _qres0 = "${((if ((((props.nextEpisode.get "position").to_i64) > 0)) == true then "Resume " else "Play "))}${(code.to_str)}"
+        _qdn1 = true
+    if not _qdn1
+      _qres0 = (if (((props.detail.is_truthy) and (((props.detail.get "position").to_i64) > 0))) == true then "Resume" else "Play")
+      _qdn1 = true
+    _qres0
+  props.playText = "${_qdo2}"
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut ep = json.null_val
+  mut replace = false
+  mut name = ((if ((ep.is_truthy)) == true then (App.episodeCode (ep.get "season") (ep.get "number")) else (json.from_str ((if ((props.card.get "title").is_truthy) == true then ((props.card.get "title").to_str) else "")))).to_str)
+  mut _cp0 = Sheet.default_Sheet_props
+  _cp0.m = props.m
+  _cp0.id = "deleteSheet"
+  _cp0.title = "${((if (replace) == true then "Replace " else "Delete "))}${name}?"
+  _cp0.message = (if (replace) == true then "Its file is deleted from the drive, that release is never downloaded again, and Matinee looks for another one now." else ("Its file is deleted from the drive. Matinee will download it again on its own unless you stop following ${((if ((ep.is_truthy)) == true then "this episode." else "this movie."))}"))
+  mut _cp1 = PushButton.default_PushButton_props
+  _cp1.m = props.m
+  _cp1.text = "Cancel"
+  _cp1.action = "TitleView:onclicked"
+  _cel2 = PushButton.render_PushButton _cp1
+  mut _cp3 = PushButton.default_PushButton_props
+  _cp3.m = props.m
+  _cp3.primary = true
+  _cp3.text = (if (replace) == true then "Delete and Find Another" else "Delete")
+  _cp3.action = "TitleView:onclicked"
+  _cel4 = PushButton.render_PushButton _cp3
+  _cp0.buttons = [_cel2, _cel4]
+  deleteSheet = _cp0
+  mut _cel5 = Sheet.render_Sheet _cp0
+  if _cp0.visible
+    _cel5.id = "deleteSheet"
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.width = props.width
+  _cp6.text = (if ((props.card.get "title").is_truthy) == true then ((props.card.get "title").to_str) else "")
+  _cp6.wrapMode = true
+  _cp6.elide = "none"
+  _cel7 = GLabel.render_GLabel _cp6
+  mut _cp8 = GLabel.default_GLabel_props
+  _cp8.m = props.m
+  _cp8.width = props.width
+  _cp8.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp8.text = (if ((props.detail.is_truthy)) == true then ((([(props.card.get "year"), (props.card.get "certification"), App.duration (props.detail.get "runtime"), (if (((props.card.get "rating").is_truthy)) == true then ("★ ${(_ben_fmt_float ((props.card.get "rating").to_f64) 1)}".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0)), (((((((if ((props.detail.get "genres").is_truthy) == true then (props.detail.get "genres") else json.empty_arr)).slice 0 3)).items).map (fn (_ji) = _ji.to_str)).string.join ", ")].filter (fn (x) = x)).string.join "  ·  ").parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))
+  _cel9 = GLabel.render_GLabel _cp8
+  mut _cp10 = PushButton.default_PushButton_props
+  _cp10.m = props.m
+  _cp10.primary = true
+  _cp10.visible = props.hasFile
+  _cp10.text = "▶  ${props.playText}"
+  _cp10.tip = (if (props.isShow) == true then "Play the next episode you haven't watched" else "Play from where you left off")
+  _cp10.action = "TitleView:onclicked"
+  _cel11 = PushButton.render_PushButton _cp10
+  mut _cp12 = PushButton.default_PushButton_props
+  _cp12.m = props.m
+  _cp12.visible = (((not props.isShow) and ((props.detail.to_str) != "")) and (((props.detail.get "position").to_i64) > 0))
+  _cp12.text = "From the Start"
+  _cp12.tip = "Play from the beginning"
+  _cp12.action = "TitleView:onclicked"
+  _cel13 = PushButton.render_PushButton _cp12
+  mut _cp14 = PushButton.default_PushButton_props
+  _cp14.m = props.m
+  _cp14.visible = (((((props.detail.to_str) != "") and (not props.isShow)) and props.grownUp) and (not props.sidePanel))
+  _cp14.primary = (not props.hasFile)
+  _cp14.text = (if (props.hasFile) == true then "Other Releases" else "▶ Stream")
+  _cp14.tip = "Releases from your indexers: stream one now or download it"
+  _cp14.action = "TitleView:onclicked"
+  _cel15 = PushButton.render_PushButton _cp14
+  mut _cp16 = PushButton.default_PushButton_props
+  _cp16.m = props.m
+  _cp16.visible = ((((props.detail.to_str) != "") and (not ((props.card.get "locked").is_truthy))) and ((if ((not props.isShow)) == true then (((props.card.get "kind").to_str) == "movie") else true)))
+  _cp16.text = (if (props.allWatched) == true then "✓ Watched" else "Mark Watched")
+  _cp16.tip = (if (props.allWatched) == true then ((if (props.isShow) == true then "All watched: click to mark every episode not watched" else "Watched: click to mark it not watched (its resume point goes too)")) else ((if (props.isShow) == true then "Mark every episode watched (not the specials)" else "Mark the movie watched (on all your devices)")))
+  _cp16.action = "TitleView:onclicked"
+  _cel17 = PushButton.render_PushButton _cp16
+  mut _cp18 = PushButton.default_PushButton_props
+  _cp18.m = props.m
+  _cp18.visible = (((((props.detail.to_str) != "") and (not ((props.detail.get "monitored").is_truthy))) and props.grownUp) and (((props.card.get "kind").to_str) != "sports"))
+  _cp18.text = (if ((App.role == "owner")) == true then "＋ Add" else "Request")
+  _cp18.tip = (if ((App.role == "owner")) == true then "Add it to the library: Matinee watches for it and downloads it (new episodes too)" else "Ask for it to be added")
+  _cp18.action = "TitleView:onclicked"
+  _cel19 = PushButton.render_PushButton _cp18
+  mut _cp20 = PushButton.default_PushButton_props
+  _cp20.m = props.m
+  _cp20.visible = (((props.isShow and (App.role == "owner")) and ((props.upNextEpisode.to_str) != "")) and (((not ((props.upNextEpisode.get "file").is_truthy)) or ((((props.upNextEpisode.get "file").get "present").is_truthy) == false))))
+  _cp20.text = "Search ${(((if ((props.upNextEpisode.is_truthy)) == true then (App.episodeCode (props.upNextEpisode.get "season") (props.upNextEpisode.get "number")) else json.null_val)).to_str)}"
+  _cp20.tip = "Search indexers and download the next episode now"
+  _cp20.action = "TitleView:onclicked"
+  _cel21 = PushButton.render_PushButton _cp20
+  mut _cp22 = PushButton.default_PushButton_props
+  _cp22.m = props.m
+  _cp22.visible = ((((((props.detail.to_str) != "") and (not props.isShow)) and (not props.hasFile)) and (((props.card.get "kind").to_str) == "movie")) and (App.role == "owner"))
+  _cp22.text = "Search Now"
+  _cp22.tip = "Search indexers and download this movie now"
+  _cp22.action = "TitleView:onclicked"
+  _cel23 = PushButton.render_PushButton _cp22
+  mut _cp24 = GButton.default_GButton_props
+  _cp24.m = props.m
+  _cp24.id = "movieMore"
+  _cp24.visible = ((((((props.detail.to_str) != "") and (not props.isShow)) and props.hasFile) and (((props.card.get "kind").to_str) == "movie")) and (App.role == "owner"))
+  _cp24.flat = false
+  _cp24.iconName = "view-more-horizontal|application-menu"
+  _cp24.tip = "Search for a better copy, replace or delete the movie's file"
+  _cp24.action = "TitleView:onclicked"
+  movieMore = _cp24
+  mut _cel25 = GButton.render_GButton _cp24
+  if _cp24.visible
+    _cel25.id = "movieMore"
+    _cel25.anchor_vcenter = "parent.verticalCenter"
+  mut _cp26 = GLabel.default_GLabel_props
+  _cp26.m = props.m
+  _cp26.visible = ((((props.detail.to_str) != "") and (not props.hasFile)) and (not props.grownUp))
+  _cp26.text = "Not on the drive yet."
+  _cp26.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel27 = GLabel.render_GLabel _cp26
+  if _cp26.visible
+    _cel27.anchor_vcenter = "parent.verticalCenter"
+  mut _cp28 = GLabel.default_GLabel_props
+  _cp28.m = props.m
+  _cp28.width = ((trunc_i32 ((if ((props.width as f64) < (((trunc_i32 (((((760 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) == true then (props.width as f64) else (((trunc_i32 (((((760 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)))) as i64)
+  _cp28.visible = (props.text != "")
+  _cp28.text = ((if ((props.detail.is_truthy)) == true then (props.detail.get "overview") else json.null_val).to_str)
+  _cp28.wrapMode = true
+  _cp28.elide = "none"
+  _cp28.lineHeight = 1.2
+  _cel29 = GLabel.render_GLabel _cp28
+  mut _rep30: Array[ui.El] = []
+  mut _ridx31: i64 = 0
+  for _rmd32 in ((if ((props.about.is_truthy)) == true then (props.about.get "ratings") else json.empty_arr).items)
+    mut modelData = _rmd32
+    mut index = _ridx31
+    _ridx31 += 1
+    mut tone = (_qml_parse_color "${((((json.from_entries [("imdb", (json.from_str (_qml_color_hex (ui.rgb 245 197 24)))), ("rotten_tomatoes", (json.from_str (_qml_color_hex (if ((((((modelData.get "value").to_str).parse[i64] ?? 0).to_i64) >= 60)) == true then (ui.rgb 250 50 10) else (ui.rgb 63 184 63))))), ("metacritic", (json.from_str (_qml_color_hex (if ((((((modelData.get "value").to_str).parse[i64] ?? 0).to_i64) >= 61)) == true then (ui.rgb 102 204 51) else (if ((((((modelData.get "value").to_str).parse[i64] ?? 0).to_i64) >= 40)) == true then (ui.rgb 255 204 51) else (ui.rgb 255 0 0)))))), ("tmdb", (json.from_str (_qml_color_hex (ui.rgb 1 180 228))))])).at ((modelData.get "source"))) or Theme.blue)}" ui.color_none)
+    mut _cp33 = GTip.default_GTip_props
+    _cp33.m = props.m
+    _cp33.visible = (props.hovered and (((modelData.get "url").is_truthy)))
+    _cp33.text = "Open on ${((modelData.get "label").to_str)}"
+    _cel34 = GTip.render_GTip _cp33
+    mut _cp35 = GLabel.default_GLabel_props
+    _cp35.m = props.m
+    _cp35.text = ((modelData.get "label").to_str)
+    _cp35.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+    mut _cel36 = GLabel.render_GLabel _cp35
+    if _cp35.visible
+      _cel36.anchor_vcenter = "parent.verticalCenter"
+    mut _cp37 = GLabel.default_GLabel_props
+    _cp37.m = props.m
+    _cp37.text = ((modelData.get "value").to_str)
+    mut _cel38 = GLabel.render_GLabel _cp37
+    if _cp37.visible
+      _cel38.anchor_vcenter = "parent.verticalCenter"
+    _rep30.push (ui.Box height=((trunc_i32 (((((30 * Theme.pt)) as f64)) + 0.5)) as i64) width=((if (props.width > 0) == true then props.width else 120) + 20) action="TitleView:onclicked" children=[ui.Rectangle radius=8 bg=(ui.rgba 255 255 255 ((trunc_i32 ((((if (props.hovered) == true then 0.12 else 0.07)) as f64) * 255.0)) as i64)) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.1 * 255.0)) as i64)), ui.Row id="ratingRow" spacing=7 children=[ui.Rectangle width=8 height=8 radius=4 bg=(_qml_parse_color ((props.parent.get "tone").to_str) ui.color_none) anchor_vcenter="parent.verticalCenter", _cel36, _cel38], _cel34])
+  mut _cp39 = GLabel.default_GLabel_props
+  _cp39.m = props.m
+  _cp39.width = ((trunc_i32 ((if ((props.width as f64) < (((trunc_i32 (((((760 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) == true then (props.width as f64) else (((trunc_i32 (((((760 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)))) as i64)
+  _cp39.visible = (props.text != "")
+  _cp39.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp39.wrapMode = true
+  _cp39.elide = "none"
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (not (props.about.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut parts: Array[String] = []
+    if ((props.about.get "network").is_truthy)
+      parts.push ("${((if (props.isShow) == true then "On " else ""))}${((props.about.get "network").to_str)}")
+    mut makers = ((((props.about.get "makers")).items).map (fn (p) = (p.get "name")))
+    if (makers.length != 0)
+      parts.push ("${((if ((((((props.about.get "makers").at (0)).get "role").to_str) == "Creator")) == true then "Created by " else "Directed by "))}${((((makers).items).map (fn (_ji) = _ji.to_str)).string.join ", ")}")
+    if ((props.about.get "writers").length != 0)
+      parts.push ("Written by ${((((((props.about.get "writers").slice 0 4)).items).map (fn (_ji) = _ji.to_str)).string.join ", ")}")
+    if ((props.about.get "awards").is_truthy)
+      parts.push (props.about.get "awards")
+    if not _qdn1
+      _qres0 = (parts.string.join "   ·   ")
+      _qdn1 = true
+    _qres0
+  _cp39.text = _qdo2
+  _cel40 = GLabel.render_GLabel _cp39
+  mut _cp41 = GLabel.default_GLabel_props
+  _cp41.m = props.m
+  _cp41.text = "Where to watch"
+  _cel42 = GLabel.render_GLabel _cp41
+  mut _cp43 = GButton.default_GButton_props
+  _cp43.m = props.m
+  _cp43.visible = (((props.about.to_str) != "") and (((props.about.get "providers_link").is_truthy)))
+  _cp43.text = "JustWatch ›"
+  _cp43.tint = (_qml_parse_color "${Theme.blue}" ui.color_none)
+  _cp43.tip = "Every service, with prices, on JustWatch"
+  _cp43.action = "TitleView:onclicked"
+  _cel44 = GButton.render_GButton _cp43
+  mut _rep45: Array[ui.El] = []
+  mut _ridx46: i64 = 0
+  for _rmd47 in ((if ((props.about.is_truthy)) == true then (props.about.get "providers") else json.empty_arr).items)
+    mut modelData = _rmd47
+    mut index = _ridx46
+    _ridx46 += 1
+    mut _cp48 = GTip.default_GTip_props
+    _cp48.m = props.m
+    _cp48.visible = props.hovered
+    _cp48.text = "${((modelData.get "name").to_str)} · ${(_qml_dict_get (Dict { "stream": "with a subscription", "free": "free", "ads": "free with ads", "rent": "to rent", "buy": "to buy" }) ((modelData.get "kind").to_str) "")}"
+    _cel49 = GTip.render_GTip _cp48
+    mut _cp50 = GLabel.default_GLabel_props
+    _cp50.m = props.m
+    _cp50.width = props.width
+    _cp50.text = (_qml_dict_get (Dict { "stream": "Stream", "free": "Free", "ads": "Ads", "rent": "Rent", "buy": "Buy" }) ((modelData.get "kind").to_str) "")
+    _cp50.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+    _cp50.horizontalAlignment = "AlignHCenter"
+    _cel51 = GLabel.render_GLabel _cp50
+    _rep45.push (ui.Column spacing=4 width=((trunc_i32 (((((64 * Theme.pt)) as f64)) + 0.5)) as i64) children=[ui.Rectangle width=((trunc_i32 (((((46 * Theme.pt)) as f64)) + 0.5)) as i64) height=props.width radius=10 anchor_hcenter="parent.horizontalCenter" bg=(_qml_parse_color "${Theme.card}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path=((App.img (modelData.get "logo") 92).to_str) fill_mode="fit", ui.MouseArea id="provHover", _cel49], _cel51])
+  mut people = (if (((props.about.is_truthy) and ((props.about.get "cast").length != 0))) == true then (props.about.get "cast") else ((if ((props.detail.is_truthy)) == true then (((((if ((props.detail.get "credits").is_truthy) == true then (props.detail.get "credits") else json.empty_arr))).items).map (fn (c) = ((json.from_entries [("name", (c.get "name")), ("role", (if ((c.get "character").is_truthy) == true then (c.get "character") else (c.get "role"))), ("image", (c.get "image"))])))) else json.empty_arr)))
+  mut _cp52 = GLabel.default_GLabel_props
+  _cp52.m = props.m
+  _cp52.text = "Cast"
+  _cel53 = GLabel.render_GLabel _cp52
+  mut _cp54 = GLabel.default_GLabel_props
+  _cp54.m = props.m
+  _cp54.anchors_center_in = "parent"
+  _cp54.visible = ((if (not ((if (((props.modelData.get "image").is_truthy)) == true then (App.img (props.modelData.get "image") 185) else json.null_val).to_str).is_empty) == true then 1 else 0) != 1)
+  _cp54.text = (((((if ((modelData.get "name").is_truthy) == true then ((modelData.get "name").to_str) else "")).string.split " ").map (fn (w:String) = (_qml_char_at w 0))).string.join "")[0:2]
+  _cp54.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel55 = GLabel.render_GLabel _cp54
+  if _cp54.visible
+    _cel55.anchors_center_in = "parent"
+  mut _cp56 = GLabel.default_GLabel_props
+  _cp56.m = props.m
+  _cp56.width = props.width
+  _cp56.text = ((modelData.get "name").to_str)
+  _cp56.horizontalAlignment = "AlignHCenter"
+  _cp56.wrapMode = true
+  _cp56.maximumLineCount = 2
+  _cel57 = GLabel.render_GLabel _cp56
+  mut _cp58 = GLabel.default_GLabel_props
+  _cp58.m = props.m
+  _cp58.width = props.width
+  _cp58.text = (if ((modelData.get "role").is_truthy) == true then ((modelData.get "role").to_str) else "")
+  _cp58.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp58.horizontalAlignment = "AlignHCenter"
+  _cp58.wrapMode = true
+  _cp58.maximumLineCount = 2
+  _cel59 = GLabel.render_GLabel _cp58
+  mut _cp60 = KineticWheel.default_KineticWheel_props
+  _cp60.m = props.m
+  _cp60.anchors_fill = "castList"
+  _cp60.flickable = ""
+  _cp60.horizontal = true
+  _cp60.notch = 140
+  mut _cel61 = KineticWheel.render_KineticWheel _cp60
+  if _cp60.visible
+    _cel61.anchors_fill = "castList"
+  mut _cp62 = RowArrows.default_RowArrows_props
+  _cp62.m = props.m
+  _cp62.flickable = ""
+  _cp62.buttonSize = ((trunc_i32 (((((34 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cel63 = RowArrows.render_RowArrows _cp62
+  mut _cp64 = GLabel.default_GLabel_props
+  _cp64.m = props.m
+  _cp64.width = props.width
+  _cp64.visible = (((App.role == "owner") and ((props.about.to_str) != "")) and ((props.about.get "missing_keys").length > 0))
+  _cp64.text = "${((if (((props.about.is_truthy) and ((str_index_of ((props.about.get "missing_keys").to_str) "tmdb") >= 0))) == true then "A free TMDB key adds every service it streams on (Netflix, Prime Video…). " else ""))}${((if (((props.about.is_truthy) and ((str_index_of ((props.about.get "missing_keys").to_str) "omdb") >= 0))) == true then "A free OMDb key adds Rotten Tomatoes and Metacritic for shows. " else ""))}Click to get one; it takes a few minutes and is free."
+  _cp64.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+  _cp64.wrapMode = true
+  _cp64.elide = "none"
+  _cp64.children = [ui.MouseArea id="keyHint", ui.MouseArea action="TitleView:ontapped"]
+  _cel65 = GLabel.render_GLabel _cp64
+  mut _cp66 = GLabel.default_GLabel_props
+  _cp66.m = props.m
+  _cp66.text = "Season"
+  mut _cel67 = GLabel.render_GLabel _cp66
+  if _cp66.visible
+    _cel67.anchor_vcenter = "parent.verticalCenter"
+  mut _cp68 = GCombo.default_GCombo_props
+  _cp68.m = props.m
+  _cp68.width = ((trunc_i32 (((((150 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cp68.model = (((props.seasons).items).map (fn (s) = (if (((s.to_i64) == 0)) == true then "Specials" else "Season ${(s.to_str)}")))
+  _cp68.currentIndex = (str_index_of (props.seasons.to_str) "${props.season}")
+  _cp68.tip = "Pick a season"
+  _cp68.action = "TitleView:onactivated"
+  _cel69 = GCombo.render_GCombo _cp68
+  mut _cp70 = PushButton.default_PushButton_props
+  _cp70.m = props.m
+  _cp70.visible = ((not ((props.card.get "locked").is_truthy)) and (props.episodes.length > 0))
+  _cp70.text = (if (props.seasonWatched) == true then "✓ Watched" else "Mark Season Watched")
+  _cp70.tip = (if (props.seasonWatched) == true then "Mark every episode of this season not watched" else "Mark every episode of this season watched")
+  _cp70.action = "TitleView:onclicked"
+  _cel71 = PushButton.render_PushButton _cp70
+  mut _rep72: Array[ui.El] = []
+  mut _ridx73: i64 = 0
+  for _rmd74 in (props.episodes.items)
+    mut modelData = _rmd74
+    mut index = _ridx73
+    _ridx73 += 1
+    mut _cp75 = EpisodeRow.default_EpisodeRow_props
+    _cp75.m = props.m
+    _cp75.width = props.width
+    _cp75.ep = modelData
+    _cp75.action = "TitleView:onplay"
+    _cp75.action = "TitleView:onplayfromstart"
+    _cp75.canStream = props.grownUp
+    _cp75.canMark = (not ((props.card.get "locked").is_truthy))
+    _cp75.canManage = (App.role == "owner")
+    _cp75.isUpNext = (((props.upNextEpisode.to_str) != "") and ((props.upNextEpisode.get "id") == (modelData.get "id")))
+    _cp75.action = "TitleView:onmanage"
+    _cp75.action = "TitleView:onmark"
+    _cp75.selected = ((props.sidePanel and ((props.streamTarget.to_str) != "")) and ((props.streamTarget.get "episode_id") == (modelData.get "id")))
+    _cp75.action = "TitleView:onpicked"
+    _cp75.action = "TitleView:onstream"
+    _cel76 = EpisodeRow.render_EpisodeRow _cp75
+    _rep72.push _cel76
+  mut _cp77 = KineticWheel.default_KineticWheel_props
+  _cp77.m = props.m
+  _cp77.anchors_fill = "flick"
+  _cp77.flickable = ""
+  _cp77.notch = 120
+  mut _cel78 = KineticWheel.render_KineticWheel _cp77
+  if _cp77.visible
+    _cel78.anchors_fill = "flick"
+  mut _cp79 = StreamsPanel.default_StreamsPanel_props
+  _cp79.m = props.m
+  _cp79.anchors_fill = "parent"
+  _cp79.target = (if (props.sidePanel) == true then props.streamTarget else json.null_val)
+  _cp79.action = "TitleView:onstream"
+  _cp79.action = "TitleView:onplayfile"
+  mut _cel80 = StreamsPanel.render_StreamsPanel _cp79
+  if _cp79.visible
+    _cel80.anchors_fill = "parent"
+    _cel80.margin = 16
+  mut _cp81 = GButton.default_GButton_props
+  _cp81.m = props.m
+  _cp81.x = 16
+  _cp81.y = 14
+  _cp81.flat = false
+  _cp81.iconName = "go-previous"
+  _cp81.tip = "Back  (Esc)"
+  _cp81.action = "TitleView:onclicked"
+  mut _cel82 = GButton.render_GButton _cp81
+  if _cp81.visible
+    _cel82.pos_x = 16
+    _cel82.pos_y = 14
+  mut _cp83 = BusyDots.default_BusyDots_props
+  _cp83.m = props.m
+  _cp83.anchors_center_in = "parent"
+  _cp83.running = (((props.detail.to_str) == "") and (props.titleId != 0))
+  mut _cel84 = BusyDots.render_BusyDots _cp83
+  if _cp83.visible
+    _cel84.anchors_center_in = "parent"
+  mut _rkids85: Array[ui.El] = [_cel5, ui.Image id="backdrop" anchor_left="parent.left" anchor_right="parent.right" height=((trunc_i32 ((if (((props.height as f64) * 0.62) < ((props.width as f64) * 0.5625)) == true then ((props.height as f64) * 0.62) else ((props.width as f64) * 0.5625)))) as i64) path=((App.img (props.card.get "fanart") 1280).to_str) fill_mode="crop" opacity=(ui.animate_i64 "TitleView_op_194" ((trunc_i32 ((if ((status == 1)) == true then 0.55 else 0.0) * 255.0)) as i64) 160), ui.ScrollView id="flick" anchor_left="parent.left" anchor_top="parent.top" anchor_bottom="parent.bottom" width=(props.width - props.panelWidth) clip=true children=[ui.Column id="body" pos_x=32 pos_y=((trunc_i32 ((if (40.0 > (((if (props.height > 0) == true then props.height else 24) as f64) * 0.45)) == true then 40.0 else (((if (props.height > 0) == true then props.height else 24) as f64) * 0.45)))) as i64) width=((if (props.width > 0) == true then props.width else 120) - 64) spacing=22 children=[ui.Row width=props.width spacing=26 children=[ui.Rectangle width=((trunc_i32 (((((190 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 ((((props.width as f64) * 1.5)) + 0.5)) as i64) radius=(Theme.radius + 2) bg=(_qml_parse_color "${Theme.field}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path=((App.img (props.card.get "poster") 400).to_str) fill_mode="crop"], ui.Column width=((trunc_i32 ((((props.width as f64) - (((trunc_i32 (((((190 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) - 26.0))) as i64) spacing=10 anchor_bottom="parent.bottom" children=[_cel7, _cel9, ui.Row spacing=10 children=[_cel11, _cel13, _cel15, _cel17, _cel19, _cel21, _cel23, _cel25, _cel27]]], _cel29, (if ((((props.about.to_str) != "") and ((props.about.get "ratings").length > 0))) == true then (ui.Flow spacing=8 children=[ui.Column children=_rep30]) else (ui.Box width=0 height=0)), _cel40, (if ((((props.about.to_str) != "") and ((props.about.get "providers").length > 0))) == true then (ui.Column width=props.width spacing=8 children=[ui.Row spacing=10 children=[_cel42, _cel44], ui.Flow spacing=10 children=[ui.Column children=_rep45]]) else (ui.Box width=0 height=0)), (if ((people.length > 0)) == true then (ui.Column width=props.width spacing=10 children=[_cel53, ui.Box width=props.width height=((trunc_i32 ((((((trunc_i32 (((((84 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) + 12.0) + (4.0 * (((trunc_i32 (((Theme.small * 1.35)) + 0.999999)) as i64) as f64))))) as i64) children=[ui.ListView id="castList" anchors_fill="parent" spacing=14 clip=true children=[ui.Column width=((trunc_i32 (((((96 * Theme.pt)) as f64)) + 0.5)) as i64) spacing=6 children=[ui.Rectangle width=((trunc_i32 (((((84 * Theme.pt)) as f64)) + 0.5)) as i64) height=props.width radius=(props.width / 2) anchor_hcenter="parent.horizontalCenter" bg=(_qml_parse_color "${Theme.card}" ui.color_none) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.1 * 255.0)) as i64)) clip=true children=[_cel55, ui.Image id="face" anchors_fill="parent" path=((if (((modelData.get "image").is_truthy)) == true then (App.img (modelData.get "image") 185) else json.null_val).to_str) fill_mode="crop"], _cel57, _cel59]], _cel61, _cel63]]) else (ui.Box width=0 height=0)), _cel65, (if ((props.isShow and (props.seasons.length > 0))) == true then (ui.Row spacing=12 children=[_cel67, _cel69, _cel71]) else (ui.Box width=0 height=0)), (if (props.isShow) == true then (ui.Column width=props.width spacing=2 children=[ui.Column children=_rep72]) else (ui.Box width=0 height=0))]], _cel78, (if (props.sidePanel) == true then (ui.Rectangle anchor_right="parent.right" anchor_top="parent.top" anchor_bottom="parent.bottom" width=props.panelWidth bg=(ui.rgba ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.07 * 255.0)) as i64) ((trunc_i32 (0.94 * 255.0)) as i64)) children=[ui.Rectangle width=1 height=props.height bg=(_qml_parse_color "${Theme.separator}" ui.color_none), _cel80]) else (ui.Box width=0 height=0)), _cel82, _cel84]
+  for _rk in props.children
+    _rkids85.push _rk
+  return (ui.Box id="tv" action="TitleView:ontitleidchanged" children=_rkids85)
+
+pub def render -> ui.El
+  return (render_TitleView default_TitleView_props)

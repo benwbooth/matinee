@@ -29,14 +29,14 @@ from axum import Router
 from datetime import Utc
 from matinee_core import Level
 
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -46,17 +46,17 @@ def _ben_trim_end_matches s:String pat:String -> String
 ## What Matinee knows about qBittorrent from its last sync.
 @derive(Default)
 pub struct Snapshot
-  connected: bool
-  error: Option[String]
-  version: Option[String]
-  api_version: Option[String]
-  torrents: Dict[String, Map[String, json.Json]]
-  categories: Map[String, json.Json]
-  tags: Array[String]
-  server_state: Map[String, json.Json]
+  pub connected: bool
+  pub error: Option[String]
+  pub version: Option[String]
+  pub api_version: Option[String]
+  pub torrents: Dict[String, Map[String, json.Json]]
+  pub categories: Map[String, json.Json]
+  pub tags: Array[String]
+  pub server_state: Map[String, json.Json]
   ## The preferences Matinee checks (refreshed every minute).
-  preferences: Map[String, json.Json]
-  synced_at: Option[datetime.DateTime]
+  pub preferences: Map[String, json.Json]
+  pub synced_at: Option[datetime.DateTime]
 
 impl Snapshot
   pub def default -> Snapshot
@@ -75,11 +75,11 @@ impl Snapshot
 
 @derive(Default)
 pub struct Qbit
-  http: Client
+  pub http: Client
   ## `name=value` of qBittorrent's session cookie.
-  cookie: Mutex[Option[String]]
-  login: Mutex[()]
-  snapshot: Mutex[Snapshot]
+  pub cookie: Mutex[Option[String]]
+  pub login: Mutex[()]
+  pub snapshot: Mutex[Snapshot]
 
 impl Qbit
   pub def default -> Qbit
@@ -91,9 +91,9 @@ impl Qbit
   pub def default_val -> Qbit = Qbit.default
 
 pub struct Reply
-  status: StatusCode
-  headers: HeaderMap
-  body: Bytes
+  pub status: StatusCode
+  pub headers: HeaderMap
+  pub body: Bytes
 
 impl Reply
   pub def json self -> Result[json.Json, String]
@@ -116,7 +116,7 @@ impl Qbit
   pub def with_snapshot[T] self f:fn (Snapshot) -> T -> T
     f self.snapshot.get
 
-  def base state:AppState -> String
+  pub def base state:AppState -> String
     formatted = _ben_trim_end_matches (state.settings.text "qbit.url") "/"
     "$formatted/api/v2"
 
@@ -124,7 +124,7 @@ impl Qbit
   pub def reset self -> ()
     self.cookie.set None
 
-  def sign_in self state:AppState stale:Option[String] -> Result[(), String]
+  pub def sign_in self state:AppState stale:Option[String] -> Result[(), String]
     mut _guard = self.login.get
     if self.cookie.get != stale
       return Ok ()
@@ -209,7 +209,7 @@ impl Qbit
       ()
     spawn task
 
-  def refresh_meta self state:AppState -> Result[(), String]
+  pub def refresh_meta self state:AppState -> Result[(), String]
     mut prefs = (self.get_json state "app/preferences" None)?
     mut version = (((self.call state "GET" "app/version" None None)?).ok "version")?
     mut api = (((self.call state "GET" "app/webapiVersion" None None)?).ok "API version")?
@@ -226,7 +226,7 @@ impl Qbit
     Ok ()
 
   ## Apply one maindata reply; returns the next `rid`.
-  def sync_once self state:AppState rid:i64 -> Result[i64, String]
+  pub def sync_once self state:AppState rid:i64 -> Result[i64, String]
     mut data = (self.get_json state "sync/maindata" (Some "rid=$rid"))?
     mut events = self.apply data
     for e in events
@@ -334,7 +334,7 @@ impl Qbit
     events
 
 
-def describe_error state:String -> String
+pub def describe_error state:String -> String
   match state
     "missingFiles" ->
       "its files are missing"
@@ -348,7 +348,7 @@ pub def text t:Map[String, json.Json] key:String -> String
   ((t.get key).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
 
 ## Calls the browser may not pass through: Matinee owns qBittorrent's login.
-def blocked path:String form:String -> Option[String]
+pub def blocked path:String form:String -> Option[String]
   mut path = _ben_trim_start_matches path "/"
   if path.starts_with "auth/"
     return Some "Matinee signs in to qBittorrent itself."
@@ -369,11 +369,12 @@ pub def routes -> Router[AppState]
   Router.new.route "/api/qbit/{*path}" ((any pass).layer (DefaultBodyLimit.max ((64 * 1024) * 1024)))
 
 ## `/api/qbit/<path>` → qBittorrent's `/api/v2/<path>`, for the owner only.
-def pass arg:State[AppState] arg_2:Owner method:String arg_3:axum.AxumPath[String] arg_4:RawQuery headers:HeaderMap body:Bytes -> AppResult[Response]
+pub def pass arg:State[AppState] arg_2:Owner req_ctx:axum.RequestContext arg_3:axum.AxumPath[String] headers:HeaderMap body:Bytes -> AppResult[Response]
   mut state = arg.inner
   mut _owner = arg_2._0
+  mut method = req_ctx.method
   mut path = arg_3.inner
-  mut query = arg_4.inner
+  mut query: Option[String] = if req_ctx.raw_query.is_empty then None else Some req_ctx.raw_query
   if (method != "GET") and (method != "POST")
     return Err AppError.NotFound
   mut ctype = ((headers.get "content-type").and_then (fn (v) = v.to_str.ok)) ?? ""
@@ -389,7 +390,7 @@ def pass arg:State[AppState] arg_2:Owner method:String arg_3:axum.AxumPath[Strin
   Ok (((res.body (Body.r_from reply.body.data)).map_err (fn (_e) = error.anyhow "$_e"))?)
 
 @test
-def test_the_browser_cant_take_over_the_login -> ()
+pub def test_the_browser_cant_take_over_the_login -> ()
   assert (blocked "auth/login" "").is_some
   assert (blocked "app/rotateAPIKey" "").is_some
   assert (blocked "app/setPreferences" "json=%7B%22web_ui_password%22%3A%22x%22%7D").is_some
@@ -400,7 +401,7 @@ test "the_browser_cant_take_over_the_login"
   test_the_browser_cant_take_over_the_login
 
 @test
-def test_maindata_merges_and_reports_changes -> ()
+pub def test_maindata_merges_and_reports_changes -> ()
   mut q = Qbit.new
   assert (q.apply (Dict { "rid": 1, "full_update": true, "torrents": Dict { "aa": Dict { "name": "One", "progress": 0.5, "state": "downloading" } }, "server_state": Dict { "connection_status": "connected" } })).is_empty
   mut events = q.apply (Dict { "rid": 2, "torrents": Dict { "aa": Dict { "progress": 1.0, "state": "uploading" }, "bb": Dict { "name": "Two", "progress": 0.0, "state": "metaDL" } } })

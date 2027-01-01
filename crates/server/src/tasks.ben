@@ -39,17 +39,17 @@ from matinee_core import TaskInfo
 from matinee_core import TaskState
 from sync import Notify
 
-type TaskFuture = Result[String, String]
+pub type TaskFuture = Result[String, String]
 pub struct TaskDef
-  name: String
-  label: String
-  help: String
+  pub name: String
+  pub label: String
+  pub help: String
   ## Seconds between runs (0: only when asked).
-  interval: fn (AppState) -> u64
-  run: fn (AppState) -> TaskFuture
+  pub interval: fn (AppState) -> u64
+  pub run: fn (AppState) -> TaskFuture
   ## Record a successful run in the history log (for rare jobs; frequent
   ## ones only log failures and recoveries).
-  log_success: bool
+  pub log_success: bool
 
 pub def defs -> Array[TaskDef]
   helper = fn (s:AppState)
@@ -79,19 +79,19 @@ pub def defs -> Array[TaskDef]
     (torrent_stream.sweep s).map (fn (m) = (m + private) + streams)
   [TaskDef { name: "health", label: "Check health", help: "Checks the media drive, free space, the VPN, its proxy and the containers Matinee relies on.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = health.run s, log_success: false }, TaskDef { name: "backup", label: "Back up", help: "Copies Matinee's database (accounts, settings, history) to the backups folder and removes old scheduled copies.", interval: helper, run: fn (s:AppState) = backup.scheduled s, log_success: true }, TaskDef { name: "library_import", label: "Import the library", help: "Reads series, movies and sports from Sonarr, Radarr and Sportarr, and cast, collections and watched state from Jellyfin.", interval: fn (_:AppState) = 30 * 60, run: fn (s:AppState) = library.app_import.run s, log_success: false }, TaskDef { name: "library_scan", label: "Scan the library folders", help: "Finds video files the other apps don't know about and notices files that went away.", interval: fn (_:AppState) = 6 * 3600, run: fn (s:AppState) = library.scan.run s, log_success: false }, TaskDef { name: "speed", label: "Download speed", help: "Applies the download windows: full speed inside them, slow or paused outside.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = downloads.apply_speed s, log_success: false }, TaskDef { name: "space_guard", label: "Free-space guard", help: "Pauses downloads when the media drive gets nearly full and resumes them when there's room again.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = downloads.guard_space s, log_success: false }, TaskDef { name: "indexer_definitions", label: "Update indexer definitions", help: "Downloads the latest indexer definitions (Prowlarr's files), so sites that change their pages keep working.", interval: fn (_:AppState) = 24 * 3600, run: fn (s:AppState) = indexers.sync_definitions s, log_success: true }, TaskDef { name: "requests", label: "Follow up requests", help: "Links approved requests to the library as titles arrive (allowing them for the kid who asked) and says when they're ready.", interval: fn (_:AppState) = 5 * 60, run: fn (s:AppState) = requests.follow_up s, log_success: false }, TaskDef { name: "acquire_rss", label: "Check for new releases", help: "Reads every indexer's newest releases and picks the best for each wanted episode or movie (in shadow mode it only writes the pick down).", interval: helper_2, run: fn (s:AppState) = acquire.app_sync.rss s, log_success: false }, TaskDef { name: "acquire_search", label: "Search for wanted", help: "Searches a few missing episodes and movies (then upgrades) each hour.", interval: fn (_:AppState) = 3600, run: fn (s:AppState) = acquire.app_sync.search s, log_success: false }, TaskDef { name: "acquire_queue", label: "Follow downloads", help: "Follows Matinee's own downloads: imports finished ones into the library, and replaces any that stall or fail with the next best release.", interval: fn (_:AppState) = 60, run: fn (s:AppState) = acquire.queue.tick s, log_success: false }, TaskDef { name: "title_refresh", label: "Refresh show, movie and sports details", help: "Fetches fresh details for the shows and movies Matinee looks after itself: new episodes and seasons, air and release dates, posters. Each title is refreshed about twice a day.", interval: fn (_:AppState) = 3 * 3600, run: helper_3, log_success: false }, TaskDef { name: "subtitles", label: "Find missing subtitles", help: "Looks for subtitles in your languages for every movie and episode that's missing them, saves the best match next to the video, upgrades recent ones and syncs them to the speech (Bazarr's job). Long-missing ones are searched less often.", interval: helper_4, run: fn (s:AppState) = subtitles.files.run s, log_success: false }, TaskDef { name: "cleanup", label: "Clean up watched files", help: "Deletes watched files once they and their download are old enough (and a torrent has seeded enough), and frees space when the drive is nearly full. Practice run shows what would go without deleting. Also empties old recycle-bin files.", interval: helper_5, run: fn (s:AppState) = retention.run s, log_success: false }, TaskDef { name: "discover_warm", label: "Keep Discover ready", help: "Fetches Discover's lists (trending, popular, coming soon, top rated) ahead of time, so the page opens at once.", interval: fn (_:AppState) = 20 * 60, run: fn (s:AppState) = discover.warm s, log_success: false }, TaskDef { name: "stream_cleanup", label: "Remove streamed torrents", help: "Removes torrents that were only streamed (qBittorrent category \"Matinee streams\") and their files, once nothing has played them for a while (Settings › qBittorrent), so streaming never fills the drive. Also removes Premiumize transfers an Incognito stream started that nobody played within a day.", interval: fn (_:AppState) = 5 * 60, run: helper_6, log_success: false }, TaskDef { name: "acquire_compare", label: "Compare with Sonarr and Radarr", help: "Reads what Sonarr, Radarr and Sportarr downloaded and sets it next to Matinee's picks (shadow mode).", interval: fn (_:AppState) = 30 * 60, run: fn (s:AppState) = acquire.app_sync.compare s, log_success: false }, TaskDef { name: "housekeeping", label: "Housekeeping", help: "Removes old history and expired sign-ins, and tidies the database.", interval: fn (_:AppState) = 24 * 3600, run: fn (s:AppState) = housekeeping s, log_success: false }]
 
-def r_def name:String -> Option[TaskDef]
+pub def r_def name:String -> Option[TaskDef]
   defs.find (fn (d:TaskDef) = d.name == name)
 
 @derive(Default)
-struct Runtime
-  running: Option[(datetime.DateTime, AbortHandle)]
-  queued: bool
-  next_run: Option[datetime.DateTime]
-  last_started: Option[String]
-  last_finished: Option[String]
-  last_result: Option[String]
-  last_message: Option[String]
-  last_duration_ms: Option[i64]
+pub struct Runtime
+  pub running: Option[(datetime.DateTime, AbortHandle)]
+  pub queued: bool
+  pub next_run: Option[datetime.DateTime]
+  pub last_started: Option[String]
+  pub last_finished: Option[String]
+  pub last_result: Option[String]
+  pub last_message: Option[String]
+  pub last_duration_ms: Option[i64]
 
 impl Runtime
   pub def default -> Runtime
@@ -108,8 +108,8 @@ impl Runtime
 
 @derive(Default)
 pub struct Scheduler
-  tasks: Mutex[Dict[String, Runtime]]
-  wake: Notify
+  pub tasks: Mutex[Dict[String, Runtime]]
+  pub wake: Notify
 
 impl Scheduler
   pub def default -> Scheduler
@@ -162,7 +162,7 @@ impl Scheduler
     spawn task
     Ok ()
 
-  def run_loop self state:AppState -> ()
+  pub def run_loop self state:AppState -> ()
     while true
       mut now = datetime.Utc.now
       mut due: Array[TaskDef] = do
@@ -198,7 +198,7 @@ impl Scheduler
         min_ms
       _ = self.wake.notified_timeout sleep
 
-  def spawn self d:TaskDef state:AppState -> ()
+  pub def spawn self d:TaskDef state:AppState -> ()
     started = datetime.Utc.now
     scheduler = self
     task = fn ()
@@ -224,7 +224,7 @@ impl Scheduler
     rt.running = Some (started, handle.abort_handle)
     tasks.insert d.name rt
 
-  def finish self state:AppState d:TaskDef started:datetime.DateTime arg:(String, String) -> ()
+  pub def finish self state:AppState d:TaskDef started:datetime.DateTime arg:(String, String) -> ()
     mut result = arg.0
     mut message = arg.1
     mut finished = datetime.Utc.now
@@ -276,7 +276,7 @@ impl Scheduler
       state.events.emit (e.data (json.from_entries [("task", json.from_str d.name), ("duration_ms", json.from_i64 duration)]))
     self.wake.notify_one
 
-  def save self state:AppState name:String -> ()
+  pub def save self state:AppState name:String -> ()
     mut row = do
       lock = self.tasks
       mut tasks = lock.raw_lock
@@ -330,7 +330,7 @@ impl Scheduler
         tasks.insert d.name rt
     self.wake.notify_one
 
-  def cancel self state:AppState name:String -> bool
+  pub def cancel self state:AppState name:String -> bool
     mut cancelled = do
       lock = self.tasks
       mut tasks = lock.raw_lock
@@ -394,7 +394,7 @@ impl Scheduler
       if ((rt.last_result == (Some "failed"))) == true then Some (d.label, rt.last_message ?? "") else None
 
 
-def housekeeping state:AppState -> Result[String, String]
+pub def housekeeping state:AppState -> Result[String, String]
   mut events = (state.events.prune (state.settings.number "history.keep_days"))?
   mut sessions = ((((sqlx.query "DELETE FROM sessions WHERE expires_at < ?").bind datetime.Utc.now.to_rfc3339).execute state.db)?).rows_affected
   mut subs = 0
@@ -410,11 +410,11 @@ def housekeeping state:AppState -> Result[String, String]
 pub def routes -> Router[AppState]
   ((Router.new.route "/api/tasks" (get list)).route "/api/tasks/{name}/run" (post run)).route "/api/tasks/{name}/cancel" (post cancel)
 
-def list arg:State[AppState] _owner:Owner -> Json[Array[TaskInfo]]
+pub def list arg:State[AppState] _owner:Owner -> Json[Array[TaskInfo]]
   mut state = arg.inner
   Json (state.scheduler.list state)
 
-def run arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[String] -> AppResult[StatusCode]
+pub def run arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[String] -> AppResult[StatusCode]
   mut state = arg.inner
   mut owner = arg_2._0
   mut name = arg_3.inner
@@ -424,7 +424,7 @@ def run arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[String] -> AppResult
   log.info ("user=${owner.id} " + "${d.label} started by hand")
   Ok StatusCode.ACCEPTED
 
-def cancel arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[String] -> AppResult[StatusCode]
+pub def cancel arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[String] -> AppResult[StatusCode]
   mut state = arg.inner
   mut owner = arg_2._0
   mut name = arg_3.inner

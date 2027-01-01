@@ -1,0 +1,1249 @@
+## Auto-ported from extra.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import web_sys
+import leptos
+import format
+import qapi
+import dialogs
+from store import sleep
+from mod import confirm
+from mod import open_url
+from lib import ctx
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## Asks the Torrents tab to open its Add dialog with this link.
+pub struct AddRequest
+  pub _0: RwSignal[Option[String]]
+
+pub def AddRequest _0:RwSignal[Option[String]] -> AddRequest
+  AddRequest { _0 }
+
+pub def request_add link:String -> ()
+  if let Some(entry) = use_context[AddRequest]
+    mut sig = entry._0
+    sig = Some link
+
+pub def alive -> StoredValue[bool]
+  mut alive = leptos.StoredValue.new true
+  on_cleanup (fn () = alive.set_value false)
+  alive
+
+pub def Statistics -> ui.El
+  mut rwd_val: Dict[String, json.Json] = Dict {}
+  mut ss = leptos.RwSignal.new rwd_val
+  mut rwd_val_2: Dict[String, json.Json] = Dict {}
+  mut build = leptos.RwSignal.new rwd_val_2
+  mut version = leptos.RwSignal.new ""
+  mut alive = alive
+  task = fn ()
+    if let Ok(json.Json.Object(mut b)) = qapi.get "app/buildInfo"
+      build.set b
+    if let Ok(mut v) = qapi.get_text "app/version"
+      version.set v
+    while alive.get_value
+      if let Ok(mut d) = qapi.get "sync/maindata?rid=0"
+        if let Some(mut s) = (d.get "server_state").and_then (fn (_jv:json.Json) = _jv.as_object)
+          ss.set s
+      sleep 2000
+    ()
+  spawn task
+  block_val = do
+    mut s = ss.get
+    arg_val = do
+      mut label: String = "Downloaded"
+      mut v: String = bytes (f s "alltime_dl")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_2 = do
+      mut label: String = "Uploaded"
+      mut v: String = bytes (f s "alltime_ul")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    max_val = f s "global_ratio"
+    max_val_2 = 0.0
+    arg_val_3 = do
+      mut label: String = "Share ratio"
+      mut v: String = ratio (if (max_val > max_val_2) == true then max_val else max_val_2)
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_4 = do
+      mut label: String = "Wasted this session"
+      mut v: String = bytes (f s "total_wasted_session")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    ts_val = i s "total_peer_connections"
+    arg_val_5 = do
+      mut label: String = "Connected peers"
+      mut v: String = "$ts_val"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_6 = do
+      mut label: String = "Downloaded this session"
+      mut v: String = bytes (f s "dl_info_data")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_7 = do
+      mut label: String = "Uploaded this session"
+      mut v: String = bytes (f s "up_info_data")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    formatted = ((s.get "read_cache_hits").map (fn (v) = _ben_trim_end_matches (_ben_trim_start_matches "$v" "\"") "\"")) ?? ""
+    arg_val_8 = do
+      mut label: String = "Read cache hits"
+      mut v: String = "$formatted%"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_9 = do
+      mut label: String = "Total buffer size"
+      mut v: String = bytes (f s "total_buffers_size")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    formatted_2 = ((s.get "write_cache_overload").map (fn (v) = _ben_trim_end_matches (_ben_trim_start_matches "$v" "\"") "\"")) ?? ""
+    arg_val_10 = do
+      mut label: String = "Write cache overload"
+      mut v: String = "$formatted_2%"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    formatted_3 = ((s.get "read_cache_overload").map (fn (v) = _ben_trim_end_matches (_ben_trim_start_matches "$v" "\"") "\"")) ?? ""
+    arg_val_11 = do
+      mut label: String = "Read cache overload"
+      mut v: String = "$formatted_3%"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    ts_val_2 = i s "queued_io_jobs"
+    arg_val_12 = do
+      mut label: String = "Queued I/O jobs"
+      mut v: String = "$ts_val_2"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    formatted_4 = i s "average_time_queue"
+    arg_val_13 = do
+      mut label: String = "Average time in queue"
+      mut v: String = "$formatted_4 ms"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_14 = do
+      mut label: String = "Total queued size"
+      mut v: String = bytes (f s "total_queued_size")
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    ui.Column children=[ui.Column children=[ui.Label text="All time" size=15 bold=true, ui.Label text="", ui.Label text="$arg_val", ui.Label text="$arg_val_2", ui.Label text="$arg_val_3", ui.Label text="$arg_val_4", ui.Label text="$arg_val_5", ui.Label text="$arg_val_6", ui.Label text="$arg_val_7"], ui.Column children=[ui.Label text="Cache and disk" size=15 bold=true, ui.Label text="", ui.Label text="$arg_val_8", ui.Label text="$arg_val_9", ui.Label text="$arg_val_10", ui.Label text="$arg_val_11", ui.Label text="$arg_val_12", ui.Label text="$arg_val_13", ui.Label text="$arg_val_14"]]
+  block_val_2 = do
+    mut b = build.get
+    arg_val_15 = do
+      mut label: String = "qBittorrent"
+      mut v: String = version.get
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_16 = do
+      mut label: String = "libtorrent"
+      mut v: String = s b "libtorrent"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_17 = do
+      mut label: String = "Qt"
+      mut v: String = s b "qt"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_18 = do
+      mut label: String = "Boost"
+      mut v: String = s b "boost"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_19 = do
+      mut label: String = "OpenSSL"
+      mut v: String = s b "openssl"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    arg_val_20 = do
+      mut label: String = "zlib"
+      mut v: String = s b "zlib"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    formatted_5 = s b "platform"
+    formatted_6 = i b "bitness"
+    arg_val_21 = do
+      mut label: String = "Platform"
+      mut v: String = "$formatted_5 $formatted_6-bit"
+      ui.Column children=[ui.Column children=[ui.Label text="$label"], ui.Column children=[ui.Label text="$v"]]
+    ui.Column children=[ui.Label text="About" size=15 bold=true, ui.Label text="", ui.Label text="$arg_val_15", ui.Label text="$arg_val_16", ui.Label text="$arg_val_17", ui.Label text="$arg_val_18", ui.Label text="$arg_val_19", ui.Label text="$arg_val_20", ui.Label text="$arg_val_21"]
+  ui.Column children=[ui.Label text="$block_val", ui.Label text="$block_val_2"]
+
+pub def Log -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[Map[String, json.Json]] = []
+  mut lines = leptos.RwSignal.new vec_val
+  mut peers = leptos.RwSignal.new false
+  mut levels = leptos.RwSignal.new [true, true, true, true]
+  mut q = leptos.RwSignal.new ""
+  mut alive = alive
+  helper = fn ()
+    unpacked = levels.get_untracked
+    mut n = unpacked[0]
+    mut i_ = unpacked[1]
+    mut w = unpacked[2]
+    mut c = unpacked[3]
+    mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+    match qapi.get path
+      Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+      Ok(_) -> ()
+      Err(e) -> ctx.r_fail e
+  task = fn ()
+    while alive.get_value
+      do
+        unpacked_2 = levels.get_untracked
+        mut n = unpacked_2[0]
+        mut i_ = unpacked_2[1]
+        mut w = unpacked_2[2]
+        mut c = unpacked_2[3]
+        mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+        match qapi.get path
+          Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+          Ok(_) -> ()
+          Err(e) -> ctx.r_fail e
+      sleep 3000
+    ()
+  spawn task
+  helper_2 = fn (t:i64)
+    match t
+      1 -> ("Normal", "")
+      2 -> ("Info", "info")
+      4 -> ("Warning", "warn")
+      8 -> ("Critical", "error")
+      _ -> ("", "")
+  _on_click56 = fn (_)
+    peers.set false
+    task_2 = fn ()
+      do
+        unpacked_3 = levels.get_untracked
+        mut n = unpacked_3[0]
+        mut i_ = unpacked_3[1]
+        mut w = unpacked_3[2]
+        mut c = unpacked_3[3]
+        mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+        match qapi.get path
+          Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+          Ok(_) -> ()
+          Err(e) -> ctx.r_fail e
+    spawn task_2
+    ()
+  _on_click64 = fn (_)
+    peers.set true
+    task_3 = fn ()
+      do
+        unpacked_4 = levels.get_untracked
+        mut n = unpacked_4[0]
+        mut i_ = unpacked_4[1]
+        mut w = unpacked_4[2]
+        mut c = unpacked_4[3]
+        mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+        match qapi.get path
+          Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+          Ok(_) -> ()
+          Err(e) -> ctx.r_fail e
+    spawn task_3
+    ()
+  helper_3 = fn ()
+    ["Normal", "Info", "Warning", "Critical"].enumerate.map fn ((mut i, mut l))
+      _on_change72 = fn (ev)
+        mut on = event_target_checked ev
+        levels.update fn (inout x)
+          x[i] = on
+        task_4 = fn ()
+          do
+            unpacked_5 = levels.get_untracked
+            mut n = unpacked_5[0]
+            mut i_ = unpacked_5[1]
+            mut w = unpacked_5[2]
+            mut c = unpacked_5[3]
+            mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+            match qapi.get path
+              Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+              Ok(_) -> ()
+              Err(e) -> ctx.r_fail e
+        spawn task_4
+        ()
+      ui.Row children=[ui.CheckBox checked=levels.get[i] action="input:change", ui.Label text="$l"]
+  call_res = ["Normal", "Info", "Warning", "Critical"].enumerate.map fn ((mut i, mut l))
+    _on_change82 = fn (ev)
+      mut on = event_target_checked ev
+      levels.update fn (inout x)
+        x[i] = on
+      task_5 = fn ()
+        do
+          unpacked_6 = levels.get_untracked
+          mut n = unpacked_6[0]
+          mut i_ = unpacked_6[1]
+          mut w = unpacked_6[2]
+          mut c = unpacked_6[3]
+          mut path = if (peers.get_untracked) == true then "log/peers" else "log/main?normal=$n&info=$i_&warning=$w&critical=$c"
+          match qapi.get path
+            Ok(json.Json.Array(mut a)) -> lines.set (a.rev.filter_map (fn (v) = v.as_object))
+            Ok(_) -> ()
+            Err(e) -> ctx.r_fail e
+      spawn task_5
+      ()
+    ui.Row children=[ui.CheckBox checked=levels.get[i] action="input:change", ui.Label text="$l"]
+  val = if ((not peers.get)) == true then Some call_res else None
+  _on_input92 = fn (ev)
+    q.set (event_target_value ev)
+  block_val = do
+    mut query = q.get.to_lower
+    call_res_2 = lines.get.filter fn (l)
+      query.is_empty or (l.values.any (fn (v) = "$v".to_lower.contains query))
+    call_res_2.map fn (l)
+      mut when = date (i l "timestamp")
+      if peers.get
+        mut what = if (b l "blocked") == true then "Blocked" else "Banned"
+        formatted = s l "ip"
+        formatted_2 = s l "reason"
+        (ui.Column children=[ui.Label text="$when", ui.Label text=what, ui.Label text="$formatted $formatted_2"]).into_any
+      else
+        arg_val = do
+          mut t: i64 = i l "type"
+          match t
+            1 -> ("Normal", "")
+            2 -> ("Info", "info")
+            4 -> ("Warning", "warn")
+            8 -> ("Critical", "error")
+            _ -> ("", "")
+        mut (name, cls) = arg_val
+        val_2 = s l "message"
+        (ui.Column children=[ui.Label text="$when", ui.Label text=name, ui.Label text="$val_2"]).into_any
+  ui.Column children=[ui.Column children=[ui.Column children=[ui.Button text="Messages" action="button:click", ui.Button text="Blocked addresses" action="button:click"], ui.Label text="$val", ui.TextField text=q.get placeholder="Search…" action="input:input"], ui.Column children=[ui.Label text="$block_val"]]
+
+## One RSS feed with its place in the folder tree.
+@derive(Eq)
+pub struct Feed
+  pub path: String
+  pub uid: String
+  pub url: String
+  pub title: String
+  pub loading: bool
+  pub error: bool
+  pub articles: Array[Map[String, json.Json]]
+
+pub def flatten prefix:String items:Map[String, json.Json] inout feeds:Array[Feed] inout folders:Array[String] -> ()
+  entries = items
+  for key in entries.keys
+    mut name = key
+    mut v = entries[key]
+    mut path = if (prefix.is_empty) == true then name else "$prefix\\$name"
+    let Some(mut o) = v.as_object else
+      continue
+    if o.contains_key "url"
+      call_res = ((o.get "articles").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+        a.filter_map (fn (x:json.Json) = x.as_object)
+      feeds.push (Feed { path: path, uid: s o "uid", url: s o "url", title: s o "title", loading: b o "isLoading", error: b o "hasError", articles: call_res ?? [] })
+    else
+      folders.push path
+      flatten path o feeds folders
+
+pub def Rss -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[Feed] = []
+  mut feeds = leptos.RwSignal.new vec_val
+  mut vec_val_2: Array[String] = []
+  mut folders = leptos.RwSignal.new vec_val_2
+  mut opt_val: Option[String] = None
+  mut selected = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[Map[String, json.Json]] = None
+  mut article = leptos.RwSignal.new opt_val_2
+  mut rules_open = leptos.RwSignal.new false
+  mut alive = alive
+  helper = fn ()
+    if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+      mut (fs, ds) = ([], [])
+      flatten "" items fs ds
+      feeds.set fs
+      folders.set ds
+      ()
+    else
+      ()
+  task = fn ()
+    while alive.get_value
+      do
+        if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+          mut (fs, ds) = ([], [])
+          flatten "" items fs ds
+          feeds.set fs
+          folders.set ds
+          ()
+        else
+          ()
+      sleep 10000
+    ()
+  spawn task
+  helper_2 = fn (path:String, form:Array[(String, String)])
+    task_2 = fn ()
+      mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+      match qapi.post path f
+        Ok(_) ->
+          do
+            if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+              mut (fs, ds) = ([], [])
+              flatten "" items fs ds
+              feeds.set fs
+              folders.set ds
+              ()
+            else
+              ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  helper_3 = fn (msg:String, r_def:String)
+    (web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)).filter (fn (s) = not s.trim.is_empty)
+  helper_4 = fn (f:Feed)
+    (f.articles.filter (fn (a:Map[String, json.Json]) = not (b a "isRead"))).length
+  mut unread = helper_4
+  helper_5 = fn ()
+    mut sel = selected.get
+    call_res = feeds.get.filter fn (f)
+      sel.is_none_or (fn (p) = (f.path == p) or (f.path.starts_with "$p\\"))
+    mut list: Array[(String, Map[String, json.Json])] = call_res.flat_map fn (f)
+      mut p = f.path
+      f.articles.map (fn (a) = (p, a))
+    list.sort_by (fn (a, b) = if ((s b.1 "date") < (s a.1 "date")) == true then -1 else (if ((s b.1 "date") > (s a.1 "date")) == true then 1 else 0))
+    list
+  _on_click123 = fn (_)
+    arg_val = do
+      mut msg: String = "Feed URL"
+      mut r_def: String = ""
+      (web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)).filter (fn (s) = not s.trim.is_empty)
+    if let Some(mut url) = arg_val
+      call_res_2 = selected.get_untracked.filter fn (p)
+        folders.with_untracked (fn (f) = f.contains p)
+      mut path = (call_res_2.map (fn (p) = "$p\\")) ?? ""
+      do
+        mut path: String = "rss/addFeed"
+        mut form: Array[(String, String)] = [("url", url), ("path", path)]
+        task_3 = fn ()
+          mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+          match qapi.post path f
+            Ok(_) ->
+              do
+                if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                  mut (fs, ds) = ([], [])
+                  flatten "" items fs ds
+                  feeds.set fs
+                  folders.set ds
+                  ()
+                else
+                  ()
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_3
+      ()
+    else
+      ()
+  _on_click132 = fn (_)
+    arg_val_2 = do
+      mut msg: String = "Folder name"
+      mut r_def: String = ""
+      (web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)).filter (fn (s) = not s.trim.is_empty)
+    if let Some(mut name) = arg_val_2
+      do
+        mut path: String = "rss/addFolder"
+        mut form: Array[(String, String)] = [("path", name)]
+        task_4 = fn ()
+          mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+          match qapi.post path f
+            Ok(_) ->
+              do
+                if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                  mut (fs, ds) = ([], [])
+                  flatten "" items fs ds
+                  feeds.set fs
+                  folders.set ds
+                  ()
+                else
+                  ()
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+    else
+      ()
+  _on_click140 = fn (_)
+    do
+      mut path: String = "rss/refreshItem"
+      mut form: Array[(String, String)] = [("itemPath", selected.get_untracked ?? "")]
+      task_5 = fn ()
+        mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+        match qapi.post path f
+          Ok(_) ->
+            do
+              if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                mut (fs, ds) = ([], [])
+                flatten "" items fs ds
+                feeds.set fs
+                folders.set ds
+                ()
+              else
+                ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_5
+  _on_click146 = fn (_)
+    do
+      mut path: String = "rss/markAsRead"
+      mut form: Array[(String, String)] = [("itemPath", selected.get_untracked ?? "")]
+      task_6 = fn ()
+        mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+        match qapi.post path f
+          Ok(_) ->
+            do
+              if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                mut (fs, ds) = ([], [])
+                flatten "" items fs ds
+                feeds.set fs
+                folders.set ds
+                ()
+              else
+                ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_6
+  call_res_3 = selected.get.map fn (p)
+    mut (p1, p2, p3) = (p, p, p)
+    _on_click152 = fn (_)
+      arg_val_3 = do
+        mut msg: String = "Rename or move to (folder\\name)"
+        mut r_def: String = p1
+        (web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)).filter (fn (s) = not s.trim.is_empty)
+      if let Some(mut dest) = arg_val_3
+        do
+          mut path: String = "rss/moveItem"
+          mut form: Array[(String, String)] = [("itemPath", p1), ("destPath", dest)]
+          task_7 = fn ()
+            mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+            match qapi.post path f
+              Ok(_) ->
+                do
+                  if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                    mut (fs, ds) = ([], [])
+                    flatten "" items fs ds
+                    feeds.set fs
+                    folders.set ds
+                    ()
+                  else
+                    ()
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_7
+        selected.set None
+        ()
+      else
+        ()
+    _on_click160 = fn (_)
+      call_res_4 = feeds.with_untracked fn (f)
+        ((f.find (fn (x) = x.path == p2)).map (fn (x) = x.url)) ?? ""
+      arg_val_4 = do
+        mut msg: String = "Feed URL"
+        mut r_def: String = call_res_4
+        (web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default msg r_def).ok.flatten)).filter (fn (s) = not s.trim.is_empty)
+      if let Some(mut url) = arg_val_4
+        do
+          mut path: String = "rss/setFeedURL"
+          mut form: Array[(String, String)] = [("path", p2), ("url", url)]
+          task_8 = fn ()
+            mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+            match qapi.post path f
+              Ok(_) ->
+                do
+                  if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                    mut (fs, ds) = ([], [])
+                    flatten "" items fs ds
+                    feeds.set fs
+                    folders.set ds
+                    ()
+                  else
+                    ()
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_8
+      else
+        ()
+    _on_click169 = fn (_)
+      if confirm "Remove $p3?"
+        do
+          mut path: String = "rss/removeItem"
+          mut form: Array[(String, String)] = [("path", p3)]
+          task_9 = fn ()
+            mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+            match qapi.post path f
+              Ok(_) ->
+                do
+                  if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                    mut (fs, ds) = ([], [])
+                    flatten "" items fs ds
+                    feeds.set fs
+                    folders.set ds
+                    ()
+                  else
+                    ()
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_9
+        selected.set None
+        ()
+      else
+        ()
+    ui.Column children=[ui.Button text="Rename / move" action="button:click", ui.Button text="Change URL" action="button:click", ui.Button text="Remove" action="button:click"]
+  _on_click176 = fn (_)
+    rules_open.update fn (inout r)
+      r = not r
+  branch_val = do
+    if rules_open.get
+      (Rules feeds=feeds).into_any
+    else
+      _on_click207 = fn (_)
+        selected.set None
+      call_res_5 = folders.get.map fn (d)
+        mut (d1, d2) = (d, d)
+        _on_click208 = fn (_)
+          selected.set (Some d2)
+        formatted = d.replace "\\" " / "
+        ui.Button text="📁 $formatted" action="button:click"
+      call_res_6 = feeds.get.map fn (f)
+        mut (p1, p2) = (f.path, f.path)
+        mut n = do
+          mut f: Feed = f
+          (f.articles.filter (fn (a:Map[String, json.Json]) = not (b a "isRead"))).length
+        _on_click212 = fn (_)
+          selected.set (Some p2)
+        ui.Button text="filter-item" action="button:click"
+      arg_val_5 = do
+        mut sel = selected.get
+        call_res_7 = feeds.get.filter fn (f)
+          sel.is_none_or (fn (p) = (f.path == p) or (f.path.starts_with "$p\\"))
+        mut list: Array[(String, Map[String, json.Json])] = call_res_7.flat_map fn (f)
+          mut p = f.path
+          f.articles.map (fn (a) = (p, a))
+        list.sort_by (fn (a, b) = if ((s b.1 "date") < (s a.1 "date")) == true then -1 else (if ((s b.1 "date") > (s a.1 "date")) == true then 1 else 0))
+        list
+      call_res_8 = arg_val_5.map fn ((mut path, mut a))
+        mut a2 = a
+        mut (path2, id) = (path, s a "id")
+        _on_click217 = fn (_)
+          article.set (Some a2)
+          do
+            mut path: String = "rss/markAsRead"
+            mut form: Array[(String, String)] = [("itemPath", path2), ("articleId", id)]
+            task_10 = fn ()
+              mut f: Array[(String, String)] = form.map (fn ((a, b)) = (a, b))
+              match qapi.post path f
+                Ok(_) ->
+                  do
+                    if let Ok(json.Json.Object(mut items)) = qapi.get "rss/items?withData=true"
+                      mut (fs, ds) = ([], [])
+                      flatten "" items fs ds
+                      feeds.set fs
+                      folders.set ds
+                      ()
+                    else
+                      ()
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_10
+          ()
+        ui.Button text="article" action="button:click"
+      call_res_9 = article.get.map fn (a)
+        mut torrent = s a "torrentURL"
+        mut link = s a "link"
+        val = s a "title"
+        val_2 = s a "date"
+        helper_6 = fn ()
+          mut t = torrent
+          _on_click226 = fn (_) = request_add t
+          ui.Button text="Download" primary=true action="button:click"
+        block_val = do
+          mut t = torrent
+          _on_click228 = fn (_) = request_add t
+          ui.Button text="Download" primary=true action="button:click"
+        val_3 = if ((not torrent.is_empty)) == true then Some block_val else None
+        helper_7 = fn ()
+          mut l = link
+          _on_click231 = fn (_) = open_url l
+          ui.Button text="Open link" action="button:click"
+        block_val_2 = do
+          mut l = link
+          _on_click233 = fn (_) = open_url l
+          ui.Button text="Open link" action="button:click"
+        val_4 = if ((not link.is_empty)) == true then Some block_val_2 else None
+        ui.Column children=[ui.Label text="$val" size=15 bold=true, ui.Label text="$val_2", ui.Row children=[ui.Label text="$val_3", ui.Label text="$val_4"], ui.Label text=(strip_html (s a "description"))]
+      (ui.Column children=[ui.Column children=[ui.Button text="filter-item" action="button:click", ui.Label text="$call_res_5", ui.Label text="$call_res_6"], ui.Column children=[ui.Label text="$call_res_8"], ui.Column children=[ui.Label text="$call_res_9"]]).into_any
+  ui.Column children=[ui.Row children=[ui.Button text="Add feed" primary=true action="button:click", ui.Button text="New folder" action="button:click", ui.Button text="Refresh" action="button:click", ui.Button text="Mark all read" action="button:click", ui.Label text="$call_res_3", ui.Label text="", ui.Button text=(if (rules_open.get) == true then "Back to feeds" else "Download rules…") action="button:click"], ui.Label text="$branch_val"]
+
+pub def strip_html html:String -> String
+  mut out = ""
+  mut in_tag = false
+  for c in _ben_utf8_chars html
+    mut matched = false
+    if not matched
+      if (c == "<")
+        matched = true
+        in_tag = true
+    if not matched
+      if (c == ">")
+        matched = true
+        in_tag = false
+        out += " "
+    if not matched
+      mut c = c
+      if (not in_tag)
+        matched = true
+        out += c
+    if not matched
+      matched = true
+      ()
+  out.split_whitespace.join " "
+
+pub def Rules feeds:RwSignal[Array[Feed]] -> ui.El
+  mut ctx = ctx
+  mut rwd_val: Dict[String, json.Json] = Dict {}
+  mut rules = leptos.RwSignal.new rwd_val
+  mut opt_val: Option[String] = None
+  mut current = leptos.RwSignal.new opt_val
+  mut rwd_val_2: Dict[String, json.Json] = Dict {}
+  mut r_def = leptos.RwSignal.new rwd_val_2
+  mut rwd_val_3: Dict[String, json.Json] = Dict {}
+  mut matches = leptos.RwSignal.new rwd_val_3
+  helper = fn ()
+    task = fn ()
+      if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+        rules.set r
+        ()
+      else
+        ()
+    spawn task
+  do
+    task_2 = fn ()
+      if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+        rules.set r
+        ()
+      else
+        ()
+    spawn task_2
+  helper_2 = fn (name:String)
+    call_res = rules.with_untracked fn (r)
+      (r.get name).and_then (fn (_jv:json.Json) = _jv.as_object)
+    r_def.set (call_res ?? "")
+    current.set (Some name)
+    task_3 = fn ()
+      if let Ok(json.Json.Object(mut m)) = qapi.get "rss/matchingArticles?ruleName=${qapi.enc name}"
+        matches.set m
+        ()
+      else
+        ()
+    spawn task_3
+    ()
+  helper_3 = fn (_)
+    let Some(mut name) = current.get_untracked else
+      return ()
+    mut d = json.from_map r_def.get_untracked
+    task_4 = fn ()
+      match qapi.post "rss/setRule" [("ruleName", name), ("ruleDef", "$d")]
+        Ok(_) ->
+          ctx.say "Rule saved." true
+          do
+            task_5 = fn ()
+              if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+                rules.set r
+                ()
+              else
+                ()
+            spawn task_5
+          if let Ok(json.Json.Object(mut m)) = qapi.get "rss/matchingArticles?ruleName=${qapi.enc name}"
+            matches.set m
+            ()
+          else
+            ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_4
+    ()
+  mut save = helper_3
+  helper_4 = fn (k:String)
+    _on_input261 = fn (ev)
+      r_def.update fn (inout d)
+        d.insert k (event_target_value ev)
+    ui.TextField text=(r_def.with (fn (d) = s d k)) action="input:input"
+  helper_5 = fn (k:String, label:String)
+    _on_change263 = fn (ev)
+      r_def.update fn (inout d)
+        d.insert k (event_target_checked ev)
+    ui.Row children=[ui.CheckBox checked=(r_def.with (fn (d) = b d k)) action="input:change", ui.Label text="$label"]
+  helper_6 = fn (k:String)
+    r_def.with fn (d)
+      (((d.get "torrentParams").and_then (fn (p) = p.get k)).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  helper_7 = fn (k:String, v:json.Json)
+    r_def.update fn (inout d)
+      mut p = (d.entry "torrentParams").or_insert_with (fn () = Dict {})
+      if let Some(mut o) = p.as_object_mut
+        o.insert k v
+  _on_click269 = fn (_)
+    if let Some(mut n) = (web_sys.window.and_then (fn (w) = (w.prompt_with_message "Rule name").ok.flatten)).filter (fn (n) = not n.trim.is_empty)
+      task_6 = fn ()
+        qapi.post "rss/setRule" [("ruleName", n), ("ruleDef", "{\"enabled\":true}")]
+        do
+          task_7 = fn ()
+            if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+              rules.set r
+              ()
+            else
+              ()
+          spawn task_7
+        do
+          mut name: String = n
+          call_res_2 = rules.with_untracked fn (r)
+            (r.get name).and_then (fn (_jv:json.Json) = _jv.as_object)
+          r_def.set (call_res_2 ?? "")
+          current.set (Some name)
+          task_8 = fn ()
+            if let Ok(json.Json.Object(mut m)) = qapi.get "rss/matchingArticles?ruleName=${qapi.enc name}"
+              matches.set m
+              ()
+            else
+              ()
+          spawn task_8
+          ()
+        ()
+      spawn task_6
+      ()
+    else
+      ()
+  call_res_3 = rules.get.map fn ((mut name, mut r))
+    mut (n1, n2) = (name, name)
+    _on_click279 = fn (_)
+      do
+        mut name: String = n2
+        call_res_4 = rules.with_untracked fn (r)
+          (r.get name).and_then (fn (_jv:json.Json) = _jv.as_object)
+        r_def.set (call_res_4 ?? "")
+        current.set (Some name)
+        task_9 = fn ()
+          if let Ok(json.Json.Object(mut m)) = qapi.get "rss/matchingArticles?ruleName=${qapi.enc name}"
+            matches.set m
+            ()
+          else
+            ()
+        spawn task_9
+        ()
+    ui.Button text="filter-item" action="button:click"
+  call_res_5 = current.get.map fn (name)
+    mut (n1, n2) = (name, name)
+    _on_click285 = fn (_)
+      if let Some(mut new) = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default "New name" n1).ok.flatten)
+        mut old = n1
+        task_10 = fn ()
+          qapi.post "rss/renameRule" [("ruleName", old), ("newRuleName", new)]
+          do
+            task_11 = fn ()
+              if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+                rules.set r
+                ()
+              else
+                ()
+            spawn task_11
+          current.set (Some new)
+          ()
+        spawn task_10
+        ()
+      else
+        ()
+    _on_click291 = fn (_)
+      if confirm "Delete this rule?"
+        mut n = n2
+        task_12 = fn ()
+          qapi.post "rss/removeRule" [("ruleName", n)]
+          current.set None
+          do
+            task_13 = fn ()
+              if let Ok(json.Json.Object(mut r)) = qapi.get "rss/rules"
+                rules.set r
+                ()
+              else
+                ()
+            spawn task_13
+          ()
+        spawn task_12
+        ()
+      else
+        ()
+    arg_val = do
+      mut k: String = "enabled"
+      mut label: String = "Use this rule"
+      _on_change296 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_checked ev)
+      ui.Row children=[ui.CheckBox checked=(r_def.with (fn (d) = b d k)) action="input:change", ui.Label text="$label"]
+    arg_val_2 = do
+      mut k: String = "useRegex"
+      mut label: String = "Use regular expressions"
+      _on_change298 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_checked ev)
+      ui.Row children=[ui.CheckBox checked=(r_def.with (fn (d) = b d k)) action="input:change", ui.Label text="$label"]
+    arg_val_3 = do
+      mut k: String = "mustContain"
+      _on_input300 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_value ev)
+      ui.TextField text=(r_def.with (fn (d) = s d k)) action="input:input"
+    arg_val_4 = do
+      mut k: String = "mustNotContain"
+      _on_input302 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_value ev)
+      ui.TextField text=(r_def.with (fn (d) = s d k)) action="input:input"
+    arg_val_5 = do
+      mut k: String = "episodeFilter"
+      _on_input304 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_value ev)
+      ui.TextField text=(r_def.with (fn (d) = s d k)) action="input:input"
+    arg_val_6 = do
+      mut k: String = "smartFilter"
+      mut label: String = "Smart episode filter (skip episodes already downloaded)"
+      _on_change306 = fn (ev)
+        r_def.update fn (inout d)
+          d.insert k (event_target_checked ev)
+      ui.Row children=[ui.CheckBox checked=(r_def.with (fn (d) = b d k)) action="input:change", ui.Label text="$label"]
+    _on_input308 = fn (ev)
+      r_def.update fn (inout d)
+        parsed = (event_target_value ev).parse[i64]
+        d.insert "ignoreDays" ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0)
+    ts_val = r_def.with (fn (d) = i d "ignoreDays")
+    _on_input312 = fn (ev)
+      do
+        mut k: String = "category"
+        mut v: json.Json = event_target_value ev
+        r_def.update fn (inout d)
+          mut p = (d.entry "torrentParams").or_insert_with (fn () = Dict {})
+          if let Some(mut o) = p.as_object_mut
+            o.insert k v
+    arg_val_7 = do
+      mut k: String = "category"
+      r_def.with fn (d)
+        (((d.get "torrentParams").and_then (fn (p) = p.get k)).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    _on_input317 = fn (ev)
+      do
+        mut k: String = "save_path"
+        mut v: json.Json = event_target_value ev
+        r_def.update fn (inout d)
+          mut p = (d.entry "torrentParams").or_insert_with (fn () = Dict {})
+          if let Some(mut o) = p.as_object_mut
+            o.insert k v
+    arg_val_8 = do
+      mut k: String = "save_path"
+      r_def.with fn (d)
+        (((d.get "torrentParams").and_then (fn (p) = p.get k)).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    _on_change322 = fn (ev)
+      r_def.update fn (inout d)
+        match_val = match event_target_value ev
+          "stopped" -> true
+          "started" -> false
+          _ -> json.null_val
+        d.insert "addPaused" match_val
+    call_res_6 = feeds.get.map fn (f)
+      mut (u1, u2) = (f.url, f.url)
+      _on_change327 = fn (ev)
+        mut on = event_target_checked ev
+        mut u = u2
+        r_def.update fn (inout d)
+          mut list = (d.entry "affectedFeeds").or_insert_with (fn () = [])
+          if let Some(mut a) = list.as_array_mut
+            a.retain (fn (x) = x != (Some u))
+            if (on and true)
+              a.push u
+        ()
+      call_res_7 = r_def.with fn (d)
+        ((d.get "affectedFeeds").and_then (fn (_jv:json.Json) = _jv.as_array)).is_some_and fn (a:Array[json.Json])
+          a.any (fn (x:json.Json) = x.as_str == (Some u1))
+      val = f.path
+      ui.Row children=[ui.CheckBox checked=call_res_7 action="input:change", ui.Label text="$val"]
+    call_res_8 = r_def.with fn (d)
+      mut m = s d "lastMatch"
+      if m.is_empty
+        "Never matched yet"
+      else
+        "Last match: $m"
+    _on_click334 = save
+    call_res_9 = matches.get.map fn ((mut feed, mut list))
+      call_res_10 = (list.as_array ?? []).map fn (t:json.Json)
+        val_2 = t.as_str ?? ""
+        ui.Column children=[ui.Label text="$val_2"]
+      ui.Column children=[ui.Label text="$feed" bold=true, ui.Label text="$call_res_10"]
+    ui.Column children=[ui.Row children=[ui.Label text="$name" size=15 bold=true, ui.Button text="Rename" action="button:click", ui.Button text="Delete" action="button:click"], ui.Label text="$arg_val", ui.Label text="$arg_val_2", ui.Label text=("Must contain" + "$arg_val_3"), ui.Label text=("Must not contain" + "$arg_val_4"), ui.Label text=("Episode filter" + "$arg_val_5"), ui.Label text="e.g. 1x2;8-15;5;30-; (seasons and episodes)", ui.Label text="$arg_val_6", ui.Row children=[ui.Label text="Ignore matches for (days, 0 = never)", ui.TextField text="$ts_val" action="input:input"], ui.Column children=[ui.Row children=[ui.Label text="Category", ui.TextField text=arg_val_7 action="input:input"], ui.Row children=[ui.Label text="Save to", ui.TextField text=arg_val_8 action="input:input"]], ui.Row children=[ui.Label text="Add torrents", ui.ComboBox action="select:change"], ui.Label text="Apply to feeds" size=15 bold=true, ui.Label text="$call_res_6", ui.Label text="$call_res_8", ui.Row children=[ui.Button text="Save rule" primary=true action="button:click"], ui.Label text="Matching articles" size=15 bold=true, ui.Label text="$call_res_9"]
+  ui.Column children=[ui.Column children=[ui.Button text="New rule" primary=true action="button:click", ui.Label text="$call_res_3"], ui.Label text="$call_res_5"]
+
+pub def Creator -> ui.El
+  mut ctx = ctx
+  mut source = leptos.RwSignal.new ""
+  mut format = leptos.RwSignal.new "hybrid"
+  mut piece = leptos.RwSignal.new 0
+  mut private = leptos.RwSignal.new false
+  mut seed = leptos.RwSignal.new false
+  mut trackers = leptos.RwSignal.new ""
+  mut seeds = leptos.RwSignal.new ""
+  mut comment = leptos.RwSignal.new ""
+  mut src_tag = leptos.RwSignal.new ""
+  mut vec_val: Array[Map[String, json.Json]] = []
+  mut tasks = leptos.RwSignal.new vec_val
+  mut alive = alive
+  task = fn ()
+    while alive.get_value
+      if let Ok(json.Json.Array(mut a)) = qapi.get "torrentcreator/status"
+        tasks.set (a.filter_map (fn (v) = v.as_object))
+      sleep 2000
+    ()
+  spawn task
+  helper = fn (_)
+    task_2 = fn ()
+      mut (src, fmt, pc, pr, sd, tr, ws, cm, st) = (source.get_untracked, format.get_untracked, "${piece.get_untracked}", "${private.get_untracked}", "${seed.get_untracked}", trackers.get_untracked, seeds.get_untracked.replace "\n" "|", comment.get_untracked, src_tag.get_untracked)
+      match qapi.post "torrentcreator/addTask" [("sourcePath", src), ("format", fmt), ("pieceSize", pc), ("private", pr), ("startSeeding", sd), ("trackers", tr.replace "\n" "|"), ("urlSeeds", ws), ("comment", cm), ("source", st)]
+        Ok(_) ->
+          ctx.say "Creating the torrent…" true
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  mut create = helper
+  _on_change345 = fn (ev)
+    format.set (event_target_value ev)
+  _on_change346 = fn (ev)
+    parsed = (event_target_value ev).parse[i64]
+    piece.set ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0)
+  _on_change348 = fn (ev)
+    private.set (event_target_checked ev)
+  _on_change349 = fn (ev)
+    seed.set (event_target_checked ev)
+  _on_input350 = fn (ev)
+    trackers.set (event_target_value ev)
+  _on_input351 = fn (ev)
+    seeds.set (event_target_value ev)
+  _on_input352 = fn (ev)
+    comment.set (event_target_value ev)
+  _on_input353 = fn (ev)
+    src_tag.set (event_target_value ev)
+  _on_click354 = create
+  call_res = tasks.get.map fn (t)
+    mut id = s t "taskID"
+    mut (id1, id2) = (id, id)
+    mut done = (s t "status") == "Finished"
+    val = s t "sourcePath"
+    formatted = s t "status"
+    formatted_2 = s t "format"
+    formatted_3 = s t "timeAdded"
+    val_2 = "$formatted · $formatted_2 · $formatted_3"
+    block_val = do
+      mut e = s t "errorMessage"
+      if ((not e.is_empty)) == true then Some " · $e" else None
+    helper_2 = fn ()
+      _on_click362 = fn (_) = open_url "/api/qbit/torrentcreator/torrentFile?taskID=$id1"
+      ui.Button text="Download .torrent" action="button:click"
+    _on_click364 = fn (_) = open_url "/api/qbit/torrentcreator/torrentFile?taskID=$id1"
+    val_3 = if (done) == true then Some (ui.Button text="Download .torrent" action="button:click") else None
+    _on_click366 = fn (_)
+      mut id = id2
+      task_3 = fn ()
+        qapi.post "torrentcreator/deleteTask" [("taskID", id)]
+        ()
+      spawn task_3
+      ()
+    ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2", ui.Label text="$block_val"]], ui.Label text="$val_3", ui.Button text="Remove" action="button:click"]
+  ui.Column children=[ui.Column children=[ui.Label text="Make a torrent" size=15 bold=true, ui.Label text="File or folder (inside qBittorrent's container)", dialogs.PathInput value=source, ui.Column children=[ui.Row children=[ui.Label text="Format", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Piece size", ui.ComboBox action="select:change"]], ui.Row children=[ui.CheckBox checked=private.get action="input:change", ui.Label text="Private (no DHT or peer exchange)"], ui.Row children=[ui.CheckBox checked=seed.get action="input:change", ui.Label text="Start seeding it"], ui.Row children=[ui.Label text="Trackers (one per line, blank line for a new tier)", ui.TextArea text=trackers.get action="textarea:input"], ui.Row children=[ui.Label text="Web seeds (one per line)", ui.TextArea text=seeds.get action="textarea:input"], ui.Column children=[ui.Row children=[ui.Label text="Comment", ui.TextField text=comment.get action="input:input"], ui.Row children=[ui.Label text="Source", ui.TextField text=src_tag.get action="input:input"]], ui.Row children=[ui.Button text="Create" primary=true action="button:click"]], ui.Column children=[ui.Label text="Made here" size=15 bold=true, ui.Column children=[ui.Label text="$call_res"]]]
+
+pub def Cookies -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[Map[String, json.Json]] = []
+  mut cookies = leptos.RwSignal.new vec_val
+  task = fn ()
+    if let Ok(json.Json.Array(mut a)) = qapi.get "app/cookies"
+      cookies.set (a.filter_map (fn (v) = v.as_object))
+      ()
+    else
+      ()
+  spawn task
+  helper = fn (idx:i64, k:String)
+    _on_input372 = fn (ev)
+      mut v = event_target_value ev
+      cookies.update fn (inout c)
+        if let Some(mut x) = c.get_mut idx
+          branch_val = do
+            if k == "expirationDate"
+              parsed = v.parse[i64]
+              (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0
+            else
+              v
+          x.insert k branch_val
+          ()
+        else
+          ()
+      ()
+    call_res = cookies.with fn (c)
+      call_res_2 = (c.get idx).map fn (x)
+        call_res_3 = (x.get k).map fn (v)
+          (v.map (fn (_s) = "$_s")) ?? "$v"
+        call_res_3 ?? ""
+      call_res_2 ?? ""
+    ui.TextField text=call_res action="input:input"
+  helper_2 = fn (_)
+    task_2 = fn ()
+      mut list = json.from_array (cookies.get_untracked.map json.from_map)
+      match qapi.post "app/setCookies" [("cookies", "$list")]
+        Ok(_) ->
+          ctx.say "Saved." true
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  mut save = helper_2
+  call_res_4 = (0..(cookies.with (fn (c) = c.length))).map fn (idx)
+    arg_val = do
+      mut idx: i64 = idx
+      mut k: String = "domain"
+      _on_input392 = fn (ev)
+        mut v = event_target_value ev
+        cookies.update fn (inout c)
+          if let Some(mut x) = c.get_mut idx
+            branch_val_2 = do
+              if k == "expirationDate"
+                parsed_2 = v.parse[i64]
+                (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error") ?? 0
+              else
+                v
+            x.insert k branch_val_2
+            ()
+          else
+            ()
+        ()
+      call_res_5 = cookies.with fn (c)
+        call_res_6 = (c.get idx).map fn (x)
+          call_res_7 = (x.get k).map fn (v)
+            (v.map (fn (_s) = "$_s")) ?? "$v"
+          call_res_7 ?? ""
+        call_res_6 ?? ""
+      ui.TextField text=call_res_5 action="input:input"
+    arg_val_2 = do
+      mut idx: i64 = idx
+      mut k: String = "path"
+      _on_input409 = fn (ev)
+        mut v = event_target_value ev
+        cookies.update fn (inout c)
+          if let Some(mut x) = c.get_mut idx
+            branch_val_3 = do
+              if k == "expirationDate"
+                parsed_3 = v.parse[i64]
+                (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error") ?? 0
+              else
+                v
+            x.insert k branch_val_3
+            ()
+          else
+            ()
+        ()
+      call_res_8 = cookies.with fn (c)
+        call_res_9 = (c.get idx).map fn (x)
+          call_res_10 = (x.get k).map fn (v)
+            (v.map (fn (_s) = "$_s")) ?? "$v"
+          call_res_10 ?? ""
+        call_res_9 ?? ""
+      ui.TextField text=call_res_8 action="input:input"
+    arg_val_3 = do
+      mut idx: i64 = idx
+      mut k: String = "name"
+      _on_input426 = fn (ev)
+        mut v = event_target_value ev
+        cookies.update fn (inout c)
+          if let Some(mut x) = c.get_mut idx
+            branch_val_4 = do
+              if k == "expirationDate"
+                parsed_4 = v.parse[i64]
+                (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error") ?? 0
+              else
+                v
+            x.insert k branch_val_4
+            ()
+          else
+            ()
+        ()
+      call_res_11 = cookies.with fn (c)
+        call_res_12 = (c.get idx).map fn (x)
+          call_res_13 = (x.get k).map fn (v)
+            (v.map (fn (_s) = "$_s")) ?? "$v"
+          call_res_13 ?? ""
+        call_res_12 ?? ""
+      ui.TextField text=call_res_11 action="input:input"
+    arg_val_4 = do
+      mut idx: i64 = idx
+      mut k: String = "value"
+      _on_input443 = fn (ev)
+        mut v = event_target_value ev
+        cookies.update fn (inout c)
+          if let Some(mut x) = c.get_mut idx
+            branch_val_5 = do
+              if k == "expirationDate"
+                parsed_5 = v.parse[i64]
+                (if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error") ?? 0
+              else
+                v
+            x.insert k branch_val_5
+            ()
+          else
+            ()
+        ()
+      call_res_14 = cookies.with fn (c)
+        call_res_15 = (c.get idx).map fn (x)
+          call_res_16 = (x.get k).map fn (v)
+            (v.map (fn (_s) = "$_s")) ?? "$v"
+          call_res_16 ?? ""
+        call_res_15 ?? ""
+      ui.TextField text=call_res_14 action="input:input"
+    arg_val_5 = do
+      mut idx: i64 = idx
+      mut k: String = "expirationDate"
+      _on_input460 = fn (ev)
+        mut v = event_target_value ev
+        cookies.update fn (inout c)
+          if let Some(mut x) = c.get_mut idx
+            branch_val_6 = do
+              if k == "expirationDate"
+                parsed_6 = v.parse[i64]
+                (if (parsed_6.is_some) == true then Ok (parsed_6.unwrap) else Err "parse error") ?? 0
+              else
+                v
+            x.insert k branch_val_6
+            ()
+          else
+            ()
+        ()
+      call_res_17 = cookies.with fn (c)
+        call_res_18 = (c.get idx).map fn (x)
+          call_res_19 = (x.get k).map fn (v)
+            (v.map (fn (_s) = "$_s")) ?? "$v"
+          call_res_19 ?? ""
+        call_res_18 ?? ""
+      ui.TextField text=call_res_17 action="input:input"
+    _on_click477 = fn (_)
+      cookies.update fn (inout c)
+        c.remove idx
+    ui.Column children=[ui.Column children=[ui.Label text="$arg_val"], ui.Column children=[ui.Label text="$arg_val_2"], ui.Column children=[ui.Label text="$arg_val_3"], ui.Column children=[ui.Label text="$arg_val_4"], ui.Column children=[ui.Label text="$arg_val_5"], ui.Column children=[ui.Button text="×" action="button:click"]]
+  _on_click479 = fn (_)
+    cookies.update fn (inout c)
+      c.push (Map.from_iter [("domain", ""), ("path", "/"), ("name", ""), ("value", ""), ("expirationDate", 0)])
+  _on_click480 = save
+  ui.Column children=[ui.Label text="Cookies qBittorrent sends when it downloads .torrent files or RSS feeds (for private trackers).", ui.Column children=[ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="Domain"], ui.Column children=[ui.Label text="Path"], ui.Column children=[ui.Label text="Name"], ui.Column children=[ui.Label text="Value"], ui.Column children=[ui.Label text="Expires (Unix time)"], ui.Column children=[]]], ui.Column children=[ui.Label text="$call_res_4"]], ui.Row children=[ui.Button text="Add cookie" action="button:click", ui.Button text="Save" primary=true action="button:click"]]

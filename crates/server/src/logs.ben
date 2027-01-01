@@ -1,0 +1,141 @@
+## Auto-ported from logs.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import env
+import datetime
+import log
+import axum
+from auth import Owner
+from axum import Query
+from axum import State
+from axum import get
+from axum import Json
+from axum import Router
+from matinee_core import LogLine
+from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+
+pub const KEEP: i64 = 5000
+@derive(Default)
+pub struct Logs
+  pub lines: Mutex[Array[LogLine]]
+
+impl Logs
+  pub def default -> Logs
+    Logs
+      lines: Mutex.new ([])
+  pub def default_val -> Logs = Logs.default
+
+pub static mut FILTER: Option[log.ReloadHandle] = None
+## Library crates stay quiet unless something is wrong.
+pub def filter level:String -> EnvFilter
+  log.EnvFilter.new "warn,html5ever=error,matinee_server=$level,matinee_core=$level"
+
+impl Logs
+  ## Install the global logger. `RUST_LOG` overrides the setting when set.
+  pub def init -> Logs
+    mut logs = Logs.default_val
+    mut initial = ((env.var "RUST_LOG").ok.map log.EnvFilter.new) ?? (filter "info")
+    mut (filter_layer, handle) = log.reload_layer_new initial
+    FILTER = Some handle
+    Ok ()
+    (((log.registry.with_layer filter_layer).with_layer log.fmt_layer).with_layer (Capture { logs: logs })).try_init
+    logs
+
+  pub def set_level level:String -> ()
+    if (env.get "RUST_LOG").is_some
+      return ()
+    if let Some(mut h) = FILTER
+      h.reload (filter level)
+
+  pub def recent self min_level:log.TraceLevel query:Option[String] limit:i64 -> Array[LogLine]
+    lock = self.lines
+    mut lines = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store lines
+        lock.unlock
+    mut query = query.map (fn (_s:String) = _s.to_lower)
+    call_res = (lines.rev.filter (fn (l) = (level_rank l.level) >= (level_rank min_level))).filter fn (l)
+      query.is_none_or (fn (q:String) = (l.message.to_lower.contains q) or (l.target.to_lower.contains q))
+    call_res.take limit
+
+
+pub def level_rank level:String -> u8
+  match level.to_upper
+    "TRACE" ->
+      0
+    "DEBUG" ->
+      1
+    "INFO" ->
+      2
+    "WARN" ->
+      3
+    _ ->
+      4
+
+pub struct Capture
+  pub logs: Logs
+
+@derive(Default)
+pub struct Fields
+  pub message: String
+  pub extra: Array[String]
+
+impl Fields
+  pub def default -> Fields
+    Fields
+      message: ""
+      extra: []
+  pub def default_val -> Fields = Fields.default
+
+impl TraceVisit for Fields
+  def record_debug inout self field:log.TraceField value:dyn Debug -> ()
+    if field.name == "message"
+      self.message = "$value"
+    else
+      self.extra.push "${field.name}=$value"
+  def record_str inout self field:log.TraceField value:String -> ()
+    if field.name == "message"
+      self.message = value
+    else
+      self.extra.push "${field.name}=$value"
+
+impl[S] TraceLayer[S] for Capture
+  def on_event self event:log.TraceEvent _ctx:log.TraceContext[S] -> ()
+    mut fields = Fields.default_val
+    event.record fields
+    mut message = fields.message
+    if not fields.extra.is_empty
+      formatted = fields.extra.join ", "
+      message = "$message ($formatted)"
+    mut line = LogLine { at: datetime.Utc.now.to_rfc3339, level: "${event.metadata.level}", target: event.metadata.target, message: message }
+    lock = self.logs.lines
+    mut lines = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store lines
+        lock.unlock
+    if lines.length == KEEP
+      lines.pop_front
+    lines.push_back line
+
+pub def routes -> Router[AppState]
+  Router.new.route "/api/logs" (get recent)
+
+@derive(FromJson)
+pub struct LogQuery
+  pub level: Option[String]
+  pub q: Option[String]
+  pub limit: Option[i64]
+
+pub def recent arg:State[AppState] _owner:Owner arg_2:Query[LogQuery] -> Json[Array[LogLine]]
+  mut state = arg.inner
+  mut q = arg_2.inner
+  mut level = match q.level
+    Some("trace") -> log.TraceLevel.TRACE
+    Some("debug") -> log.TraceLevel.DEBUG
+    Some("warn") -> log.TraceLevel.WARN
+    Some("error") -> log.TraceLevel.ERROR
+    _ -> log.TraceLevel.INFO
+  min_val = q.limit ?? 500
+  Json (state.logs.recent level (q.q.filter (fn (s) = not s.is_empty)) (if (min_val < KEEP) == true then min_val else KEEP))

@@ -1,0 +1,486 @@
+## Auto-ported from add.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import fs
+import log
+import web_sys
+import leptos
+import format
+import qapi
+import wasm_bindgen
+from details import PRIORITIES
+from details import PrioritySelect
+from dialogs import PathInput
+from dialogs import SpeedInput
+from store import sleep
+from mod import ui
+from lib import ctx
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+@derive(Eq)
+pub struct PreviewFile
+  pub path: String
+  pub size: f64
+  pub priority: i64
+
+@derive(Eq, Default)
+pub struct Preview
+  pub hash: String
+  pub name: String
+  pub size: f64
+  pub comment: String
+  pub files: Array[PreviewFile]
+  pub pending: bool
+
+impl Preview
+  pub def default -> Preview
+    Preview
+      hash: ""
+      name: ""
+      size: 0.0
+      comment: ""
+      files: []
+      pending: false
+  pub def default_val -> Preview = Preview.default
+
+pub def parse_preview v:json.Json -> Option[Preview]
+  call_res = (((v.get_opt "infohash_v1").and_then (fn (_jv:json.Json) = _jv.as_str)).filter (fn (h:String) = not h.is_empty)).or_else fn ()
+    (v.get_opt "hash").and_then (fn (_jv:json.Json) = _jv.as_str)
+  mut hash = call_res?
+  mut info = v.get_opt "info"
+  call_res_2 = ((info.and_then (fn (i:json.Json) = i.get_opt "files")).and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+    a.map fn (f:json.Json)
+      PreviewFile { path: ((f.get_opt "path").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", size: ((f.get_opt "length").and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0, priority: 1 }
+  mut files = call_res_2 ?? []
+  Some (Preview { hash: hash, name: ((info.and_then (fn (i:json.Json) = i.get_opt "name")).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", size: ((info.and_then (fn (i:json.Json) = i.get_opt "length")).and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0, comment: ((v.get_opt "comment").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? "", pending: info.is_none, files: files })
+
+pub def AddDialog prefill:String -> ui.El
+  mut ui = ui
+  mut ctx = ctx
+  mut prefs = ui.prefs.get_untracked ?? json.null_val
+  helper = fn (k:String)
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut pstr = helper
+  helper_2 = fn (k:String)
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+  mut base_save = do
+    mut k: String = "save_path"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut links = leptos.RwSignal.new prefill
+  mut opt_val: Option[FileList] = None
+  mut files = leptos.RwSignal.new opt_val
+  mut vec_val: Array[String] = []
+  mut file_names = leptos.RwSignal.new vec_val
+  arg_val = do
+    mut k: String = "auto_tmm_enabled"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+  mut auto_tmm = leptos.RwSignal.new arg_val
+  arg_val_2 = do
+    mut k: String = "save_path"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut save_path = leptos.RwSignal.new arg_val_2
+  arg_val_3 = do
+    mut k: String = "temp_path_enabled"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+  mut use_dl_path = leptos.RwSignal.new arg_val_3
+  arg_val_4 = do
+    mut k: String = "temp_path"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+  mut dl_path = leptos.RwSignal.new arg_val_4
+  mut rename = leptos.RwSignal.new ""
+  mut category = leptos.RwSignal.new ""
+  mut vec_val_2: Array[String] = []
+  mut tags = leptos.RwSignal.new vec_val_2
+  arg_val_5 = do
+    mut k: String = "add_stopped_enabled"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+  mut start = leptos.RwSignal.new (not arg_val_5)
+  block_val = do
+    mut v = do
+      mut k: String = "torrent_stop_condition"
+      ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    if v.is_empty
+      "None"
+    else
+      v
+  mut stop_condition = leptos.RwSignal.new block_val
+  arg_val_6 = do
+    mut k: String = "add_to_top_of_queue"
+    ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+  mut top = leptos.RwSignal.new arg_val_6
+  mut skip_check = leptos.RwSignal.new false
+  mut sequential = leptos.RwSignal.new false
+  mut first_last = leptos.RwSignal.new false
+  block_val_2 = do
+    mut v = do
+      mut k: String = "torrent_content_layout"
+      ((prefs.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+    if v.is_empty
+      "Original"
+    else
+      v
+  mut layout = leptos.RwSignal.new block_val_2
+  mut dl_limit = leptos.RwSignal.new 0
+  mut up_limit = leptos.RwSignal.new 0
+  mut ratio_limit = leptos.RwSignal.new ""
+  mut seed_limit = leptos.RwSignal.new ""
+  mut more = leptos.RwSignal.new false
+  mut busy = leptos.RwSignal.new false
+  mut opt_val_2: Option[Preview] = None
+  mut preview = leptos.RwSignal.new opt_val_2
+  mut opt_val_3: Option[String] = None
+  mut preview_error = leptos.RwSignal.new opt_val_3
+  leptos.Effect.new fn (_)
+    mut c = category.get
+    if auto_tmm.get
+      mut path = ui.store.categories.with_untracked fn (m)
+        (((m.get c).and_then (fn (v) = v.get "savePath")).and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+      mut base = base_save
+      match_val = match path
+        Some(mut p) if not p.is_empty -> p
+        _ if not c.is_empty ->
+          formatted = _ben_trim_end_matches base "/"
+          "$formatted/$c"
+        _ -> base
+      save_path.set match_val
+      ()
+    else
+      ()
+  helper_3 = fn ()
+    preview.set None
+    preview_error.set None
+    mut list = files.get_untracked
+    mut link_lines: Array[String] = (((str_lines links.get_untracked).map (fn (_s) = _s.trim)).filter (fn (l) = not l.is_empty)).map (fn (_s) = "$_s")
+    task = fn ()
+      mut one_file = (list.filter (fn (l) = l.length == 1)).and_then (fn (l) = l.get 0)
+      if let Some(mut file) = one_file.filter (fn (_) = link_lines.is_empty)
+        mut form = web_sys.FormData.new.unwrap
+        form.append_with_blob "torrents" file
+        match qapi.post_multipart "torrents/parseMetadata" form
+          Ok(mut text) ->
+            mut v: json.Json = (json.try_parse text) ?? json.null_val
+            mut first = (v.as_array.and_then (fn (a:Array[json.Json]) = a.first)) ?? v
+            preview.set (parse_preview first)
+          Err(mut e) ->
+            preview_error.set (Some "$e")
+        return ()
+      if (link_lines.length == 1) and (list.is_none_or (fn (l) = l.length == 0))
+        mut source = link_lines[0]
+        for attempt in 0..40
+          match qapi.post "torrents/fetchMetadata" [("source", source)]
+            Ok(mut text) ->
+              mut p = (json.try_parse text).ok.and_then (fn (v) = parse_preview v)
+              mut pending = p.is_none_or (fn (p:Preview) = p.pending)
+              preview.set p
+              if not pending
+                return ()
+            Err(mut e) ->
+              preview_error.set (Some "$e")
+              return ()
+          if attempt == 39
+            preview_error.set (Some "Couldn't get the file list from peers yet; you can still add it.")
+          sleep 1500
+        ()
+      else
+        ()
+    spawn task
+    ()
+  mut fetch_preview = helper_3
+  helper_4 = fn (_)
+    mut form = web_sys.FormData.new.unwrap
+    helper_5 = fn (k:String, v:String)
+      form.append_with_str k v
+      ()
+    mut urls = links.get_untracked
+    if not urls.trim.is_empty
+      do
+        mut k: String = "urls"
+        mut v: String = urls.trim
+        form.append_with_str k v
+        ()
+    mut file_count = 0
+    if let Some(mut list) = files.get_untracked
+      for i in 0..list.length
+        if let Some(mut f) = list.get i
+          form.append_with_blob_and_filename "torrents" f f.name
+          file_count += 1
+    if urls.trim.is_empty and (file_count == 0)
+      ctx.say "Paste a magnet link or choose a .torrent file." false
+      return ()
+    mut chosen = preview.get_untracked.filter fn (p)
+      (not p.pending) and (p.files.any (fn (f) = f.priority != 1))
+    mut want_start = start.get_untracked
+    do
+      mut k: String = "autoTMM"
+      mut v: String = "${auto_tmm.get_untracked}"
+      form.append_with_str k v
+      ()
+    if not auto_tmm.get_untracked
+      do
+        mut k: String = "savepath"
+        mut v: String = save_path.get_untracked
+        form.append_with_str k v
+        ()
+      do
+        mut k: String = "useDownloadPath"
+        mut v: String = "${use_dl_path.get_untracked}"
+        form.append_with_str k v
+        ()
+      if use_dl_path.get_untracked
+        do
+          mut k: String = "downloadPath"
+          mut v: String = dl_path.get_untracked
+          form.append_with_str k v
+          ()
+    if not rename.get_untracked.is_empty
+      do
+        mut k: String = "rename"
+        mut v: String = rename.get_untracked
+        form.append_with_str k v
+        ()
+    do
+      mut k: String = "category"
+      mut v: String = category.get_untracked
+      form.append_with_str k v
+      ()
+    if not tags.get_untracked.is_empty
+      do
+        mut k: String = "tags"
+        mut v: String = tags.get_untracked.join ","
+        form.append_with_str k v
+        ()
+    do
+      mut k: String = "stopped"
+      mut v: String = "${chosen.is_some or (not want_start)}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "paused"
+      mut v: String = "${chosen.is_some or (not want_start)}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "stopCondition"
+      mut v: String = stop_condition.get_untracked
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "addToTopOfQueue"
+      mut v: String = "${top.get_untracked}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "skip_checking"
+      mut v: String = "${skip_check.get_untracked}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "sequentialDownload"
+      mut v: String = "${sequential.get_untracked}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "firstLastPiecePrio"
+      mut v: String = "${first_last.get_untracked}"
+      form.append_with_str k v
+      ()
+    do
+      mut k: String = "contentLayout"
+      mut v: String = layout.get_untracked
+      form.append_with_str k v
+      ()
+    if dl_limit.get_untracked > 0
+      do
+        mut k: String = "dlLimit"
+        mut v: String = "${dl_limit.get_untracked * 1024}"
+        form.append_with_str k v
+        ()
+    if up_limit.get_untracked > 0
+      do
+        mut k: String = "upLimit"
+        mut v: String = "${up_limit.get_untracked * 1024}"
+        form.append_with_str k v
+        ()
+    if not ratio_limit.get_untracked.is_empty
+      do
+        mut k: String = "ratioLimit"
+        mut v: String = ratio_limit.get_untracked
+        form.append_with_str k v
+        ()
+    if not seed_limit.get_untracked.is_empty
+      do
+        mut k: String = "seedingTimeLimit"
+        mut v: String = seed_limit.get_untracked
+        form.append_with_str k v
+        ()
+    busy.set true
+    task_2 = fn ()
+      mut result = qapi.post_multipart "torrents/add" form
+      if let Err(mut e) = result
+        busy.set false
+        ctx.r_fail e
+        return ()
+      if let Some(mut p) = chosen
+        mut found = false
+        for _ in 0..40
+          if let Ok(json.Json.Array(mut a)) = qapi.get "torrents/info?hashes=${p.hash}" and not a.is_empty
+            found = true
+            break
+          sleep 250
+        if (found and true)
+          for entry in PRIORITIES
+            mut prio = entry.0
+            mut ids: Array[String] = (p.files.enumerate.filter (fn (pair) = pair.1.priority == prio)).map (fn (pair) = "${pair.0}")
+            if (not ids.is_empty) and (prio != 1)
+              qapi.post "torrents/filePrio" [("hash", p.hash), ("id", ids.join "|"), ("priority", "$prio")]
+          if (want_start and true)
+            qapi.act "torrents/start" [p.hash] []
+      busy.set false
+      ctx.say "Added." true
+      ui.dialog.set None
+      ()
+    spawn task_2
+    ()
+  mut submit = helper_4
+  helper_6 = fn (ev:leptos.DomEvent)
+    mut input: HtmlInputElement = ev.target.unwrap
+    mut list = input.files
+    call_res = list.map fn (l)
+      (0..l.length).filter_map fn (i)
+        (l.get i).map (fn (f) = f.name)
+    file_names.set (call_res ?? "")
+    files.set list
+    fetch_preview ()
+    ()
+  mut on_files = helper_6
+  helper_7 = fn ()
+    mut c: Array[String] = ui.store.categories.with (fn (m) = m.keys)
+    c.sort_by_key (fn (x) = x.to_lower)
+    c
+  _on_input67 = fn (ev)
+    links.set (event_target_value ev)
+  _on_change68 = fn (_) = fetch_preview ()
+  _on_change69 = on_files
+  helper_8 = fn ()
+    val = file_names.get.join ", "
+    ui.Label text="$val"
+  val_2 = file_names.get.join ", "
+  val_3 = if ((not (file_names.with (fn (f) = f.is_empty)))) == true then Some (ui.Label text="$val_2") else None
+  call_res_2 = preview.get.map fn (p)
+    if p.pending
+      return (ui.Label text="Getting the file list from peers…").into_any
+    mut total: f64 = ((p.files.filter (fn (f) = f.priority != 0)).map (fn (f) = f.size)).sum
+    val_4 = if ((not p.comment.is_empty)) == true then Some (ui.Label text="${p.comment}") else None
+    call_res_3 = p.files.enumerate.map fn ((mut i, mut file))
+      mut prio = file.priority
+      _on_change75 = fn (ev)
+        mut on = event_target_checked ev
+        preview.update fn (inout p)
+          if let Some(mut p) = p
+            p.files[i].priority = if (on) == true then 1 else 0
+            ()
+          else
+            ()
+        ()
+      call_res_4 = leptos.Callback.new fn (v)
+        preview.update fn (inout p)
+          if let Some(mut p) = p
+            p.files[i].priority = v
+            ()
+          else
+            ()
+      ui.Column children=[ui.CheckBox checked=(prio != 0) action="input:change", ui.Label text="${file.path}", ui.Label text="${bytes file.size}", PrioritySelect value=prio on_change=call_res_4]
+    (ui.Column children=[ui.Row children=[ui.Label text="${p.name}" bold=true, ui.Label text="${bytes total} of ${bytes p.size}"], ui.Label text="$val_4", ui.Column children=[ui.Label text="$call_res_3"]]).into_any
+  _on_change85 = fn (ev)
+    category.set (event_target_value ev)
+  _on_change86 = fn (ev)
+    auto_tmm.set ((event_target_value ev) == "auto")
+  val_5 = if (auto_tmm.get) == true then (ui.Label text="${save_path.get}").into_any else (PathInput value=save_path).into_any
+  _on_change88 = fn (ev)
+    start.set (event_target_checked ev)
+  _on_change89 = fn (ev)
+    sequential.set (event_target_checked ev)
+  _on_change90 = fn (ev)
+    first_last.set (event_target_checked ev)
+  _on_click91 = fn (_)
+    more.update fn (inout m)
+      m = not m
+  helper_9 = fn ()
+    helper_10 = fn ()
+      _on_change92 = fn (ev)
+        use_dl_path.set (event_target_checked ev)
+      val_6 = if (use_dl_path.get) == true then Some (PathInput value=dl_path) else None
+      ui.Column children=[ui.Row children=[ui.CheckBox checked=use_dl_path.get action="input:change", ui.Label text="Keep incomplete downloads in another folder"], ui.Label text="$val_6"]
+    _on_change95 = fn (ev)
+      use_dl_path.set (event_target_checked ev)
+    val_7 = if (use_dl_path.get) == true then Some (PathInput value=dl_path) else None
+    val_8 = if ((not auto_tmm.get)) == true then Some (ui.Column children=[ui.Row children=[ui.CheckBox checked=use_dl_path.get action="input:change", ui.Label text="Keep incomplete downloads in another folder"], ui.Label text="$val_7"]) else None
+    _on_input98 = fn (ev)
+      rename.set (event_target_value ev)
+    call_res_5 = ui.store.tags.get.map fn (t)
+      mut (t1, t2) = (t, t)
+      _on_change99 = fn (ev)
+        mut on = event_target_checked ev
+        mut t = t2
+        tags.update fn (inout x)
+          if (on) == true then (x.push t) else (x.retain (fn (y) = y != t))
+        ()
+      ui.Row children=[ui.CheckBox checked=(tags.with (fn (x) = x.contains t1)) action="input:change", ui.Label text="$t"]
+    _on_change101 = fn (ev)
+      stop_condition.set (event_target_value ev)
+    _on_change102 = fn (ev)
+      layout.set (event_target_value ev)
+    _on_change103 = fn (ev)
+      top.set (event_target_checked ev)
+    _on_change104 = fn (ev)
+      skip_check.set (event_target_checked ev)
+    _on_input105 = fn (ev)
+      ratio_limit.set (event_target_value ev)
+    _on_input106 = fn (ev)
+      seed_limit.set (event_target_value ev)
+    ui.Column children=[ui.Label text="$val_8", ui.Row children=[ui.Label text="Rename torrent", ui.TextField text=rename.get placeholder="Keep its own name" action="input:input"], ui.Label text="Tags", ui.Row children=[ui.Label text="$call_res_5"], ui.Column children=[ui.Row children=[ui.Label text="Stop when", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Content layout", ui.ComboBox action="select:change"]], ui.Row children=[ui.Row children=[ui.CheckBox checked=top.get action="input:change", ui.Label text="Top of the queue"], ui.Row children=[ui.CheckBox checked=skip_check.get action="input:change", ui.Label text="Skip checking the files"]], ui.Column children=[SpeedInput label="Download limit" kib=dl_limit, SpeedInput label="Upload limit" kib=up_limit], ui.Column children=[ui.Row children=[ui.Label text="Ratio limit", ui.TextField text=ratio_limit.get placeholder="Global" action="input:input"], ui.Row children=[ui.Label text="Seeding time limit (minutes)", ui.TextField text=seed_limit.get placeholder="Global" action="input:input"]]]
+  helper_11 = fn ()
+    _on_change108 = fn (ev)
+      use_dl_path.set (event_target_checked ev)
+    val_9 = if (use_dl_path.get) == true then Some (PathInput value=dl_path) else None
+    ui.Column children=[ui.Row children=[ui.CheckBox checked=use_dl_path.get action="input:change", ui.Label text="Keep incomplete downloads in another folder"], ui.Label text="$val_9"]
+  _on_change111 = fn (ev)
+    use_dl_path.set (event_target_checked ev)
+  val_10 = if (use_dl_path.get) == true then Some (PathInput value=dl_path) else None
+  val_11 = if ((not auto_tmm.get)) == true then Some (ui.Column children=[ui.Row children=[ui.CheckBox checked=use_dl_path.get action="input:change", ui.Label text="Keep incomplete downloads in another folder"], ui.Label text="$val_10"]) else None
+  _on_input114 = fn (ev)
+    rename.set (event_target_value ev)
+  call_res_6 = ui.store.tags.get.map fn (t)
+    mut (t1, t2) = (t, t)
+    _on_change115 = fn (ev)
+      mut on = event_target_checked ev
+      mut t = t2
+      tags.update fn (inout x)
+        if (on) == true then (x.push t) else (x.retain (fn (y) = y != t))
+      ()
+    ui.Row children=[ui.CheckBox checked=(tags.with (fn (x) = x.contains t1)) action="input:change", ui.Label text="$t"]
+  _on_change117 = fn (ev)
+    stop_condition.set (event_target_value ev)
+  _on_change118 = fn (ev)
+    layout.set (event_target_value ev)
+  _on_change119 = fn (ev)
+    top.set (event_target_checked ev)
+  _on_change120 = fn (ev)
+    skip_check.set (event_target_checked ev)
+  _on_input121 = fn (ev)
+    ratio_limit.set (event_target_value ev)
+  _on_input122 = fn (ev)
+    seed_limit.set (event_target_value ev)
+  val_12 = if (more.get) == true then Some (ui.Column children=[ui.Label text="$val_11", ui.Row children=[ui.Label text="Rename torrent", ui.TextField text=rename.get placeholder="Keep its own name" action="input:input"], ui.Label text="Tags", ui.Row children=[ui.Label text="$call_res_6"], ui.Column children=[ui.Row children=[ui.Label text="Stop when", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Content layout", ui.ComboBox action="select:change"]], ui.Row children=[ui.Row children=[ui.CheckBox checked=top.get action="input:change", ui.Label text="Top of the queue"], ui.Row children=[ui.CheckBox checked=skip_check.get action="input:change", ui.Label text="Skip checking the files"]], ui.Column children=[SpeedInput label="Download limit" kib=dl_limit, SpeedInput label="Upload limit" kib=up_limit], ui.Column children=[ui.Row children=[ui.Label text="Ratio limit", ui.TextField text=ratio_limit.get placeholder="Global" action="input:input"], ui.Row children=[ui.Label text="Seeding time limit (minutes)", ui.TextField text=seed_limit.get placeholder="Global" action="input:input"]]]) else None
+  _on_click124 = fn (_)
+    ui.dialog.set None
+  _on_click125 = submit
+  ui.Column children=[ui.Label text="Add torrents" size=18 bold=true, ui.Row children=[ui.Label text="Magnet links or URLs (one per line)", ui.TextArea text=links.get placeholder="magnet:?xt=urn:btih:…" action="textarea:input"], ui.Row children=[ui.Label text="Choose .torrent files…", ui.TextField action="input:change"], ui.Label text="$val_3", ui.Column children=(preview_error.get.map (fn (e) = ui.Label text="$e")), ui.Label text="$call_res_2", ui.Column children=[ui.Row children=[ui.Label text="Category", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Torrent management", ui.ComboBox action="select:change"]], ui.Label text="Save to", ui.Label text="$val_5", ui.Row children=[ui.Row children=[ui.CheckBox checked=start.get action="input:change", ui.Label text="Start it"], ui.Row children=[ui.CheckBox checked=sequential.get action="input:change", ui.Label text="Download in order"], ui.Row children=[ui.CheckBox checked=first_last.get action="input:change", ui.Label text="First and last pieces first"]], ui.Button text=(if (more.get) == true then "Fewer options" else "More options") action="button:click", ui.Label text="$val_12", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text=(if (busy.get) == true then "Adding…" else "Add") primary=true enabled=(not busy.get) action="button:click"]]

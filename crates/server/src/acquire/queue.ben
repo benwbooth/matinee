@@ -40,11 +40,11 @@ from events import EventInput
 pub def routes -> Router[AppState]
   ((Router.new.route "/api/acquire/queue" (get list)).route "/api/acquire/blocklist" (get list_blocklist)).route "/api/acquire/blocklist/{id}" (delete unblock)
 
-const STALLED_GRACE: TimeDelta = TimeDelta.minutes 10
+pub const STALLED_GRACE: TimeDelta = TimeDelta.minutes 10
 ## Premiumize queues a release it doesn't have before fetching it.
-const PREMIUMIZE_STALLED_GRACE: TimeDelta = TimeDelta.minutes 30
-const IMPORT_GRACE: TimeDelta = TimeDelta.minutes 15
-const TBA_WAIT: TimeDelta = TimeDelta.hours 6
+pub const PREMIUMIZE_STALLED_GRACE: TimeDelta = TimeDelta.minutes 30
+pub const IMPORT_GRACE: TimeDelta = TimeDelta.minutes 15
+pub const TBA_WAIT: TimeDelta = TimeDelta.hours 6
 ## Records a grab in the queue.
 pub def track state:AppState decision_id:i64 title_id:i64 episode_ids:Array[i64] release_title:String indexer_id:i64 quality:String g:Grab -> ()
   mut now = datetime.Utc.now.to_rfc3339
@@ -62,22 +62,22 @@ pub def blocklisted state:AppState title_id:i64 r:Release -> bool
   mut norm = release.normalize r.title
   (((((sqlx.query_scalar "SELECT EXISTS (SELECT 1 FROM release_blocklist WHERE (title_id = ? OR title_id IS NULL) AND (norm = ? OR (hash IS NOT NULL AND hash = ?)))").bind title_id).bind norm).bind r.infohash).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok ((_row.get_int 0) != 0))) ?? false
 
-struct Row_
-  id: i64
-  title_id: i64
-  episode_ids: Array[i64]
-  release_title: String
-  indexer_id: Option[i64]
-  route: String
-  hash: Option[String]
-  stalled_since: Option[datetime.DateTime]
-  failed_since: Option[datetime.DateTime]
-  added_at: datetime.DateTime
+pub struct Row_
+  pub id: i64
+  pub title_id: i64
+  pub episode_ids: Array[i64]
+  pub release_title: String
+  pub indexer_id: Option[i64]
+  pub route: String
+  pub hash: Option[String]
+  pub stalled_since: Option[datetime.DateTime]
+  pub failed_since: Option[datetime.DateTime]
+  pub added_at: datetime.DateTime
 
-def time v:Option[String] -> Option[datetime.DateTime]
+pub def time v:Option[String] -> Option[datetime.DateTime]
   (v.and_then (fn (t:String) = (datetime.DateTime.parse_from_rfc3339 t).ok)).map (fn (t) = t.to_utc)
 
-def set state:AppState id:i64 sql:String binds:Array[json.Json] -> ()
+pub def set state:AppState id:i64 sql:String binds:Array[json.Json] -> ()
   mut q = sqlx.query sql
   for b in binds
     q = match b
@@ -124,13 +124,13 @@ pub def give_up state:AppState id:i64 reason:String -> Result[(), String]
   Ok ()
 
 ## Where a finished download is, and whether it's finished.
-enum Status
+pub enum Status
   Downloading(progress: f64, stalled: bool)
   Done(path: String)
   Failed(String)
   Gone
 
-def status state:AppState row:Row_ -> Status
+pub def status state:AppState row:Row_ -> Status
   let Some(mut hash) = row.hash else
     return Status.Failed "no info hash to follow"
   if row.route == "premiumize"
@@ -260,7 +260,7 @@ pub def tick state:AppState -> Result[String, String]
               set state row.id "UPDATE acquire_downloads SET state = 'importing', progress = 1, path = ?, failed_since = COALESCE(failed_since, ?), message = ?, updated_at = ? WHERE id = ?" [path, stamp, p.text, stamp]
   Ok "$imported imported, $gave_up replaced"
 
-def list arg:State[AppState] unused:Owner -> AppResult[Json[Array[QueueItem]]]
+pub def list arg:State[AppState] unused:Owner -> AppResult[Json[Array[QueueItem]]]
   mut state = arg.inner
   mut rows = ((sqlx.query "SELECT d.*, t.title, t.poster FROM acquire_downloads d JOIN titles t ON t.id = d.title_id ORDER BY d.state IN ('downloading', 'importing') DESC, d.id DESC LIMIT 300").fetch_all state.db)?
   mut out: Array[QueueItem] = []
@@ -274,12 +274,12 @@ def list arg:State[AppState] unused:Owner -> AppResult[Json[Array[QueueItem]]]
     out.push (QueueItem { id: r.get_int_by "id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", what: what_of nums, release_title: r.get_text_by "release_title", quality: r.get_text_by "quality", route: r.get_text_by "route", state: r.get_text_by "state", progress: r.get_float_by "progress", message: r.get_opt_text_by "message", added_at: r.get_text_by "added_at", updated_at: r.get_text_by "updated_at" })
   Ok (Json out)
 
-def list_blocklist arg:State[AppState] unused:Owner -> AppResult[Json[Array[BlocklistEntry]]]
+pub def list_blocklist arg:State[AppState] unused:Owner -> AppResult[Json[Array[BlocklistEntry]]]
   mut state = arg.inner
   mut rows = ((sqlx.query "SELECT b.*, t.title FROM release_blocklist b LEFT JOIN titles t ON t.id = b.title_id ORDER BY b.id DESC LIMIT 500").fetch_all state.db)?
   Ok (Json (rows.map (fn (r) = BlocklistEntry { id: r.get_int_by "id", title: (r.get_opt_text_by "title") ?? "", release_title: r.get_text_by "release_title", reason: r.get_text_by "reason", at: r.get_text_by "at" })))
 
-def unblock arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def unblock arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM release_blocklist WHERE id = ?").bind id).execute state.db)?

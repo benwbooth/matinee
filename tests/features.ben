@@ -24,66 +24,66 @@ import process
 import string
 import url
 
-def REPO_DIR -> String = "/home/ben/src/matinee"
-def TEST_WAV_DURATION -> i64 = 120
-def WAV_DATA_LEN -> i64 = 8000 * 120
-def WAV_TOTAL_LEN -> i64 = 44 + 8000 * 120
+pub def REPO_DIR -> String = "/home/ben/src/matinee"
+pub def TEST_WAV_DURATION -> i64 = 120
+pub def WAV_DATA_LEN -> i64 = 8000 * 120
+pub def WAV_TOTAL_LEN -> i64 = 44 + 8000 * 120
 
 ## ── Shared Data Types ────────────────────────────────────────────────────────
 
-struct MockCard
-  id: i64
-  title: String
-  kind: String
-  year: i64
-  rating_tenths: i64
-  position: i64
+pub struct MockCard
+  pub id: i64
+  pub title: String
+  pub kind: String
+  pub year: i64
+  pub rating_tenths: i64
+  pub position: i64
 
-struct CmdResult
-  rc: i64
-  stdout: String
-  stderr: String
+pub struct CmdResult
+  pub rc: i64
+  pub stdout: String
+  pub stderr: String
 
-struct ProbeResult
-  cmd: CmdResult
-  out_dir: String
-  crashes: Array[String]
-  js_errors: Array[String]
+pub struct ProbeResult
+  pub cmd: CmdResult
+  pub out_dir: String
+  pub crashes: Array[String]
+  pub js_errors: Array[String]
 
-struct TreeNode
-  path: String
-  node: json.Json
+pub struct TreeNode
+  pub path: String
+  pub node: json.Json
 
-struct Point
-  found: bool
-  x: i64
-  y: i64
+pub struct Point
+  pub found: bool
+  pub x: i64
+  pub y: i64
 
-struct TestRunner
-  passed: i64
-  failed: i64
-  total: i64
-  failures: Array[String]
+pub struct TestRunner
+  pub passed: i64
+  pub failed: i64
+  pub total: i64
+  pub failures: Array[String]
 
 ## ── Low-Level Helpers ────────────────────────────────────────────────────────
 
-def _libc sym:String -> i64
+pub def _libc sym:String -> i64
   unsafe
     h = ffi.dlopen ""
     ffi.dlsym h sym
 
-def _sext32 v:i64 -> i64
+pub def _sext32 v:i64 -> i64
   u = v & 4294967295
   if u >= 2147483648
     return u - 4294967296
   u
 
-def round_f64 v:f64 -> i64
+pub def round_f64 v:f64 -> i64
   if v >= 0.0
     return (v + 0.5) as i64
   (v - 0.5) as i64
 
-def fmt_tenths_f64 v:f64 -> String
+pub def fmt_tenths_f64 v:f64 -> String
   neg = v < 0.0
   av = if neg then (0.0 - v) else v
   t = round_f64 (av * 10.0)
@@ -93,30 +93,30 @@ def fmt_tenths_f64 v:f64 -> String
     return "-${whole}.${frac}"
   "${whole}.${frac}"
 
-def fmt_tenths_i64 t:i64 -> String
+pub def fmt_tenths_i64 t:i64 -> String
   whole = t / 10
   frac = t % 10
   "${whole}.${frac}"
 
-def str_in_array xs:Array[String] needle:String -> bool
+pub def str_in_array xs:Array[String] needle:String -> bool
   for x in xs
     if x == needle
       return true
   false
 
-def _tail_str s:String max_len:i64 -> String
+pub def _tail_str s:String max_len:i64 -> String
   if s.length <= max_len
     return s
   s[(s.length - max_len):]
 
-def _head_str s:String max_len:i64 -> String
+pub def _head_str s:String max_len:i64 -> String
   if s.length <= max_len
     return s
   s[0:max_len]
 
 ## ── Mock Matinee Catalog & JSON Builders ─────────────────────────────────────
 
-def mock_movies -> Array[MockCard]
+pub def mock_movies -> Array[MockCard]
   [
     MockCard { id: 101, title: "Dune: Part Two", kind: "movie", year: 2024, rating_tenths: 86, position: 1200 },
     MockCard { id: 102, title: "Arrival", kind: "movie", year: 2016, rating_tenths: 79, position: 0 },
@@ -126,7 +126,7 @@ def mock_movies -> Array[MockCard]
     MockCard { id: 106, title: "The Martian", kind: "movie", year: 2015, rating_tenths: 80, position: 0 }
   ]
 
-def mock_shows -> Array[MockCard]
+pub def mock_shows -> Array[MockCard]
   [
     MockCard { id: 201, title: "Severance", kind: "series", year: 2022, rating_tenths: 87, position: 0 },
     MockCard { id: 202, title: "Andor", kind: "series", year: 2022, rating_tenths: 84, position: 0 },
@@ -134,7 +134,7 @@ def mock_shows -> Array[MockCard]
     MockCard { id: 204, title: "The Expanse", kind: "series", year: 2015, rating_tenths: 85, position: 0 }
   ]
 
-def card_json c:MockCard -> String
+pub def card_json c:MockCard -> String
   cert = if c.kind == "movie" then "PG-13" else "TV-MA"
   sub = if c.kind == "movie" then "Sci-Fi" else "S01E02"
   r_str = fmt_tenths_i64 c.rating_tenths
@@ -142,13 +142,13 @@ def card_json c:MockCard -> String
   kq = json.quote c.kind
   "{\"id\":${c.id},\"title\":${tq},\"kind\":${kq},\"year\":${c.year},\"rating\":${r_str},\"certification\":\"${cert}\",\"subtitle\":\"${sub}\",\"poster\":\"/api/img/${c.id}/poster.png\",\"fanart\":\"/api/img/${c.id}/fanart.png\",\"playable\":true,\"position\":${c.position},\"duration\":7200,\"locked\":false,\"on_disk\":true}"
 
-def cards_array_json cards:Array[MockCard] -> String
+pub def cards_array_json cards:Array[MockCard] -> String
   mut parts: Array[String] = []
   for c in cards
     parts.push (card_json c)
   "[${parts.join ","}]"
 
-def build_home_json -> String
+pub def build_home_json -> String
   movies = mock_movies
   shows = mock_shows
   mut first4: Array[MockCard] = []
@@ -175,7 +175,7 @@ def build_home_json -> String
   rows.push "{\"key\":\"picks\",\"title\":\"Staff Picks\",\"items\":${cards_array_json picks}}"
   "[${rows.join ","}]"
 
-def build_library_json query_str:String -> String
+pub def build_library_json query_str:String -> String
   kind = (url.query_get query_str "kind") ?? ""
   q = ((url.query_get query_str "q") ?? "").trim.to_ascii_lower
   mut pool: Array[MockCard] = []
@@ -197,7 +197,7 @@ def build_library_json query_str:String -> String
         filtered.push c
   "{\"items\":${cards_array_json filtered},\"total\":${filtered.length}}"
 
-def build_title_json tid:i64 -> String
+pub def build_title_json tid:i64 -> String
   movies = mock_movies
   shows = mock_shows
   mut card = movies[0]
@@ -223,7 +223,7 @@ def build_title_json tid:i64 -> String
     return "{\"card\":${card_json card},\"overview\":\"Hundreds of years in the future, humanity has colonized the solar system.\",\"genres\":[\"Sci-Fi\",\"Drama\"],\"runtime\":45,\"played\":false,\"files\":[],\"episodes\":[${eps.join ","}]}"
   "{\"card\":${card_json card},\"overview\":\"Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators.\",\"genres\":[\"Sci-Fi\",\"Adventure\"],\"runtime\":166,\"played\":false,\"files\":[{\"id\":501,\"present\":true,\"path\":\"/media/movies/Dune.Part.Two.2024.2160p.mkv\",\"size_bytes\":18400000000,\"quality\":\"2160p\"}],\"episodes\":[]}"
 
-def build_discover_json -> String
+pub def build_discover_json -> String
   mut rows: Array[String] = []
   ## Row 0: trending (20 items)
   mut t_items: Array[String] = []
@@ -259,7 +259,7 @@ def build_discover_json -> String
 
 ## ── Mock HTTP Server Binary Fixtures & Wire I/O ──────────────────────────────
 
-def alloc_tiny_png -> (i64, i64)
+pub def alloc_tiny_png -> (i64, i64)
   bytes: Array[i64] = [
     137, 80, 78, 71, 13, 10, 26, 10,
     0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
@@ -276,13 +276,13 @@ def alloc_tiny_png -> (i64, i64)
       i += 1
   (ptr, bytes.length)
 
-def _put_u16_le ptr:i64 off:i64 val:i64 -> ()
+pub def _put_u16_le ptr:i64 off:i64 val:i64 -> ()
   unsafe
     ffi.write_u8 ptr off (val & 255)
     ffi.write_u8 ptr (off + 1) ((val >> 8) & 255)
   ()
 
-def _put_u32_le ptr:i64 off:i64 val:i64 -> ()
+pub def _put_u32_le ptr:i64 off:i64 val:i64 -> ()
   unsafe
     ffi.write_u8 ptr off (val & 255)
     ffi.write_u8 ptr (off + 1) ((val >> 8) & 255)
@@ -290,7 +290,7 @@ def _put_u32_le ptr:i64 off:i64 val:i64 -> ()
     ffi.write_u8 ptr (off + 3) ((val >> 24) & 255)
   ()
 
-def alloc_wav_seconds secs:i64 -> (i64, i64)
+pub def alloc_wav_seconds secs:i64 -> (i64, i64)
   data_len = 8000 * secs
   total = 44 + data_len
   mut ptr: i64 = 0
@@ -329,10 +329,10 @@ def alloc_wav_seconds secs:i64 -> (i64, i64)
     ffi.memset (ptr + 44) 128 data_len
   (ptr, total)
 
-def alloc_test_wav -> (i64, i64)
+pub def alloc_test_wav -> (i64, i64)
   alloc_wav_seconds TEST_WAV_DURATION
 
-def alloc_speech_wav -> (i64, i64)
+pub def alloc_speech_wav -> (i64, i64)
   ## 20s 8kHz 8-bit unsigned mono WAV with 400Hz speech-like tone bursts at:
   ## [3.0..4.5s], [7.0..8.5s], [11.5..13.0s], [15.5..17.0s]
   pair = alloc_wav_seconds 20
@@ -348,7 +348,7 @@ def alloc_speech_wav -> (i64, i64)
         si += 1
   pair
 
-def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
+pub def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
   if fd < 0 or ptr == 0 or len <= 0
     return ()
   unsafe
@@ -361,7 +361,7 @@ def fd_write_ptr fd:i64 ptr:i64 len:i64 -> ()
       sent += w
   ()
 
-def fd_write_str fd:i64 s:String -> ()
+pub def fd_write_str fd:i64 s:String -> ()
   if fd < 0 or s.is_empty
     return ()
   n = s.length
@@ -375,7 +375,7 @@ def fd_write_str fd:i64 s:String -> ()
     ffi.free buf
   ()
 
-def fd_set_timeouts fd:i64 ms:i64 -> ()
+pub def fd_set_timeouts fd:i64 ms:i64 -> ()
   if fd < 0
     return ()
   unsafe
@@ -390,7 +390,7 @@ def fd_set_timeouts fd:i64 ms:i64 -> ()
       ffi.free tv
   ()
 
-def read_http_request fd:i64 -> String
+pub def read_http_request fd:i64 -> String
   mut parts: Array[String] = []
   mut raw = ""
   mut sep_idx: i64 = -1
@@ -439,7 +439,7 @@ def read_http_request fd:i64 -> String
     ffi.free buf
   raw
 
-def extract_http_body raw:String -> String
+pub def extract_http_body raw:String -> String
   sep4 = str_index_of raw "\r\n\r\n"
   if sep4 >= 0
     return raw[(sep4 + 4):]
@@ -448,7 +448,7 @@ def extract_http_body raw:String -> String
     return raw[(sep2 + 2):]
   ""
 
-def append_log_line path_str:String line:String -> i64
+pub def append_log_line path_str:String line:String -> i64
   prev = (fs.read_text path_str) ?? ""
   next = "${prev}${line}\n"
   _ = fs.write_text path_str next
@@ -458,7 +458,7 @@ def append_log_line path_str:String line:String -> i64
       count += 1
   count
 
-def serve_wav_response fd:i64 rng:String head_only:bool wav_ptr:i64 wav_len:i64 -> ()
+pub def serve_wav_response fd:i64 rng:String head_only:bool wav_ptr:i64 wav_len:i64 -> ()
   mut r_start: i64 = 0
   mut r_end: i64 = wav_len - 1
   mut status: i64 = 200
@@ -492,7 +492,7 @@ def serve_wav_response fd:i64 rng:String head_only:bool wav_ptr:i64 wav_len:i64 
     fd_write_ptr fd (wav_ptr + r_start) chunk_len
   ()
 
-def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
+pub def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
   reason = http.http_reason status
   hdr = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n"
   fd_write_str fd hdr
@@ -500,7 +500,7 @@ def send_json_resp fd:i64 status:i64 body:String head_only:bool -> ()
     fd_write_str fd body
   ()
 
-def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 short_wav_ptr:i64 short_wav_len:i64 speech_wav_ptr:i64 speech_wav_len:i64 discover_body:String -> ()
+pub def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i64 wav_len:i64 short_wav_ptr:i64 short_wav_len:i64 speech_wav_ptr:i64 speech_wav_len:i64 discover_body:String -> ()
   fd_set_timeouts fd 5000
   raw = read_http_request fd
   if raw.is_empty
@@ -650,7 +650,7 @@ def handle_mock_client fd:i64 state_dir:String png_ptr:i64 png_len:i64 wav_ptr:i
   send_json_resp fd 200 "{}" head_only
   ()
 
-def run_mock_server port_file:String state_dir:String -> i64
+pub def run_mock_server port_file:String state_dir:String -> i64
   ## Ignore SIGPIPE (13) and SIGCHLD (17) so broken sockets don't crash us and children auto-reap.
   unsafe
     fn_signal = _libc "signal"
@@ -710,7 +710,7 @@ def run_mock_server port_file:String state_dir:String -> i64
 
 ## ── Test Harness Utilities ───────────────────────────────────────────────────
 
-def resolve_binary -> String
+pub def resolve_binary -> String
   ov = (env.get_env_or "MATINEE_BIN" "").trim
   if (not ov.is_empty) and (path.new ov).is_file
     return ov
@@ -723,10 +723,10 @@ def resolve_binary -> String
     return out_bin
   ""
 
-def _is_word_byte b:i64 -> bool
+pub def _is_word_byte b:i64 -> bool
   (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 
-def _has_word_token lower:String tok:String -> bool
+pub def _has_word_token lower:String tok:String -> bool
   n = lower.length
   m = tok.length
   if m == 0 or n < m
@@ -746,7 +746,7 @@ def _has_word_token lower:String tok:String -> bool
     pos = at + 1
   false
 
-def _has_two_word_token lower:String w1:String w2:String -> bool
+pub def _has_two_word_token lower:String w1:String w2:String -> bool
   n = lower.length
   m1 = w1.length
   m2 = w2.length
@@ -774,7 +774,7 @@ def _has_two_word_token lower:String w1:String w2:String -> bool
     pos = at + 1
   false
 
-def line_has_js_error line:String -> bool
+pub def line_has_js_error line:String -> bool
   low = line.string.to_ascii_lower
   if (_has_word_token low "typeerror") or (_has_word_token low "referenceerror")
     return true
@@ -784,7 +784,7 @@ def line_has_js_error line:String -> bool
     return true
   false
 
-def extract_js_errors stdout:String stderr:String -> Array[String]
+pub def extract_js_errors stdout:String stderr:String -> Array[String]
   mut out: Array[String] = []
   combined = "${stderr}\n${stdout}"
   for line in combined.lines
@@ -793,7 +793,7 @@ def extract_js_errors stdout:String stderr:String -> Array[String]
       out.push (_head_str t 200)
   out
 
-def list_crash_files crash_dir:String -> Array[String]
+pub def list_crash_files crash_dir:String -> Array[String]
   mut out: Array[String] = []
   if not (fs.path_exists crash_dir)
     return out
@@ -805,7 +805,7 @@ def list_crash_files crash_dir:String -> Array[String]
       out.push name
   out
 
-def build_isolated_cmd binary:String args:Array[String] td:String timeout_sec:i64 script_path:String out_dir:String server_url:String extra_keys:Array[String] extra_vals:Array[String] -> process.Command
+pub def build_isolated_cmd binary:String args:Array[String] td:String timeout_sec:i64 script_path:String out_dir:String server_url:String extra_keys:Array[String] extra_vals:Array[String] -> process.Command
   for sub in ["cfg/matinee-desktop", "data", "cache", "state", "crashes"]
     _ = fs.mkdir_p "${td}/${sub}"
   settings_path = "${td}/cfg/matinee-desktop/settings.json"
@@ -849,7 +849,7 @@ def build_isolated_cmd binary:String args:Array[String] td:String timeout_sec:i6
   _ = cmd.stdin 2
   cmd
 
-def exec_cmd cmd:process.Command td:String -> CmdResult
+pub def exec_cmd cmd:process.Command td:String -> CmdResult
   match cmd.status
     Ok(st) ->
       rc_val = (st.code ?? -1) as i64
@@ -859,7 +859,7 @@ def exec_cmd cmd:process.Command td:String -> CmdResult
     Err(e) ->
       CmdResult { rc: -1, stdout: "", stderr: e }
 
-def run_cli binary:String args:Array[String] td:String name:String server_url:String timeout_sec:i64 -> (CmdResult, Array[String])
+pub def run_cli binary:String args:Array[String] td:String name:String server_url:String timeout_sec:i64 -> (CmdResult, Array[String])
   cdir = "${td}/${name}"
   _ = fs.mkdir_p cdir
   cmd = build_isolated_cmd binary args cdir timeout_sec "" "" server_url [] []
@@ -867,7 +867,7 @@ def run_cli binary:String args:Array[String] td:String name:String server_url:St
   crashes = list_crash_files "${cdir}/crashes"
   (r, crashes)
 
-def run_probe binary:String script_lines:Array[String] td:String name:String server_url:String timeout_sec:i64 extra_keys:Array[String] extra_vals:Array[String] -> ProbeResult
+pub def run_probe binary:String script_lines:Array[String] td:String name:String server_url:String timeout_sec:i64 extra_keys:Array[String] extra_vals:Array[String] -> ProbeResult
   pdir = "${td}/${name}"
   _ = fs.mkdir_p pdir
   spath = "${pdir}/probe.txt"
@@ -882,7 +882,7 @@ def run_probe binary:String script_lines:Array[String] td:String name:String ser
     crashes: crashes
     js_errors: js_errs
 
-def check_clean label:String pr:ProbeResult baseline_js:Array[String] check_js:bool -> String
+pub def check_clean label:String pr:ProbeResult baseline_js:Array[String] check_js:bool -> String
   if pr.cmd.rc != 0
     raw = if not pr.cmd.stderr.trim.is_empty then pr.cmd.stderr else pr.cmd.stdout
     return "${label}: non-zero exit rc=${pr.cmd.rc}: ${_tail_str raw 300}"
@@ -904,7 +904,7 @@ def check_clean label:String pr:ProbeResult baseline_js:Array[String] check_js:b
 
 ## ── Scene Tree JSON Helpers ──────────────────────────────────────────────────
 
-def load_dump_win file_path:String -> Option[json.Json]
+pub def load_dump_win file_path:String -> Option[json.Json]
   if not (path.new file_path).is_file
     return None
   raw = (fs.read_text file_path) ?? ""
@@ -918,7 +918,7 @@ def load_dump_win file_path:String -> Option[json.Json]
     return None
   Some first
 
-def load_dump_root file_path:String -> Option[json.Json]
+pub def load_dump_root file_path:String -> Option[json.Json]
   win = match load_dump_win file_path
     Some(w) -> w
     None -> return None
@@ -927,7 +927,7 @@ def load_dump_root file_path:String -> Option[json.Json]
     return None
   Some root
 
-def _walk_rec node:json.Json parent_path:String inout out:Array[TreeNode] -> ()
+pub def _walk_rec node:json.Json parent_path:String inout out:Array[TreeNode] -> ()
   if not node.is_object
     return ()
   t_raw = node.s "t"
@@ -939,17 +939,17 @@ def _walk_rec node:json.Json parent_path:String inout out:Array[TreeNode] -> ()
   for child in (node.arr "c")
     _walk_rec child cur out
 
-def walk_tree root:json.Json parent_path:String = "" -> Array[TreeNode]
+pub def walk_tree root:json.Json parent_path:String = "" -> Array[TreeNode]
   mut out: Array[TreeNode] = []
   _walk_rec root parent_path out
   out
 
-def center_of node:json.Json -> Point
+pub def center_of node:json.Json -> Point
   cx = round_f64 ((node.f "x") + (node.f "w") * 0.5)
   cy = round_f64 ((node.f "y") + (node.f "h") * 0.5)
   Point { found: true, x: cx, y: cy }
 
-def all_texts root:json.Json -> Array[String]
+pub def all_texts root:json.Json -> Array[String]
   mut out: Array[String] = []
   for tn in walk_tree root
     txt = (tn.node.s "text").trim
@@ -957,19 +957,19 @@ def all_texts root:json.Json -> Array[String]
       out.push txt
   out
 
-def any_text_contains texts:Array[String] needle:String -> bool
+pub def any_text_contains texts:Array[String] needle:String -> bool
   for t in texts
     if t.contains needle
       return true
   false
 
-def find_sidebar_item root:json.Json label:String -> Point
+pub def find_sidebar_item root:json.Json label:String -> Point
   for tn in walk_tree root
     if (tn.path.contains "sidebar") and (tn.node.s "text").trim == label
       return center_of tn.node
   Point { found: false, x: 0, y: 0 }
 
-def toolbar_title root:json.Json -> String
+pub def toolbar_title root:json.Json -> String
   for tn in walk_tree root
     if (tn.path.contains "toolbar") and (tn.node.s "t") == "GLabel"
       txt = (tn.node.s "text").trim
@@ -977,7 +977,7 @@ def toolbar_title root:json.Json -> String
         return txt
   ""
 
-def parse_clock s:String -> i64
+pub def parse_clock s:String -> i64
   parts = s.trim.string.split ":"
   if parts.length == 2
     m = string.parse_i64 parts[0].trim 0
@@ -990,7 +990,7 @@ def parse_clock s:String -> i64
     return h * 3600 + m * 60 + sec
   -1
 
-def elapsed_sec root:json.Json -> (bool, i64)
+pub def elapsed_sec root:json.Json -> (bool, i64)
   for tn in walk_tree root
     if tn.path.contains "Row#seekRow/GLabel"
       txt = (tn.node.s "text").trim
@@ -1000,7 +1000,7 @@ def elapsed_sec root:json.Json -> (bool, i64)
           return (true, v)
   (false, -1)
 
-def record inout tr:TestRunner name:String ok:bool detail:String -> ()
+pub def record inout tr:TestRunner name:String ok:bool detail:String -> ()
   tr.total += 1
   if ok
     tr.passed += 1
@@ -1013,7 +1013,7 @@ def record inout tr:TestRunner name:String ok:bool detail:String -> ()
 
 ## ── Individual Feature Tests (1..15) ─────────────────────────────────────────
 
-def test_cli_version inout tr:TestRunner binary:String td:String -> ()
+pub def test_cli_version inout tr:TestRunner binary:String td:String -> ()
   pair = run_cli binary ["--version"] td "cli_version" "" 15
   r = pair.0
   crashes = pair.1
@@ -1028,7 +1028,7 @@ def test_cli_version inout tr:TestRunner binary:String td:String -> ()
     return ()
   record tr "cli_version" true r.stdout.trim
 
-def test_cli_help inout tr:TestRunner binary:String td:String -> ()
+pub def test_cli_help inout tr:TestRunner binary:String td:String -> ()
   pair = run_cli binary ["--help"] td "cli_help" "" 15
   r = pair.0
   crashes = pair.1
@@ -1043,7 +1043,7 @@ def test_cli_help inout tr:TestRunner binary:String td:String -> ()
     return ()
   record tr "cli_help" true "help banner verified"
 
-def test_cli_headless_home inout tr:TestRunner binary:String td:String server_url:String -> ()
+pub def test_cli_headless_home inout tr:TestRunner binary:String td:String server_url:String -> ()
   pair = run_cli binary ["--headless", "--size", "120x36"] td "cli_headless_home" server_url 30
   r = pair.0
   crashes = pair.1
@@ -1060,7 +1060,7 @@ def test_cli_headless_home inout tr:TestRunner binary:String td:String server_ur
       return ()
   record tr "cli_headless_home" true "all 10 navigation labels rendered"
 
-def test_cli_headless_click_movies inout tr:TestRunner binary:String td:String server_url:String -> ()
+pub def test_cli_headless_click_movies inout tr:TestRunner binary:String td:String server_url:String -> ()
   pair = run_cli binary ["--headless", "--size", "120x36", "--click", "8,7"] td "cli_headless_click_movies" server_url 30
   r = pair.0
   crashes = pair.1
@@ -1075,7 +1075,7 @@ def test_cli_headless_click_movies inout tr:TestRunner binary:String td:String s
     return ()
   record tr "cli_headless_click_movies" true "headless click navigated to Movies grid"
 
-def test_home_hero_and_scroll inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_home_hero_and_scroll inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   texts = all_texts init_root
   if not (any_text_contains texts "Dune: Part Two")
     record tr "home_hero_and_scroll" false "hero title missing"
@@ -1134,7 +1134,7 @@ def test_home_hero_and_scroll inout tr:TestRunner binary:String td:String server
     return ()
   record tr "home_hero_and_scroll" true "hero visible, ${poster_rows} PosterRows, contentY ${fmt_tenths_f64 y0} -> ${fmt_tenths_f64 y1}"
 
-def test_sidebar_navigation inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_sidebar_navigation inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   labels = ["Movies", "Shows", "Discover", "Downloads", "Server Settings"]
   expected_titles = ["Movies", "Shows", "Discover", "Downloads", "Server Settings"]
   expected_texts = ["Dune: Part Two", "Severance", "Trending Now", "Downloads", "Library Scan Interval"]
@@ -1180,7 +1180,7 @@ def test_sidebar_navigation inout tr:TestRunner binary:String td:String server_u
     j += 1
   record tr "sidebar_navigation" true "activated all ${verified.length} views: ${verified.join ", "}"
 
-def test_poster_card_to_title_and_streams inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_poster_card_to_title_and_streams inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mpt = find_sidebar_item init_root "Movies"
   if not mpt.found
     record tr "poster_card_title_and_streams" false "sidebar item 'Movies' not found"
@@ -1250,7 +1250,7 @@ def test_poster_card_to_title_and_streams inout tr:TestRunner binary:String td:S
     return ()
   record tr "poster_card_title_and_streams" true "PosterCard opened TitleView with StreamsPanel visible"
 
-def test_search_typing inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_search_typing inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mut spt = Point { found: false, x: 0, y: 0 }
   for tn in walk_tree init_root
     if (tn.path.contains "toolbar") and (tn.node.s "t") == "GField"
@@ -1303,7 +1303,7 @@ def test_search_typing inout tr:TestRunner binary:String td:String server_url:St
     return ()
   record tr "search_field_typing" true "typed 'Dune' -> switched to Search view, filtered to 1 title"
 
-def test_app_menu inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_app_menu inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mut bpt = Point { found: false, x: 0, y: 0 }
   for tn in walk_tree init_root
     if (tn.node.s "t").contains "MacMenuButton"
@@ -1363,18 +1363,18 @@ def test_app_menu inout tr:TestRunner binary:String td:String server_url:String 
     return ()
   record tr "app_menu_open_and_escape" true "opened AppMenu (${open_cnt} items), Escape closed cleanly"
 
-def find_by_id root:json.Json want_id:String -> Option[json.Json]
+pub def find_by_id root:json.Json want_id:String -> Option[json.Json]
   for tn in walk_tree root
     if (tn.node.s "id") == want_id
       return Some tn.node
   None
 
-def sidebar_width_of root:json.Json -> f64
+pub def sidebar_width_of root:json.Json -> f64
   match find_by_id root "sidebar"
     Some(n) -> n.f "w"
     None -> -1.0
 
-def test_sidebar_resize_shortcut_and_persistence inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_sidebar_resize_shortcut_and_persistence inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   ## Verify MacMenuButton is used in the toolbar and sidebar starts at default width (~214).
   mut has_mac_btn = false
   for tn in walk_tree init_root
@@ -1505,7 +1505,7 @@ def test_sidebar_resize_shortcut_and_persistence inout tr:TestRunner binary:Stri
     return ()
   record tr "sidebar_resize_shortcut_persistence" true "MacMenuButton present, drag=${w_drag} (clamps ${w_min}..${w_max}), pre-first-frame restore=${w_ff}, dblclick=${w_dbl}, Ctrl+Alt+S hide->${w_show}"
 
-def test_titlebar_drag inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_titlebar_drag inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mut tpt = Point { found: false, x: 0, y: 0 }
   for tn in walk_tree init_root
     if (tn.node.s "t").contains "ChromeTitleArea"
@@ -1533,7 +1533,7 @@ def test_titlebar_drag inout tr:TestRunner binary:String td:String server_url:St
     return ()
   record tr "titlebar_drag" true "dragged ChromeTitleArea (${tpt.x},${tpt.y}) -> (${nx},${ny})"
 
-def test_window_close inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_window_close inout tr:TestRunner binary:String td:String server_url:String init_root:json.Json baseline_js:Array[String] -> ()
   mut has_cb = false
   mut cb_path = ""
   mut cb_node = json.parse ""
@@ -1577,7 +1577,7 @@ def test_window_close inout tr:TestRunner binary:String td:String server_url:Str
     return ()
   record tr "window_close" true "clicked ChromeButtons close at (${best_pt.x},${best_pt.y}), clean exit rc=0"
 
-def test_fullscreen_toggle inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+pub def test_fullscreen_toggle inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
   pr = run_probe binary [
     "wait 400",
     "paint",
@@ -1625,7 +1625,7 @@ def test_fullscreen_toggle inout tr:TestRunner binary:String td:String server_ur
     return ()
   record tr "fullscreen_toggle" true "visibility transitioned ${v_init} -> ${v_on} (FullScreen) -> ${v_off} (Windowed)"
 
-def test_discover_load_speed inout tr:TestRunner binary:String td:String server_url:String state_dir:String init_root:json.Json baseline_js:Array[String] -> ()
+pub def test_discover_load_speed inout tr:TestRunner binary:String td:String server_url:String state_dir:String init_root:json.Json baseline_js:Array[String] -> ()
   dpt = find_sidebar_item init_root "Discover"
   if not dpt.found
     record tr "discover_load_speed" false "sidebar item 'Discover' not found"
@@ -1659,7 +1659,7 @@ def test_discover_load_speed inout tr:TestRunner binary:String td:String server_
     return ()
   record tr "discover_load_speed" true "10 rows x 20 items rendered in ${discover_ms}ms (budget < 750ms)"
 
-def test_player_seeking inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+pub def test_player_seeking inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
   ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
   evals = ["null", "play={\"title_id\":101};wait=999"]
 
@@ -1808,7 +1808,7 @@ def test_player_seeking inout tr:TestRunner binary:String td:String server_url:S
 
   record tr "player_seeking" true "click50=${s1}s, drag75=${s2b}s, key2=${s3}s, Shift+R=${s4}s, Shift+L=${s5}s, R=${s6}s, L=${s7}s, Left=${s8}s, J=${s9}s"
 
-def test_player_window_drag inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+pub def test_player_window_drag inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
   ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
   evals = ["null", "play={\"title_id\":101};wait=999"]
 
@@ -1888,7 +1888,7 @@ def test_player_window_drag inout tr:TestRunner binary:String td:String server_u
     return ()
   record tr "player_window_drag" true "elapsed: start=${t0}s -> video_drag=${t1}s -> topbar_drag=${t2}s -> click_pause=${t3}s..${t4}s -> click_resume=${t5}s"
 
-def test_title_season_preserved_on_player_close inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+pub def test_title_season_preserved_on_player_close inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
   ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST"]
   evals = ["null", "title=204;wait=999"]
 
@@ -2066,7 +2066,7 @@ def test_title_season_preserved_on_player_close inout tr:TestRunner binary:Strin
     return ()
   record tr "title_season_preserved_on_player_close" true "4-season show defaulted to Season 4 -> picked Season 2 -> played S2E4 -> closed player -> GCombo='${combo_txt_after}', EpisodeRow kept 'Godspeed' (not Season 4 'New Terra')"
 
-def test_premature_eof_reconnects_no_upnext inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
+pub def test_premature_eof_reconnects_no_upnext inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
   play_log = "${state_dir}/play_2204.log"
   prog_log = "${state_dir}/progress.log"
   _ = fs.remove_file play_log
@@ -2114,7 +2114,7 @@ def test_premature_eof_reconnects_no_upnext inout tr:TestRunner binary:String td
     return ()
   record tr "premature_eof_reconnects_no_upnext" true "premature EOF at 25% triggered auto-reconnect (${play_lines.length} /api/play calls, elapsed=${ep.1}s, zero ended:true, no Up Next)"
 
-def test_premature_eof_retries_exhausted inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
+pub def test_premature_eof_retries_exhausted inout tr:TestRunner binary:String td:String server_url:String state_dir:String baseline_js:Array[String] -> ()
   play_log = "${state_dir}/play_2205.log"
   prog_log = "${state_dir}/progress.log"
   _ = fs.remove_file play_log
@@ -2158,7 +2158,7 @@ def test_premature_eof_retries_exhausted inout tr:TestRunner binary:String td:St
     return ()
   record tr "premature_eof_retries_exhausted" true "4 /api/play calls (1 initial + 3 retries) -> stayed on Try Again screen, zero ended:true, no Up Next"
 
-def test_stream_subtitle_auto_sync inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
+pub def test_stream_subtitle_auto_sync inout tr:TestRunner binary:String td:String server_url:String baseline_js:Array[String] -> ()
   ekeys = ["MATINEE_PLAYER_AO", "MATINEE_TEST", "BENUI_TEST_SCALE"]
   evals = ["null", "play={\"title_id\":901};subpanel;wait=999", "2"]
 
@@ -2263,7 +2263,7 @@ def test_stream_subtitle_auto_sync inout tr:TestRunner binary:String td:String s
 
 ## ── Main Coordinator ─────────────────────────────────────────────────────────
 
-def run_suite -> i64
+pub def run_suite -> i64
   t_start = os_monotonic_ms
   binary = resolve_binary
   if binary.is_empty

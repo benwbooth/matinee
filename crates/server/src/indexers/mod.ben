@@ -60,7 +60,7 @@ from engine import Pacer
 from url import ParsedUrl
 from url import FormUrlEncoded, form_urlencoded
 
-def _ben_fmt_float val:f64 prec:i64 -> String
+pub def _ben_fmt_float val:f64 prec:i64 -> String
   mut neg = false
   mut v = val
   if v < 0.0
@@ -85,7 +85,7 @@ def _ben_fmt_float val:f64 prec:i64 -> String
   while fs.length < prec
     fs = "0$fs"
   "$sgn$w_out.$fs"
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -98,14 +98,14 @@ def _ben_fmt_dec val:i64 width:i64 -> String
   if neg
     return "-$s"
   s
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -133,10 +133,10 @@ pub const USER_AGENT: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.
 ## short-lived result cache (so several asks for the same thing hit the site once).
 @derive(Default)
 pub struct Indexers
-  defs: Mutex[Dict[String, Definition]]
-  pacers: Mutex[Dict[i64, engine.Pacer]]
-  cache: Mutex[Dict[String, (i64, Array[Release])]]
-  clearances: Mutex[Dict[i64, Mutex[Option[(String, String)]]]]
+  pub defs: Mutex[Dict[String, Definition]]
+  pub pacers: Mutex[Dict[i64, engine.Pacer]]
+  pub cache: Mutex[Dict[String, (i64, Array[Release])]]
+  pub clearances: Mutex[Dict[i64, Mutex[Option[(String, String)]]]]
 
 impl Indexers
   pub def default -> Indexers
@@ -148,7 +148,7 @@ impl Indexers
   pub def default_val -> Indexers = Indexers.default
 
 impl Indexers
-  def pacer self id:i64 r_def:Definition -> Option[engine.Pacer]
+  pub def pacer self id:i64 r_def:Definition -> Option[engine.Pacer]
     mut delay = (r_def.request_delay.filter (fn (d) = d > 0.0))?
     lock = self.pacers
     mut p = lock.raw_lock
@@ -165,7 +165,7 @@ impl Indexers
     p.insert id fresh
     Some fresh
 
-  def clearance self id:i64 -> Mutex[Option[(String, String)]]
+  pub def clearance self id:i64 -> Mutex[Option[(String, String)]]
     _mtx = self.clearances
     mut c = _mtx.raw_lock
     mut _held = true
@@ -179,7 +179,7 @@ impl Indexers
     c.insert id fresh
     fresh
 
-  def cached self key:String ttl:i64 -> Option[Array[Release]]
+  pub def cached self key:String ttl:i64 -> Option[Array[Release]]
     lock = self.cache
     mut c = lock.raw_lock
     mut lock_held = true
@@ -190,7 +190,7 @@ impl Indexers
     c.retain (fn (_, pair) = (os_monotonic_ms - pair.0) < (3600 * 1000))
     ((c.get key).filter (fn (pair_2) = (os_monotonic_ms - pair_2.0) < ttl)).map (fn (pair_2) = pair_2.1)
 
-  def remember self key:String r:Array[Release] -> ()
+  pub def remember self key:String r:Array[Release] -> ()
     self.cache.with_lock (fn (guard) = guard.insert key (os_monotonic_ms, r.to_vec))
 
   ## Forget cached results (after an indexer is edited).
@@ -249,15 +249,15 @@ impl Indexers
     spawn task
 
 
-def own_dir state:AppState -> Path
+pub def own_dir state:AppState -> Path
   state.config.data_dir.join "definitions"
 
 ## Jackett's definition files for sites Prowlarr's set doesn't have.
-def jackett_defs_dir state:AppState -> Path
+pub def jackett_defs_dir state:AppState -> Path
   state.config.data_dir.join "definitions-jackett"
 
 ## Settings that are secrets (kept encrypted): passwords, cookies, API keys.
-def is_secret r_def:Option[Definition] k:String -> bool
+pub def is_secret r_def:Option[Definition] k:String -> bool
   mut cond = ((k == "cookie") or (k == "apikey") or (k == "password") or (k == "passkey"))
   if not cond
     cond = r_def.is_some_and fn (d:Definition)
@@ -265,7 +265,7 @@ def is_secret r_def:Option[Definition] k:String -> bool
   cond
 
 ## Encrypts the secret values of a settings map before it's stored.
-def seal_settings r_def:Option[Definition] inout map:Dict[String, String] -> ()
+pub def seal_settings r_def:Option[Definition] inout map:Dict[String, String] -> ()
   entries = map
   for key in entries.keys
     mut k = key
@@ -274,7 +274,7 @@ def seal_settings r_def:Option[Definition] inout map:Dict[String, String] -> ()
       v = crypt.seal v
 
 ## Stored settings, decrypted.
-def open_settings json:String -> Dict[String, String]
+pub def open_settings json:String -> Dict[String, String]
   mut map: Dict[String, String] = (json.try_parse json) ?? Dict {}
   mut out: Dict[String, String] = Dict {}
   for _k in map.keys
@@ -295,7 +295,7 @@ pub def seal_existing state:AppState -> ()
 
 ## The pseudo-definition behind a plain Torznab feed (URL + API key).
 pub const TORZNAB: String = "torznab"
-def torznab_definition -> Definition
+pub def torznab_definition -> Definition
   helper = fn (name:String, label:String, kind:String)
     mut updated = definition.Setting.default
     updated.name = name
@@ -330,7 +330,7 @@ def torznab_definition -> Definition
   updated_2
 
 ## Fetches Jackett's definition for a site (through the VPN) into our Jackett folder.
-def fetch_jackett_definition state:AppState id:String -> Result[Definition, String]
+pub def fetch_jackett_definition state:AppState id:String -> Result[Definition, String]
   mut url = "https://raw.githubusercontent.com/Jackett/Jackett/master/src/Jackett.Common/Definitions/${id.to_lower}.yml"
   mut text = (((((http state)?).get url).send?).error_for_status?).text?
   mut r_def = (Definition.parse text)?
@@ -404,13 +404,13 @@ pub def sign_in state:AppState inout ix:Indexer -> Result[(), String]
       record state ix.id [] 0 (os_monotonic_ms - started) (Some msg) log
       Err e
 
-def load_any state:AppState row:SqliteRow -> Option[Ix]
+pub def load_any state:AppState row:SqliteRow -> Option[Ix]
   if (row.get_text_by "definition") == TORZNAB
     mut saved = open_settings (row.get_text_by "settings")
     return Some (Ix.Torznab (torznab.Torznab { id: row.get_int_by "id", name: row.get_text_by "name", url: (saved.get "url") ?? "", api_key: (saved.get "apikey") ?? "" }))
   (load_indexer state row).map (fn (i:Indexer) = Ix.Cardigann i)
 
-def proxy_url state:AppState -> Result[String, String]
+pub def proxy_url state:AppState -> Result[String, String]
   mut proxy = state.settings.text "vpn.proxy_url"
   if proxy.is_empty
     return (Err "no VPN proxy set; indexer traffic only goes through the VPN")
@@ -437,7 +437,7 @@ pub def is_internal u:url.Url -> bool
     _ -> panic "non-exhaustive match"
 
 ## With its own cookie jar (for signing in), through the VPN.
-def jar_client state:AppState jar:Jar -> Result[Client, String]
+pub def jar_client state:AppState jar:Jar -> Result[Client, String]
   Ok (((((reqwest.Client.builder.proxy ((vpn_proxy state)?)).user_agent USER_AGENT).timeout (30 * 1000)).cookie_provider jar).build?)
 
 ## Downloading a .torrent file: through the VPN, not following redirects
@@ -534,7 +534,7 @@ pub def sync_jackett_definitions state:AppState -> Result[String, String]
   Ok "${wanted.length} Jackett definitions ($fetched updated)"
 
 ## Jackett's setting ids are its labels squashed ("Sort requested from site" → "sortrequestedfromsite").
-def squash s:String -> String
+pub def squash s:String -> String
   ((_ben_utf8_chars s.to_lower).filter (fn (c:String) = (((c.is_alphanumeric or (c == "(")) or (c == ")")) or (c == ".")) or (c == "-"))).string.join ""
 
 ## Brings Jackett's configured indexers across (skipping ones already here).
@@ -597,7 +597,7 @@ pub def import_jackett state:AppState -> Result[i64, String]
   Ok added
 
 ## A configured indexer, ready to search (None when its definition is gone).
-def load_indexer state:AppState row:SqliteRow -> Option[Indexer]
+pub def load_indexer state:AppState row:SqliteRow -> Option[Indexer]
   mut r_def = ((state.indexers.get (row.get_text_by "definition")).filter (fn (d) = d.id != TORZNAB))?
   mut settings = r_def.defaults
   mut saved = open_settings (row.get_text_by "settings")
@@ -633,11 +633,11 @@ pub enum Purpose
 
 ## How a search runs.
 pub struct SearchOpts
-  purpose: Purpose
+  pub purpose: Purpose
   ## Who asked: stream, manual, sonarr, radarr, sportarr, torznab ...
-  source: String
+  pub source: String
   ## Only these indexers (None: every one that fits).
-  only: Option[Array[i64]]
+  pub only: Option[Array[i64]]
 
 impl SearchOpts
   pub def default -> SearchOpts
@@ -648,9 +648,9 @@ impl SearchOpts
 ## What a history line records besides the query.
 @derive(Default)
 pub struct Log
-  kind: String
-  source: String
-  title: Option[String]
+  pub kind: String
+  pub source: String
+  pub title: Option[String]
 
 impl Log
   pub def default -> Log
@@ -660,7 +660,7 @@ impl Log
       title: None
   pub def default_val -> Log = Log.default
 
-def unit_start unit:String -> String
+pub def unit_start unit:String -> String
   (datetime.Utc.now.sub_duration (if (unit == "hour") == true then (TimeDelta.hours 1) else (TimeDelta.days 1))).to_rfc3339
 
 ## Has the indexer used up its query (or grab) allowance for the period?
@@ -678,7 +678,7 @@ pub def over_limit state:AppState row:SqliteRow grabs:bool -> Option[String]
 
 ## How long an interactive search waits for the indexers before answering
 ## with what it has (the rest finish in the background, into the cache).
-const INTERACTIVE_WAIT: i64 = 25 * 1000
+pub const INTERACTIVE_WAIT: i64 = 25 * 1000
 ## Searches every enabled indexer at once (Stream now and the like).
 pub def search_all state:AppState queries:Array[Query] -> (Array[Release], Array[(String, String)], Array[String])
   search_with state queries (SearchOpts { purpose: Purpose.default_val, source: "stream", only: None })
@@ -788,7 +788,7 @@ pub def search_with state:AppState queries:Array[Query] opts:SearchOpts -> (Arra
       releases.extend found
   (releases, errors, searched)
 
-def params_of queries:Array[Query] -> String
+pub def params_of queries:Array[Query] -> String
   mut list: Array[json.Json] = []
   for q in queries
     mut entries: Array[(String, json.Json)] = []
@@ -857,34 +857,34 @@ pub def search_words title:String -> String
   (((_ben_utf8_chars t).map (fn (c:String) = if (c.is_alphanumeric) == true then c else " ")).string.join "").split_whitespace.join " "
 
 @derive(FromJson)
-struct SourcesQuery
-  title_id: Option[i64]
-  episode_id: Option[i64]
+pub struct SourcesQuery
+  pub title_id: Option[i64]
+  pub episode_id: Option[i64]
   ## A new search, not the one kept from the last few minutes (Search Again).
   @serde(default)
-  fresh: bool
+  pub fresh: bool
   ## phone or computer: leave out releases over that device's size limit
   ## and put its preferred quality first (Server Settings › Streams).
-  device: Option[String]
+  pub device: Option[String]
   ## Show the ones over the size limit too.
   @serde(default)
-  all: bool
+  pub all: bool
 
 ## What to search for one movie or episode, and how to tell its releases.
-struct Plan
-  queries: Array[Query]
-  names: Array[String]
-  year: Option[i64]
-  season: Option[i64]
-  episode: Option[i64]
-  absolute: Option[i64]
-  anime: bool
-  imdb: Option[String]
+pub struct Plan
+  pub queries: Array[Query]
+  pub names: Array[String]
+  pub year: Option[i64]
+  pub season: Option[i64]
+  pub episode: Option[i64]
+  pub absolute: Option[i64]
+  pub anime: bool
+  pub imdb: Option[String]
   ## Every episode of the asked-for season has aired, so a pack of it is
   ## whole (otherwise it only holds what's out so far).
-  season_done: bool
+  pub season_done: bool
 
-def plan state:AppState q:SourcesQuery -> AppResult[Plan]
+pub def plan state:AppState q:SourcesQuery -> AppResult[Plan]
   match_val = match (q.episode_id, q.title_id)
     (Some(mut e), _) ->
       let Some(mut r) = (((sqlx.query "SELECT title_id, season, number, absolute FROM episodes WHERE id = ?").bind e).fetch_optional state.db)? else
@@ -972,7 +972,7 @@ def plan state:AppState q:SourcesQuery -> AppResult[Plan]
 
 ## Matches, de-duplicates, completes (magnets from detail pages), checks
 ## against Premiumize's cache and ranks what the searches found.
-def finish state:AppState p:Plan found:Array[Release] -> AppResult[Array[Source]]
+pub def finish state:AppState p:Plan found:Array[Release] -> AppResult[Array[Source]]
   mut (names, year, season, episode, absolute, anime) = (p.names, p.year, p.season, p.episode, p.absolute, p.anime)
   mut by_key: Dict[String, (Release, release.Parsed)] = Dict {}
   for r in found
@@ -1084,10 +1084,10 @@ def finish state:AppState p:Plan found:Array[Release] -> AppResult[Array[Source]
 ## (about a second), then the indexers' merged in. Kept 10 minutes after it
 ## finishes, so opening a title (which starts one) makes Stream instant.
 @derive(Default)
-struct Search
-  reply: Mutex[SourcesReply]
-  finished: Mutex[Option[i64]]
-  changed: Notify
+pub struct Search
+  pub reply: Mutex[SourcesReply]
+  pub finished: Mutex[Option[i64]]
+  pub changed: Notify
 
 impl Search
   pub def default -> Search
@@ -1097,8 +1097,8 @@ impl Search
       changed: Notify.default_val
   pub def default_val -> Search = Search.default
 
-static mut SEARCHES: Mutex[Dict[String, Search]] = Mutex.new (Dict {})
-def start_search state:AppState key:String p:Plan -> Search
+pub static mut SEARCHES: Mutex[Dict[String, Search]] = Mutex.new (Dict {})
+pub def start_search state:AppState key:String p:Plan -> Search
   lock = SEARCHES
   mut all = lock.raw_lock
   mut lock_held = true
@@ -1196,7 +1196,7 @@ def start_search state:AppState key:String p:Plan -> Search
 ## cache, ranked. Answers with what's found so far (`done` false while the
 ## indexers are still searching: ask again); the first call waits up to
 ## 2.5 s for Torrentio's quick answer.
-def sources arg:State[AppState] user:User q:Q[SourcesQuery] -> AppResult[Json[SourcesReply]]
+pub def sources arg:State[AppState] user:User q:Q[SourcesQuery] -> AppResult[Json[SourcesReply]]
   mut state = arg.inner
   if let Role.Kid | Role.Guest = user.role
     return Err AppError.Forbidden
@@ -1239,7 +1239,7 @@ def sources arg:State[AppState] user:User q:Q[SourcesQuery] -> AppResult[Json[So
 
 ## Matinee's verdict on each release for this title's profile, as Sonarr's
 ## interactive search shows it.
-def judge state:AppState title_id:Option[i64] episode_id:Option[i64] inout sources:Array[Source] -> ()
+pub def judge state:AppState title_id:Option[i64] episode_id:Option[i64] inout sources:Array[Source] -> ()
   let Ok(mut cat) = acquire.catalog.load state else
     return ()
   mut tid = match (title_id, episode_id)
@@ -1271,7 +1271,7 @@ def judge state:AppState title_id:Option[i64] episode_id:Option[i64] inout sourc
 ## Streams for one device: the ones over its size limit left out (counted in
 ## `hidden`), then Instant ones (Premiumize has them) first, the preferred
 ## quality before lower ones, higher ones after; otherwise the usual ranking.
-def fit_device state:AppState reply_in:SourcesReply device:Option[String] all:bool -> SourcesReply
+pub def fit_device state:AppState reply_in:SourcesReply device:Option[String] all:bool -> SourcesReply
   mut reply = reply_in
   mut prefix = match device
     Some("phone") -> "streams.phone"
@@ -1292,18 +1292,18 @@ def fit_device state:AppState reply_in:SourcesReply device:Option[String] all:bo
 
 ## 0: the quality wanted; 1: lower but watchable (720p and up), best first;
 ## 2: higher; 3: unknown or below 720p.
-def quality_rank res:u32 want:u32 -> (u8, u32)
+pub def quality_rank res:u32 want:u32 -> (u8, u32)
   match res
     mut r if r == want -> (0, 0)
     mut r if r >= 720 and r < want -> (1, want - r)
     mut r if r > want -> (2, r - want)
     _ -> (3, 0)
 
-def options_of row:SqliteRow -> IndexerOptions
+pub def options_of row:SqliteRow -> IndexerOptions
   mut d = IndexerOptions.default_val
   IndexerOptions { rss: (row.get_opt_bool_by "rss") ?? d.rss, auto_search: (row.get_opt_bool_by "auto_search") ?? d.auto_search, interactive: (row.get_opt_bool_by "interactive") ?? d.interactive, min_seeders: (row.get_opt_int_by "min_seeders") ?? d.min_seeders, seed_ratio: row.get_opt_float_by "seed_ratio", seed_time: row.get_opt_int_by "seed_time", pack_seed_time: row.get_opt_int_by "pack_seed_time", query_limit: row.get_opt_int_by "query_limit", grab_limit: row.get_opt_int_by "grab_limit", limit_unit: (row.get_opt_text_by "limit_unit") ?? d.limit_unit, prefer_magnet: (row.get_opt_bool_by "prefer_magnet") ?? d.prefer_magnet, tags: ((Ok (row.get_text_by "tags")).ok.and_then (fn (t) = (json.try_parse t).ok)) ?? json.null_val, debug: (row.get_opt_bool_by "debug") ?? false }
 
-def save_options state:AppState id:i64 o:IndexerOptions -> AppResult[()]
+pub def save_options state:AppState id:i64 o:IndexerOptions -> AppResult[()]
   mut tags: Array[String] = (o.tags.map (fn (t) = t.trim)).filter (fn (t) = not t.is_empty)
   for t in tags
     call_res = (_ben_utf8_chars t).all fn (c:String)
@@ -1327,14 +1327,14 @@ pub def feed_key state:AppState -> String
   fs.write_text path k
   k
 
-def feed_key_api arg:State[AppState] unused:Owner -> Json[String]
+pub def feed_key_api arg:State[AppState] unused:Owner -> Json[String]
   mut state = arg.inner
   Json (feed_key state)
 
 pub def feed_base state:AppState -> String
   _ben_trim_end_matches (state.settings.text "indexers.feed_base") "/"
 
-def info state:AppState row:SqliteRow -> IndexerInfo
+pub def info state:AppState row:SqliteRow -> IndexerInfo
   mut r_def = state.indexers.get (row.get_text_by "definition")
   mut saved: Dict[String, String] = (json.try_parse (row.get_text_by "settings")) ?? Dict {}
   helper = fn (k:String)
@@ -1356,12 +1356,12 @@ def info state:AppState row:SqliteRow -> IndexerInfo
   mut id: i64 = row.get_int_by "id"
   IndexerInfo { id: id, definition: row.get_text_by "definition", name: row.get_text_by "name", description: (r_def.map (fn (d) = d.description)) ?? "", site: site, enabled: row.get_bool_by "enabled", priority: row.get_int_by "priority", settings: settings, last_ok: row.get_opt_text_by "last_ok", last_error: row.get_opt_text_by "last_error", disabled_until: row.get_opt_text_by "disabled_until", missing: r_def.is_none, kind: (r_def.map (fn (d) = d.kind)) ?? "", language: (r_def.map (fn (d) = d.language)) ?? "", links: (r_def.map (fn (d) = d.links.chain d.legacylinks)) ?? "", categories: (r_def.map (fn (d) = d.top_categories)) ?? "", options: options_of row, signed_in_at: (Ok (row.get_opt_text_by "session_at")).ok.flatten.filter (fn (_) = (Ok (row.get_opt_text_by "session_cookies")).ok.flatten.is_some), has_login: r_def.is_some_and (fn (d) = d.signs_in), failing_since: row.get_opt_text_by "failing_since", feed_url: "${feed_base state}/torznab/$id/api" }
 
-def list arg:State[AppState] unused:Owner -> AppResult[Json[Array[IndexerInfo]]]
+pub def list arg:State[AppState] unused:Owner -> AppResult[Json[Array[IndexerInfo]]]
   mut state = arg.inner
   mut rows = ((sqlx.query "SELECT * FROM indexers ORDER BY priority, name").fetch_all state.db)?
   Ok (Json (rows.map (fn (r) = info state r)))
 
-def catalog arg:State[AppState] unused:Owner -> AppResult[Json[Array[DefinitionInfo]]]
+pub def catalog arg:State[AppState] unused:Owner -> AppResult[Json[Array[DefinitionInfo]]]
   mut state = arg.inner
   mut defs: Array[Definition] = state.indexers.defs.with_lock (fn (guard) = guard.values)
   mut seen = Set {}
@@ -1378,7 +1378,7 @@ def catalog arg:State[AppState] unused:Owner -> AppResult[Json[Array[DefinitionI
   out.sort_by_key (fn (d) = d.name.to_lower)
   Ok (Json out)
 
-def save_settings state:AppState id:Option[i64] s:IndexerSave -> AppResult[String]
+pub def save_settings state:AppState id:Option[i64] s:IndexerSave -> AppResult[String]
   let Some(mut r_def) = state.indexers.get s.definition else
     return Err (bad "Unknown indexer type.")
   mut merged: Dict[String, String] = match id
@@ -1393,7 +1393,7 @@ def save_settings state:AppState id:Option[i64] s:IndexerSave -> AppResult[Strin
     merged.insert k (if (secret) == true then (crypt.seal v) else v)
   Ok (((Ok (merged.to_json)).map_err (fn (_e) = error.anyhow "$_e"))?)
 
-def create arg:State[AppState] unused:Owner arg_2:Json[IndexerSave] -> AppResult[Json[i64]]
+pub def create arg:State[AppState] unused:Owner arg_2:Json[IndexerSave] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut s = arg_2.inner
   mut settings = (save_settings state None s)?
@@ -1409,7 +1409,7 @@ def create arg:State[AppState] unused:Owner arg_2:Json[IndexerSave] -> AppResult
     (save_options state id o)?
   Ok (Json id)
 
-def update arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[IndexerSave] -> AppResult[StatusCode]
+pub def update arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[IndexerSave] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   mut s = arg_3.inner
@@ -1423,7 +1423,7 @@ def update arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] arg_3:Json[
   state.indexers.forget id
   Ok StatusCode.NO_CONTENT
 
-def remove arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM indexers WHERE id = ?").bind id).execute state.db)?
@@ -1431,7 +1431,7 @@ def remove arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResul
   Ok StatusCode.NO_CONTENT
 
 ## Ends the rest after failures now.
-def retry arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def retry arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "UPDATE indexers SET failures = 0, disabled_until = NULL WHERE id = ?").bind id).execute state.db)?
@@ -1463,7 +1463,7 @@ pub def test_one state:AppState id:i64 -> Result[String, String]
       Ok "Works: $n results in ${_ben_fmt_float (((trunc_i64 (os_monotonic_ms - started)) as f64) / 1000.0) 1} s"
     Some(mut e) -> Err e
 
-def test arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
+pub def test arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
   mut state = arg.inner
   mut id = arg_2.inner
   opt_val = (((sqlx.query_scalar "SELECT name FROM indexers WHERE id = ?").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
@@ -1471,7 +1471,7 @@ def test arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[
   ((test_one state id).map Json).map_err (fn (e) = bad "$name: $e")
 
 ## Tests every switched-on indexer at once: (id, worked, message).
-def test_all arg:State[AppState] unused:Owner -> AppResult[Json[Array[(i64, bool, String)]]]
+pub def test_all arg:State[AppState] unused:Owner -> AppResult[Json[Array[(i64, bool, String)]]]
   mut state = arg.inner
   mut ids: Array[i64] = ((sqlx.query_scalar "SELECT id FROM indexers WHERE enabled = 1").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))?
   mut jobs = ids.map fn (id)
@@ -1491,15 +1491,15 @@ def test_all arg:State[AppState] unused:Owner -> AppResult[Json[Array[(i64, bool
   Ok (Json out)
 
 @derive(FromJson)
-struct StatsQuery
+pub struct StatsQuery
   @serde(default = "thirty")
-  days: i64
+  pub days: i64
 
-def thirty -> i64
+pub def thirty -> i64
   30
 
 ## Per-indexer numbers (Prowlarr's Stats page): queries, failures, grabs, speed.
-def stats arg:State[AppState] unused:Owner q:Q[StatsQuery] -> AppResult[Json[Array[IndexerStats]]]
+pub def stats arg:State[AppState] unused:Owner q:Q[StatsQuery] -> AppResult[Json[Array[IndexerStats]]]
   mut state = arg.inner
   clamped_in = q.days
   mut since = (datetime.Utc.now.sub_duration (TimeDelta.days (if (clamped_in < 1) == true then 1 else (if (clamped_in > 365) == true then 365 else clamped_in)))).to_rfc3339
@@ -1511,20 +1511,20 @@ def stats arg:State[AppState] unused:Owner q:Q[StatsQuery] -> AppResult[Json[Arr
   Ok (Json call_res)
 
 @derive(FromJson)
-struct HistoryQuery
+pub struct HistoryQuery
   @serde(default)
-  indexer: Option[i64]
+  pub indexer: Option[i64]
   @serde(default)
-  kind: String
+  pub kind: String
   @serde(default)
-  failed: bool
+  pub failed: bool
   @serde(default)
-  before: Option[i64]
+  pub before: Option[i64]
   @serde(default)
-  limit: Option[i64]
+  pub limit: Option[i64]
 
 ## Every query, grab, test and sign-in, newest first.
-def history arg:State[AppState] unused:Owner q:Q[HistoryQuery] -> AppResult[Json[Array[QueryLog]]]
+pub def history arg:State[AppState] unused:Owner q:Q[HistoryQuery] -> AppResult[Json[Array[QueryLog]]]
   mut state = arg.inner
   mut filter = ["1 = 1"]
   if let Some(mut i) = q.indexer
@@ -1541,11 +1541,11 @@ def history arg:State[AppState] unused:Owner q:Q[HistoryQuery] -> AppResult[Json
   Ok (Json (rows.map (fn (r) = QueryLog { id: r.get_int_by "id", at: r.get_text_by "at", indexer_id: r.get_int_by "indexer_id", indexer: r.get_text_by "name", kind: r.get_text_by "kind", source: r.get_text_by "source", query: r.get_text_by "query", params: r.get_text_by "params", results: r.get_int_by "results", ms: r.get_int_by "ms", error: r.get_opt_text_by "error", title: r.get_opt_text_by "title" })))
 
 @derive(FromJson)
-struct ImportFrom
+pub struct ImportFrom
   @serde(default)
-  r_from: String
+  pub r_from: String
 
-def r_import arg:State[AppState] unused:Owner q:Q[ImportFrom] -> AppResult[Json[String]]
+pub def r_import arg:State[AppState] unused:Owner q:Q[ImportFrom] -> AppResult[Json[String]]
   mut state = arg.inner
   if q.r_from == "prowlarr"
     return Ok (Json (((import_prowlarr state).map_err (fn (e) = bad "Couldn't read Prowlarr's indexers: $e"))?))
@@ -1639,36 +1639,36 @@ pub def import_prowlarr state:AppState -> Result[String, String]
     parts.push "not supported yet: $formatted_2"
   Ok (parts.join "; ")
 
-def sync arg:State[AppState] unused:Owner -> AppResult[Json[String]]
+pub def sync arg:State[AppState] unused:Owner -> AppResult[Json[String]]
   mut state = arg.inner
   Ok (Json (((sync_definitions state).map_err (fn (e) = bad "Couldn't update the definitions: $e"))?))
 
 @derive(FromJson)
-struct ManualSearch
+pub struct ManualSearch
   @serde(default)
-  q: String
+  pub q: String
   ## search, tv or movie
   @serde(default)
-  kind: String
+  pub kind: String
   ## Comma-separated Newznab categories.
   @serde(default)
-  cats: String
+  pub cats: String
   ## Comma-separated indexer ids (empty: all).
   @serde(default)
-  indexers: String
+  pub indexers: String
   @serde(default)
-  season: Option[i64]
+  pub season: Option[i64]
   @serde(default)
-  ep: Option[i64]
+  pub ep: Option[i64]
   @serde(default)
-  imdb: Option[String]
+  pub imdb: Option[String]
   @serde(default)
-  tvdb: Option[i64]
+  pub tvdb: Option[i64]
   @serde(default)
-  tmdb: Option[i64]
+  pub tmdb: Option[i64]
 
 ## Prowlarr-style ids typed into the box: {ImdbId:tt123} {TvdbId:71663} {Season:3} {Episode:2}.
-def id_tokens inout q:ManualSearch -> ()
+pub def id_tokens inout q:ManualSearch -> ()
   mut re = (regex.Regex.new r"\{(\w+):([^}]*)\}").unwrap
   mut text = q.q
   for c in re.captures_iter text
@@ -1740,7 +1740,7 @@ pub def to_source r:Release -> Source
   Source { score: release.score p false r.seeders r.size p.pack, resolution: p.resolution, source: p.source, codec: p.codec, hdr: p.hdr, audio: p.audio, languages: p.languages, pack: p.pack, group: p.group, title: r.title, indexer: r.indexer, indexer_id: r.indexer_id, size: r.size, seeders: r.seeders, leechers: r.leechers, date: r.date, magnet: r.magnet, download: r.download, details: r.details, infohash: r.infohash, cached: false, categories: r.categories, verdict: None }
 
 ## The Search page: every indexer (or the ones picked), by words, ids and category.
-def manual_search arg:State[AppState] unused:Owner q:Q[ManualSearch] -> AppResult[Json[SourcesReply]]
+pub def manual_search arg:State[AppState] unused:Owner q:Q[ManualSearch] -> AppResult[Json[SourcesReply]]
   mut state = arg.inner
   mut q = q.0
   id_tokens q
@@ -1790,13 +1790,13 @@ def manual_search arg:State[AppState] unused:Owner q:Q[ManualSearch] -> AppResul
   Ok (Json updated_2)
 
 @derive(FromJson)
-struct GrabRequest
-  source: SourceRef
+pub struct GrabRequest
+  pub source: SourceRef
   ## auto, premiumize or qbittorrent
   @serde(default)
-  route: String
+  pub route: String
   @serde(default)
-  category: String
+  pub category: String
 
 ## Fetches what a release links to (through the VPN, with the site's
 ## cookies): a magnet link, or a .torrent file and its hash. Logged as a grab.
@@ -1832,7 +1832,7 @@ pub def fetch_release state:AppState s:SourceRef source:String -> Result[(Option
   r
 
 ## Sends a release from the Search page to Premiumize or qBittorrent.
-def grab arg:State[AppState] arg_2:Owner arg_3:Json[GrabRequest] -> AppResult[Json[String]]
+pub def grab arg:State[AppState] arg_2:Owner arg_3:Json[GrabRequest] -> AppResult[Json[String]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut g = arg_3.inner
@@ -1893,7 +1893,7 @@ pub def routes -> Router[AppState]
   (((((((((((((((Router.new.route "/api/sources" (get sources)).route "/api/search" (get manual_search)).route "/api/search/grab" (post grab)).route "/api/indexers" ((get list).post create)).route "/api/indexers/definitions" (get catalog)).route "/api/indexers/import" (post r_import)).route "/api/indexers/sync" (post sync)).route "/api/indexers/test" (post test_all)).route "/api/indexers/stats" (get stats)).route "/api/indexers/history" (get history)).route "/api/indexers/feed-key" (get feed_key_api)).route "/api/indexers/{id}" ((put update).delete remove)).route "/api/indexers/{id}/test" (post test)).route "/api/indexers/{id}/retry" (post retry)).merge feed.routes).merge arrs.routes
 
 @test
-def test_preferred_quality_first_then_lower_then_higher -> ()
+pub def test_preferred_quality_first_then_lower_then_higher -> ()
   mut r = [2160, 480, 720, 1080, 0, 1440]
   r.sort_by_key (fn (x) = quality_rank x 1080)
   assert_eq r [1080, 720, 1440, 2160, 480, 0]
@@ -1902,7 +1902,7 @@ test "preferred_quality_first_then_lower_then_higher"
   test_preferred_quality_first_then_lower_then_higher
 
 @test
-def test_house_addresses_skip_the_vpn_and_sites_dont -> ()
+pub def test_house_addresses_skip_the_vpn_and_sites_dont -> ()
   arg_val = do
     mut u: String = "http://jackett:9117/api"
     is_internal (ParsedUrl.parse u).unwrap

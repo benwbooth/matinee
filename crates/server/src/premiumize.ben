@@ -3,7 +3,7 @@ import string
 import json
 import reqwest
 
-def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
   if val == 0
     mut z = "0"
@@ -21,14 +21,14 @@ def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   while out.length < width
     out = "0$out"
   out
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -48,52 +48,52 @@ def _ben_utf8_chars s:String -> Array[String]
     i = end
   out
 pub struct Premiumize
-  http: Client
-  base: String
+  pub http: Client
+  pub base: String
 
 @derive(Debug, FromJson)
 pub struct Account
-  customer_id: Option[json.Json]
+  pub customer_id: Option[json.Json]
   ## Unix time the subscription ends.
-  premium_until: Option[f64]
+  pub premium_until: Option[f64]
   ## Fair-use points used, 0..1.
-  limit_used: Option[f64]
-  space_used: Option[f64]
+  pub limit_used: Option[f64]
+  pub space_used: Option[f64]
 
 @derive(Debug, FromJson)
 pub struct Transfer
-  id: String
+  pub id: String
   @serde(default)
-  name: String
+  pub name: String
   @serde(default)
-  message: Option[String]
+  pub message: Option[String]
   ## waiting, queued, running, finished, seeding, error, deleted, banned, timeout
   @serde(default)
-  status: String
+  pub status: String
   @serde(default)
-  progress: Option[f64]
+  pub progress: Option[f64]
   @serde(default)
-  folder_id: Option[String]
+  pub folder_id: Option[String]
   @serde(default)
-  file_id: Option[String]
+  pub file_id: Option[String]
 
 @derive(Debug, FromJson)
 pub struct Item
-  id: String
-  name: String
+  pub id: String
+  pub name: String
   @serde(rename = "type")
-  kind: String
+  pub kind: String
   @serde(default)
-  size: Option[f64]
+  pub size: Option[f64]
   @serde(default)
-  link: Option[String]
+  pub link: Option[String]
 
 ## A file to fetch: its path inside the download and a direct link.
 @derive(Debug, Eq, Json, FromJson)
 pub struct RemoteFile
-  path: String
-  size: u64
-  link: String
+  pub path: String
+  pub size: u64
+  pub link: String
 
 @derive(Debug)
 pub enum PmError
@@ -114,12 +114,12 @@ impl Display for PmError
 
 impl PmError
 
-type R[T] = Result[T, PmError]
+pub type R[T] = Result[T, PmError]
 impl Premiumize
   pub def new base:String -> Premiumize
     Premiumize { http: (reqwest.Client.builder.timeout (40 * 1000)).build.expect "HTTP client", base: _ben_trim_end_matches base "/" }
 
-  def call self key:String method:Method path:String query:Array[(String, String)] form:Array[(String, String)] -> R[json.Json]
+  pub def call self key:String method:Method path:String query:Array[(String, String)] form:Array[(String, String)] -> R[json.Json]
     if key.is_empty
       return Err (PmError.Auth "no API key set")
     mut req = ((self.http.request method "${self.base}/$path").query [("apikey", key)]).query query
@@ -190,7 +190,7 @@ impl Premiumize
   pub def delete_item self key:String id:String -> R[()]
     (self.call key "POST" "item/delete" [] [("id", id)]).map (fn (_x) = ())
 
-  def list_folder self key:String id:String -> R[Array[Item]]
+  pub def list_folder self key:String id:String -> R[Array[Item]]
     mut v = (self.call key "GET" "folder/list" [("id", id)] [])?
     (Ok ((v.get "content") ?? (json.from_array []))).map_err (fn (e) = PmError.Other e)
 
@@ -248,7 +248,7 @@ pub def magnet_hash magnet:String -> Option[String]
     match_result = Some (None)
   match_result.unwrap
 
-def base32_to_hex s:String -> Option[String]
+pub def base32_to_hex s:String -> Option[String]
   mut bits: u64 = 0
   mut n = 0
   mut out: Array[u8] = []
@@ -268,7 +268,7 @@ def base32_to_hex s:String -> Option[String]
   if ((out.length == 20)) == true then Some ((out.map (fn (b:u8) = "${_ben_fmt_hex (b as i64) 2 false}")).string.join "") else None
 
 @test
-def test_hashes_from_magnets -> ()
+pub def test_hashes_from_magnets -> ()
   assert_eq (magnet_hash "magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&dn=x") (Some "abcdef0123456789abcdef0123456789abcdef01")
   assert_eq (magnet_hash "magnet:?xt=urn:btih:VPG66AJDIVTYTK6N54ASGRLHRGV433YB") (Some "abcdef0123456789abcdef0123456789abcdef01")
   assert_eq (magnet_hash "https://example.org/x.torrent") None

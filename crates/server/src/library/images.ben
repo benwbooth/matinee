@@ -16,7 +16,7 @@ from axum import State
 from axum import Response
 from app_import import Jellyfin
 
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -35,15 +35,15 @@ def _ben_utf8_chars s:String -> Array[String]
     out.push s[i:end]
     i = end
   out
-const HOSTS: Array[String] = ["artworks.thetvdb.com", "www.thetvdb.com", "thetvdb.com", "image.tmdb.org", "sportarr.net", "assets.fanart.tv", "m.media-amazon.com", "images.metahub.space", "live.metahub.space", "episodes.metahub.space"]
-const WIDTHS: Array[u32] = [92, 185, 300, 500, 780, 1280]
+pub const HOSTS: Array[String] = ["artworks.thetvdb.com", "www.thetvdb.com", "thetvdb.com", "image.tmdb.org", "sportarr.net", "assets.fanart.tv", "m.media-amazon.com", "images.metahub.space", "live.metahub.space", "episodes.metahub.space"]
+pub const WIDTHS: Array[u32] = [92, 185, 300, 500, 780, 1280]
 @derive(FromJson)
 pub struct ImgQuery
-  src: String
+  pub src: String
   @serde(default)
-  w: u32
+  pub w: u32
 
-def allowed src:String -> bool
+pub def allowed src:String -> bool
   if src.starts_with "jf:Items/"
     call_res = (_ben_utf8_chars src[3:]).all fn (c:String)
       ch = c
@@ -68,7 +68,7 @@ def allowed src:String -> bool
   mut host = rest[0:end]
   HOSTS.contains host
 
-def fetch state:AppState src:String -> Result[Array[u8], String]
+pub def fetch state:AppState src:String -> Result[Array[u8], String]
   mut http = (reqwest.Client.builder.timeout (20 * 1000)).build?
   mut res = do
     text = src
@@ -102,7 +102,7 @@ pub def image arg:State[AppState] _user:User arg_2:Query[ImgQuery] -> AppResult[
   mut q = arg_2.inner
   serve state q.src q.w
 
-def encode_resized_jpeg raw:Array[u8] width:u32 -> Result[Array[u8], String]
+pub def encode_resized_jpeg raw:Array[u8] width:u32 -> Result[Array[u8], String]
   mut img = (image.load_from_memory raw)?
   mut img = if ((width > 0) and (img.width > width)) == true then (img.resize width 4294967295 image.FilterType.Lanczos3) else img
   mut out = fs.Cursor.new []
@@ -111,7 +111,7 @@ def encode_resized_jpeg raw:Array[u8] width:u32 -> Result[Array[u8], String]
   (enc.encode_image rgb)?
   Ok enc.out_buf
 
-def write_bytes_atomic target:path.Path data:Array[u8] -> Result[(), String]
+pub def write_bytes_atomic target:path.Path data:Array[u8] -> Result[(), String]
   if data.is_empty
     return Err "refusing to cache empty image"
   tmp = "${target.raw}.tmp.${os_monotonic_ms}"
@@ -123,7 +123,7 @@ def write_bytes_atomic target:path.Path data:Array[u8] -> Result[(), String]
     return Err e
   Ok ()
 
-def serve_with data_dir:path.Path src:String w:u32 fetcher:fn () -> Result[Array[u8], String] -> AppResult[Response]
+pub def serve_with data_dir:path.Path src:String w:u32 fetcher:fn () -> Result[Array[u8], String] -> AppResult[Response]
   if not (allowed src)
     return Err AppError.NotFound
   width = (WIDTHS.find (fn (x) = x >= w)) ?? 0
@@ -170,7 +170,7 @@ pub def serve state:AppState src:String w:u32 -> AppResult[Response]
   serve_with state.config.data_dir src w (fn () = fetch state src)
 
 @test
-def test_only_artwork_hosts -> ()
+pub def test_only_artwork_hosts -> ()
   assert (allowed "https://artworks.thetvdb.com/banners/posters/1.jpg")
   assert (allowed "https://image.tmdb.org/t/p/original/x.jpg")
   assert (allowed "jf:Items/abc123/Images/Primary")
@@ -180,7 +180,7 @@ def test_only_artwork_hosts -> ()
   assert (not (allowed "file:///etc/passwd"))
 
 @test
-def test_serve_resizes_caches_and_returns_jpeg -> ()
+pub def test_serve_resizes_caches_and_returns_jpeg -> ()
   mut pixels: Array[u8] = []
   mut i: i64 = 0
   while i < 200 * 100 * 3
@@ -230,7 +230,7 @@ def test_serve_resizes_caches_and_returns_jpeg -> ()
   _ = fs.remove_tree tmp_dir.raw
 
 @test
-def test_serve_recovers_from_zero_byte_cache -> ()
+pub def test_serve_recovers_from_zero_byte_cache -> ()
   mut pixels: Array[u8] = []
   mut i: i64 = 0
   while i < 200 * 100 * 3

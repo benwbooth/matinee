@@ -1,0 +1,66 @@
+## Auto-ported from config.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import env
+import path
+
+## Settings from `MATINEE_*` environment variables.
+@derive(Debug)
+pub struct Config
+  ## Address to listen on (plain HTTP; TLS comes from the reverse proxy).
+  pub listen: String
+  pub db_url: String
+  ## Backups and other files Matinee keeps (`MATINEE_DATA_DIR`, default: the
+  ## database's folder).
+  pub data_dir: Path
+  ## The built web UI. Defaults to `../share/matinee/web` next to the executable.
+  pub web_dir: Option[Path]
+  ## Memory-only folder (tmpfs) for debrid streams (`MATINEE_RAM_DIR`,
+  ## default /dev/shm): nothing of them ever goes on a disk.
+  pub ram_dir: Path
+
+impl Config
+  pub def from_env -> Config
+    helper = fn (name:String)
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    arg_val = do
+      mut name: String = "MATINEE_WEB_DIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    mut web_dir = (arg_val.map (fn (_p) = Path _p)).or_else fn ()
+      mut exe = env.current_exe.ok?
+      mut dir = ((Some (((Some (exe.parent))?).parent))?).join "share/matinee/web"
+      if ((dir.join "index.html").exists) == true then Some dir else None
+    arg_val_2 = do
+      mut name: String = "MATINEE_DB"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    mut db_url = arg_val_2 ?? "sqlite://matinee.db"
+    arg_val_3 = do
+      mut name: String = "MATINEE_DATA_DIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    helper_2 = fn ()
+      call_res = (db_file db_url).and_then fn (f:Path)
+        (Some (f.parent)).map (fn (_p) = Path _p)
+      (call_res.filter (fn (p) = not p.as_os_str.is_empty)) ?? "."
+    opt_val = arg_val_3.map (fn (_p) = Path _p)
+    call_res_2 = (db_file db_url).and_then fn (f:Path)
+      (Some (f.parent)).map (fn (_p) = Path _p)
+    mut data_dir = opt_val ?? ((call_res_2.filter (fn (p) = not p.as_os_str.is_empty)) ?? ".")
+    arg_val_4 = do
+      mut name: String = "MATINEE_RAM_DIR"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    mut ram_dir = (arg_val_4.map (fn (_p) = Path _p)) ?? (Path "/dev/shm/matinee")
+    arg_val_5 = do
+      mut name: String = "MATINEE_LISTEN"
+      (env.var name).ok.filter (fn (v:String) = not v.is_empty)
+    Config { listen: arg_val_5 ?? "0.0.0.0:8797", db_url: db_url, data_dir: data_dir, web_dir: web_dir, ram_dir: ram_dir }
+
+
+## The database file in a `sqlite://path?options` URL.
+pub def db_file url:String -> Option[Path]
+  text = url
+  prefix_str = "sqlite://"
+  call_res = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).or_else fn ()
+    text_2 = url
+    prefix_str_2 = "sqlite:"
+    if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
+  mut rest = call_res?
+  mut path = (rest.split "?").next?
+  if (((not path.is_empty) and (path != ":memory:"))) == true then Some (Path path) else None

@@ -1,0 +1,87 @@
+## Auto-ported from calendar.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import datetime
+import sqlite
+import sqlx
+import axum
+import common
+import tower
+from datetime import TimeDelta
+from datetime import Utc
+
+## The calendar and its private feeds.
+@test
+pub def test_calendar_and_feeds -> ()
+  mut app = app
+  mut state = app.state
+  mut owner = setup_owner app
+  mut soon = datetime.Utc.now.add_duration (TimeDelta.days 2)
+  mut show: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, monitored, runtime, added_at, updated_at, source, source_id) VALUES ('series', 'A Show', 'a show', 1, 45, '2026', '2026', 't', 1) RETURNING id").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+  ts_val = soon.format "%Y-%m-%d"
+  (((((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id) VALUES (?, 1, 3, 'Third', ?, ?, 1, 1)").bind show).bind "$ts_val").bind soon.to_rfc3339).execute state.db).unwrap
+  mut ufc: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, monitored, added_at, updated_at, source, source_id) VALUES ('sports', 'UFC', 'ufc', 1, '2026', '2026', 't', 2) RETURNING id").fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0))).unwrap
+  mut started = datetime.Utc.now.sub_duration (TimeDelta.minutes 30)
+  ts_val_2 = started.format "%Y-%m-%d"
+  (((((sqlx.query "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, monitored_parts, source_id) VALUES (?, 2026, 58, 'UFC 335', ?, ?, 1, 'Main Card', 2)").bind ufc).bind "$ts_val_2").bind started.to_rfc3339).execute state.db).unwrap
+  ts_val_3 = (datetime.Utc.now.add_duration (TimeDelta.days 5)).format "%Y-%m-%d"
+  mut digital = "$ts_val_3"
+  (((sqlx.query "INSERT INTO titles (kind, title, sort_title, monitored, release_digital, added_at, updated_at, source, source_id) VALUES ('movie', 'A Movie', 'a movie', 1, ?, '2026', '2026', 't', 3)").bind digital).execute state.db).unwrap
+  mut (s, list, _) = app.call "GET" "/api/calendar" (Some owner) None
+  assert_eq s 200
+  mut kinds: Array[String] = list.as_array.unwrap.map (fn (e:json.Json) = e["kind"].as_str.unwrap)
+  assert_eq kinds ["sports", "episode", "digital"]
+  assert_eq list[0]["live"] true
+  assert_eq list[0]["subtitle"] "UFC 335 · Main Card"
+  assert_eq list[1]["subtitle"] "S01E03 · Third"
+  assert_eq list[1]["status"] "upcoming"
+  mut (s, f, _) = app.call "POST" "/api/calendar/feed" (Some owner) None
+  assert_eq s 200
+  mut ics = f["ics"].as_str.unwrap
+  mut path = ics[(ics.find "/feed/").unwrap:]
+  mut res = app.app
+  helper = fn (p:String)
+    mut r = res
+    mut resp = (r.oneshot ((axum.get p).body axum.empty).unwrap).unwrap
+    mut status = resp.status
+    mut body = (http_body_util.BodyExt.collect resp.into_body).unwrap.to_bytes
+    (status, body)
+  arg_val = do
+    mut p: String = path
+    mut r = res
+    mut resp = (r.oneshot ((axum.get p).body axum.empty).unwrap).unwrap
+    mut status = resp.status
+    mut body = (http_body_util.BodyExt.collect resp.into_body).unwrap.to_bytes
+    (status, body)
+  mut (s, body) = arg_val
+  assert_eq s 200
+  assert ((body.starts_with "BEGIN:VCALENDAR") and (body.contains "SUMMARY:A Show · S01E03 · Third"))
+  arg_val_2 = do
+    mut p: String = path.replace ".ics" ".json"
+    mut r = res
+    mut resp = (r.oneshot ((axum.get p).body axum.empty).unwrap).unwrap
+    mut status = resp.status
+    mut body = (http_body_util.BodyExt.collect resp.into_body).unwrap.to_bytes
+    (status, body)
+  mut (s, body) = arg_val_2
+  assert_eq s 200
+  assert (body.contains "\"A Movie\"")
+  app.call "POST" "/api/calendar/feed" (Some owner) None
+  arg_val_3 = do
+    mut p: String = path
+    mut r = res
+    mut resp = (r.oneshot ((axum.get p).body axum.empty).unwrap).unwrap
+    mut status = resp.status
+    mut body = (http_body_util.BodyExt.collect resp.into_body).unwrap.to_bytes
+    (status, body)
+  assert_eq arg_val_3.0 404
+  mut (s, kid, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "kid", "display_name": "Kid", "role": "kid" }))
+  assert_eq s 200
+  mut (s, _, _) = app.call "POST" "/api/switch" (Some owner) (Some (Dict { "id": kid["id"] }))
+  assert_eq s 200
+  mut kid = Some owner
+  mut (s, list, _) = app.call "GET" "/api/calendar" kid None
+  assert_eq s 200
+  assert_eq list []
+
+test "calendar_and_feeds"
+  test_calendar_and_feeds

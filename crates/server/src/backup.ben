@@ -33,13 +33,13 @@ from matinee_core import BackupFile
 from matinee_core import Level
 from sqlx import SqliteConnectOptions
 
-const KINDS: Array[String] = ["scheduled", "manual", "uploaded", "before-restore"]
-const RESTORE_MARKER: String = "restore-pending"
+pub const KINDS: Array[String] = ["scheduled", "manual", "uploaded", "before-restore"]
+pub const RESTORE_MARKER: String = "restore-pending"
 pub def dir state:AppState -> Path
   state.config.data_dir.join "backups"
 
 ## `matinee-<kind>-<YYYYmmdd-HHMMSS>.db` → (kind, time).
-def parse_name name:String -> Option[(String, datetime.DateTime)]
+pub def parse_name name:String -> Option[(String, datetime.DateTime)]
   text = name
   prefix_str = "matinee-"
   lhs_val = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None)?
@@ -55,7 +55,7 @@ def parse_name name:String -> Option[(String, datetime.DateTime)]
   mut t = (datetime.NaiveDateTime.parse_from_str stamp "%Y%m%d-%H%M%S").ok?
   Some (kind, t.and_utc)
 
-def list_dir dir:Path -> Array[BackupFile]
+pub def list_dir dir:Path -> Array[BackupFile]
   mut files: Array[BackupFile] = (fs.read_dir dir).flatten.flatten.filter_map fn (e:fs.DirEntry)
     mut name: String = e.file_name
     mut (kind, at) = (parse_name name)?
@@ -97,7 +97,7 @@ pub def scheduled state:AppState -> Result[String, String]
   Ok "Saved ${made.name} (${health.human_bytes made.size_bytes})$formatted"
 
 ## Checks a file is a Matinee database that can be restored.
-def validate path:Path -> Result[(), String]
+pub def validate path:Path -> Result[(), String]
   mut conn = ((SqliteConnectOptions.new.filename path).read_only true).connect?
   mut check: String = ((sqlx.query_scalar "PRAGMA integrity_check").fetch_one_as conn (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
   if check != "ok"
@@ -134,23 +134,23 @@ pub def apply_pending_restore data_dir:Path db_file:Path -> Result[(), String]
 pub def routes -> Router[AppState]
   (((Router.new.route "/api/backups" ((get list).post backup_now)).route "/api/backups/upload" ((post upload).layer (DefaultBodyLimit.max ((512 * 1024) * 1024)))).route "/api/backups/{name}" ((delete remove).get download)).route "/api/backups/{name}/restore" (post restore)
 
-def checked_name name:String -> AppResult[String]
+pub def checked_name name:String -> AppResult[String]
   match (parse_name name).map (fn (_) = name)
     Some(val) -> Ok val
     None -> Err AppError.NotFound
 
-def list arg:State[AppState] _owner:Owner -> Json[Array[BackupFile]]
+pub def list arg:State[AppState] _owner:Owner -> Json[Array[BackupFile]]
   mut state = arg.inner
   Json (list_dir (dir state))
 
-def backup_now arg:State[AppState] arg_2:Owner -> AppResult[Json[BackupFile]]
+pub def backup_now arg:State[AppState] arg_2:Owner -> AppResult[Json[BackupFile]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut made = (create state "manual")?
   state.events.emit ((EventInput.new "backup.created" Level.Info "backups" "Backed up to ${made.name}").by owner.id)
   Ok (Json made)
 
-def download arg:State[AppState] _owner:Owner arg_2:UrlPath[String] -> AppResult[Response]
+pub def download arg:State[AppState] _owner:Owner arg_2:UrlPath[String] -> AppResult[Response]
   mut state = arg.inner
   mut name = arg_2.inner
   mut name = (checked_name name)?
@@ -158,7 +158,7 @@ def download arg:State[AppState] _owner:Owner arg_2:UrlPath[String] -> AppResult
   mut resp = (((axum.Response.builder.status StatusCode.OK).header "content-type" "application/vnd.sqlite3").header "content-disposition" "attachment; filename=\"$name\"").body (axum.Body.from_bytes bytes)
   Ok resp.unwrap
 
-def remove arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
+pub def remove arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
   mut state = arg.inner
   mut owner = arg_2._0
   mut name = arg_3.inner
@@ -167,7 +167,7 @@ def remove arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[St
   state.events.emit ((EventInput.new "backup.deleted" Level.Info "backups" "Deleted backup $name").by owner.id)
   Ok StatusCode.NO_CONTENT
 
-def upload arg:State[AppState] arg_2:Owner body:Bytes -> AppResult[Json[BackupFile]]
+pub def upload arg:State[AppState] arg_2:Owner body:Bytes -> AppResult[Json[BackupFile]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut dir = dir state
@@ -183,7 +183,7 @@ def upload arg:State[AppState] arg_2:Owner body:Bytes -> AppResult[Json[BackupFi
   Ok (Json (BackupFile { name: name, size_bytes: trunc_u64 body.length, created_at: datetime.Utc.now.to_rfc3339, kind: "uploaded" }))
 
 ## Checks the backup, records it for the next start, and restarts.
-def restore arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
+pub def restore arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[StatusCode]
   mut state = arg.inner
   mut owner = arg_2._0
   mut name = arg_3.inner
@@ -199,7 +199,7 @@ def restore arg:State[AppState] arg_2:Owner arg_3:UrlPath[String] -> AppResult[S
   Ok StatusCode.ACCEPTED
 
 @test
-def test_names_round_trip -> ()
+pub def test_names_round_trip -> ()
   mut (kind, at) = (parse_name "matinee-before-restore-20261130-101500.db").unwrap
   assert_eq kind "before-restore"
   assert_eq at.to_rfc3339 "2026-11-30T10:15:00+00:00"

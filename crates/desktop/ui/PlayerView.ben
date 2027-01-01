@@ -1,0 +1,1516 @@
+## Auto-ported QML Component `PlayerView` from PlayerView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import App
+import Async
+import Theme
+import BusyDots
+import GLabel
+import PushButton
+import GButton
+import GSlider
+import PlayerButton
+import AppMenu
+import SubtitlePanel
+import Toast
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_dict_to_json d:Dict[String, String] -> json.Json
+  mut pairs: Array[(String, json.Json)] = []
+  for (k, v) in d
+    pairs.push (k, json.from_str v)
+  return json.from_entries pairs
+
+pub def _qml_arr_index_str a:Array[String] needle:String -> i64
+  mut i: i64 = 0
+  while i < a.length
+    if a[i] == needle
+      return i
+    i += 1
+  return -1
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct PlayerViewProps
+  pub info: json.Json
+  pub request: json.Json
+  pub asking: i64
+  pub startPaused: bool
+  pub pauseOnPicture: bool
+  pub requestKey: String
+  pub offset: f64
+  pub fetching: json.Json
+  pub starting: bool
+  pub failure: String
+  pub active: bool
+  pub cropped: bool
+  pub cropBox: json.Json
+  pub videoAspect: f64
+  pub autoCrop: bool
+  pub lastReport: f64
+  pub ending: bool
+  pub position: f64
+  pub total: f64
+  pub tracks: json.Json
+  pub subTracks: json.Json
+  pub audioTracks: json.Json
+  pub motionMode: String
+  pub framegenAvailable: bool
+  pub effectiveMotion: String
+  pub cropAcc: json.Json
+  pub cropSamples: i64
+  pub controlsShown: bool
+  pub subLiftPx: f64
+  pub anyMenu: bool
+  pub mp: json.Json
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_closed: String
+  pub on_titleOpened: String
+
+pub def default_PlayerView_props -> PlayerViewProps
+  mut _def_p = PlayerViewProps
+    info: json.null_val
+    request: json.null_val
+    asking: 0
+    startPaused: false
+    pauseOnPicture: false
+    requestKey: ""
+    offset: 0.0
+    fetching: json.null_val
+    starting: false
+    failure: ""
+    active: false
+    cropped: false
+    cropBox: json.null_val
+    videoAspect: 0.0
+    autoCrop: false
+    lastReport: 0.0
+    ending: false
+    position: 0.0
+    total: 0.0
+    tracks: json.null_val
+    subTracks: json.null_val
+    audioTracks: json.null_val
+    motionMode: ""
+    framegenAvailable: false
+    effectiveMotion: ""
+    cropAcc: json.null_val
+    cropSamples: 0
+    controlsShown: false
+    subLiftPx: 0.0
+    anyMenu: false
+    mp: json.null_val
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_closed: ""
+    on_titleOpened: ""
+  _def_p.info = json.null_val
+  _def_p.request = json.null_val
+  _def_p.asking = 0
+  _def_p.startPaused = false
+  _def_p.pauseOnPicture = false
+  _def_p.requestKey = ""
+  _def_p.offset = ((0) as f64)
+  _def_p.fetching = json.null_val
+  _def_p.starting = false
+  _def_p.failure = ""
+  _def_p.active = (((((_def_p.info.to_str) != "") or ((_def_p.fetching.to_str) != "")) or _def_p.starting) or (_def_p.failure != ""))
+  _def_p.cropped = ((_def_p.cropBox.to_str) != "")
+  _def_p.cropBox = json.null_val
+  _def_p.videoAspect = (((if (((((_def_p.mp.get "videoWidth").to_i64) > 0) and (((_def_p.mp.get "videoHeight").to_i64) > 0))) == true then (((_def_p.mp.get "videoWidth").to_i64) / ((_def_p.mp.get "videoHeight").to_i64)) else (16 / 9))) as f64)
+  _def_p.autoCrop = false
+  _def_p.lastReport = (((-1)) as f64)
+  _def_p.ending = false
+  _def_p.position = ((0) as f64)
+  _def_p.total = (if (((_def_p.info.is_truthy) and (((_def_p.info.get "duration").to_i64) > 0))) == true then ((_def_p.info.get "duration").to_f64) else (_def_p.offset + ((_def_p.mp.get "duration").to_f64)))
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if not _qdn1
+      _qres0 = (json.parse (if ((_def_p.mp.get "tracks").is_truthy) == true then ((_def_p.mp.get "tracks").to_str) else "[]"))
+      _qdn1 = true
+    _qres0
+  _def_p.tracks = _qdo2
+  _def_p.subTracks = (json.from_array (((_def_p.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "sub"))))
+  _def_p.audioTracks = (json.from_array (((_def_p.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "audio"))))
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    m = (if ((((if ((json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}").is_truthy) == true then (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}") else json.empty_obj)).get "motion").is_truthy) == true then ((((if ((json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}").is_truthy) == true then (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}") else json.empty_obj)).get "motion").to_str) else "off")
+    if not _qdn1
+      _qres0 = (if ((((m == "smooth") or (m == "framegen")))) == true then m else "off")
+      _qdn1 = true
+    _qres0
+  _def_p.motionMode = "${_qdo2}"
+  _def_p.framegenAvailable = (if (App.m) == true then ((((App.m.env "MATINEE_FRAMEGEN_SCRIPT") != "") and ((App.m.env "MATINEE_RIFE_DIR") != ""))) else false)
+  _def_p.effectiveMotion = (if (((_def_p.motionMode == "framegen") and (not _def_p.framegenAvailable))) == true then "smooth" else _def_p.motionMode)
+  _def_p.cropAcc = json.null_val
+  _def_p.cropSamples = 0
+  _def_p.controlsShown = true
+  _def_p.subLiftPx = (((if (_def_p.controlsShown) == true then (((if (_def_p.height > 0) == true then _def_p.height else 24) + 8) as f64) else (if (24.0 > (((trunc_i32 (((((if (_def_p.height > 0) == true then _def_p.height else 24) as f64) * 0.045)) + 0.5)) as i64) as f64)) == true then 24.0 else (((trunc_i32 (((((if (_def_p.height > 0) == true then _def_p.height else 24) as f64) * 0.045)) + 0.5)) as i64) as f64)))) + (if (0.0 > (((0 + (if (_def_p.height > 0) == true then _def_p.height else 24)) as f64) - ((if (_def_p.height > 0) == true then _def_p.height else 24) as f64))) == true then 0.0 else (((0 + (if (_def_p.height > 0) == true then _def_p.height else 24)) as f64) - ((if (_def_p.height > 0) == true then _def_p.height else 24) as f64))))
+  _def_p.anyMenu = ((((_def_p.subMenu.get "visible").is_truthy) or false) or true)
+  _def_p
+
+pub def emit_closed props:PlayerViewProps -> String
+  if not props.on_closed.is_empty
+    return props.on_closed
+  "PlayerView:closed"
+
+pub def emit_titleOpened props:PlayerViewProps id:i64 -> String
+  base = if (not props.on_titleOpened.is_empty) == true then props.on_titleOpened else "PlayerView:titleOpened"
+  "$base:${id}"
+
+pub def snapshot inout props:PlayerViewProps -> json.Json
+  if ((not (props.request.is_truthy)) or (not (props.info.is_truthy)))
+    return json.null_val
+  return (json.from_entries [("request", props.request), ("position", (json.from_f64 props.position))])
+
+pub def applyMotion inout props:PlayerViewProps -> ()
+  mut hz = Screen.refreshRate
+  if ((hz.to_i64) > 0)
+    ()
+  mut envHwdec = (if (App.m) == true then (App.m.env "MATINEE_PLAYER_HWDEC") else "")
+  if (props.effectiveMotion == "framegen")
+    ()
+    ()
+    ()
+    ()
+  elif (props.effectiveMotion == "smooth")
+    ()
+    ()
+    ()
+    ()
+    ()
+  else
+    ()
+    ()
+    ()
+    ()
+
+pub def setMotion inout props:PlayerViewProps mode:String="" -> ()
+  if (not App.m)
+    return ()
+  mut s = Dict {}
+  s = (if ((json.parse "${(App.m.settingsJson or (not "{}".is_empty))}").is_truthy) == true then (json.parse "${(App.m.settingsJson or (not "{}".is_empty))}") else json.empty_obj)
+  s
+  ()
+  App.m.saveSettings "{}"
+  if (props.info.is_truthy)
+    applyMotion props
+  label = (if ((mode == "framegen")) == true then "Frame generation (RIFE)" else (if ((mode == "smooth")) == true then "Smooth motion" else "Off"))
+  ()
+
+pub def caps inout props:PlayerViewProps -> Dict[String, String]
+  h = (1080.0 * 1.0)
+  return Dict { "h264": "${true}", "hevc": "${true}", "av1": "${true}", "vp9": "${true}", "aac": "${true}", "ac3": "${true}", "eac3": "${true}", "opus": "${true}", "flac": "${true}", "hdr": "${true}", "mkv": "${true}", "max_height": "${(if ((h >= 2000.0)) == true then 0.0 else (if (1080.0 > h) == true then 1080.0 else h))}", "max_bitrate": "${0}" }
+
+pub def play inout props:PlayerViewProps req:String="" -> ()
+  if (props.info.is_truthy)
+    stop props "${false}"
+  key = "{}"
+  if (key != props.requestKey)
+    props.fetching = json.null_val
+    props.fetching
+  props.requestKey = key
+  props.requestKey
+  props.request = (json.from_str req)
+  props.request
+  props.asking += 1
+  n = props.asking
+  ()
+  props.failure = ""
+  props.failure
+  if (not (props.fetching.is_truthy))
+    props.starting = true
+    props.starting
+  ()
+  mut body = Dict { "caps": "${caps props}" }
+  print "matinee play: asking"
+  mut _qcb0 = fn (i)
+    if (n != props.asking)
+      print "matinee play: answer for an older request, ignored"
+      return ()
+    ()
+    props.starting = false
+    props.starting
+    if ((i.is_truthy) and ((i.get "fetching").is_truthy))
+      props.fetching = i
+      props.fetching
+      ()
+      return ()
+    props.fetching = json.null_val
+    props.fetching
+    start props i
+  mut _qcb1 = fn (e)
+    print "matinee play: failed:"
+    if (n != props.asking)
+      return ()
+    ()
+    r_fail props (e.to_str)
+  Async.send App.m "POST" "/api/play" body _qcb0 _qcb1
+
+pub def r_fail inout props:PlayerViewProps e:String="" -> ()
+  props.starting = false
+  props.starting
+  props.fetching = json.null_val
+  props.fetching
+  ()
+  props.failure = (if (not e.is_empty) == true then e else "Something went wrong.")
+  props.failure
+
+pub def start inout props:PlayerViewProps i:json.Json=json.null_val -> ()
+  print "matinee play: got"
+  if ((not (i.is_truthy)) or (not ((i.get "url").is_truthy)))
+    r_fail props "The server's answer had nothing to play."
+    return ()
+  props.info = i
+  props.info
+  props.offset = ((if (((i.get "hls").is_truthy)) == true then (i.get "start") else (json.from_i64 0)).to_f64)
+  props.offset
+  props.cropBox = json.null_val
+  props.cropBox
+  ()
+  ()
+  ()
+  ()
+  props.autoCrop = false
+  props.autoCrop
+  props.lastReport = (((-1)) as f64)
+  props.lastReport
+  props.ending = false
+  props.ending
+  props.position = ((0) as f64)
+  props.position
+  mut resume = (if ((((props.request.is_truthy) and true) and (((props.request.get "start").to_str) != ""))) == true then (props.request.get "start") else (json.from_i64 ((if ((i.get "resume").is_truthy) == true then ((i.get "resume").to_i64) else 0))))
+  ()
+  ()
+  ()
+  props.pauseOnPicture = props.startPaused
+  props.pauseOnPicture
+  props.startPaused = false
+  props.startPaused
+  ()
+  applyMotion props
+  ()
+  liftSubtitles props
+  App.m.inhibitIdle true
+  if (not "".is_empty)
+    load props
+
+pub def load inout props:PlayerViewProps -> ()
+  if (not (props.info.is_truthy))
+    return ()
+  print "matinee play: loading"
+  ()
+
+pub def hasPick inout props:PlayerViewProps i:json.Json=json.null_val -> bool
+  return (((i.is_truthy) and (((i.get "subtitle_pick").to_str) != "")) and true)
+
+pub def embeddedSid inout props:PlayerViewProps i:json.Json=json.null_val -> String
+  if ((not (hasPick props i)) or (((i.get "method").to_str) != "direct"))
+    return "no"
+  mut own = json.null_val
+  n = (str_index_of (own.to_str) ((i.get "subtitle_pick").to_str))
+  return (if ((n >= 0)) == true then (n + 1) else ("no".parse[i64] ?? 0))
+
+pub def addSubtitles inout props:PlayerViewProps -> ()
+  mut picked = ((hasPick props props.info) and ((embeddedSid props props.info) != "no"))
+  for s in ((if ((props.info.get "subtitles").is_truthy) == true then (props.info.get "subtitles") else json.empty_arr).items)
+    if ((not ((s.get "url").is_truthy)) or ((s.get "image").is_truthy))
+      continue
+    if ((((props.info.get "method").to_str) == "direct") and (((s.get "codec").to_str) != "saved"))
+      continue
+    mine = ((hasPick props props.info) and ((s.get "index") == (props.info.get "subtitle_pick")))
+    if mine
+      picked = true
+      picked
+    ()
+  want = (if ((props.info.get "subtitle_language").is_truthy) == true then ((props.info.get "subtitle_language").to_str) else "")
+  if (picked or (want.is_empty))
+    return ()
+  mut i = props.info
+  q = (if (((((i.get "method").to_str) == "direct") and (not (((props.request.is_truthy) and ((props.request.get "source").is_truthy)))))) == true then "file_id=${((i.get "file_id").to_str)}" else "session=${((i.get "session").to_str)}")
+  mut _qcb0 = fn (list)
+    if ((props.info != i) or (((props.mp.get "sid").to_i64) > 0))
+      return ()
+    mut best = ((((((if (list.is_truthy) == true then list else json.empty_arr))).items).find (fn (o) = ((((o.get "language").to_str) == want) and ((o.get "url").is_truthy)))) ?? json.null_val)
+    if (not (best.is_truthy))
+      return ()
+    off = (if (((((i.get "start").to_i64) > 0) and ((i.get "hls").is_truthy))) == true then ("?offset=${(_ben_fmt_float ((i.get "start").to_f64) 3)}".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))
+    ()
+    ()
+  mut _qcb1 = fn ()
+    ()
+  Async.get App.m "/api/subtitles/search?${q}" _qcb0 _qcb1
+
+pub def report inout props:PlayerViewProps ended:String="" -> ()
+  if (((not (props.info.is_truthy)) or (props.total <= 0.0)) or (((props.position <= 0.0) and (ended.is_empty))))
+    return ()
+  props.lastReport = props.position
+  props.lastReport
+  mut _qcb0 = fn ()
+    ()
+  Async.send App.m "POST" "/api/progress" (json.from_entries [("file_id", (props.info.get "file_id")), ("position", (json.from_f64 props.position)), ("duration", (json.from_f64 props.total)), ("ended", (json.from_bool (ended == true))), ("session", (props.info.get "session"))]) "" _qcb0
+
+pub def stop inout props:PlayerViewProps leave:String="" -> ()
+  if ((not (props.info.is_truthy)) and ((((props.fetching.is_truthy) or props.starting) or (not props.failure.is_empty))))
+    props.fetching = json.null_val
+    props.fetching
+    ()
+    props.starting = false
+    props.starting
+    props.failure = ""
+    props.failure
+    ()
+    props.request = json.null_val
+    props.request
+    props.requestKey = ""
+    props.requestKey
+    props.asking += 1
+    props.asking
+    if (leave != false)
+      _ = emit_closed props
+      ()
+    return ()
+  if (not (props.info.is_truthy))
+    return ()
+  at = (if (((((not props.ending) and (props.total > 0.0)) and (props.position > 0.0)) and ((if (((props.position - props.lastReport)) < 0) == true then -((props.position - props.lastReport)) else ((props.position - props.lastReport))) >= 1))) == true then "?file_id=${((props.info.get "file_id").to_str)}&position=${props.position}&duration=${props.total}" else "")
+  mut s = (props.info.get "session")
+  mut _qcb0 = fn ()
+    ()
+  Async.send App.m "DELETE" "/api/play/${(s.to_str)}${at}" "" "" _qcb0
+  ()
+  App.m.inhibitIdle false
+  props.info = json.null_val
+  props.info
+  if (leave != false)
+    _ = emit_closed props
+    ()
+
+pub def setMpv inout props:PlayerViewProps name:String="" value:String="" -> ()
+  ()
+
+pub def setSubScale inout props:PlayerViewProps v:String="" -> ()
+  ()
+
+pub def showSubtitles inout props:PlayerViewProps -> ()
+  ()
+  poke props
+
+pub def showInfo inout props:PlayerViewProps -> ()
+  ()
+  poke props
+
+pub def seekBy inout props:PlayerViewProps s:String="" -> ()
+  ()
+  poke props
+
+pub def seekTo inout props:PlayerViewProps abs:i64=0 -> ()
+  ()
+  poke props
+
+pub def togglePause inout props:PlayerViewProps -> ()
+  ()
+  poke props
+
+pub def playNext inout props:PlayerViewProps -> ()
+  if ((not (props.info.is_truthy)) or (not ((props.info.get "next_episode").is_truthy)))
+    return ()
+  mut next = (props.info.get "next_episode")
+  report props "${true}"
+  props.ending = true
+  props.ending
+  mut req = (json.from_entries [("episode_id", next), ("title_id", (props.info.get "title_id"))])
+  if ((props.info.get "next_source").is_truthy)
+    mut _qjasgn0: json.Json = (props.info.get "next_source")
+    _qjasgn0
+  play props (req.to_str)
+
+pub def detectCrop inout props:PlayerViewProps -> ()
+  if ((not (props.info.is_truthy)) or props.cropped)
+    return ()
+  props.cropSamples = 0
+  props.cropSamples
+  props.cropAcc = json.null_val
+  props.cropAcc
+  ()
+
+pub def toggleAutoCrop inout props:PlayerViewProps -> ()
+  if props.autoCrop
+    ()
+    props.autoCrop = false
+    props.autoCrop
+    props.cropBox = json.null_val
+    props.cropBox
+    ()
+    return ()
+  if (not (props.info.is_truthy))
+    return ()
+  props.autoCrop = true
+  props.autoCrop
+  ()
+  detectCrop props
+
+pub def liftSubtitles inout props:PlayerViewProps -> ()
+  if ((if (props.height > 0) == true then props.height else 24) <= 0)
+    return ()
+  scale = (if (0.1 > ("".parse[f64] ?? 0.0)) == true then 0.1 else ("".parse[f64] ?? 0.0))
+  ()
+
+pub def poke inout props:PlayerViewProps -> ()
+  props.controlsShown = true
+  props.controlsShown
+  ()
+
+pub def toggleFullScreen inout props:PlayerViewProps -> ()
+  w = props
+  if (not true)
+    return ()
+  if (w.visibility == 2)
+    ()
+  else
+    w.showFullScreen
+
+pub def trackLabel inout props:PlayerViewProps t:json.Json=json.null_val -> String
+  mut parts = ([(t.get "title"), (if (((t.get "lang").is_truthy)) == true then (((t.get "lang").to_str).to_upper) else "")].filter (fn (x) = x))
+  mut s = (if ((parts.length != 0)) == true then ((((parts).items).map (fn (_ji) = _ji.to_str)).string.join " · ") else ("${((if ((((t.get "type").to_str) == "sub")) == true then "Subtitles " else "Track "))}${((t.get "id").to_str)}"))
+  if ((t.get "forced").is_truthy)
+    s += " (forced)"
+  if ((t.get "external").is_truthy)
+    s += " · saved"
+  if ((((t.get "type").to_str) == "audio") and ((t.get "demux-channel-count").is_truthy))
+    s += " · ${((t.get "demux-channel-count").to_str)} ch"
+  return s
+
+pub def trackMenu inout props:PlayerViewProps r_type:String="" -> Array[json.Json]
+  mut list = (if ((r_type == "sub")) == true then props.subTracks else props.audioTracks)
+  mut cur = (if ((r_type == "sub")) == true then (props.mp.get "sid") else (props.mp.get "aid"))
+  mut items = json.empty_arr
+  if (r_type == "sub")
+    items.push (Dict { "id": "sub:no", "text": "Off", "checkable": "${true}", "checked": "${((cur.to_i64) <= 0)}" })
+  for t in (list.items)
+    items.push (Dict { "id": "${r_type}:${((t.get "id").to_str)}", "text": trackLabel props t, "checkable": "${true}", "checked": "${((t.get "id") == cur)}" })
+  return [(json.from_entries [("title", (json.from_str (if ((r_type == "sub")) == true then "Subtitles" else "Audio"))), ("items", items)])]
+
+pub def cycle inout props:PlayerViewProps r_type:String="" -> ()
+  mut list = (if ((r_type == "sub")) == true then props.subTracks else props.audioTracks)
+  if (not (list.length != 0))
+    return ()
+  mut cur = (if ((r_type == "sub")) == true then (props.mp.get "sid") else (props.mp.get "aid"))
+  mut i = json.null_val
+  if ((r_type == "sub") and ((i.to_i64) == (list.length - 1)))
+    ()
+    ()
+    return ()
+  mut t = (list.at (((((i.to_i64) + 1)) % list.length)))
+  ()
+  ()
+
+pub def on_PlayerView_ontriggered_147 inout props:PlayerViewProps -> ()
+  if (props.starting and (not (props.info.is_truthy)))
+    print "matinee play: no answer in 60 s"
+    r_fail props "Matinee didn't answer in a minute. Try again, or pick another stream."
+
+pub def on_PlayerView_ontriggered_148 inout props:PlayerViewProps -> ()
+  if ((props.fetching.is_truthy) and (props.request.is_truthy))
+    play props (props.request.to_str)
+
+pub def on_PlayerView_ontriggered_295 inout props:PlayerViewProps -> ()
+  ()
+
+pub def on_PlayerView_onPropertyReply inout props:PlayerViewProps key:String="" json:String="" -> ()
+  if ((((key != "crop") or (not (props.info.is_truthy))) or props.cropped) or (not props.autoCrop))
+    return ()
+  mut md = Dict {}
+  md = (if ((json.parse json).is_truthy) == true then (json.parse json) else json.empty_obj)
+  md
+  w = ((_qml_dict_get md "lavfi.cropdetect.w" "").parse[f64] ?? 0.0)
+  h = ((_qml_dict_get md "lavfi.cropdetect.h" "").parse[f64] ?? 0.0)
+  x = ((_qml_dict_get md "lavfi.cropdetect.x" "").parse[f64] ?? 0.0)
+  y = ((_qml_dict_get md "lavfi.cropdetect.y" "").parse[f64] ?? 0.0)
+  if ((w > 0.0) and (h > 0.0))
+    mut a = props.cropAcc
+    props.cropAcc = (json.from_f64 (if ((a.is_truthy)) == true then ((json.from_entries [("x0", (json.from_f64 (if (((a.get "x0").to_f64) < x) == true then ((a.get "x0").to_f64) else x))), ("y0", (json.from_f64 (if (((a.get "y0").to_f64) < y) == true then ((a.get "y0").to_f64) else y))), ("x1", (json.from_i64 (if (((a.get "x1").to_i64) > (x + w)) == true then ((a.get "x1").to_i64) else (x + w)))), ("y1", (json.from_i64 (if (((a.get "y1").to_i64) > (y + h)) == true then ((a.get "y1").to_i64) else (y + h)))), ("vw", (a.get "vw")), ("vh", (a.get "vh"))]).to_f64) else (Dict { "x0": "${x}", "y0": "${y}", "x1": "${(x + w)}", "y1": "${(y + h)}", "vw": "${((_qml_dict_get md "frame_w" "").parse[f64] ?? 0.0)}", "vh": "${((_qml_dict_get md "frame_h" "").parse[f64] ?? 0.0)}" })))
+    props.cropAcc
+  props.cropSamples += 1
+  if (props.cropSamples < 3)
+    ()
+    return ()
+  mut c = props.cropAcc
+  mut _qcb0 = fn ()
+    props.autoCrop = false
+    props.autoCrop
+    ()
+  none = _qcb0
+  if (not (c.is_truthy))
+    none ()
+    return ()
+  mut vw = (if ((c.get "vw").is_truthy) == true then (c.get "vw") else ((if ((props.info.get "width").is_truthy) == true then (props.info.get "width") else (props.mp.get "videoWidth"))))
+  mut vh = (if ((c.get "vh").is_truthy) == true then (c.get "vh") else ((if ((props.info.get "height").is_truthy) == true then (props.info.get "height") else (props.mp.get "videoHeight"))))
+  mut cx = (c.get "x0")
+  mut cy = (c.get "y0")
+  cw = (((c.get "x1").to_i64) - ((c.get "x0").to_i64))
+  ch = (((c.get "y1").to_i64) - ((c.get "y0").to_i64))
+  if ((((((vw.to_i64) <= 0) or ((vh.to_i64) <= 0)) or (cw < ((vw.to_i64) / 2))) or (ch < ((vh.to_i64) / 2))) or (((cw >= ((vw.to_i64) - 2)) and (ch >= ((vh.to_i64) - 2)))))
+    none ()
+    return ()
+  if ((((if ((((cy.to_i64) - ((((vh.to_i64) - ch) - (cy.to_i64))))) < 0) == true then -(((cy.to_i64) - ((((vh.to_i64) - ch) - (cy.to_i64))))) else (((cy.to_i64) - ((((vh.to_i64) - ch) - (cy.to_i64)))))) as f64) > ((vh.to_f64) * 0.01)) and (ch < ((vh.to_i64) - 2)))
+    none ()
+    return ()
+  if ((((if ((((cx.to_i64) - ((((vw.to_i64) - cw) - (cx.to_i64))))) < 0) == true then -(((cx.to_i64) - ((((vw.to_i64) - cw) - (cx.to_i64))))) else (((cx.to_i64) - ((((vw.to_i64) - cw) - (cx.to_i64)))))) as f64) > ((vw.to_f64) * 0.01)) and (cw < ((vw.to_i64) - 2)))
+    none ()
+    return ()
+  props.cropBox = (_qml_dict_to_json (Dict { "x": "${((cx.to_i64) / (vw.to_i64))}", "y": "${((cy.to_i64) / (vh.to_i64))}", "w": "${(cw / (vw.to_i64))}", "h": "${(ch / (vh.to_i64))}" }))
+  props.cropBox
+  ()
+
+pub def on_PlayerView_onMpvEvent inout props:PlayerViewProps name:String="" data:String="" -> ()
+  if (name == "file-loaded")
+    liftSubtitles props
+    addSubtitles props
+  elif (name == "end-file")
+    mut d = (json.parse data)
+    if ((((d.get "reason").to_str) == "error") and (props.info.is_truthy))
+      Async.onError ("Playback stopped: ${((if ((d.get "error").is_truthy) == true then ((d.get "error").to_str) else "the file couldn't be read"))}")
+      stop props
+
+pub def on_PlayerView_onEofChanged inout props:PlayerViewProps -> ()
+  if (((not ((props.mp.get "eof").is_truthy)) or (not (props.info.is_truthy))) or props.ending)
+    return ()
+  props.ending = true
+  props.ending
+  report props "${true}"
+  if ((props.info.get "next_episode").is_truthy)
+    ()
+  else
+    stop props
+
+pub def on_PlayerView_onPositionChanged inout props:PlayerViewProps -> ()
+  if (((not (props.info.is_truthy)) or ((props.mp.get "idle").is_truthy)) or (((props.mp.get "duration").to_i64) <= 0))
+    return ()
+  props.position = (((props.offset + ((props.mp.get "position").to_f64))) as f64)
+  props.position
+  if (props.pauseOnPicture and (((props.mp.get "position").to_i64) > 0))
+    props.pauseOnPicture = false
+    props.pauseOnPicture
+    ()
+    poke props
+  if ((if (((props.position - props.lastReport)) < 0) == true then -((props.position - props.lastReport)) else ((props.position - props.lastReport))) >= 10)
+    report props "${false}"
+
+pub def on_PlayerView_onPausedChanged inout props:PlayerViewProps -> ()
+  if ((props.info.is_truthy) and ((props.mp.get "paused").is_truthy))
+    report props "${false}"
+  App.m.inhibitIdle (((props.info.to_str) != "") and (not ((props.mp.get "paused").is_truthy)))
+
+pub def on_PlayerView_onlogmessage_355 inout props:PlayerViewProps level:json.Json=json.null_val text:json.Json=json.null_val -> ()
+  print "matinee mpv ${(level.to_str)}: ${(text.to_str)}"
+
+pub def on_PlayerView_onreadychanged_367 inout props:PlayerViewProps c_in:json.Json=json.null_val k_in:f64=0.0 -> ()
+  mut c = c_in
+  mut k = k_in
+  print "matinee play: picture ready"
+  if ready
+    load props
+
+pub def on_PlayerView_PushButton_onclicked_397 inout props:PlayerViewProps -> ()
+  stop props
+
+pub def on_PlayerView_PushButton_onclicked_398 inout props:PlayerViewProps primary_in:String="" -> ()
+  mut primary = primary_in
+  mut r = props.request
+  props.request = json.null_val
+  props.request
+  play props (r.to_str)
+
+pub def on_PlayerView_onSubScaleChanged inout props:PlayerViewProps -> ()
+  liftSubtitles props
+
+pub def on_PlayerView_onHeightChanged inout props:PlayerViewProps -> ()
+  liftSubtitles props
+
+pub def on_PlayerView_ontriggered_447 inout props:PlayerViewProps -> ()
+  if ((not ((props.mp.get "paused").is_truthy)) and (not props.anyMenu))
+    props.controlsShown = false
+    props.controlsShown
+
+pub def on_PlayerView_onpositionchanged_454 inout props:PlayerViewProps -> ()
+  poke props
+
+pub def on_PlayerView_onpressed_455 inout props:PlayerViewProps -> ()
+  ()
+
+pub def on_PlayerView_onclicked_458 inout props:PlayerViewProps -> ()
+  togglePause props
+
+pub def on_PlayerView_ondoubleclicked_459 inout props:PlayerViewProps -> ()
+  togglePause props
+  toggleFullScreen props
+
+pub def on_PlayerView_GButton_onclicked_484 inout props:PlayerViewProps iconName_in:String="" tint_in:String="" tip_in:String="" -> ()
+  mut iconName = iconName_in
+  mut tint = tint_in
+  mut tip = tip_in
+  stop props
+
+pub def on_PlayerView_GSlider_onmoved_528 inout props:PlayerViewProps focusPolicy_in:String="" r_from_in:String="" to_in:String="" value_in:String="" tip_in:String="" fill_in:String="" -> ()
+  mut focusPolicy = focusPolicy_in
+  mut r_from = r_from_in
+  mut to = to_in
+  mut value = value_in
+  mut tip = tip_in
+  mut fill = fill_in
+  poke props
+
+pub def on_PlayerView_GSlider_onpressedchanged_529 inout props:PlayerViewProps focusPolicy_in:String="" r_from_in:String="" to_in:String="" value_in:String="" tip_in:String="" fill_in:String="" -> ()
+  mut focusPolicy = focusPolicy_in
+  mut r_from = r_from_in
+  mut to = to_in
+  mut value = value_in
+  mut tip = tip_in
+  mut fill = fill_in
+  if (not props.pressed)
+    seekTo props (value.parse[i64] ?? 0)
+
+pub def on_PlayerView_PlayerButton_onclicked_538 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  seekBy props "${(-10)}"
+
+pub def on_PlayerView_PlayerButton_onclicked_539 inout props:PlayerViewProps kind_in:String="" big_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut big = big_in
+  mut tip = tip_in
+  togglePause props
+
+pub def on_PlayerView_PlayerButton_onclicked_540 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  seekBy props "${10}"
+
+pub def on_PlayerView_PlayerButton_onclicked_541 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  playNext props
+
+pub def on_PlayerView_PlayerButton_onclicked_543 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  ()
+
+pub def on_PlayerView_GSlider_onmoved_553 inout props:PlayerViewProps focusPolicy_in:String="" r_from_in:String="" to_in:String="" value_in:String="" tip_in:String="" -> ()
+  mut focusPolicy = focusPolicy_in
+  mut r_from = r_from_in
+  mut to = to_in
+  mut value = value_in
+  mut tip = tip_in
+  ()
+  poke props
+
+pub def on_PlayerView_PlayerButton_onclicked_567 inout props:PlayerViewProps kind_in:String="" on_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut on = on_in
+  mut tip = tip_in
+  ()
+
+pub def on_PlayerView_PlayerButton_onclicked_574 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  ()
+
+pub def on_PlayerView_PlayerButton_onclicked_580 inout props:PlayerViewProps kind_in:String="" on_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut on = on_in
+  mut tip = tip_in
+  ()
+
+pub def on_PlayerView_PlayerButton_onclicked_586 inout props:PlayerViewProps kind_in:String="" on_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut on = on_in
+  mut tip = tip_in
+  toggleAutoCrop props
+
+pub def on_PlayerView_PlayerButton_onclicked_595 inout props:PlayerViewProps kind_in:String="" on_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut on = on_in
+  mut tip = tip_in
+  ()
+
+pub def on_PlayerView_PlayerButton_onclicked_600 inout props:PlayerViewProps kind_in:String="" tip_in:String="" -> ()
+  mut kind = kind_in
+  mut tip = tip_in
+  toggleFullScreen props
+
+pub def on_PlayerView_AppMenu_ontriggered_638 inout props:PlayerViewProps flat_in:String="" popupType_in:String="" id:json.Json=json.null_val -> ()
+  mut flat = flat_in
+  mut popupType = popupType_in
+  ()
+
+pub def on_PlayerView_AppMenu_ontriggered_646 inout props:PlayerViewProps flat_in:String="" popupType_in:String="" id:json.Json=json.null_val -> ()
+  mut flat = flat_in
+  mut popupType = popupType_in
+  ()
+
+pub def on_PlayerView_AppMenu_ontriggered_663 inout props:PlayerViewProps items_in:Array[Dict[String, String]]="" flat_in:String="" popupType_in:String="" model_in:String="" id:json.Json=json.null_val -> ()
+  mut items = items_in
+  mut flat = flat_in
+  mut popupType = popupType_in
+  mut model = model_in
+  setMotion props (id.to_str)
+
+pub def on_PlayerView_SubtitlePanel_oncloserequested_735 inout props:PlayerViewProps m_in:json.Json=json.null_val i_in:json.Json=json.null_val vp_in:json.Json=json.null_val ap_in:json.Json=json.null_val how_in:bool=false rows_in:json.Json=json.null_val player_in:String="" -> ()
+  mut m = m_in
+  mut i = i_in
+  mut vp = vp_in
+  mut ap = ap_in
+  mut how = how_in
+  mut rows = rows_in
+  mut player = player_in
+  props.visible = false
+  props.visible
+
+pub def on_PlayerView_SubtitlePanel_onvisiblechanged_736 inout props:PlayerViewProps m_in:json.Json=json.null_val i_in:json.Json=json.null_val vp_in:json.Json=json.null_val ap_in:json.Json=json.null_val how_in:bool=false rows_in:json.Json=json.null_val player_in:String="" -> ()
+  mut m = m_in
+  mut i = i_in
+  mut vp = vp_in
+  mut ap = ap_in
+  mut how = how_in
+  mut rows = rows_in
+  mut player = player_in
+  poke props
+
+pub def on_PlayerView_ontriggered_756 inout props:PlayerViewProps m_in:json.Json=json.null_val i_in:json.Json=json.null_val vp_in:json.Json=json.null_val ap_in:json.Json=json.null_val how_in:bool=false rows_in:json.Json=json.null_val secs_in:i64=0 -> ()
+  mut m = m_in
+  mut i = i_in
+  mut vp = vp_in
+  mut ap = ap_in
+  mut how = how_in
+  mut rows = rows_in
+  mut secs = secs_in
+  secs -= 1
+  if (secs <= 0)
+    stop props
+    ()
+    props.ending = false
+    props.ending
+    playNext props
+
+pub def on_PlayerView_PushButton_onclicked_766 inout props:PlayerViewProps m_in:json.Json=json.null_val i_in:json.Json=json.null_val vp_in:json.Json=json.null_val ap_in:json.Json=json.null_val how_in:bool=false rows_in:json.Json=json.null_val secs_in:i64=0 primary_in:String="" -> ()
+  mut m = m_in
+  mut i = i_in
+  mut vp = vp_in
+  mut ap = ap_in
+  mut how = how_in
+  mut rows = rows_in
+  mut secs = secs_in
+  mut primary = primary_in
+  ()
+  ()
+  props.ending = false
+  props.ending
+  playNext props
+
+pub def on_PlayerView_PushButton_onclicked_767 inout props:PlayerViewProps m_in:json.Json=json.null_val i_in:json.Json=json.null_val vp_in:json.Json=json.null_val ap_in:json.Json=json.null_val how_in:bool=false rows_in:json.Json=json.null_val secs_in:i64=0 tip_in:String="" -> ()
+  mut m = m_in
+  mut i = i_in
+  mut vp = vp_in
+  mut ap = ap_in
+  mut how = how_in
+  mut rows = rows_in
+  mut secs = secs_in
+  mut tip = tip_in
+  ()
+  ()
+  stop props
+
+pub def on_PlayerView_oneffectivemotionchanged_65 inout props:PlayerViewProps -> ()
+  if (props.info.is_truthy)
+    applyMotion props
+
+pub def on_PlayerView_onsubliftpxchanged_437 inout props:PlayerViewProps -> ()
+  liftSubtitles props
+
+pub def on_PlayerView_onactivechanged_783 inout props:PlayerViewProps -> ()
+  if props.active
+    ()
+
+pub def on_PlayerView_keys_onpressed_784 inout props:PlayerViewProps e:json.Json=json.null_val -> ()
+  if (not props.active)
+    return ()
+  mut k = (e.get "key")
+  if (((e.get "isAutoRepeat").is_truthy) and ((_qml_arr_index_str ["Key_Left", "Key_Right", "Key_Up", "Key_Down", "Key_J", "Key_L", "Key_BracketLeft", "Key_BracketRight"] (k.to_str)) < 0))
+    mut _qjasgn0: json.Json = (json.from_bool true)
+    _qjasgn0
+    return ()
+  mut done = true
+  if (((k.to_str) == "Key_Space") or ((k.to_str) == "Key_K"))
+    togglePause props
+  elif (((k.to_str) == "Key_Left") or ((k.to_str) == "Key_J"))
+    seekBy props "${(-10)}"
+  elif (((k.to_str) == "Key_Right") or ((k.to_str) == "Key_L"))
+    seekBy props "${10}"
+  elif ((k.to_str) == "Key_Up")
+    ()
+    ()
+  elif ((k.to_str) == "Key_Down")
+    ()
+    ()
+  elif ((k.to_str) == "Key_M")
+    ()
+  elif ((k.to_str) == "Key_F")
+    toggleFullScreen props
+  elif ((k.to_str) == "Key_C")
+    toggleAutoCrop props
+  elif ((k.to_str) == "Key_I")
+    ()
+  elif ((k.to_str) == "Key_S")
+    cycle props "sub"
+  elif (((k.to_str) == "Key_BracketLeft") or ((k.to_str) == "Key_BracketRight"))
+    mut s = json.empty_obj
+    ()
+  elif ((k.to_str) == "Key_A")
+    cycle props "audio"
+  elif ((k.to_str) == "Key_N")
+    playNext props
+  elif ((k.to_str) == "Key_Escape")
+    w = props
+    if (true and (w.visibility == 2))
+      ()
+    else
+      stop props
+  else
+    done = false
+    done
+  if done
+    mut _qjasgn1: json.Json = (json.from_bool true)
+    _qjasgn1
+    poke props
+
+pub def render_PlayerView props_in:PlayerViewProps -> ui.El
+  mut props = props_in
+  mut startWatch = json.empty_obj
+  mut fetchRetry = json.empty_obj
+  mut cropTimer = json.empty_obj
+  if not props.mp.is_truthy
+    props.mp = json.empty_obj
+  mut hideTimer = json.empty_obj
+  props.videoAspect = (((if (((((props.mp.get "videoWidth").to_i64) > 0) and (((props.mp.get "videoHeight").to_i64) > 0))) == true then (((props.mp.get "videoWidth").to_i64) / ((props.mp.get "videoHeight").to_i64)) else (16 / 9))) as f64)
+  props.total = (if (((props.info.is_truthy) and (((props.info.get "duration").to_i64) > 0))) == true then ((props.info.get "duration").to_f64) else (props.offset + ((props.mp.get "duration").to_f64)))
+  mut _qdo2 = do
+    mut _qres0: json.Json = json.null_val
+    mut _qdn1 = false
+    if not _qdn1
+      _qres0 = (json.parse (if ((props.mp.get "tracks").is_truthy) == true then ((props.mp.get "tracks").to_str) else "[]"))
+      _qdn1 = true
+    _qres0
+  props.tracks = _qdo2
+  props.subTracks = (json.from_array (((props.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "sub"))))
+  props.audioTracks = (json.from_array (((props.tracks).items).filter (fn (t) = (((t.get "type").to_str) == "audio"))))
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    m = (if ((((if ((json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}").is_truthy) == true then (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}") else json.empty_obj)).get "motion").is_truthy) == true then ((((if ((json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}").is_truthy) == true then (json.parse "${(if (App.m) == true then (App.m.settingsJson or (not "{}".is_empty)) else "{}")}") else json.empty_obj)).get "motion").to_str) else "off")
+    if not _qdn1
+      _qres0 = (if ((((m == "smooth") or (m == "framegen")))) == true then m else "off")
+      _qdn1 = true
+    _qres0
+  props.motionMode = "${_qdo2}"
+  props.framegenAvailable = (if (App.m) == true then ((((App.m.env "MATINEE_FRAMEGEN_SCRIPT") != "") and ((App.m.env "MATINEE_RIFE_DIR") != ""))) else false)
+  props.effectiveMotion = (if (((props.motionMode == "framegen") and (not props.framegenAvailable))) == true then "smooth" else props.motionMode)
+  props.subLiftPx = (((if (props.controlsShown) == true then (((if (props.height > 0) == true then props.height else 24) + 8) as f64) else (if (24.0 > (((trunc_i32 (((((if (props.height > 0) == true then props.height else 24) as f64) * 0.045)) + 0.5)) as i64) as f64)) == true then 24.0 else (((trunc_i32 (((((if (props.height > 0) == true then props.height else 24) as f64) * 0.045)) + 0.5)) as i64) as f64)))) + (if (0.0 > (((0 + (if (props.height > 0) == true then props.height else 24)) as f64) - ((if (props.height > 0) == true then props.height else 24) as f64))) == true then 0.0 else (((0 + (if (props.height > 0) == true then props.height else 24)) as f64) - ((if (props.height > 0) == true then props.height else 24) as f64))))
+  props.anyMenu = ((((props.subMenu.get "visible").is_truthy) or false) or true)
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut c = props.cropBox
+  mut k = (if ((c.is_truthy)) == true then (if ((((if (props.width > 0) == true then props.width else 120) as f64) / ((((c.get "w").to_f64) * props.videoAspect))) < (((if (props.height > 0) == true then props.height else 24) / ((c.get "h").to_i64)) as f64)) == true then (((if (props.width > 0) == true then props.width else 120) as f64) / ((((c.get "w").to_f64) * props.videoAspect))) else (((if (props.height > 0) == true then props.height else 24) / ((c.get "h").to_i64)) as f64)) else 1.0)
+  mut _cp0 = BusyDots.default_BusyDots_props
+  _cp0.m = props.m
+  _cp0.anchors_center_in = "parent"
+  _cp0.color = (ui.rgb 255 255 255)
+  _cp0.running = ((props.failure == "") and (((props.starting or ((props.fetching.to_str) != "")) or ((((props.info.to_str) != "") and ((if ((props.mp.get "buffering").is_truthy) == true then (props.mp.get "buffering") else (props.mp.get "idle"))))))))
+  mut _cel1 = BusyDots.render_BusyDots _cp0
+  if _cp0.visible
+    _cel1.anchors_center_in = "parent"
+  mut _cp2 = GLabel.default_GLabel_props
+  _cp2.m = props.m
+  _cp2.anchors_center_in = "parent"
+  _cp2.visible = (props.starting and ((props.fetching.to_str) == ""))
+  _cp2.color = (ui.rgba 255 255 255 ((trunc_i32 (0.8 * 255.0)) as i64))
+  _cp2.text = "Starting…"
+  mut _cel3 = GLabel.render_GLabel _cp2
+  if _cp2.visible
+    _cel3.anchors_center_in = "parent"
+    _cel3.anchor_vcenter_offset = 40
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.text = "Can't play this"
+  _cp4.color = (ui.rgb 255 255 255)
+  mut _cel5 = GLabel.render_GLabel _cp4
+  if _cp4.visible
+    _cel5.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.width = props.width
+  _cp6.horizontalAlignment = "AlignHCenter"
+  _cp6.text = props.failure
+  _cp6.color = (ui.rgba 255 255 255 ((trunc_i32 (0.75 * 255.0)) as i64))
+  _cp6.wrapMode = true
+  _cp6.elide = "none"
+  _cp6.maximumLineCount = 6
+  _cel7 = GLabel.render_GLabel _cp6
+  mut _cp8 = PushButton.default_PushButton_props
+  _cp8.m = props.m
+  _cp8.text = "Back"
+  _cp8.action = "PlayerView:onclicked"
+  _cel9 = PushButton.render_PushButton _cp8
+  mut _cp10 = PushButton.default_PushButton_props
+  _cp10.m = props.m
+  _cp10.primary = true
+  _cp10.text = "Try Again"
+  _cp10.visible = ((props.request.to_str) != "")
+  _cp10.action = "PlayerView:onclicked"
+  _cel11 = PushButton.render_PushButton _cp10
+  mut _cp12 = GLabel.default_GLabel_props
+  _cp12.m = props.m
+  _cp12.color = (ui.rgb 255 255 255)
+  _cp12.text = (if ((props.fetching.is_truthy)) == true then ("Premiumize is fetching it (${((trunc_i32 (((((((if ((props.fetching.get "progress").is_truthy) == true then ((props.fetching.get "progress").to_i64) else 0)) * 100)) as f64)) + 0.5)) as i64)}%)".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))
+  mut _cel13 = GLabel.render_GLabel _cp12
+  if _cp12.visible
+    _cel13.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp14 = GLabel.default_GLabel_props
+  _cp14.m = props.m
+  _cp14.color = (ui.rgba 255 255 255 ((trunc_i32 (0.7 * 255.0)) as i64))
+  _cp14.text = "It plays as soon as it's there. Nothing is saved on the drive."
+  mut _cel15 = GLabel.render_GLabel _cp14
+  if _cp14.visible
+    _cel15.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp16 = GButton.default_GButton_props
+  _cp16.m = props.m
+  _cp16.x = 16
+  _cp16.y = 16
+  _cp16.iconName = "go-previous"
+  _cp16.tint = (ui.rgb 255 255 255)
+  _cp16.tip = "Back to the library  (Esc)"
+  _cp16.action = "PlayerView:onclicked"
+  mut _cel17 = GButton.render_GButton _cp16
+  if _cp16.visible
+    _cel17.pos_x = 16
+    _cel17.pos_y = 16
+  mut _cp18 = GLabel.default_GLabel_props
+  _cp18.m = props.m
+  _cp18.text = ((if ((props.info.is_truthy)) == true then (props.info.get "title") else json.null_val).to_str)
+  _cp18.color = (ui.rgb 255 255 255)
+  _cel19 = GLabel.render_GLabel _cp18
+  mut _cp20 = GLabel.default_GLabel_props
+  _cp20.m = props.m
+  _cp20.text = ((if (((props.info.is_truthy) and ((props.info.get "subtitle").is_truthy))) == true then (props.info.get "subtitle") else json.null_val).to_str)
+  _cp20.color = (ui.rgba 255 255 255 ((trunc_i32 (0.75 * 255.0)) as i64))
+  _cp20.visible = (props.text != "")
+  _cel21 = GLabel.render_GLabel _cp20
+  mut _cp22 = GLabel.default_GLabel_props
+  _cp22.m = props.m
+  _cp22.id = "elapsed"
+  _cp22.text = App.clock props.position
+  _cp22.color = (ui.rgb 255 255 255)
+  _cp22.elide = "none"
+  elapsed = _cp22
+  mut _cel23 = GLabel.render_GLabel _cp22
+  if _cp22.visible
+    _cel23.id = "elapsed"
+    _cel23.anchor_vcenter = "parent.verticalCenter"
+  mut _cp24 = GSlider.default_GSlider_props
+  _cp24.m = props.m
+  _cp24.id = "seek"
+  _cp24.focusPolicy = 0
+  _cp24.width = ((trunc_i32 (((((props.width - elapsed.implicitWidth) - (if (props.width > 0) == true then props.width else 120)) as f64) - ((2 * props.spacing) as f64)))) as i64)
+  _cp24.r_from = 0
+  _cp24.to = (if (1.0 > props.total) == true then 1.0 else props.total)
+  _cp24.value = (if (props.pressed) == true then value else props.position)
+  _cp24.tip = "Drag to jump"
+  _cp24.fill = Theme.accent
+  _cp24.action = "PlayerView:onmoved"
+  _cp24.action = "PlayerView:onpressedchanged"
+  seek = _cp24
+  mut _cel25 = GSlider.render_GSlider _cp24
+  if _cp24.visible
+    _cel25.id = "seek"
+    _cel25.anchor_vcenter = "parent.verticalCenter"
+  mut _cp26 = GLabel.default_GLabel_props
+  _cp26.m = props.m
+  _cp26.id = "remaining"
+  _cp26.text = "−${App.clock (props.total - props.position)}"
+  _cp26.color = (ui.rgb 255 255 255)
+  _cp26.elide = "none"
+  remaining = _cp26
+  mut _cel27 = GLabel.render_GLabel _cp26
+  if _cp26.visible
+    _cel27.id = "remaining"
+    _cel27.anchor_vcenter = "parent.verticalCenter"
+  mut _cp28 = PlayerButton.default_PlayerButton_props
+  _cp28.m = props.m
+  _cp28.kind = "back"
+  _cp28.tip = "Back 10 seconds  (←)"
+  _cp28.action = "PlayerView:onclicked"
+  mut _cel29 = PlayerButton.render_PlayerButton _cp28
+  if _cp28.visible
+    _cel29.anchor_vcenter = "parent.verticalCenter"
+  mut _cp30 = PlayerButton.default_PlayerButton_props
+  _cp30.m = props.m
+  _cp30.kind = (if (((props.mp.get "paused").is_truthy)) == true then "play" else "pause")
+  _cp30.big = true
+  _cp30.tip = (if (((props.mp.get "paused").is_truthy)) == true then "Play  (Space)" else "Pause  (Space)")
+  _cp30.action = "PlayerView:onclicked"
+  mut _cel31 = PlayerButton.render_PlayerButton _cp30
+  if _cp30.visible
+    _cel31.anchor_vcenter = "parent.verticalCenter"
+  mut _cp32 = PlayerButton.default_PlayerButton_props
+  _cp32.m = props.m
+  _cp32.kind = "forward"
+  _cp32.tip = "On 10 seconds  (→)"
+  _cp32.action = "PlayerView:onclicked"
+  mut _cel33 = PlayerButton.render_PlayerButton _cp32
+  if _cp32.visible
+    _cel33.anchor_vcenter = "parent.verticalCenter"
+  mut _cp34 = PlayerButton.default_PlayerButton_props
+  _cp34.m = props.m
+  _cp34.visible = (((props.info.to_str) != "") and (((props.info.get "next_episode").is_truthy)))
+  _cp34.kind = "next"
+  _cp34.tip = "Next episode  (N)"
+  _cp34.action = "PlayerView:onclicked"
+  mut _cel35 = PlayerButton.render_PlayerButton _cp34
+  if _cp34.visible
+    _cel35.anchor_vcenter = "parent.verticalCenter"
+  mut _cp36 = PlayerButton.default_PlayerButton_props
+  _cp36.m = props.m
+  _cp36.kind = (if ((((props.mp.get "muted").is_truthy) or (((props.mp.get "volume").to_i64) == 0))) == true then "muted" else "volume")
+  _cp36.tip = (if (((props.mp.get "muted").is_truthy)) == true then "Sound on  (M)" else "Mute  (M)")
+  _cp36.action = "PlayerView:onclicked"
+  mut _cel37 = PlayerButton.render_PlayerButton _cp36
+  if _cp36.visible
+    _cel37.anchor_vcenter = "parent.verticalCenter"
+  mut _cp38 = GSlider.default_GSlider_props
+  _cp38.m = props.m
+  _cp38.focusPolicy = 0
+  _cp38.width = 100
+  _cp38.r_from = 0
+  _cp38.to = 100
+  _cp38.value = ((props.mp.get "volume").to_str)
+  _cp38.tip = "Volume  (↑ ↓)"
+  _cp38.action = "PlayerView:onmoved"
+  mut _cel39 = GSlider.render_GSlider _cp38
+  if _cp38.visible
+    _cel39.anchor_vcenter = "parent.verticalCenter"
+  mut _cp40 = PlayerButton.default_PlayerButton_props
+  _cp40.m = props.m
+  _cp40.id = "subButton"
+  _cp40.kind = "subtitles"
+  _cp40.on = (((props.mp.get "sid").to_i64) > 0)
+  _cp40.tip = "Audio & subtitles: languages, timing, sync, find more"
+  _cp40.action = "PlayerView:onclicked"
+  subButton = _cp40
+  mut _cel41 = PlayerButton.render_PlayerButton _cp40
+  if _cp40.visible
+    _cel41.id = "subButton"
+  mut _cp42 = PlayerButton.default_PlayerButton_props
+  _cp42.m = props.m
+  _cp42.id = "audioButton"
+  _cp42.visible = (props.audioTracks.length > 1)
+  _cp42.kind = "audio"
+  _cp42.tip = "Audio  (A)"
+  _cp42.action = "PlayerView:onclicked"
+  audioButton = _cp42
+  mut _cel43 = PlayerButton.render_PlayerButton _cp42
+  if _cp42.visible
+    _cel43.id = "audioButton"
+  mut _cp44 = PlayerButton.default_PlayerButton_props
+  _cp44.m = props.m
+  _cp44.kind = "info"
+  _cp44.on = true
+  _cp44.tip = "File and codec info  (I)"
+  _cp44.action = "PlayerView:onclicked"
+  _cel45 = PlayerButton.render_PlayerButton _cp44
+  mut _cp46 = PlayerButton.default_PlayerButton_props
+  _cp46.m = props.m
+  _cp46.kind = "crop"
+  _cp46.on = props.autoCrop
+  _cp46.tip = (if (props.cropped) == true then "Cropped: click to show the whole picture  (C)" else "Auto Crop: trim the black bars now  (C)")
+  _cp46.action = "PlayerView:onclicked"
+  _cel47 = PlayerButton.render_PlayerButton _cp46
+  mut _cp48 = PlayerButton.default_PlayerButton_props
+  _cp48.m = props.m
+  _cp48.id = "motionButton"
+  _cp48.kind = "motion"
+  _cp48.on = (props.effectiveMotion != "off")
+  _cp48.tip = (if ((props.effectiveMotion == "framegen")) == true then "Motion: Frame generation (RIFE)" else (if ((props.effectiveMotion == "smooth")) == true then "Motion: Smooth motion" else "Motion: Off"))
+  _cp48.action = "PlayerView:onclicked"
+  motionButton = _cp48
+  mut _cel49 = PlayerButton.render_PlayerButton _cp48
+  if _cp48.visible
+    _cel49.id = "motionButton"
+  mut _cp50 = PlayerButton.default_PlayerButton_props
+  _cp50.m = props.m
+  _cp50.kind = (if ((true and (props.visibility == 2))) == true then "restore" else "fullscreen")
+  _cp50.tip = "Full screen  (F)"
+  _cp50.action = "PlayerView:onclicked"
+  _cel51 = PlayerButton.render_PlayerButton _cp50
+  mut _cp52 = AppMenu.default_AppMenu_props
+  _cp52.m = props.m
+  _cp52.id = "subMenu"
+  _cp52.flat = true
+  _cp52.dark = true
+  _cp52.accent = Theme.accent
+  _cp52.popupType = Popup.Item
+  _cp52.action = "PlayerView:ontriggered"
+  subMenu = _cp52
+  mut _cel53 = AppMenu.render_AppMenu _cp52
+  if _cp52.visible
+    _cel53.id = "subMenu"
+  mut _cp54 = AppMenu.default_AppMenu_props
+  _cp54.m = props.m
+  _cp54.id = "audioMenu"
+  _cp54.flat = true
+  _cp54.dark = true
+  _cp54.accent = Theme.accent
+  _cp54.popupType = Popup.Item
+  _cp54.action = "PlayerView:ontriggered"
+  audioMenu = _cp54
+  mut _cel55 = AppMenu.render_AppMenu _cp54
+  if _cp54.visible
+    _cel55.id = "audioMenu"
+  mut _cp56 = AppMenu.default_AppMenu_props
+  _cp56.m = props.m
+  _cp56.id = "motionMenu"
+  _cp56.flat = true
+  _cp56.dark = true
+  _cp56.accent = Theme.accent
+  _cp56.popupType = Popup.Item
+  mut _qdo0 = do
+    mut items = [Dict { "id": "off", "text": "Off (original frame rate)", "checkable": "${true}", "checked": "${(props.effectiveMotion == "off")}" }, Dict { "id": "smooth", "text": "Smooth motion", "checkable": "${true}", "checked": "${(props.effectiveMotion == "smooth")}" }]
+    if props.framegenAvailable
+      items.push (Dict { "id": "framegen", "text": "Frame generation (RIFE)", "checkable": "${true}", "checked": "${(props.effectiveMotion == "framegen")}" })
+    [Dict { "title": "Motion", "items": "${items}" }]
+  _cp56.model = _qdo0
+  _cp56.action = "PlayerView:ontriggered"
+  motionMenu = _cp56
+  mut _cel57 = AppMenu.render_AppMenu _cp56
+  if _cp56.visible
+    _cel57.id = "motionMenu"
+  mut _qdo2 = do
+    mut _qres0: Dict[String, String] = Dict {}
+    mut _qdn1 = false
+    if not _qdn1
+      _qres0 = (if ((json.parse (if ((props.mp.get "info").is_truthy) == true then ((props.mp.get "info").to_str) else "{}")).is_truthy) == true then (json.parse (if ((props.mp.get "info").is_truthy) == true then ((props.mp.get "info").to_str) else "{}")) else json.empty_obj)
+      _qdn1 = true
+    _qres0
+  mut m = _qdo2
+  mut _qdo0 = do
+    mut m = m
+    mut i = (if (props.info.is_truthy) == true then props.info else json.empty_obj)
+    mut vp = (if ((m.get "video_params").is_truthy) == true then (m.get "video_params") else json.empty_obj)
+    mut ap = (if ((m.get "audio_params").is_truthy) == true then (m.get "audio_params") else json.empty_obj)
+    how = (((not (_qml_dict_get (Dict { "direct": "Direct (the file as it is)", "remux": "Repackaged", "transcode": "Converted" }) ((i.get "method").to_str) "").is_empty) or ((i.get "method").is_truthy)) or (not "".is_empty))
+    ([["Playing", (if ((((i.get "method").to_str) == "direct")) == true then how else ())], ["Picture", ()], ["File", ()], ["Video", ()], ["Colour", ()], ["Frames", ()], ["Audio", ()], ["Buffer", (if ((((m.get "demuxer_cache_duration").to_i64) > 0)) == true then ("${((trunc_i32 ((((m.get "demuxer_cache_duration").to_f64)) + 0.5)) as i64)} s ahead".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))]].filter (fn (r) = (((r.at (1)).to_str) != "")))
+  mut rows = _qdo0
+  mut _cp58 = GLabel.default_GLabel_props
+  _cp58.m = props.m
+  _cp58.text = "Playing now"
+  _cp58.color = (ui.rgb 255 255 255)
+  _cel59 = GLabel.render_GLabel _cp58
+  mut _rep60: Array[ui.El] = []
+  mut _ridx61: i64 = 0
+  for _rmd62 in (rows.items)
+    mut modelData = _rmd62
+    mut index = _ridx61
+    _ridx61 += 1
+    mut _cp63 = GLabel.default_GLabel_props
+    _cp63.m = props.m
+    _cp63.width = ((trunc_i32 (((((64 * Theme.pt)) as f64)) + 0.5)) as i64)
+    _cp63.text = ((modelData.at (0)).to_str)
+    _cp63.color = (ui.rgba 255 255 255 ((trunc_i32 (0.55 * 255.0)) as i64))
+    _cel64 = GLabel.render_GLabel _cp63
+    mut _cp65 = GLabel.default_GLabel_props
+    _cp65.m = props.m
+    _cp65.width = ((trunc_i32 ((((props.width as f64) - (((trunc_i32 (((((64 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) - 10.0))) as i64)
+    _cp65.text = ((modelData.at (1)).to_str)
+    _cp65.color = (ui.rgb 255 255 255)
+    _cp65.wrapMode = true
+    _cp65.elide = "none"
+    _cel66 = GLabel.render_GLabel _cp65
+    _rep60.push (ui.Row width=(if (props.width > 0) == true then props.width else 120) spacing=10 children=[_cel64, _cel66])
+  mut _cp67 = SubtitlePanel.default_SubtitlePanel_props
+  _cp67.m = props.m
+  _cp67.id = "subPanel"
+  _cp67.visible = false
+  _cp67.player = props.mp
+  _cp67.info = props.info
+  _cp67.tracks = props.tracks
+  _cp67.action = "PlayerView:oncloserequested"
+  _cp67.action = "PlayerView:onvisiblechanged"
+  subPanel = _cp67
+  mut _cel68 = SubtitlePanel.render_SubtitlePanel _cp67
+  if _cp67.visible
+    _cel68.id = "subPanel"
+    _cel68.anchor_right = "parent.right"
+    _cel68.margin_right = 16
+    _cel68.anchor_top = "parent.top"
+    _cel68.margin_top = 70
+    _cel68.anchor_bottom = "parent.bottom"
+    _cel68.margin_bottom = (if (props.height > 0) == true then props.height else 24)
+  mut secs = 10
+  mut _cp69 = GLabel.default_GLabel_props
+  _cp69.m = props.m
+  _cp69.text = "Up next in ${secs} s"
+  _cp69.color = (ui.rgb 255 255 255)
+  _cel70 = GLabel.render_GLabel _cp69
+  mut _cp71 = PushButton.default_PushButton_props
+  _cp71.m = props.m
+  _cp71.primary = true
+  _cp71.text = "Play Now"
+  _cp71.action = "PlayerView:onclicked"
+  _cel72 = PushButton.render_PushButton _cp71
+  mut _cp73 = PushButton.default_PushButton_props
+  _cp73.m = props.m
+  _cp73.text = "Stop"
+  _cp73.tip = "Back to the library"
+  _cp73.action = "PlayerView:onclicked"
+  _cel74 = PushButton.render_PushButton _cp73
+  mut _cp75 = Toast.default_Toast_props
+  _cp75.m = props.m
+  _cp75.id = "toast"
+  toast = _cp75
+  mut _cel76 = Toast.render_Toast _cp75
+  if _cp75.visible
+    _cel76.id = "toast"
+    _cel76.anchor_hcenter = "parent.horizontalCenter"
+    _cel76.anchor_top = "parent.top"
+    _cel76.margin_top = 80
+  mut _rkids77: Array[ui.El] = [ui.Rectangle anchors_fill="parent" bg=(ui.rgb 0 0 0), ui.Box id="frame" anchors_fill="parent" clip=true children=[ui.Canvas2D id="view" action="PlayerView:onreadychanged" width=(if ((c.is_truthy)) == true then (props.videoAspect * k) else (if (props.width > 0) == true then props.width else 120)) height=((trunc_i32 ((if ((c.is_truthy)) == true then k else ((if (props.height > 0) == true then props.height else 24) as f64)))) as i64)], _cel1, _cel3, (if ((props.failure != "")) == true then (ui.Column anchors_center_in="parent" width=((trunc_i32 ((if ((props.width - 80) < (((trunc_i32 (((((560 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) == true then (props.width - 80) else (((trunc_i32 (((((560 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)))) as i64) spacing=12 z_index=5 children=[_cel5, _cel7, ui.Row anchor_hcenter="parent.horizontalCenter" spacing=10 children=[_cel9, _cel11]]) else (ui.Box width=0 height=0)), (if (((props.fetching.to_str) != "")) == true then (ui.Column anchors_center_in="parent" spacing=6 children=[_cel13, _cel15]) else (ui.Box width=0 height=0)), ui.MouseArea anchors_fill="parent" action="PlayerView:onclicked" double_action="PlayerView:ondoubleclicked", (if ((props.opacity > 0.0)) == true then (ui.Rectangle anchor_top="parent.top" width=props.width height=90 opacity=(ui.animate_i64 "PlayerView_op_472" ((trunc_i32 ((((if (props.controlsShown) == true then 1 else 0)) as f64) * 255.0)) as i64) 160) bg=(ui.rgba 0 0 0 ((trunc_i32 (0.7 * 255.0)) as i64)) has_gradient=true bg_end=ui.color_none children=[_cel17, ui.Column pos_x=60 pos_y=14 children=[_cel19, _cel21]]) else (ui.Box width=0 height=0)), (if ((props.opacity > 0.0)) == true then (ui.Rectangle id="bottom" anchor_bottom="parent.bottom" width=props.width height=((trunc_i32 ((((((((((16 + 24) + 22) + 48) + 16)) * Theme.pt)) as f64)) + 0.5)) as i64) opacity=(ui.animate_i64 "PlayerView_op_500" ((trunc_i32 ((((if (props.controlsShown) == true then 1 else 0)) as f64) * 255.0)) as i64) 160) bg=ui.color_none has_gradient=true bg_end=(ui.rgba 0 0 0 ((trunc_i32 (0.75 * 255.0)) as i64)) children=[ui.Row id="seekRow" pos_x=20 pos_y=((trunc_i32 (((((16 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 (((((24 * Theme.pt)) as f64)) + 0.5)) as i64) width=(props.width - 40) spacing=12 children=[_cel23, _cel25, _cel27], ui.Row pos_x=16 anchor_bottom="parent.bottom" margin_bottom=((trunc_i32 (((((16 * Theme.pt)) as f64)) + 0.5)) as i64) spacing=6 children=[_cel29, _cel31, _cel33, _cel35, ui.Box width=10 height=1, _cel37, _cel39], ui.Row anchor_right="parent.right" margin_right=16 anchor_bottom="parent.bottom" margin_bottom=((trunc_i32 (((((16 * Theme.pt)) as f64)) + 0.5)) as i64) spacing=6 children=[_cel41, _cel43, _cel45, _cel47, _cel49, _cel51]]) else (ui.Box width=0 height=0)), _cel53, _cel55, _cel57, (if (false) == true then (ui.Rectangle id="infoPanel" z_index=20 anchor_right="parent.right" anchor_top="parent.top" margin_right=16 margin_top=((trunc_i32 (((((60 * Theme.pt)) as f64)) + 0.5)) as i64) width=((trunc_i32 (((((440 * Theme.pt)) as f64)) + 0.5)) as i64) height=((if (props.height > 0) == true then props.height else 24) + 28) radius=12 bg=(ui.rgba ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.08 * 255.0)) as i64) ((trunc_i32 (0.92 * 255.0)) as i64)) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.1 * 255.0)) as i64)) children=[ui.Column id="infoCol" pos_x=14 pos_y=14 width=(props.width - 28) spacing=6 children=[_cel59, ui.Column children=_rep60]]) else (ui.Box width=0 height=0)), _cel68, (if (false) == true then (ui.Rectangle id="upNext" anchor_right="parent.right" anchor_bottom="parent.bottom" margin=40 width=320 height=((if (props.height > 0) == true then props.height else 24) + 32) radius=Theme.glassRadius bg=(ui.rgba ((trunc_i32 (0.1 * 255.0)) as i64) ((trunc_i32 (0.1 * 255.0)) as i64) ((trunc_i32 (0.11 * 255.0)) as i64) ((trunc_i32 (0.92 * 255.0)) as i64)) children=[ui.Column id="col" pos_x=16 pos_y=16 width=(props.width - 32) spacing=10 children=[_cel70, ui.Row spacing=10 children=[_cel72, _cel74]]]) else (ui.Box width=0 height=0)), _cel76]
+  for _rk in props.children
+    _rkids77.push _rk
+  return (ui.Box id="pv" action="PlayerView:keys_onpressed" children=_rkids77)
+
+pub def render -> ui.El
+  return (render_PlayerView default_PlayerView_props)

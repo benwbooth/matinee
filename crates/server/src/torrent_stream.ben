@@ -21,7 +21,7 @@ from fs import SeekFrom
 from url import FormUrlEncoded, form_urlencoded
 from url import ParsedUrl
 
-def _ben_fmt_float val:f64 prec:i64 -> String
+pub def _ben_fmt_float val:f64 prec:i64 -> String
   mut neg = false
   mut v = val
   if v < 0.0
@@ -46,7 +46,7 @@ def _ben_fmt_float val:f64 prec:i64 -> String
   while fs.length < prec
     fs = "0$fs"
   "$sgn$w_out.$fs"
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -59,14 +59,14 @@ def _ben_fmt_dec val:i64 width:i64 -> String
   if neg
     return "-$s"
   s
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def skip b:Array[u8] i:i64 -> Option[i64]
+pub def skip b:Array[u8] i:i64 -> Option[i64]
   match (b.get i)?
     105 -> Some ((i + ((b[i:].position (fn (c) = c == 101))?)) + 1)
     108 ->
@@ -91,7 +91,7 @@ def skip b:Array[u8] i:i64 -> Option[i64]
 ## once nothing has played them for `qbit.stream_keep_minutes` (`sweep`).
 pub const CATEGORY: String = "Matinee streams"
 ## When each streamed torrent was last read (by hash).
-def last_used -> Mutex[Dict[String, i64]]
+pub def last_used -> Mutex[Dict[String, i64]]
   mut M: Option[Mutex[Dict[String, i64]]] = None
   M ?? (Mutex.new (Dict {}))
 
@@ -137,22 +137,22 @@ pub def sweep state:AppState -> Result[String, String]
         "removed $n streamed torrents"
   Ok match_val
 
-const VIDEO_EXT: Array[String] = ["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"]
+pub const VIDEO_EXT: Array[String] = ["mkv", "mp4", "m4v", "avi", "webm", "ts", "m2ts", "mov", "wmv", "mpg"]
 ## The file being streamed and where its bytes sit in the torrent.
 pub struct TorrentFile
-  hash: String
-  index: i64
-  name: String
-  path: Path
-  size: u64
+  pub hash: String
+  pub index: i64
+  pub name: String
+  pub path: Path
+  pub size: u64
   ## Byte offset of this file within the whole torrent.
-  offset: u64
-  piece_size: u64
-  pieces: Mutex[(Option[i64], Array[u8])]
+  pub offset: u64
+  pub piece_size: u64
+  pub pieces: Mutex[(Option[i64], Array[u8])]
 
 impl TorrentFile
   ## qBittorrent's piece states (0 missing, 1 downloading, 2 done), at most a second old.
-  def pieces self state:AppState -> Result[Array[u8], String]
+  pub def pieces self state:AppState -> Result[Array[u8], String]
     lock = self.pieces
     mut p = lock.raw_lock
     mut lock_held = true
@@ -170,7 +170,7 @@ impl TorrentFile
     Ok states
 
   ## Whether bytes [from, to) of the file are on disk.
-  def have self state:AppState r_from:u64 to:u64 -> Result[bool, String]
+  pub def have self state:AppState r_from:u64 to:u64 -> Result[bool, String]
     if to <= r_from
       return Ok true
     mut first = trunc_i64 ((self.offset + r_from) / self.piece_size)
@@ -196,7 +196,7 @@ impl TorrentFile
       ((trunc_i64 (range.filter (fn (s) = s == 2)).length) as f64) / ((trunc_i64 range.length) as f64)
 
 
-def s v:json.Json k:String -> String
+pub def s v:json.Json k:String -> String
   ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
 
 ## Adds (or reuses) the torrent, waits for its file list, and picks the file to play.
@@ -360,7 +360,7 @@ pub def start state:AppState src:SourceRef episode:Option[(i64, i64)] -> Result[
   Ok (TorrentFile { hash: hash, index: index, name: arg_val_12, path: path, size: arg_val_13, offset: offset, piece_size: piece_size, pieces: Mutex.new (None, []) })
 
 ## Downloads a .torrent through the VPN proxy. Returns a magnet instead when the site redirects to one.
-def fetch_torrent state:AppState url:String -> Result[(String, Option[Array[u8]]), String]
+pub def fetch_torrent state:AppState url:String -> Result[(String, Option[Array[u8]]), String]
   mut http = ((((reqwest.Client.builder.proxy ((reqwest.all (state.settings.text "vpn.proxy_url"))?)).user_agent indexers.USER_AGENT).redirect 0).timeout (30 * 1000)).build?
   mut url = url
   for _ in 0..6
@@ -450,7 +450,7 @@ pub def parse_range h:String size:u64 -> Option[(u64, u64)]
   mut (start, r_end) = match_val
   if (((start <= r_end) and (r_end < size))) == true then Some (start, r_end) else None
 
-const CHUNK: u64 = 256 * 1024
+pub const CHUNK: u64 = 256 * 1024
 ## Serves the file with byte ranges; each chunk waits (up to two minutes) for its pieces.
 pub def serve state:AppState file:TorrentFile headers:HeaderMap touch:fn () -> () -> Response
   mut size = file.size
@@ -514,7 +514,7 @@ pub def serve state:AppState file:TorrentFile headers:HeaderMap touch:fn () -> (
   (r.body (Body.from_stream stream)) ?? Response.default_val
 
 @test
-def test_torrent_info_hash -> ()
+pub def test_torrent_info_hash -> ()
   mut t = [100, 56, 58, 97, 110, 110, 111, 117, 110, 99, 101, 51, 58, 117, 114, 108, 52, 58, 105, 110, 102, 111, 100, 52, 58, 110, 97, 109, 101, 49, 58, 97, 101, 52, 58, 115, 112, 97, 109, 105, 49, 101, 101]
   mut want = do
     crypto.hex_encode (crypto.sha1_bytes [100, 52, 58, 110, 97, 109, 101, 49, 58, 97, 101])
@@ -525,7 +525,7 @@ test "torrent_info_hash"
   test_torrent_info_hash
 
 @test
-def test_ranges -> ()
+pub def test_ranges -> ()
   assert_eq (parse_range "bytes=0-99" 1000) (Some (0, 99))
   assert_eq (parse_range "bytes=900-" 1000) (Some (900, 999))
   assert_eq (parse_range "bytes=-100" 1000) (Some (900, 999))

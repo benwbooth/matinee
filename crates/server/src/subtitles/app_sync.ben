@@ -1,0 +1,233 @@
+## Auto-ported from sync.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import env
+import sqlite
+import process
+import log
+import sqlx
+import alass_core
+import webrtc_vad
+import text
+import stream
+import whisper
+import files
+from files import Video
+from files import cues_of
+from text import Cue
+from alass_core import TimePoint
+from alass_core import TimeSpan
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub def ffmpeg -> String
+  (env.var "MATINEE_FFMPEG") ?? "ffmpeg"
+
+## Speech in the audio as (start, end) in ms. Runs ffmpeg; blocking.
+pub def speech video:String -> Result[Array[(i64, i64)], String]
+  mut child = ((((process.Command.new ffmpeg).args ["-nostdin", "-v", "error", "-i", video, "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]).stdout 1).stderr 2).spawn?
+  let Some(mut out) = child.stdout.take else
+    return Err "no audio from ffmpeg"
+  mut vad = webrtc_vad.Vad.new_with_rate_and_mode webrtc_vad.SampleRate.Rate8kHz webrtc_vad.VadMode.Aggressive
+  mut buf = [0; 160]
+  mut frame = [0; 80]
+  mut opt_val: Option[i64] = None
+  mut (spans, start, t) = ([], opt_val, 0)
+  while true
+    match out.read_exact buf
+      Ok(()) -> ()
+      Err(e) if e.kind == "UnexpectedEof" -> break
+      Err(e) -> return Err e
+      _ -> ()
+    mut i: i64 = 0
+    while i < frame.length
+      frame[i] = (i16.from_le_bytes [buf[2 * i], buf[(2 * i) + 1]]) as i64
+      i += 1
+    mut voice = (vad.is_voice_segment frame) ?? false
+    match (voice, start)
+      (true, None) -> start = Some t
+      (false, Some(mut s)) ->
+        spans.push (s, t)
+        start = None
+      _ -> ()
+    t += 10
+  if let Some(mut s) = start
+    spans.push (s, t)
+  child.wait
+  if spans.is_empty
+    return (Err "no speech found in the audio")
+  Ok spans
+
+## An embedded text subtitle's cues, extracted with ffmpeg (blocking).
+pub def embedded_cues video:String track:i64 -> Result[Array[Cue], String]
+  mut out = (((process.Command.new ffmpeg).args ["-nostdin", "-v", "error", "-i", video, "-map", "0:s:$track", "-f", "srt", "-"]).stderr 2).output?
+  if not out.status.success
+    return (Err "couldn't read subtitle track $track")
+  Ok (text.parse_srt out.stdout)
+
+## How far each cue must move (ms) to match the reference spans.
+pub def align reference:Array[(i64, i64)] cues:Array[Cue] -> Array[i64]
+  helper = fn (a:i64, b:i64)
+    max_val = a + 1
+    TimeSpan.new_safe (TimePoint.r_from a) (TimePoint.r_from (if (b > max_val) == true then b else max_val))
+  mut r: Array[TimeSpan] = reference.map fn ((mut a, mut b))
+    do
+      mut a: i64 = a
+      mut b: i64 = b
+      max_val_2 = a + 1
+      TimeSpan.new_safe (TimePoint.r_from a) (TimePoint.r_from (if (b > max_val_2) == true then b else max_val_2))
+  mut l: Array[TimeSpan] = cues.map fn (c:Cue)
+    do
+      mut a: i64 = c.start_ms
+      mut b: i64 = c.end_ms
+      max_val_3 = a + 1
+      TimeSpan.new_safe (TimePoint.r_from a) (TimePoint.r_from (if (b > max_val_3) == true then b else max_val_3))
+  mut (deltas, _) = alass_core.align r l 7.0 (Some 1.0) alass_core.standard_scoring alass_core.NoProgressHandler
+  deltas.map (fn (d) = d.as_i64)
+
+## Syncs a saved subtitle file in place. Returns what it did, in words.
+pub def sync_file state:AppState v:Video sub_id:i64 -> Result[String, String]
+  mut (path, sub_lang) = (((sqlx.query_as "SELECT path, language FROM subtitle_files WHERE id = ?").bind sub_id).fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_text 1)))?
+  mut body = (fs.read_to_string path)?
+  mut ass = (text.format_of body) == "ass"
+  mut cues = cues_of body
+  if cues.is_empty
+    return (Err "the subtitle has no lines")
+  mut reference = state.settings.text "subtitles.sync_reference"
+  mut probe = (stream.probe state v.file_id v.path).ok
+  track = do
+    if reference != "audio"
+      probe.and_then fn (p)
+        p.subs.position (fn (pair) = not (stream.is_image_sub (stream.sv pair.1 "codec_name")))
+    else
+      None
+  video = v.path
+  cues2 = cues
+  task = fn () -> Result[(Array[i64], String, Array[(i64, i64)]), String]
+    mut spoken = (speech video) ?? []
+    if let Some(Ok(mut r)) = track.map (fn (t) = embedded_cues video t) and r.length > 20
+      mut reference: Array[(i64, i64)] = r.map (fn (c) = (c.start_ms, c.end_ms))
+      return Ok (align reference cues2, "the subtitle inside the file", spoken)
+    if spoken.is_empty
+      return (Err "no speech found in the audio")
+    Ok (align spoken cues2, "the speech", spoken)
+  mut (base, against, spoken) = ((Ok ((spawn task).join))?)?
+  mut deltas = base
+  if (reference == "whisper") and (whisper.model state).is_some
+    mut audio_lang = (probe.and_then (fn (p) = p.audio.first)).and_then (fn (pair) = files.lang3 (stream.tag pair.1 "language"))
+    mut sub_lang = (files.lang3 sub_lang) ?? ""
+    mut same = ((audio_lang.is_none_or (fn (a) = a == sub_lang)) or sub_lang.is_empty) or (sub_lang == "und")
+    mut translate = (not same) and (sub_lang == "eng")
+    if same or translate
+      match whisper.transcript state v audio_lang translate
+        Ok(mut heard) ->
+          if let Some(mut words) = whisper.deltas cues heard
+            mut fixed = combine deltas words 1500
+            mut how = if (translate) == true then "the words spoken, translated into English" else "the words spoken"
+            against = if (fixed == 0) == true then "$against, checked against $how" else "$against; $fixed lines corrected by $how"
+        Err(mut e) ->
+          log.info "Whisper for ${v.path}: $e"
+    else
+      against = "$against (the speech isn't in the subtitle's language, so lined up by when people speak)"
+  mut deltas = snap cues deltas spoken 600
+  mut max = (state.settings.number "subtitles.sync_max_offset") * 1000
+  mut biggest = (deltas.map (fn (d) = if (d < 0) == true then -d else d)).max ?? 0
+  if biggest > max
+    return (Err "it would move lines by ${_ben_fmt_float (((trunc_i64 biggest) as f64) / 1000.0) 1} s, more than the ${max / 1000} s allowed")
+  mut new = do
+    if (ass and true)
+      mut counts = Dict {}
+      for d in deltas
+        (counts.entry d).or_insert 0 += 1
+      mut common = ((counts.max_by_key (fn (pair) = pair.1)).map (fn (pair) = pair.0)) ?? 0
+      text.shift body common
+    else
+      mut moved: Array[Cue] = (cues.zip deltas).map (fn ((a, b)) = Cue { start_ms: a.start_ms + b, end_ms: a.end_ms + b, text: a.text })
+      text.write_srt moved
+  (fs.write path new)?
+  (((sqlx.query "UPDATE subtitle_files SET synced = 1 WHERE id = ?").bind sub_id).execute state.db)?
+  mut median = do
+    mut d = deltas
+    d.sort
+    (d.get (d.length / 2)) ?? 0
+  Ok "synced to $against (moved ${_ben_fmt_float (((trunc_i64 median) as f64) / 1000.0) 1} s)"
+
+## Takes the words' move for each line where it differs from the speech's by
+## more than `limit` ms. Returns how many lines changed.
+pub def combine inout base:Array[i64] words:Array[i64] limit:i64 -> i64
+  mut n = 0
+  for (mut b, mut w) in base.zip words
+    abs_val = b - w
+    if (if (abs_val < 0) == true then -abs_val else abs_val) > limit
+      b = w
+      n += 1
+  n
+
+## Moves a line that would start in silence to where the speech begins, if
+## that's within `limit` ms (speech finders and Whisper both start a little early).
+pub def snap cues:Array[Cue] deltas:Array[i64] spoken:Array[(i64, i64)] limit:i64 -> Array[i64]
+  (cues.zip deltas).map fn (pair)
+    mut c = pair.0
+    mut d = pair.1
+    mut start = c.start_ms + d
+    mut i = spoken.partition_point (fn (pair) = pair.1 <= start)
+    scrutinee = spoken.get i
+    mut matched = false
+    mut match_result: Option[Array[i64]] = None
+    if not matched
+      if (scrutinee.is_some)
+        mut a = ((scrutinee.unwrap)).0
+        if ((a > start) and ((a - start) <= limit))
+          matched = true
+          match_result = Some (d + (a - start))
+    if not matched
+      matched = true
+      match_result = Some (d)
+    match_result.unwrap
+
+@test
+pub def test_finds_a_constant_offset -> ()
+  mut reference: Array[(i64, i64)] = (0..40).map (fn (i) = ((i * 3000) + 200, ((i * 3000) + 1500) + ((i % 3) * 200)))
+  mut cues: Array[Cue] = reference.map (fn ((a, b)) = Cue { start_ms: a + 2500, end_ms: b + 2500, text: "x" })
+  mut d = align reference cues
+  call_res = d.all fn (d)
+    abs_val = d + 2500
+    (if (abs_val < 0) == true then -abs_val else abs_val) <= 20
+  assert call_res
+
+test "finds_a_constant_offset"
+  test_finds_a_constant_offset
+
+@test
+pub def test_words_correct_and_lines_snap -> ()
+  mut base = [0, 0, 0, 0]
+  assert_eq (combine base [200, -4000, 1000, 1600] 1500) 2
+  assert_eq base [0, -4000, 0, 1600]
+  mut cues: Array[Cue] = ([1000, 5000, 9000].map (fn (s) = Cue { start_ms: s, end_ms: s + 1000, text: "x" }))
+  mut spoken = [(1300, 2000), (4800, 6000), (9900, 11000)]
+  assert_eq (snap cues [0, 0, 0] spoken 600) [300, 0, 0]
+
+test "words_correct_and_lines_snap"
+  test_words_correct_and_lines_snap

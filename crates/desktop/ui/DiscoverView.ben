@@ -1,0 +1,1035 @@
+## Auto-ported QML Component `DiscoverView` from DiscoverView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import json
+import fs
+import Async
+import App
+import Theme
+import GTip
+import GLabel
+import KineticWheel
+import RowArrows
+import GButton
+import DiscoverCard
+import Segmented
+import BusyDots
+
+pub def _qml_dict_to_json d:Dict[String, String] -> json.Json
+  mut pairs: Array[(String, json.Json)] = []
+  for (k, v) in d
+    pairs.push (k, json.from_str v)
+  return json.from_entries pairs
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub struct FilterToggleProps
+  pub name: String
+  pub label: String
+  pub tip: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_clicked: String
+
+pub def default_FilterToggle_props -> FilterToggleProps
+  _outer_root = default_DiscoverView_props
+  mut _def_p = FilterToggleProps
+    name: ""
+    label: ""
+    tip: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_clicked: ""
+  _def_p
+
+pub def emit_clicked props:FilterToggleProps -> String
+  if not props.on_clicked.is_empty
+    return props.on_clicked
+  "FilterToggle:clicked"
+
+pub def on_FilterToggle_onclicked_333 inout props:FilterToggleProps -> ()
+  _outer_root = default_DiscoverView_props
+  ()
+
+pub def render_FilterToggle props_in:FilterToggleProps -> ui.El
+  _outer_root = default_DiscoverView_props
+  mut props = props_in
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp52 = GTip.default_GTip_props
+  _cp52.m = props.m
+  _cp52.visible = props.hovered
+  _cp52.text = props.tip
+  _cel53 = GTip.render_GTip _cp52
+  mut _cp54 = GLabel.default_GLabel_props
+  _cp54.m = props.m
+  _cp54.id = "vtText"
+  _cp54.text = "${((if (props.checked) == true then "✓ " else ""))}${props.label}"
+  _cp54.horizontalAlignment = "AlignHCenter"
+  _cp54.color = (ui.rgb 255 255 255)
+  vtText = _cp54
+  mut _cel55 = GLabel.render_GLabel _cp54
+  if _cp54.visible
+    _cel55.id = "vtText"
+  mut _rkids56: Array[ui.El] = [ui.Rectangle radius=(props.height / 2) bg=(if (props.checked) == true then (ui.rgba ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.58 * 255.0)) as i64) ((trunc_i32 (0.53 * 255.0)) as i64) ((trunc_i32 (0.95 * 255.0)) as i64)) else (if (props.hovered) == true then Theme.pressed else Theme.field)) has_border=true border_width=1 border=(if (props.checked) == true then (ui.rgba ((trunc_i32 (0.2 * 255.0)) as i64) ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.68 * 255.0)) as i64) ((trunc_i32 (0.9 * 255.0)) as i64)) else ui.color_none), _cel55, _cel53]
+  for _rk in props.children
+    _rkids56.push _rk
+  return (ui.Box id="vt" height=Theme.controlHeight width=(vtText.implicitWidth + 28) action="FilterToggle:onclicked" children=_rkids56)
+
+pub def render -> ui.El
+  return (render_FilterToggle default_FilterToggle_props)
+
+pub struct DiscoverViewProps
+  pub query: String
+  pub rows: json.Json
+  pub results: json.Json
+  pub browsing: json.Json
+  pub browseItems: json.Json
+  pub browsePage: i64
+  pub browseGenre: String
+  pub genres: json.Json
+  pub browseDone: bool
+  pub browseLoading: bool
+  pub filterQuery: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_openTitle: String
+  pub on_streamTitle: String
+
+pub def default_DiscoverView_props -> DiscoverViewProps
+  mut _def_p = DiscoverViewProps
+    query: ""
+    rows: json.null_val
+    results: json.null_val
+    browsing: json.null_val
+    browseItems: json.null_val
+    browsePage: 0
+    browseGenre: ""
+    genres: json.null_val
+    browseDone: false
+    browseLoading: false
+    filterQuery: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_openTitle: ""
+    on_streamTitle: ""
+  _def_p.query = ""
+  _def_p.rows = json.null_val
+  _def_p.results = json.null_val
+  _def_p.browsing = json.null_val
+  _def_p.browseItems = json.empty_arr
+  _def_p.browsePage = 1
+  _def_p.browseGenre = ""
+  _def_p.genres = json.empty_arr
+  _def_p.browseDone = false
+  _def_p.browseLoading = false
+  _def_p.filterQuery = "video=&released="
+  _def_p
+
+pub def emit_openTitle props:DiscoverViewProps id:i64 -> String
+  base = if (not props.on_openTitle.is_empty) == true then props.on_openTitle else "DiscoverView:openTitle"
+  "$base:${id}"
+
+pub def emit_streamTitle props:DiscoverViewProps id:i64 -> String
+  base = if (not props.on_streamTitle.is_empty) == true then props.on_streamTitle else "DiscoverView:streamTitle"
+  "$base:${id}"
+
+pub def setFilter inout props:DiscoverViewProps name:String="" on:bool=false -> ()
+  json.null_val = (json.from_bool on)
+  ()
+  if (props.browsing.is_truthy)
+    props.browseItems = json.empty_arr
+    props.browseItems
+    props.browsePage = 1
+    props.browsePage
+    props.browseDone = false
+    props.browseDone
+    more props
+  else
+    reload props
+
+pub def reload inout props:DiscoverViewProps -> ()
+  props.rows = json.null_val
+  props.rows
+  mut _qcb0 = fn (r)
+    props.rows = (if (r.is_truthy) == true then r else json.empty_arr)
+    props.rows
+  mut _qcb1 = fn (e)
+    props.rows = json.empty_arr
+    props.rows
+    Async.onError e
+  Async.get App.m "/api/discover?${props.filterQuery}" _qcb0 _qcb1
+  mut _qcb2 = fn (g)
+    props.genres = (if (g.is_truthy) == true then g else json.empty_arr)
+    props.genres
+  mut _qcb3 = fn ()
+    ()
+  Async.get App.m "/api/discover/genres" _qcb2 _qcb3
+
+pub def open inout props:DiscoverViewProps it:json.Json=json.null_val then:String="" -> ()
+  if ((it.get "title_id").is_truthy)
+    ((if ((then == "stream")) == true then streamTitle else openTitle)) (it.get "title_id")
+    return ()
+  if ((App.role == "kid") or (App.role == "guest"))
+    Async.onError "Ask a grown-up for this one."
+    return ()
+  Async.send App.m "POST" "/api/discover/open" (json.from_entries [("kind", (it.get "kind")), ("tmdb_id", (it.get "tmdb_id")), ("tvdb_id", (it.get "tvdb_id")), ("imdb_id", (it.get "imdb_id"))]) (fn (id) = ((if ((then == "stream")) == true then streamTitle else openTitle)) id)
+
+pub def add inout props:DiscoverViewProps it:json.Json=json.null_val -> ()
+  mut req = (json.from_entries [("title_id", (it.get "title_id")), ("kind", (it.get "kind")), ("tmdb_id", (it.get "tmdb_id")), ("tvdb_id", (it.get "tvdb_id")), ("imdb_id", (it.get "imdb_id")), ("name", (it.get "name")), ("year", (it.get "year")), ("poster", (it.get "poster")), ("overview", (json.from_str (if ((it.get "overview").is_truthy) == true then ((it.get "overview").to_str) else "")))])
+  mut _qcb0 = fn ()
+    mark props (it.to_str) "requested"
+    App.toast (if ((App.role == "owner")) == true then "Added ${((it.get "name").to_str)}: Matinee is looking for it." else "Asked for ${((it.get "name").to_str)}.")
+  Async.send App.m "POST" "/api/requests" req _qcb0
+
+pub def watch inout props:DiscoverViewProps it:json.Json=json.null_val -> ()
+  mut entry = (json.from_entries [("kind", (it.get "kind")), ("title_id", (it.get "title_id")), ("tmdb_id", (it.get "tmdb_id")), ("tvdb_id", (it.get "tvdb_id")), ("imdb_id", (it.get "imdb_id")), ("name", (it.get "name")), ("year", (it.get "year")), ("poster", (it.get "poster"))])
+  if (((it.get "on_watchlist").is_truthy) and ((it.get "title_id").is_truthy))
+    Async.send App.m "DELETE" "/api/watchlist/title/${((it.get "title_id").to_str)}" "" (fn () = markList props (it.to_str) false)
+  elif (not ((it.get "on_watchlist").is_truthy))
+    Async.send App.m "POST" "/api/watchlist" entry (fn () = markList props (it.to_str) true)
+
+pub def patched inout props:DiscoverViewProps list:json.Json=json.null_val it:json.Json=json.null_val f:String="" -> json.Json
+  return (((((if (list.is_truthy) == true then list else json.empty_arr))).items).map (fn (x) = (if (((((x.get "name") == (it.get "name")) and ((x.get "year") == (it.get "year"))) and ((x.get "kind") == (it.get "kind")))) == true then json.empty_obj else x)))
+
+pub def mark inout props:DiscoverViewProps it:String="" status:String="" -> ()
+  apply props it "${Dict { "status": status }}"
+
+pub def markList inout props:DiscoverViewProps it:String="" on:bool=false -> ()
+  apply props it "${Dict { "on_watchlist": "${on}" }}"
+
+pub def apply inout props:DiscoverViewProps it:String="" f:String="" -> ()
+  if (props.rows.is_truthy)
+    props.rows = (((props.rows).items).map (fn (r) = Dict {}))
+    props.rows
+  if (props.results.is_truthy)
+    props.results = patched props props.results (json.from_str it) f
+    props.results
+  if (props.browseItems.length != 0)
+    props.browseItems = patched props props.browseItems (json.from_str it) f
+    props.browseItems
+
+pub def browse inout props:DiscoverViewProps key:String="" title:String="" -> ()
+  props.browsing = (_qml_dict_to_json (Dict { "key": key, "title": title }))
+  props.browsing
+  props.browseGenre = ""
+  props.browseGenre
+  props.browseItems = json.empty_arr
+  props.browseItems
+  props.browsePage = 1
+  props.browsePage
+  props.browseDone = false
+  props.browseDone
+  more props
+  if (not (props.genres.length != 0))
+    mut _qcb0 = fn (g)
+      props.genres = (if (g.is_truthy) == true then g else json.empty_arr)
+      props.genres
+    Async.get App.m "/api/discover/genres" _qcb0
+
+pub def more inout props:DiscoverViewProps -> ()
+  if (((not (props.browsing.is_truthy)) or props.browseLoading) or props.browseDone)
+    return ()
+  props.browseLoading = true
+  props.browseLoading
+  mut key = (props.browsing.get "key")
+  page = props.browsePage
+  genre = props.browseGenre
+  filters = props.filterQuery
+  mut _qcb0 = fn (r)
+    props.browseLoading = false
+    props.browseLoading
+    if ((((not (props.browsing.is_truthy)) or ((props.browsing.get "key") != key)) or (props.browseGenre != genre)) or (props.filterQuery != filters))
+      return ()
+    mut fresh = (json.from_array (((((if (r.is_truthy) == true then r else json.empty_arr))).items).filter (fn (m) = (not (((props.browseItems).items).any (fn (x) = (((x.get "name") == (m.get "name")) and ((x.get "year") == (m.get "year")))))))))
+    if (not (fresh.length != 0))
+      props.browseDone = true
+      props.browseDone
+    props.browseItems = json.null_val
+    props.browseItems
+    props.browsePage = (page + 1)
+    props.browsePage
+    ()
+  mut _qcb1 = fn (e)
+    props.browseLoading = false
+    props.browseLoading
+    props.browseDone = true
+    props.browseDone
+    Async.onError e
+  Async.get App.m "/api/discover/row/${(key.to_str)}?page=${page}&genre=${(json.null_val.to_str)}&${filters}" _qcb0 _qcb1
+
+pub def browseGenreOf inout props:DiscoverViewProps g:String="" shows:String="" -> ()
+  props.browsing = (_qml_dict_to_json (Dict { "key": (if ((not shows.is_empty)) == true then "popular_series" else "popular_movies"), "title": g, "genre": "${true}" }))
+  props.browsing
+  props.browseGenre = g
+  props.browseGenre
+  props.browseItems = json.empty_arr
+  props.browseItems
+  props.browsePage = 1
+  props.browsePage
+  props.browseDone = false
+  props.browseDone
+  more props
+
+pub def setGenre inout props:DiscoverViewProps g:String="" -> ()
+  if ((props.browsing.is_truthy) and ((props.browsing.get "genre").is_truthy))
+    props.browsing = json.empty_obj
+    props.browsing
+  props.browseGenre = g
+  props.browseGenre
+  props.browseItems = json.empty_arr
+  props.browseItems
+  props.browsePage = 1
+  props.browsePage
+  props.browseDone = false
+  props.browseDone
+  more props
+
+pub def on_DiscoverView_ontriggered_49 inout props:DiscoverViewProps -> ()
+  q = props.query.trim
+  if (q.length < 2)
+    props.results = json.null_val
+    props.results
+    return ()
+  mut _qcb0 = fn (r)
+    if (q == props.query.trim)
+      props.results = (if (r.is_truthy) == true then r else json.empty_arr)
+      props.results
+  Async.get App.m "/api/discover/search?q=${(json.null_val.to_str)}" _qcb0
+
+pub def on_DiscoverView_onclicked_165 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  browseGenreOf props (modelData.to_str) "${false}"
+
+pub def on_DiscoverView_GButton_onclicked_187 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 tint_in:String="" tip_in:String="" -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut tint = tint_in
+  mut tip = tip_in
+  browse props ((modelData.get "key").to_str) ((modelData.get "title").to_str)
+
+pub def on_DiscoverView_DiscoverCard_onopen_208 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 item_in:String="" it:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut item = item_in
+  open props it ""
+
+pub def on_DiscoverView_DiscoverCard_onstream_209 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 item_in:String="" it:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut item = item_in
+  open props it "stream"
+
+pub def on_DiscoverView_DiscoverCard_onadd_210 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 item_in:String="" it:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut item = item_in
+  add props it
+
+pub def on_DiscoverView_DiscoverCard_onwatchlist_211 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 item_in:String="" it:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut item = item_in
+  watch props it
+
+pub def on_DiscoverView_GButton_onclicked_247 inout props:DiscoverViewProps iconName_in:String="" flat_in:String="" tip_in:String="" -> ()
+  mut iconName = iconName_in
+  mut flat = flat_in
+  mut tip = tip_in
+  props.browsing = json.null_val
+  props.browsing
+
+pub def on_DiscoverView_Segmented_onpicked_254 inout props:DiscoverViewProps model_in:String="" current_in:bool=false i:json.Json=json.null_val -> ()
+  mut model = model_in
+  mut current = current_in
+  browseGenreOf props props.browseGenre "${((i.to_i64) == 1)}"
+
+pub def on_DiscoverView_onclicked_277 inout props:DiscoverViewProps modelData_in:json.Json=json.null_val index_in:i64=0 on_in:bool=false -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut on = on_in
+  setGenre props (modelData.to_str)
+
+pub def on_DiscoverView_DiscoverCard_onopen_303 inout props:DiscoverViewProps columns_in:i64=0 modelData_in:json.Json=json.null_val index_in:i64=0 posterWidth_in:String="" item_in:String="" it:json.Json=json.null_val -> ()
+  mut columns = columns_in
+  mut modelData = modelData_in
+  mut index = index_in
+  mut posterWidth = posterWidth_in
+  mut item = item_in
+  open props it ""
+
+pub def on_DiscoverView_DiscoverCard_onstream_304 inout props:DiscoverViewProps columns_in:i64=0 modelData_in:json.Json=json.null_val index_in:i64=0 posterWidth_in:String="" item_in:String="" it:json.Json=json.null_val -> ()
+  mut columns = columns_in
+  mut modelData = modelData_in
+  mut index = index_in
+  mut posterWidth = posterWidth_in
+  mut item = item_in
+  open props it "stream"
+
+pub def on_DiscoverView_DiscoverCard_onadd_305 inout props:DiscoverViewProps columns_in:i64=0 modelData_in:json.Json=json.null_val index_in:i64=0 posterWidth_in:String="" item_in:String="" it:json.Json=json.null_val -> ()
+  mut columns = columns_in
+  mut modelData = modelData_in
+  mut index = index_in
+  mut posterWidth = posterWidth_in
+  mut item = item_in
+  add props it
+
+pub def on_DiscoverView_DiscoverCard_onwatchlist_306 inout props:DiscoverViewProps columns_in:i64=0 modelData_in:json.Json=json.null_val index_in:i64=0 posterWidth_in:String="" item_in:String="" it:json.Json=json.null_val -> ()
+  mut columns = columns_in
+  mut modelData = modelData_in
+  mut index = index_in
+  mut posterWidth = posterWidth_in
+  mut item = item_in
+  watch props it
+
+pub def on_DiscoverView_oncontentychanged_314 inout props:DiscoverViewProps columns_in:i64=0 -> ()
+  mut columns = columns_in
+  ()
+
+pub def on_DiscoverView_oncontentheightchanged_315 inout props:DiscoverViewProps columns_in:i64=0 -> ()
+  mut columns = columns_in
+  ()
+
+pub def on_DiscoverView_onheightchanged_316 inout props:DiscoverViewProps columns_in:i64=0 -> ()
+  mut columns = columns_in
+  ()
+
+pub def on_DiscoverView_component_oncompleted_44 inout props:DiscoverViewProps -> ()
+  if (App.m and App.m.signedIn)
+    reload props
+
+pub def on_DiscoverView_onquerychanged_45 inout props:DiscoverViewProps -> ()
+  ()
+
+pub def render_DiscoverView props_in:DiscoverViewProps -> ui.El
+  mut props = props_in
+  mut prefs = json.empty_obj
+  mut searchTimer = json.empty_obj
+  props.filterQuery = "video=${((prefs.get "videoOnly").to_str)}&released=${((prefs.get "releasedOnly").to_str)}"
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = default_FilterToggle_props
+  _cp0.m = props.m
+  _cp0.name = "releasedOnly"
+  _cp0.label = "Released only"
+  mut label = "Released only"
+  _cp0.tip = "Leave out movies and shows that aren't out yet"
+  mut tip = "Leave out movies and shows that aren't out yet"
+  _cel1 = render_FilterToggle _cp0
+  mut _cp2 = default_FilterToggle_props
+  _cp2.m = props.m
+  _cp2.name = "videoOnly"
+  _cp2.label = "On video only"
+  mut label = "On video only"
+  _cp2.tip = "Only movies already out on digital or disc (shows stay)"
+  mut tip = "Only movies already out on digital or disc (shows stay)"
+  _cel3 = render_FilterToggle _cp2
+  mut _cp4 = GTip.default_GTip_props
+  _cp4.m = props.m
+  _cp4.visible = props.hovered
+  _cp4.text = "Popular ${((modelData.to_str).to_lower)} movies and shows"
+  _cel5 = GTip.render_GTip _cp4
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.id = "gText"
+  _cp6.text = (modelData.to_str)
+  _cp6.horizontalAlignment = "AlignHCenter"
+  _cp6.color = (ui.rgb 255 255 255)
+  gText = _cp6
+  mut _cel7 = GLabel.render_GLabel _cp6
+  if _cp6.visible
+    _cel7.id = "gText"
+  mut _cp8 = KineticWheel.default_KineticWheel_props
+  _cp8.m = props.m
+  _cp8.anchors_fill = "genreBar"
+  _cp8.flickable = ""
+  _cp8.horizontal = true
+  mut _cel9 = KineticWheel.render_KineticWheel _cp8
+  if _cp8.visible
+    _cel9.anchors_fill = "genreBar"
+  mut _cp10 = RowArrows.default_RowArrows_props
+  _cp10.m = props.m
+  _cp10.flickable = ""
+  _cp10.buttonSize = Theme.controlHeight
+  _cel11 = RowArrows.render_RowArrows _cp10
+  mut _cp12 = GLabel.default_GLabel_props
+  _cp12.m = props.m
+  _cp12.text = ((modelData.get "title").to_str)
+  mut _cel13 = GLabel.render_GLabel _cp12
+  if _cp12.visible
+    _cel13.anchor_vcenter = "parent.verticalCenter"
+  mut _cp14 = GButton.default_GButton_props
+  _cp14.m = props.m
+  _cp14.visible = (((modelData.get "key").to_str) != "results")
+  _cp14.text = "See all ›"
+  _cp14.tint = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp14.tip = "Everything in this row, with a genre filter"
+  _cp14.action = "DiscoverView:onclicked"
+  _cel15 = GButton.render_GButton _cp14
+  mut _cp16 = DiscoverCard.default_DiscoverCard_props
+  _cp16.m = props.m
+  _cp16.item = modelData
+  _cp16.action = "DiscoverView:onopen"
+  _cp16.action = "DiscoverView:onstream"
+  _cp16.action = "DiscoverView:onadd"
+  _cp16.action = "DiscoverView:onwatchlist"
+  _cel17 = DiscoverCard.render_DiscoverCard _cp16
+  mut _cp18 = KineticWheel.default_KineticWheel_props
+  _cp18.m = props.m
+  _cp18.flickable = ""
+  _cp18.horizontal = true
+  _cp18.notch = ((trunc_i32 (((((160 * Theme.pt)) as f64)) + 0.5)) as i64)
+  _cel19 = KineticWheel.render_KineticWheel _cp18
+  mut _cp20 = RowArrows.default_RowArrows_props
+  _cp20.m = props.m
+  _cp20.flickable = ""
+  _cel21 = RowArrows.render_RowArrows _cp20
+  mut _cp22 = KineticWheel.default_KineticWheel_props
+  _cp22.m = props.m
+  _cp22.anchors_fill = "list"
+  _cp22.flickable = ""
+  _cp22.notch = 120
+  _cp22.visible = true
+  mut _cel23 = KineticWheel.render_KineticWheel _cp22
+  if _cp22.visible
+    _cel23.anchors_fill = "list"
+  mut _rep24: Array[ui.El] = []
+  for _cidx25 in 0..(3)
+    mut index = _cidx25
+    mut modelData = json.from_i64 _cidx25
+    mut _rep26: Array[ui.El] = []
+    _smd27 = modelData
+    for _cidx28 in 0..(7)
+      mut index = _cidx28
+      mut modelData = json.from_i64 _cidx28
+      _rep26.push (ui.Rectangle width=((trunc_i32 (((((150 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 (((props.width as f64) * 1.5))) as i64) radius=10 bg=(_qml_parse_color "${Theme.card}" ui.color_none) opacity=((trunc_i32 (0.8 * 255.0)) as i64))
+    mut modelData = _smd27
+    _rep24.push (ui.Column spacing=12 children=[ui.Rectangle width=160 height=18 radius=6 bg=(_qml_parse_color "${Theme.card}" ui.color_none), ui.Row spacing=14 children=[ui.Column children=_rep26]])
+  mut _cp29 = GButton.default_GButton_props
+  _cp29.m = props.m
+  _cp29.iconName = "go-previous"
+  _cp29.flat = false
+  _cp29.tip = "Back to Discover"
+  _cp29.action = "DiscoverView:onclicked"
+  _cel30 = GButton.render_GButton _cp29
+  mut _cp31 = GLabel.default_GLabel_props
+  _cp31.m = props.m
+  _cp31.text = ((if ((props.browsing.is_truthy)) == true then (props.browsing.get "title") else json.null_val).to_str)
+  mut _cel32 = GLabel.render_GLabel _cp31
+  if _cp31.visible
+    _cel32.anchor_vcenter = "parent.verticalCenter"
+  mut _cp33 = Segmented.default_Segmented_props
+  _cp33.m = props.m
+  _cp33.visible = (((props.browsing.to_str) != "") and (((props.browsing.get "genre").is_truthy) == true))
+  _cp33.model = [Dict { "text": "Movies", "tip": "Popular movies in this genre" }, Dict { "text": "Shows", "tip": "Popular shows in this genre" }]
+  _cp33.current = (if (((props.browsing.is_truthy) and (((props.browsing.get "key").to_str) == "popular_series"))) == true then 1 else 0)
+  _cp33.action = "DiscoverView:onpicked"
+  mut _cel34 = Segmented.render_Segmented _cp33
+  if _cp33.visible
+    _cel34.anchor_vcenter = "parent.verticalCenter"
+  mut _cp35 = default_FilterToggle_props
+  _cp35.m = props.m
+  _cp35.name = "releasedOnly"
+  _cp35.label = "Released only"
+  mut label = "Released only"
+  _cp35.tip = "Leave out movies and shows that aren't out yet"
+  mut tip = "Leave out movies and shows that aren't out yet"
+  mut _cel36 = render_FilterToggle _cp35
+  if _cp35.visible
+    _cel36.anchor_vcenter = "parent.verticalCenter"
+  mut _cp37 = default_FilterToggle_props
+  _cp37.m = props.m
+  _cp37.name = "videoOnly"
+  _cp37.label = "On video only"
+  mut label = "On video only"
+  _cp37.tip = "Only movies already out on digital or disc (shows stay)"
+  mut tip = "Only movies already out on digital or disc (shows stay)"
+  mut _cel38 = render_FilterToggle _cp37
+  if _cp37.visible
+    _cel38.anchor_vcenter = "parent.verticalCenter"
+  mut on = (props.browseGenre == (modelData.to_str))
+  mut _cp39 = GLabel.default_GLabel_props
+  _cp39.m = props.m
+  _cp39.id = "chipText"
+  _cp39.text = (if (modelData.is_truthy) == true then (modelData.to_str) else "All")
+  _cp39.horizontalAlignment = "AlignHCenter"
+  _cp39.color = (ui.rgb 255 255 255)
+  chipText = _cp39
+  mut _cel40 = GLabel.render_GLabel _cp39
+  if _cp39.visible
+    _cel40.id = "chipText"
+  mut _cp41 = KineticWheel.default_KineticWheel_props
+  _cp41.m = props.m
+  _cp41.anchors_fill = "chips"
+  _cp41.flickable = ""
+  _cp41.horizontal = true
+  mut _cel42 = KineticWheel.render_KineticWheel _cp41
+  if _cp41.visible
+    _cel42.anchors_fill = "chips"
+  mut _cp43 = RowArrows.default_RowArrows_props
+  _cp43.m = props.m
+  _cp43.flickable = ""
+  _cp43.buttonSize = Theme.controlHeight
+  _cel44 = RowArrows.render_RowArrows _cp43
+  mut columns = ((trunc_i32 ((if (1.0 > (((trunc_i32 (((props.width - 32)) / (((trunc_i32 (((((166 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))) as i64) as f64)) == true then 1.0 else (((trunc_i32 (((props.width - 32)) / (((trunc_i32 (((((166 * Theme.pt)) as f64)) + 0.5)) as i64) as f64))) as i64) as f64)))) as i64)
+  mut _cp45 = DiscoverCard.default_DiscoverCard_props
+  _cp45.m = props.m
+  _cp45.posterWidth = (0 - 16)
+  _cp45.item = props.modelData
+  _cp45.action = "DiscoverView:onopen"
+  _cp45.action = "DiscoverView:onstream"
+  _cp45.action = "DiscoverView:onadd"
+  _cp45.action = "DiscoverView:onwatchlist"
+  mut _cel46 = DiscoverCard.render_DiscoverCard _cp45
+  if _cp45.visible
+    _cel46.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp47 = KineticWheel.default_KineticWheel_props
+  _cp47.m = props.m
+  _cp47.anchors_fill = "grid"
+  _cp47.flickable = ""
+  _cp47.notch = 120
+  mut _cel48 = KineticWheel.render_KineticWheel _cp47
+  if _cp47.visible
+    _cel48.anchors_fill = "grid"
+  mut _cp49 = BusyDots.default_BusyDots_props
+  _cp49.m = props.m
+  _cp49.running = props.browseLoading
+  mut _cel50 = BusyDots.render_BusyDots _cp49
+  if _cp49.visible
+    _cel50.anchor_hcenter = "parent.horizontalCenter"
+    _cel50.anchor_bottom = "parent.bottom"
+    _cel50.margin_bottom = 12
+  mut _rkids51: Array[ui.El] = [(if (((props.browsing.to_str) == "")) == true then (ui.ListView id="list" anchors_fill="parent" spacing=26 clip=true children=[(if ((props.height > 0)) == true then (ui.Box width=(if (props.width > 0) == true then props.width else 120) height=(if ((((props.results.to_str) == "") and (props.genres.length != 0))) == true then ((if (props.height > 0) == true then props.height else 24) + 18) else 0) children=[ui.Row id="headToggles" pos_x=24 spacing=8 children=[_cel1, _cel3], ui.ListView id="genreBar" pos_x=((trunc_i32 ((((0 + (if (props.width > 0) == true then props.width else 120)) as f64) + 10.0))) as i64) width=((props.width - props.x) - 24) height=(Theme.controlHeight + 4) spacing=8 clip=true children=[ui.Box id="gchip" height=Theme.controlHeight width=(gText.implicitWidth + 28) action="DiscoverView:onclicked" children=[ui.Rectangle radius=(props.height / 2) bg=(_qml_parse_color "${(if (props.pressed) == true then Theme.accent else (if (props.hovered) == true then (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.35 * 255.0)) as i64)) else Theme.field))}" ui.color_none) has_border=true border_width=1 border=(if (props.hovered) == true then (ui.rgba ((trunc_i32 (0.88 * 255.0)) as i64) ((trunc_i32 (0.14 * 255.0)) as i64) ((trunc_i32 (0.25 * 255.0)) as i64) ((trunc_i32 (0.6 * 255.0)) as i64)) else ui.color_none), _cel7, _cel5]], _cel9, _cel11]) else (ui.Box width=0 height=0)), ui.Column width=(if (props.width > 0) == true then props.width else 120) spacing=10 children=[ui.Row pos_x=24 spacing=12 children=[_cel13, _cel15], ui.Box width=props.width height=(if (props.height > 0) == true then props.height else 24) children=[ui.ListView id="rowList" width=props.width height=((trunc_i32 (((((trunc_i32 (((((150 * Theme.pt) as f64) * 1.5)) + 0.5)) as i64) as f64) + 12.0))) as i64) spacing=14 clip=true children=[_cel17], _cel19, _cel21]]]) else (ui.Box width=0 height=0)), _cel23, (if (((((props.rows.to_str) == "") and ((props.results.to_str) == "")) and ((props.browsing.to_str) == ""))) == true then (ui.Column pos_x=24 pos_y=24 spacing=30 children=[ui.Column children=_rep24]) else (ui.Box width=0 height=0)), (if (((props.browsing.to_str) != "")) == true then (ui.Box anchors_fill="parent" children=[ui.Row id="browseBar" pos_x=16 pos_y=12 spacing=10 children=[_cel30, _cel32, _cel34, _cel36, _cel38], ui.ListView id="chips" anchor_top="browseBar.bottom" margin_top=10 pos_x=16 width=(props.width - 32) height=(Theme.controlHeight + 4) spacing=6 clip=true children=[ui.Box height=Theme.controlHeight width=(chipText.implicitWidth + 24) action="DiscoverView:onclicked" children=[ui.Rectangle radius=(props.height / 2) bg=(_qml_parse_color "${(if (on) == true then Theme.accent else ((if (props.hovered) == true then Theme.pressed else Theme.field)))}" ui.color_none), _cel40]], _cel42, _cel44, ui.GridView id="grid" anchor_top="chips.bottom" margin_top=12 anchor_bottom="parent.bottom" width=props.width clip=true children=[ui.Box width=0 height=0 children=[_cel46]], _cel48, _cel50]) else (ui.Box width=0 height=0))]
+  for _rk in props.children
+    _rkids51.push _rk
+  return (ui.Box id="dv" action="DiscoverView:onquerychanged" children=_rkids51)
+
+pub def render -> ui.El
+  return (render_DiscoverView default_DiscoverView_props)

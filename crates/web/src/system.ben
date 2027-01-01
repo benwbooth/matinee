@@ -1,0 +1,1264 @@
+## Auto-ported from system.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import web_sys
+import leptos
+import api
+import matinee_core
+import wasm_bindgen
+import indexers
+import quality
+import cleanup
+from api import ApiError
+from lib import ctx
+from lib import when
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub static mut LIVE_OPEN: bool = false
+## Open the live event feed (once), and reopen it if it drops while an owner
+## is signed in.
+pub def connect_live ctx:Ctx -> ()
+  call_res = LIVE_OPEN.with fn (o_in)
+    mut o = o_in
+    prev_val = o
+    o = true
+    prev_val
+  if (call_res and true)
+    return ()
+  let Some(mut window) = web_sys.window else
+    return ()
+  mut location = window.location
+  mut scheme = if ((location.r_protocol ?? "") == "https:") == true then "wss" else "ws"
+  formatted = location.host ?? ""
+  mut url = "$scheme://$formatted/api/events"
+  let Ok(mut ws) = web_sys.WebSocket.new url else
+    LIVE_OPEN.with fn (o_in)
+      mut o = o_in
+      o = false
+    return ()
+  mut on_message = Closure.new fn (e:MessageEvent)
+    let Some(mut text) = e.data.as_string else
+      return ()
+    if let Ok(mut event) = json.try_parse text
+      ctx.live.set (Some event)
+      ()
+    elif text.contains "lagged"
+      ctx.live.set (Some (Event { id: 0, at: "", kind: "lagged", level: Level.Info, source: "", message: "", user_id: None, user_name: None, data: json.null_val }))
+      ()
+    else
+      ()
+  ws.set_onmessage (Some on_message.unchecked_ref)
+  on_message.forget
+  mut on_close = Closure.new fn (_)
+    LIVE_OPEN.with fn (o_in)
+      mut o = o_in
+      o = false
+    callback = fn ()
+      mut owner = ctx.me.with_untracked fn (m)
+        m.is_some_and (fn (m) = m.role == Role.Owner)
+      if (ctx.stage.get_untracked == Stage.SignedIn) and owner
+        connect_live ctx
+        ()
+      else
+        ()
+    set_timeout callback (3 * 1000)
+    ()
+  ws.set_onclose (Some on_close.unchecked_ref)
+  on_close.forget
+
+## Whether the newest live event concerns this page (by kind prefix).
+pub def live_hit ctx:Ctx prefixes:Array[String] -> Memo[u64]
+  mut counter = leptos.RwSignal.new 0
+  leptos.Effect.new fn (_)
+    if let Some(mut e) = ctx.live.get and (e.kind == "lagged") or (prefixes.any (fn (p:String) = e.kind.starts_with p))
+      counter.update fn (inout c)
+        c += 1
+      ()
+  leptos.Memo.new (fn (_) = counter.get)
+
+pub def bytes n:u64 -> String
+  mut units = ["B", "KB", "MB", "GB", "TB", "PB"]
+  mut v = (trunc_i64 n) as f64
+  mut i = 0
+  while (v >= 1000.0) and (i < (units.length - 1))
+    v /= 1000.0
+    i += 1
+  if i == 0
+    "$n B"
+  else
+    "${_ben_fmt_float v 1} ${units[i]}"
+
+pub def every secs:u64 -> String
+  match secs
+    0 -> "Only when started"
+    mut s if (s % 86400) == 0 -> plural (s / 86400) "day"
+    mut s if (s % 3600) == 0 -> plural (s / 3600) "hour"
+    mut s if (s % 60) == 0 -> plural (s / 60) "minute"
+    mut s -> plural s "second"
+
+pub def plural n:u64 unit:String -> String
+  if n == 1
+    "Every $unit"
+  else
+    "Every $n ${unit}s"
+
+pub def duration ms:i64 -> String
+  if ms < 1000
+    "$ms ms"
+  elif ms < 60000
+    "${_ben_fmt_float (((trunc_i64 ms) as f64) / 1000.0) 1} s"
+  else
+    "${ms / 60000} min ${(ms % 60000) / 1000} s"
+
+pub def level_class level:Level -> String
+  match level
+    Level.Info ->
+      "dot ok"
+    Level.Warning ->
+      "dot warn"
+    Level.Error ->
+      "dot bad"
+
+pub def confirm message:String -> bool
+  (web_sys.window.and_then (fn (w) = (w.confirm_with_message message).ok)) ?? false
+
+@derive(Eq)
+pub enum Tab
+  Status
+  People
+  Indexers
+  Quality
+  Tasks
+  Cleanup
+  History
+  Logs
+  Backups
+  Settings
+  Tags
+
+impl Tab
+  pub def ALL -> Array[Tab] = [Tab.Status, Tab.People, Tab.Indexers, Tab.Quality, Tab.Tasks, Tab.Cleanup, Tab.History, Tab.Logs, Tab.Backups, Tab.Settings, Tab.Tags]
+  pub def label self -> String
+    match self
+      Tab.Status ->
+        "Status"
+      Tab.People ->
+        "People"
+      Tab.Indexers ->
+        "Indexers"
+      Tab.Quality ->
+        "Quality"
+      Tab.Tasks ->
+        "Tasks"
+      Tab.Cleanup ->
+        "Clean-up"
+      Tab.History ->
+        "History"
+      Tab.Logs ->
+        "Logs"
+      Tab.Backups ->
+        "Backups"
+      Tab.Settings ->
+        "Settings"
+      Tab.Tags ->
+        "Tags"
+
+  pub def tip self -> String
+    match self
+      Tab.Status ->
+        "Is everything working: drives, VPN, containers, backups"
+      Tab.People ->
+        "Family accounts, roles, passwords and PINs"
+      Tab.Indexers ->
+        "The sites Matinee searches for releases"
+      Tab.Quality ->
+        "Which releases are wanted and which win: profiles, custom formats, sizes, release rules"
+      Tab.Tasks ->
+        "Jobs Matinee runs on a schedule; run or cancel them"
+      Tab.Cleanup ->
+        "Which watched files get deleted, why others stay, free space and the recycle bin"
+      Tab.History ->
+        "Everything that happened, newest first"
+      Tab.Logs ->
+        "The server's own log, for tracking down problems"
+      Tab.Backups ->
+        "Copies of Matinee's database; download, upload or restore"
+      Tab.Settings ->
+        "Every option, with what it does"
+      Tab.Tags ->
+        "Labels used across Matinee"
+
+
+pub def System -> ui.El
+  mut tab = leptos.RwSignal.new Tab.Status
+  call_res = Tab.ALL.map fn (t)
+    _on_click18 = fn (_)
+      tab.set t
+    ui.Button text="${t.label}" action="button:click"
+  match_val = match tab.get
+    Tab.Status -> StatusTab.into_any
+    Tab.People -> Accounts.into_any
+    Tab.Indexers -> indexers.IndexersTab.into_any
+    Tab.Quality -> quality.QualityTab.into_any
+    Tab.Tasks -> TasksTab.into_any
+    Tab.Cleanup -> cleanup.CleanupTab.into_any
+    Tab.History -> HistoryTab.into_any
+    Tab.Logs -> LogsTab.into_any
+    Tab.Backups -> BackupsTab.into_any
+    Tab.Settings -> (SettingsTab only=None).into_any
+    Tab.Tags -> TagsTab.into_any
+  ui.Column children=[ui.Label text="System" size=22 bold=true, ui.Column children=[ui.Label text="$call_res"], ui.Label text="$match_val"]
+
+pub def StatusTab -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[HealthReport] = None
+  mut report = leptos.RwSignal.new opt_val
+  helper = fn ()
+    task = fn ()
+      match api.health
+        Ok(mut r) ->
+          report.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  mut load = helper
+  mut hits = live_hit ctx ["health.", "task.", "backup."]
+  leptos.Effect.new fn (_)
+    hits.get
+    do
+      task_2 = fn ()
+        match api.health
+          Ok(mut r) ->
+            report.set (Some r)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  mut timer = (set_interval_with_handle load (60 * 1000)).ok
+  on_cleanup fn ()
+    if let Some(mut t) = timer
+      t.clear
+      ()
+    else
+      ()
+  helper_2 = fn (_)
+    task_3 = fn ()
+      if let Err(mut e) = api.run_task "health"
+        ctx.r_fail e
+        return ()
+      set_timeout load (3 * 1000)
+      ()
+    spawn task_3
+  mut check_now = helper_2
+  call_res = report.get.map fn (r)
+    mut problems = (r.checks.filter (fn (c) = c.level > Level.Info)).length
+    match_val = match r.level
+      Level.Info -> ("banner ok", "Everything is working")
+      Level.Warning ->
+        formatted = if (problems == 1) == true then "" else "s"
+        ("banner warn", "$problems thing$formatted to look at")
+      Level.Error ->
+        formatted_2 = if (problems == 1) == true then "" else "s"
+        ("banner bad", "$problems problem$formatted_2")
+    mut (cls, text) = match_val
+    _on_click37 = check_now
+    call_res_2 = r.checks.map fn (c)
+      val = c.label
+      val_2 = c.message
+      ui.Column children=[ui.Label text="", ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2"]]]
+    call_res_3 = r.vpn.map fn (v)
+      val_3 = v.state
+      val_4 = v.region ?? ""
+      val_5 = (v.server) ?? "—"
+      val_6 = (v.port.map (fn (p) = "$p")) ?? "—"
+      val_7 = (v.exit_ip) ?? "—"
+      val_8 = (v.kill_switch_verified_at.map (fn (t) = "Checked ${when t}")) ?? "Not confirmed"
+      ui.Column children=[ui.Label text="VPN" size=15 bold=true, ui.Column children=[ui.Column children=[ui.Label text="State"], ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Label text="Region"], ui.Column children=[ui.Label text="$val_4"], ui.Column children=[ui.Label text="Server"], ui.Column children=[ui.Label text="$val_5"], ui.Column children=[ui.Label text="Forwarded port"], ui.Column children=[ui.Label text="$val_6"], ui.Column children=[ui.Label text="Internet sees"], ui.Column children=[ui.Label text="$val_7"], ui.Column children=[ui.Label text="Kill switch"], ui.Column children=[ui.Label text="$val_8"]]]
+    call_res_4 = r.disks.map fn (d)
+      lhs_val = d.total_bytes
+      lhs_val_2 = d.free_bytes
+      mut used = if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0
+      mut pct = if (d.total_bytes > 0) == true then ((((trunc_i64 used) as f64) * 100.0) / ((trunc_i64 d.total_bytes) as f64)) else 0.0
+      mut fill_cls = if (pct > 90.0) == true then "meter-fill high" else "meter-fill"
+      ui.Column children=[ui.Row children=[ui.Label text="${d.label}", ui.Label text="${bytes d.free_bytes} free of ${bytes d.total_bytes}"], ui.Column children=[ui.Column children=[]]]
+    helper_3 = fn ()
+      call_res_5 = r.containers.map fn (c)
+        mut healthy = (c.state == "running") and (not (c.status.contains "unhealthy"))
+        ui.Column children=[ui.Label text="", ui.Label text="${c.name}", ui.Label text="${c.status}"]
+      ui.Column children=[ui.Label text="Containers" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_5"]]
+    call_res_6 = r.containers.map fn (c)
+      mut healthy = (c.state == "running") and (not (c.status.contains "unhealthy"))
+      ui.Column children=[ui.Label text="", ui.Label text="${c.name}", ui.Label text="${c.status}"]
+    val_9 = if ((not r.containers.is_empty)) == true then Some (ui.Column children=[ui.Label text="Containers" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_6"]]) else None
+    ui.Column children=[ui.Column children=[ui.Label text=text, ui.Button text="Check now" action="button:click"], ui.Column children=[ui.Column children=[ui.Label text="Checks" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_2"]], ui.Column children=[ui.Label text="$call_res_3", ui.Column children=[ui.Label text="Space" size=15 bold=true, ui.Label text="$call_res_4"], ui.Label text="$val_9"]]]
+  ui.Label text="$call_res"
+
+pub def TasksTab -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[TaskInfo]] = None
+  mut tasks = leptos.RwSignal.new opt_val
+  helper = fn ()
+    task = fn ()
+      match api.tasks
+        Ok(mut t) ->
+          tasks.set (Some t)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  mut load = helper
+  mut hits = live_hit ctx ["task.", "backup."]
+  leptos.Effect.new fn (_)
+    hits.get
+    do
+      task_2 = fn ()
+        match api.tasks
+          Ok(mut t) ->
+            tasks.set (Some t)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  callback = fn ()
+    call_res = tasks.with_untracked fn (t)
+      t.is_some_and fn (t)
+        t.any (fn (t) = t.state != TaskState.Idle)
+    if (call_res and true)
+      do
+        task_3 = fn ()
+          match api.tasks
+            Ok(mut t) ->
+              tasks.set (Some t)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_3
+      ()
+    else
+      ()
+  mut timer = (set_interval_with_handle callback (2 * 1000)).ok
+  on_cleanup fn ()
+    if let Some(mut t) = timer
+      t.clear
+      ()
+    else
+      ()
+  helper_2 = fn (name:String, cancel:bool)
+    task_4 = fn ()
+      mut r = if (cancel) == true then (api.cancel_task name) else (api.run_task name)
+      match r
+        Ok(()) -> set_timeout load 300
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_4
+  call_res_2 = tasks.get.map fn (list)
+    list.map fn (t)
+      mut name = t.name
+      mut running = t.state != TaskState.Idle
+      mut result_cls = match t.last_result
+        Some("ok") -> "dot ok"
+        Some("failed") -> "dot bad"
+        Some(_) -> "dot warn"
+        None -> "dot"
+      val = t.label
+      branch_val = do
+        if (running and true)
+          formatted = (t.started_at.map when) ?? ""
+          "Running since $formatted"
+        else
+          match (t.last_finished_at, t.last_message)
+            (Some(mut at), Some(mut msg)) ->
+              formatted_2 = (t.last_duration_ms.map (fn (d) = " (${duration d})")) ?? ""
+              "${when at}: $msg$formatted_2"
+            _ -> "Hasn't run yet"
+      helper_3 = fn ()
+        t.next_run_at.map fn (n)
+          val_2 = "Next: ${when n}"
+          ui.Column children=[ui.Label text="$val_2"]
+      call_res_3 = t.next_run_at.map fn (n)
+        val_3 = "Next: ${when n}"
+        ui.Column children=[ui.Label text="$val_3"]
+      val_4 = (if ((not running)) == true then Some call_res_3 else None).flatten
+      branch_val_2 = do
+        if (running and true)
+          _on_click110 = fn (_)
+            do
+              mut name: String = name
+              mut cancel: bool = true
+              task_5 = fn ()
+                mut r = if (cancel) == true then (api.cancel_task name) else (api.run_task name)
+                match r
+                  Ok(()) -> set_timeout load 300
+                  Err(e) -> ctx.r_fail e
+                  _ -> panic "non-exhaustive match"
+              spawn task_5
+          (ui.Button text="Cancel" action="button:click").into_any
+        else
+          _on_click117 = fn (_)
+            do
+              mut name: String = name
+              mut cancel: bool = false
+              task_6 = fn ()
+                mut r = if (cancel) == true then (api.cancel_task name) else (api.run_task name)
+                match r
+                  Ok(()) -> set_timeout load 300
+                  Err(e) -> ctx.r_fail e
+                  _ -> panic "non-exhaustive match"
+              spawn task_6
+          (ui.Button text="Run now" action="button:click").into_any
+      ui.Column children=[ui.Label text="", ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Label text=" · ${every t.interval_secs}"], ui.Column children=[ui.Label text="$branch_val"], ui.Label text="$val_4"], ui.Label text="$branch_val_2"]
+  ui.Column children=[ui.Column children=[ui.Label text="$call_res_2"]]
+
+pub const KIND_FILTERS: Array[(String, String)] = [("", "Everything"), ("user.", "Sign-ins and accounts"), ("health.", "Health"), ("task.", "Tasks"), ("backup.", "Backups"), ("settings.", "Settings"), ("tag.", "Tags")]
+pub def HistoryTab -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[Event] = []
+  mut events = leptos.RwSignal.new vec_val
+  mut more = leptos.RwSignal.new false
+  mut level = leptos.RwSignal.new "info"
+  mut kind = leptos.RwSignal.new ""
+  mut query = leptos.RwSignal.new ""
+  helper = fn (append:bool)
+    mut before = do
+      if (append and true)
+        events.with_untracked fn (e)
+          e.last.map (fn (e) = e.id)
+      else
+        None
+    task = fn ()
+      match api.history before level.get_untracked kind.get_untracked query.get_untracked
+        Ok(mut page) ->
+          more.set page.more
+          if (append and true)
+            events.update fn (inout e)
+              e.extend page.events
+            ()
+          else
+            events.set page.events
+            ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  leptos.Effect.new fn (_)
+    level.track
+    kind.track
+    do
+      mut append: bool = false
+      mut before = do
+        if (append and true)
+          events.with_untracked fn (e)
+            e.last.map (fn (e) = e.id)
+        else
+          None
+      task_2 = fn ()
+        match api.history before level.get_untracked kind.get_untracked query.get_untracked
+          Ok(mut page) ->
+            more.set page.more
+            if (append and true)
+              events.update fn (inout e)
+                e.extend page.events
+              ()
+            else
+              events.set page.events
+              ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  leptos.Effect.new fn (_)
+    let Some(mut e) = ctx.live.get else
+      return ()
+    if e.kind == "lagged"
+      do
+        mut append: bool = false
+        mut before = do
+          if (append and true)
+            events.with_untracked fn (e)
+              e.last.map (fn (e) = e.id)
+          else
+            None
+        task_3 = fn ()
+          match api.history before level.get_untracked kind.get_untracked query.get_untracked
+            Ok(mut page) ->
+              more.set page.more
+              if (append and true)
+                events.update fn (inout e)
+                  e.extend page.events
+                ()
+              else
+                events.set page.events
+                ()
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_3
+      return ()
+    mut min = (Level.parse level.get_untracked) ?? Level.Info
+    mut q = query.get_untracked.to_lower
+    if (((e.id > 0) and (e.level >= min)) and (e.kind.starts_with kind.get_untracked)) and (q.is_empty or (e.message.to_lower.contains q))
+      events.update fn (inout list)
+        if not (list.any (fn (x:Event) = x.id == e.id))
+          list.insert 0 e
+      ()
+    else
+      ()
+  _on_change144 = fn (ev)
+    kind.set (event_target_value ev)
+  _on_change145 = fn (ev)
+    level.set (event_target_value ev)
+  _on_submit146 = fn (ev)
+    ev.prevent_default
+    do
+      mut append: bool = false
+      mut before = do
+        if (append and true)
+          events.with_untracked fn (e)
+            e.last.map (fn (e) = e.id)
+        else
+          None
+      task_4 = fn ()
+        match api.history before level.get_untracked kind.get_untracked query.get_untracked
+          Ok(mut page) ->
+            more.set page.more
+            if (append and true)
+              events.update fn (inout e)
+                e.extend page.events
+              ()
+            else
+              events.set page.events
+              ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_4
+    ()
+  _on_input152 = fn (ev)
+    query.set (event_target_value ev)
+  block_val = do
+    mut list = events.get
+    if list.is_empty
+      return (ui.Column children=[ui.Label text="Nothing yet."]).into_any
+    call_res = list.map fn (e)
+      val = e.message
+      val_2 = when e.at
+      val_3 = " · ${e.source}"
+      ui.Column children=[ui.Label text="", ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2", ui.Column children=(e.user_name.map (fn (n) = " · $n")), ui.Label text="$val_3"]]]
+    call_res.into_any
+  helper_2 = fn ()
+    _on_click158 = fn (_)
+      do
+        mut append: bool = true
+        mut before = do
+          if (append and true)
+            events.with_untracked fn (e)
+              e.last.map (fn (e) = e.id)
+          else
+            None
+        task_5 = fn ()
+          match api.history before level.get_untracked kind.get_untracked query.get_untracked
+            Ok(mut page) ->
+              more.set page.more
+              if (append and true)
+                events.update fn (inout e)
+                  e.extend page.events
+                ()
+              else
+                events.set page.events
+                ()
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_5
+    ui.Row children=[ui.Button text="Show older" action="button:click"]
+  _on_click165 = fn (_)
+    do
+      mut append: bool = true
+      mut before = do
+        if (append and true)
+          events.with_untracked fn (e)
+            e.last.map (fn (e) = e.id)
+        else
+          None
+      task_6 = fn ()
+        match api.history before level.get_untracked kind.get_untracked query.get_untracked
+          Ok(mut page) ->
+            more.set page.more
+            if (append and true)
+              events.update fn (inout e)
+                e.extend page.events
+              ()
+            else
+              events.set page.events
+              ()
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_6
+  val_4 = if (more.get) == true then Some (ui.Row children=[ui.Button text="Show older" action="button:click"]) else None
+  ui.Column children=[ui.Column children=[ui.ComboBox action="select:change", ui.ComboBox action="select:change", ui.Row action="form:submit" children=[ui.TextField text=query.get placeholder="Search…" action="input:input"]], ui.Column children=[ui.Column children=[ui.Label text="$block_val"], ui.Label text="$val_4"]]
+
+pub def LogsTab -> ui.El
+  mut ctx = ctx
+  mut vec_val: Array[LogLine] = []
+  mut lines = leptos.RwSignal.new vec_val
+  mut level = leptos.RwSignal.new "info"
+  mut query = leptos.RwSignal.new ""
+  helper = fn ()
+    task = fn ()
+      match api.logs level.get_untracked query.get_untracked
+        Ok(mut l) ->
+          lines.set l
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  leptos.Effect.new fn (_)
+    level.track
+    do
+      task_2 = fn ()
+        match api.logs level.get_untracked query.get_untracked
+          Ok(mut l) ->
+            lines.set l
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  _on_change179 = fn (ev)
+    level.set (event_target_value ev)
+  _on_submit180 = fn (ev)
+    ev.prevent_default
+    do
+      task_3 = fn ()
+        match api.logs level.get_untracked query.get_untracked
+          Ok(mut l) ->
+            lines.set l
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_3
+    ()
+  _on_input184 = fn (ev)
+    query.set (event_target_value ev)
+  _on_click185 = fn (_)
+    do
+      task_4 = fn ()
+        match api.logs level.get_untracked query.get_untracked
+          Ok(mut l) ->
+            lines.set l
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_4
+  call_res = lines.get.map fn (l)
+    mut cls = "log-line ${l.level.to_lower}"
+    ui.Column children=[ui.Label text="${when l.at}", ui.Label text="${l.level}", ui.Label text="${l.message}"]
+  ui.Column children=[ui.Column children=[ui.ComboBox action="select:change", ui.Row action="form:submit" children=[ui.TextField text=query.get placeholder="Search…" action="input:input"], ui.Button text="Refresh" action="button:click"], ui.Label text="The newest 5,000 lines since the server started. Set how much it writes under Settings › Logs.", ui.Column children=[ui.Label text="$call_res"]]
+
+pub def BackupsTab -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[BackupFile]] = None
+  mut list = leptos.RwSignal.new opt_val
+  mut busy = leptos.RwSignal.new false
+  helper = fn ()
+    task = fn ()
+      match api.backups
+        Ok(mut b) ->
+          list.set (Some b)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  mut hits = live_hit ctx ["backup.", "task.finished"]
+  leptos.Effect.new fn (_)
+    hits.get
+    do
+      task_2 = fn ()
+        match api.backups
+          Ok(mut b) ->
+            list.set (Some b)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+    ()
+  helper_2 = fn (_)
+    busy.set true
+    task_3 = fn ()
+      match api.backup_now
+        Ok(mut b) ->
+          ctx.say "Saved ${b.name}." true
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set false
+      do
+        task_4 = fn ()
+          match api.backups
+            Ok(mut b) ->
+              list.set (Some b)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_4
+      ()
+    spawn task_3
+  mut backup_now = helper_2
+  helper_3 = fn (ev:leptos.DomEvent)
+    mut input: HtmlInputElement = event_target ev
+    let Some(mut file) = input.files.and_then (fn (f) = f.get 0) else
+      return ()
+    input.set_value ""
+    busy.set true
+    task_5 = fn ()
+      match api.upload_backup file
+        Ok(mut b) ->
+          ctx.say "Uploaded as ${b.name}." true
+        Err(mut e) ->
+          ctx.r_fail e
+      busy.set false
+      do
+        task_6 = fn ()
+          match api.backups
+            Ok(mut b) ->
+              list.set (Some b)
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_6
+      ()
+    spawn task_5
+  mut upload = helper_3
+  _on_click210 = backup_now
+  _on_change211 = upload
+  call_res = list.get.map fn (items)
+    if items.is_empty
+      return (ui.Column children=[ui.Label text="No backups yet."]).into_any
+    call_res_2 = items.map fn (b)
+      mut name = b.name
+      mut name2 = b.name
+      val = when b.created_at
+      val_2 = "${b.name} · ${bytes b.size_bytes}"
+      _on_click214 = fn (_)
+        mut name = name
+        if confirm "Restore $name?\n\nEverything changed since then (accounts, settings, history) goes back to how it was. The current database is kept as a before-restore backup. Matinee restarts."
+          task_7 = fn ()
+            match api.restore_backup name
+              Ok(()) ->
+                ctx.say "Restoring; Matinee restarts and this page reloads." true
+                callback = fn ()
+                  if let Some(mut w) = web_sys.window
+                    w.location.reload
+                    ()
+                  else
+                    ()
+                set_timeout callback (6 * 1000)
+                ()
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_7
+          ()
+        else
+          ()
+      _on_click222 = fn (_)
+        mut name = name2
+        if confirm "Delete $name? This can't be undone."
+          task_8 = fn ()
+            match api.delete_backup name
+              Ok(()) ->
+                do
+                  task_9 = fn ()
+                    match api.backups
+                      Ok(mut b) ->
+                        list.set (Some b)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  spawn task_9
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_8
+          ()
+        else
+          ()
+      ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val", ui.Label text="${b.kind}"], ui.Column children=[ui.Label text="$val_2"]], ui.Column children=[ui.Label text="Download"], ui.Button text="Restore" action="button:click", ui.Button text="Delete" action="button:click"]
+    call_res_2.into_any
+  ui.Column children=[ui.Row children=[ui.Button text="Back up now" primary=true enabled=(not busy.get) action="button:click", ui.Row children=[ui.Label text="Upload a backup…", ui.TextField action="input:change"]], ui.Label text="Backups hold accounts, settings and history; never media files. They include password hashes, so keep downloaded copies private.", ui.Column children=[ui.Column children=[ui.Label text="$call_res"]]]
+
+## Settings grouped in plain words: (id, title, what it covers, server sections).
+pub const GROUPS: Array[(String, String, String, Array[String])] = [("general", "General", "The server's name and address, and notifications on your phone", ["General", "Notifications"]), ("getting", "Getting new things", "How Matinee looks for and grabs what you add: how often, which sites, where details come from", ["Acquisition", "Indexers", "Metadata"]), ("downloads", "Downloads", "Premiumize, qBittorrent, when downloads run and how fast", ["Downloads", "Premiumize", "qBittorrent"]), ("streams", "Streaming", "How big and how sharp the streams you're offered are, on a phone and on a computer", ["Streams"]), ("naming", "File names", "Where things go on the drive and how files and folders are named", ["Naming"]), ("subtitles", "Subtitles", "Which languages, finding them, and syncing them to the speech", ["Subtitles"]), ("cleanup", "Clean-up", "When watched files are deleted, and what happens when the drive fills up", ["Clean-up"]), ("requests", "Requests & Discover", "What family members can ask for, and what Discover shows", ["Requests", "Discover"]), ("library", "Library", "Where the library is and what Matinee reads into it", ["Library", "Library import"]), ("maintenance", "Maintenance", "Backups, history, logs, health checks and the VPN", ["Backups", "History", "Logs", "Health", "VPN"])]
+## Settings for apps that are switched off now (kept for switching back).
+pub def retired_setting key:String -> bool
+  ((((((key.starts_with "library.sonarr_") or (key.starts_with "library.radarr_")) or (key.starts_with "library.sportarr_")) or ((key == "library.jellyfin_url") or (key == "library.jellyfin_username") or (key == "library.jellyfin_password") or (key == "requests.seerr_dir"))) or (key.starts_with "requests.radarr_")) or (key.starts_with "requests.sonarr_")) or ((key.ends_with "_mode") and (key.starts_with "acquire."))
+
+## Plumbing most people never touch: addresses, folders, logins, tuning.
+pub def advanced_setting key:String -> bool
+  ((((retired_setting key) or (key.starts_with "vpn.")) or (key.starts_with "metadata.")) or (key.starts_with "indexers.")) or ((key == "health.docker_url") or (key == "health.containers") or (key == "health.media_path") or (key == "qbit.url") or (key == "qbit.username") or (key == "qbit.password") or (key == "notify.ntfy_reply_url") or (key == "cleanup.legacy_dir") or (key == "cleanup.categories_movies") or (key == "cleanup.categories_shows") or (key == "cleanup.categories_sports") or (key == "downloads.debrid_dir") or (key == "downloads.debrid_retries") or (key == "downloads.debrid_lifetime_hours") or (key == "downloads.debrid_cleanup_minutes") or (key == "downloads.debrid_parallel") or (key == "subtitles.whisper_model") or (key == "subtitles.addons") or (key == "subtitles.searches_per_pass") or (key == "logs.level") or (key == "library.path_map") or (key == "library.stremio_storage") or (key == "library.jellyfin_db") or (key == "library.jellyfin_metadata") or (key == "acquire.searches_per_hour"))
+
+pub def SettingsTab only:Option[String] -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[Setting]] = None
+  mut settings = leptos.RwSignal.new opt_val
+  mut edits = leptos.RwSignal.new SettingsUpdate.new
+  mut group = leptos.RwSignal.new "general"
+  mut query = leptos.RwSignal.new ""
+  mut advanced = leptos.RwSignal.new false
+  task = fn ()
+    match api.settings
+      Ok(mut s) ->
+        settings.set (Some s)
+      Err(mut e) ->
+        ctx.r_fail e
+  spawn task
+  helper = fn (_)
+    mut update = edits.get_untracked
+    task_2 = fn ()
+      match api.update_settings update
+        Ok(mut s) ->
+          settings.set (Some s)
+          edits.set SettingsUpdate.new
+          ctx.say "Saved." true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  mut save = helper
+  helper_2 = fn (section:String)
+    ((GROUPS.find (fn (g) = g.3.contains section)).map (fn (g) = g.0)) ?? "general"
+  helper_3 = fn (items:Array[Setting])
+    mut sections: Array[String] = []
+    for s in items
+      if not (sections.contains s.section)
+        sections.push s.section
+    sections.map fn (section:String)
+      mut these: Array[Setting] = items.filter (fn (s:Setting) = s.section == section)
+      ui.Column children=[ui.Label text=section size=15 bold=true, ui.Column children=(these.map (fn (s:Setting) = SettingRow setting=s edits=edits settings=settings))]
+  call_res = settings.get.map fn (list)
+    if let Some(mut o) = only
+      arg_val = do
+        mut items: Array[Setting] = list.filter (fn (s) = s.section == o)
+        mut sections: Array[String] = []
+        for s in items
+          if not (sections.contains s.section)
+            sections.push s.section
+        sections.map fn (section:String)
+          mut these: Array[Setting] = items.filter (fn (s:Setting) = s.section == section)
+          ui.Column children=[ui.Label text=section size=15 bold=true, ui.Column children=(these.map (fn (s:Setting) = SettingRow setting=s edits=edits settings=settings))]
+      return arg_val.into_any
+    mut adv = advanced.get
+    mut q = query.get.trim.to_lower
+    mut visible: Array[Setting] = list.filter (fn (s) = adv or (not (advanced_setting s.key)))
+    mut hidden = list.length - visible.length
+    mut shown: Array[Setting] = do
+      if q.is_empty
+        mut g = group.get
+        visible.filter fn (s:Setting)
+          arg_val_2 = do
+            mut section: String = s.section
+            ((GROUPS.find (fn (g) = g.3.contains section)).map (fn (g) = g.0)) ?? "general"
+          arg_val_2 == g
+      else
+        visible.filter (fn (s:Setting) = "${s.label} ${s.help} ${s.section} ${s.key}".to_lower.contains q)
+    helper_4 = fn (g:String)
+      call_res_2 = list.filter fn (s)
+        arg_val_3 = do
+          mut section: String = s.section
+          ((GROUPS.find (fn (g) = g.3.contains section)).map (fn (g) = g.0)) ?? "general"
+        (arg_val_3 == g) and (s.value != s.default)
+      call_res_2.length
+    mut (title, about) = ((GROUPS.find (fn (g) = g.0 == group.get)).map (fn (g) = (g.1, g.2))) ?? ("", "")
+    _on_input251 = fn (ev)
+      query.set (event_target_value ev)
+    call_res_3 = GROUPS.map fn ((mut id, mut title, mut about))
+      mut id = id
+      mut n = do
+        mut g: String = id
+        call_res_4 = list.filter fn (s)
+          arg_val_4 = do
+            mut section: String = s.section
+            ((GROUPS.find (fn (g) = g.3.contains section)).map (fn (g) = g.0)) ?? "general"
+          (arg_val_4 == g) and (s.value != s.default)
+        call_res_4.length
+      _on_click255 = fn (_)
+        group.set id
+        query.set ""
+        ()
+      ui.Button text="settings-group" action="button:click"
+    _on_change257 = fn (ev)
+      advanced.set (event_target_checked ev)
+    branch_val = do
+      if q.is_empty
+        (ui.Column children=[ui.Label text=title size=18 bold=true, ui.Label text=about]).into_any
+      else
+        val = if ((not adv)) == true then Some (ui.Label text="Advanced settings aren't searched while they're hidden.") else None
+        (ui.Column children=[ui.Label text="Settings matching “${query.get.trim}”" size=18 bold=true, ui.Label text="$val"]).into_any
+    branch_val_2 = do
+      if shown.is_empty
+        (ui.Label text="Nothing here.").into_any
+      else
+        arg_val_5 = do
+          mut items: Array[Setting] = shown
+          mut sections: Array[String] = []
+          for s in items
+            if not (sections.contains s.section)
+              sections.push s.section
+          sections.map fn (section:String)
+            mut these: Array[Setting] = items.filter (fn (s:Setting) = s.section == section)
+            ui.Column children=[ui.Label text=section size=15 bold=true, ui.Column children=(these.map (fn (s:Setting) = SettingRow setting=s edits=edits settings=settings))]
+        arg_val_5.into_any
+    (ui.Column children=[ui.Row children=[ui.TextField text=query.get placeholder="Find a setting" action="input:input", ui.Label text="$call_res_3", ui.Row children=[ui.CheckBox checked=advanced.get action="input:change", ui.Label text=(if (adv) == true then "Showing advanced settings" else "Show advanced settings ($hidden)")]], ui.Column children=[ui.Label text="$branch_val", ui.Label text="$branch_val_2"]]).into_any
+  block_val = do
+    mut n = edits.with (fn (e) = e.length)
+    formatted = if (n == 1) == true then "" else "s"
+    "$n unsaved change$formatted"
+  _on_click269 = fn (_)
+    edits.set SettingsUpdate.new
+    settings.update fn (inout _)
+      ()
+    ()
+  _on_click270 = save
+  ui.Column children=[ui.Label text="$call_res", ui.Row children=[ui.Label text=block_val, ui.Button text="Discard" action="button:click", ui.Button text="Save" primary=true action="button:click"]]
+
+pub def SettingRow setting:Setting edits:RwSignal[SettingsUpdate] settings:RwSignal[Option[Array[Setting]]] -> ui.El
+  mut guide_open = leptos.RwSignal.new false
+  mut guide = key_guide_for setting.key
+  mut key = setting.key
+  formatted = key.replace "." "-"
+  mut id = "set-$formatted"
+  helper = fn (key:String, original:json.Json)
+    (edits.with (fn (e) = e.get key)) ?? original
+  mut set = do
+    mut key = key
+    mut original = setting.value
+    fn (v:json.Json)
+      edits.update fn (inout e)
+        if v == original
+          e.remove key
+        else
+          e.insert key v
+  mut is_default = setting.value == setting.default
+  mut default = setting.default
+  mut value = setting.value
+  mut input = match setting.kind
+    SettingKind.Text ->
+      mut (k, v, set) = (key, value, set)
+      _on_input278 = fn (ev) = set (json.from_str (event_target_value ev))
+      arg_val = do
+        mut key: String = k
+        mut original: json.Json = v
+        (edits.with (fn (e) = e.get key)) ?? original
+      (ui.TextField text=(arg_val ?? "") action="input:input").into_any
+    SettingKind.Number(min, max, unit) ->
+      mut (k, v, set) = (key, value, set)
+      _on_input281 = fn (ev)
+        parsed = (event_target_value ev).parse[i64]
+        if let Ok(mut n) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+          set n
+        else
+          ()
+      arg_val_2 = do
+        mut key: String = k
+        mut original: json.Json = v
+        (edits.with (fn (e) = e.get key)) ?? original
+      (ui.Column children=[ui.TextField text="$arg_val_2" action="input:input", ui.Label text="$unit"]).into_any
+    SettingKind.Toggle ->
+      mut (k, v, set) = (key, value, set)
+      _on_change286 = fn (ev) = set (json.from_bool (event_target_checked ev))
+      arg_val_3 = do
+        mut key: String = k
+        mut original: json.Json = v
+        (edits.with (fn (e) = e.get key)) ?? original
+      (ui.CheckBox checked=(arg_val_3.as_bool ?? false) action="input:change").into_any
+    SettingKind.Choice(options) ->
+      mut (k, v, set) = (key, value, set)
+      _on_change289 = fn (ev) = set (json.from_str (event_target_value ev))
+      (ui.ComboBox action="select:change").into_any
+    SettingKind.Secret ->
+      mut (k, set) = (key, set)
+      mut saved = value == (Some "set")
+      _on_input290 = fn (ev) = set (json.from_str (event_target_value ev))
+      call_res = edits.with fn (e)
+        (e.get k).and_then fn (v)
+          v.map (fn (_s) = "$_s")
+      (ui.TextField text=(call_res ?? "") placeholder=(if (saved) == true then "Saved; type to replace" else "Not set") action="input:input").into_any
+    SettingKind.List ->
+      mut (k, v, set) = (key, value, set)
+      _on_input292 = fn (ev) = set (json.from_str (event_target_value ev))
+      arg_val_4 = do
+        mut key: String = k
+        mut original: json.Json = v
+        (edits.with (fn (e) = e.get key)) ?? original
+      call_res_2 = arg_val_4.as_array.map fn (a:Array[json.Json])
+        (a.filter_map (fn (x:json.Json) = x.as_str)).join "\n"
+      (ui.TextArea text=(call_res_2 ?? "") action="textarea:input").into_any
+    _ -> panic "non-exhaustive match"
+  mut reset = do
+    mut set = set
+    fn (_) = set json.null_val
+  mut retired = retired_setting setting.key
+  mut shown_default = match default
+    json.Json.String(mut t) if t.is_empty -> "empty"
+    json.Json.String(mut t) -> t
+    json.Json.Bool(mut b) ->
+      if (b) == true then "on" else "off"
+    json.Json.Array(mut a) if a.is_empty -> "empty"
+    json.Json.Array(mut a) -> (a.filter_map (fn (x) = x)).join ", "
+    mut v -> "$v"
+  val = setting.label
+  val_2 = if ((not is_default)) == true then Some (ui.Label text="Changed") else None
+  val_3 = if (retired) == true then Some (ui.Label text="Retired app") else None
+  call_res_3 = guide.map fn (g:Guide)
+    _on_click305 = fn (_)
+      guide_open.set true
+    helper_2 = fn ()
+      call_res_4 = leptos.Callback.new fn (_)
+        guide_open.set false
+      KeyGuide guide=g settings=settings on_close=call_res_4
+    call_res_5 = leptos.Callback.new fn (_)
+      guide_open.set false
+    val_4 = if (guide_open.get) == true then Some (KeyGuide guide=g settings=settings on_close=call_res_5) else None
+    ui.Column children=[ui.Button text=(if (setting.value == (Some "set")) == true then "Change key…" else "Get a key…") action="button:click", ui.Label text="$val_4"]
+  helper_3 = fn ()
+    _on_click311 = reset
+    ui.Button text="Reset" action="button:click"
+  _on_click313 = reset
+  val_5 = if ((not is_default)) == true then Some (ui.Button text="Reset" action="button:click") else None
+  ui.Column children=[ui.Column children=[ui.Label text=("$val" + "$val_2" + "$val_3"), ui.Label text="${setting.help}"], ui.Column children=[ui.Label text="$input", ui.Label text="$call_res_3", ui.Label text="$val_5"]]
+
+pub def TagsTab -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[Tag]] = None
+  mut tags = leptos.RwSignal.new opt_val
+  mut name = leptos.RwSignal.new ""
+  mut color = leptos.RwSignal.new "#f2a93b"
+  helper = fn ()
+    task = fn ()
+      match api.tags
+        Ok(mut t) ->
+          tags.set (Some t)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.tags
+        Ok(mut t) ->
+          tags.set (Some t)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  helper_2 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut input = TagInput { name: name.get_untracked, color: color.get_untracked }
+    task_3 = fn ()
+      match api.create_tag input
+        Ok(_) ->
+          name.set ""
+          do
+            task_4 = fn ()
+              match api.tags
+                Ok(mut t) ->
+                  tags.set (Some t)
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_4
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+  mut add = helper_2
+  _on_submit328 = add
+  _on_input329 = fn (ev)
+    color.set (event_target_value ev)
+  _on_input330 = fn (ev)
+    name.set (event_target_value ev)
+  call_res = tags.get.map fn (list)
+    if list.is_empty
+      return (ui.Column children=[ui.Label text="No tags yet."]).into_any
+    call_res_2 = list.map fn (t)
+      mut (id, label, tag_color) = (t.id, t.name, t.color)
+      _on_click331 = fn (_)
+        mut new = web_sys.window.and_then (fn (w) = (w.prompt_with_message_and_default "Rename tag" label).ok.flatten)
+        if let Some(mut new) = new.filter (fn (n) = not n.trim.is_empty)
+          mut input = TagInput { name: new, color: tag_color }
+          task_5 = fn ()
+            match api.update_tag id input
+              Ok(_) ->
+                do
+                  task_6 = fn ()
+                    match api.tags
+                      Ok(mut t) ->
+                        tags.set (Some t)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  spawn task_6
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_5
+          ()
+        else
+          ()
+      _on_click338 = fn (_)
+        if confirm "Delete this tag?"
+          task_7 = fn ()
+            match api.delete_tag id
+              Ok(()) ->
+                do
+                  task_8 = fn ()
+                    match api.tags
+                      Ok(mut t) ->
+                        tags.set (Some t)
+                      Err(mut e) ->
+                        ctx.r_fail e
+                  spawn task_8
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_7
+          ()
+        else
+          ()
+      ui.Column children=[ui.Label text="", ui.Label text="${t.name}", ui.Button text="Rename" action="button:click", ui.Button text="Delete" action="button:click"]
+    call_res_2.into_any
+  ui.Column children=[ui.Label text="Tags label titles, indexers, download routes and rules. The janitor's keep tag becomes the Keep mode later.", ui.Row action="form:submit" children=[ui.TextField text=color.get action="input:input", ui.TextField text=name.get placeholder="New tag" action="input:input", ui.Button text="Add" primary=true], ui.Column children=[ui.Column children=[ui.Label text="$call_res"]]]
+
+## Access tokens for scripts and widgets, on the Profile page.
+pub def TokensCard -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[AccessToken]] = None
+  mut tokens = leptos.RwSignal.new opt_val
+  mut name = leptos.RwSignal.new ""
+  mut opt_val_2: Option[String] = None
+  mut fresh = leptos.RwSignal.new opt_val_2
+  helper = fn ()
+    task = fn ()
+      match api.tokens
+        Ok(mut t) -> tokens.set (Some t)
+        Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+        Err(e) -> ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.tokens
+        Ok(mut t) -> tokens.set (Some t)
+        Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+        Err(e) -> ctx.r_fail e
+    spawn task_2
+  helper_2 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    mut n = name.get_untracked
+    task_3 = fn ()
+      match api.create_token n
+        Ok(mut made) ->
+          fresh.set (Some made.secret)
+          name.set ""
+          do
+            task_4 = fn ()
+              match api.tokens
+                Ok(mut t) -> tokens.set (Some t)
+                Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                Err(e) -> ctx.r_fail e
+            spawn task_4
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+  mut create = helper_2
+  call_res = fresh.get.map fn (secret)
+    _on_click375 = fn (_)
+      fresh.set None
+    ui.Column children=[ui.Label text="Copy it now; it won't be shown again:", ui.Label text="$secret" mono=true, ui.Button text="Done" action="button:click"]
+  _on_submit377 = create
+  _on_input378 = fn (ev)
+    name.set (event_target_value ev)
+  call_res_2 = tokens.get.map fn (list)
+    list.map fn (t)
+      mut id = t.id
+      val = t.name
+      val_2 = "Made ${when t.created_at}"
+      val_3 = (t.last_used.map (fn (u) = " · last used ${when u}")) ?? " · never used"
+      _on_click383 = fn (_)
+        if confirm "Revoke this token? Whatever uses it stops working."
+          task_5 = fn ()
+            match api.revoke_token id
+              Ok(()) ->
+                do
+                  task_6 = fn ()
+                    match api.tokens
+                      Ok(mut t) -> tokens.set (Some t)
+                      Err(ApiError.Unauthorized) -> ctx.r_fail ApiError.Unauthorized
+                      Err(e) -> ctx.r_fail e
+                  spawn task_6
+              Err(e) -> ctx.r_fail e
+              _ -> panic "non-exhaustive match"
+          spawn task_5
+          ()
+        else
+          ()
+      ui.Column children=[ui.Row children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$val_2", ui.Label text="$val_3"]], ui.Button text="Revoke" action="button:click"]
+  ui.Column children=[ui.Label text="Access tokens" size=15 bold=true, ui.Label text="For things that talk to Matinee for you, like the Hearth menu bar widget. A token can do whatever your account can, so revoke any you don't use.", ui.Label text="$call_res", ui.Row action="form:submit" children=[ui.TextField text=name.get placeholder="What it's for, e.g. Hearth" action="input:input", ui.Button text="Make token" primary=true], ui.Column children=[ui.Label text="$call_res_2"]]
+
+## A step-by-step guide to a free API key Matinee can use.
+pub struct Guide
+  pub service: String
+  pub key: String
+  pub name: String
+  pub gives: String
+  pub url: String
+  pub url_label: String
+  pub steps: Array[String]
+
+pub const GUIDES: Array[Guide] = [Guide { service: "tmdb", key: "tmdb.api_key", name: "TMDB", gives: "The full cast with photos, who made it, where it streams (Netflix, Prime Video…) and a richer Discover page.", url: "https://www.themoviedb.org/settings/api", url_label: "Open TMDB's API page", steps: ["Sign up at themoviedb.org (free) and confirm the email it sends you.", "Open your API settings (the button below) and click “Create” or “Request an API key”. Pick “Developer”.", "Accept the terms and fill in the short form: type of use “Personal”, application name “Matinee”, URL “{url}” (this Matinee’s address), and a sentence such as “Personal media server”.", "Copy the “API Key” (32 letters and numbers). Not the much longer “API Read Access Token”.", "Paste it below and click Check and Save."] }, Guide { service: "omdb", key: "omdb.api_key", name: "OMDb", gives: "Rotten Tomatoes and Metacritic scores beside IMDb's on title pages.", url: "https://www.omdbapi.com/apikey.aspx", url_label: "Open OMDb's key page", steps: ["Open OMDb's key page (the button below), choose “FREE! (1,000 daily limit)”, and fill in your email, name and “Personal media server” as the use.", "OMDb emails you the key with an activation link. Click the link first: the key doesn't work until you do.", "Copy the key (8 letters and numbers) from the email.", "Paste it below and click Check and Save."] }]
+pub def key_guide_for key:String -> Option[Guide]
+  GUIDES.find (fn (g) = g.key == key)
+
+pub def KeyGuide guide:Guide settings:RwSignal[Option[Array[Setting]]] on_close:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut key = leptos.RwSignal.new ""
+  mut busy = leptos.RwSignal.new false
+  mut opt_val: Option[(bool, String)] = None
+  mut result = leptos.RwSignal.new opt_val
+  helper = fn (_)
+    mut k = key.get_untracked.trim
+    busy.set true
+    result.set None
+    task = fn ()
+      match api.check_key guide.service k
+        Ok(mut msg) ->
+          mut update = SettingsUpdate.new
+          update.insert guide.key (json.from_str k)
+          match api.update_settings update
+            Ok(mut s) ->
+              settings.set (Some s)
+              ctx.say "$msg Saved." true
+              on_close.run
+            Err(mut e) ->
+              result.set (Some (false, "$e"))
+        Err(mut e) ->
+          result.set (Some (false, "$e"))
+      busy.set false
+      ()
+    spawn task
+    ()
+  mut check = helper
+  _on_click403 = fn (_) = on_close.run
+  _on_click404 = fn (ev) = ev.stop_propagation
+  call_res = guide.steps.map fn (st:String)
+    mut origin = (web_sys.window.and_then (fn (w) = w.location.origin.ok)) ?? ""
+    val = st.replace "{url}" origin
+    ui.Column children=[ui.Label text="$val"]
+  val_2 = "Your ${guide.name} key"
+  _on_input408 = fn (ev)
+    key.set (event_target_value ev)
+  _on_click409 = fn (_) = on_close.run
+  _on_click410 = check
+  ui.Column children=[ui.Column children=[ui.Label text="Get a free ${guide.name} key" size=18 bold=true, ui.Label text=guide.gives, ui.Column children=[ui.Label text="$call_res"], ui.Label text=(), ui.Row children=[ui.Label text="$val_2", ui.TextField text=key.get placeholder="Paste it here" action="input:input"], ui.Column children=(result.get.map (fn (pair) = ui.Label text="${pair.1}")), ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text=(if (busy.get) == true then "Checking…" else "Check and Save") primary=true enabled=(not (busy.get or (key.with (fn (k) = k.trim.is_empty)))) action="button:click"]]]

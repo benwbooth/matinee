@@ -33,7 +33,7 @@ from datetime import Utc
 from sqlx import Row
 from files import Profile
 
-def _ben_fmt_float val:f64 prec:i64 -> String
+pub def _ben_fmt_float val:f64 prec:i64 -> String
   mut neg = false
   mut v = val
   if v < 0.0
@@ -58,7 +58,7 @@ def _ben_fmt_float val:f64 prec:i64 -> String
   while fs.length < prec
     fs = "0$fs"
   "$sgn$w_out.$fs"
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -71,7 +71,7 @@ def _ben_fmt_dec val:i64 width:i64 -> String
   if neg
     return "-$s"
   s
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -79,16 +79,16 @@ def _ben_trim_end_matches s:String pat:String -> String
     cur = cur[0:(cur.length - pat.length)]
   cur
 ## Offers shown in a manual search, so a pick can be downloaded (no open proxy).
-static mut OFFERS: Mutex[Dict[String, Offer]] = Mutex.new (Dict {})
+pub static mut OFFERS: Mutex[Dict[String, Offer]] = Mutex.new (Dict {})
 ## What the last pass found missing.
 pub static mut WANTED: Mutex[Array[SubtitleWanted]] = Mutex.new ([])
-def grown_up user:User -> AppResult[()]
+pub def grown_up user:User -> AppResult[()]
   if let Role.Kid | Role.Guest = user.role
     Err AppError.Forbidden
   else
     Ok ()
 
-def missing_text arg:(String, bool) -> String
+pub def missing_text arg:(String, bool) -> String
   mut lang = arg.0
   mut forced = arg.1
   if (forced and true)
@@ -96,12 +96,12 @@ def missing_text arg:(String, bool) -> String
   else
     lang
 
-def video state:AppState file_id:i64 -> AppResult[Video]
+pub def video state:AppState file_id:i64 -> AppResult[Video]
   match ((files.videos state (Some file_id))?).next
     Some(val) -> Ok val
     None -> Err AppError.NotFound
 
-def describe state:AppState v:Video profile:files.Profile -> AppResult[FileSubtitles]
+pub def describe state:AppState v:Video profile:files.Profile -> AppResult[FileSubtitles]
   mut (_, missing) = (files.state_of state v profile)?
   mut have: Array[SubtitleHave] = ((((sqlx.query "SELECT id, path, language, hi, forced, provider, score, synced, manual FROM subtitle_files WHERE media_file_id = ? ORDER BY language, forced").bind v.file_id).fetch_all state.db)?).map fn (r)
     mut updated = SubtitleHave.default
@@ -130,7 +130,7 @@ def describe state:AppState v:Video profile:files.Profile -> AppResult[FileSubti
   Ok (FileSubtitles { file_id: v.file_id, label: v.label, path: v.path, have: have, missing: missing.map missing_text })
 
 ## Every video of a title with its subtitles.
-def for_title arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[FileSubtitles]]]
+pub def for_title arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[FileSubtitles]]]
   mut state = arg.inner
   mut title = arg_2.inner
   (grown_up user)?
@@ -143,7 +143,7 @@ def for_title arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResul
   Ok (Json out)
 
 ## Search now for what a video is missing.
-def search_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
+pub def search_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
   mut state = arg.inner
   mut file = arg_2.inner
   (grown_up user)?
@@ -162,8 +162,8 @@ def search_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResu
 
 @derive(FromJson, Default)
 @serde(default)
-struct OfferQuery
-  lang: String
+pub struct OfferQuery
+  pub lang: String
 
 impl OfferQuery
   pub def default -> OfferQuery
@@ -172,7 +172,7 @@ impl OfferQuery
   pub def default_val -> OfferQuery = OfferQuery.default
 
 ## Every offer for a language, scores and matches shown (Bazarr's manual search).
-def offers arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[OfferQuery] -> AppResult[Json[Array[SubtitleOffer]]]
+pub def offers arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[OfferQuery] -> AppResult[Json[Array[SubtitleOffer]]]
   mut state = arg.inner
   mut file = arg_2.inner
   mut q = arg_3.inner
@@ -199,10 +199,10 @@ def offers arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[Of
   Ok (Json call_res)
 
 @derive(FromJson)
-struct Pick
-  key: String
+pub struct Pick
+  pub key: String
 
-def download arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Pick] -> AppResult[Json[String]]
+pub def download arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Pick] -> AppResult[Json[String]]
   mut state = arg.inner
   mut file = arg_2.inner
   mut p = arg_3.inner
@@ -216,11 +216,11 @@ def download arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[P
   Ok (Json "Saved ${language_name o.language} subtitles (${o.score}%).")
 
 @derive(FromJson)
-struct Extract
-  track: i64
+pub struct Extract
+  pub track: i64
 
 ## A text track inside the video, saved as a file next to it.
-def extract arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Extract] -> AppResult[Json[String]]
+pub def extract arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Extract] -> AppResult[Json[String]]
   mut state = arg.inner
   mut file = arg_2.inner
   x = arg_3.inner
@@ -244,18 +244,18 @@ def extract arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Ex
   formatted = dest.file_name ?? ""
   Ok (Json "Saved as $formatted")
 
-def saved state:AppState id:i64 -> AppResult[(String, i64)]
+pub def saved state:AppState id:i64 -> AppResult[(String, i64)]
   let Some(mut r) = (((sqlx.query "SELECT path, media_file_id FROM subtitle_files WHERE id = ?").bind id).fetch_optional state.db)? else
     return Err AppError.NotFound
   Ok (r.get_text_by "path", r.get_int_by "media_file_id")
 
 @derive(FromJson, Default)
 @serde(default)
-struct OffsetQuery
-  offset: f64
+pub struct OffsetQuery
+  pub offset: f64
   ## For an HLS subtitle playlist (iOS): the timestamp map AVPlayer wants.
   @serde(default)
-  hls: bool
+  pub hls: bool
 
 impl OffsetQuery
   pub def default -> OffsetQuery
@@ -265,7 +265,7 @@ impl OffsetQuery
   pub def default_val -> OffsetQuery = OffsetQuery.default
 
 ## A saved subtitle as WebVTT, for the player.
-def vtt arg:State[AppState] _user:User arg_2:axum.AxumPath[String] arg_3:Query[OffsetQuery] -> AppResult[Response]
+pub def vtt arg:State[AppState] _user:User arg_2:axum.AxumPath[String] arg_3:Query[OffsetQuery] -> AppResult[Response]
   mut state = arg.inner
   mut id = arg_2.inner
   mut q = arg_3.inner
@@ -297,7 +297,7 @@ def vtt arg:State[AppState] _user:User arg_2:axum.AxumPath[String] arg_3:Query[O
   mut resp = ((axum.Response.builder.status axum.StatusCode.OK).header "content-type" "text/vtt; charset=utf-8").body (axum.Body.from out)
   Ok resp.unwrap
 
-def preview arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Response]
+pub def preview arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Response]
   mut state = arg.inner
   mut id = arg_2.inner
   (grown_up user)?
@@ -306,11 +306,11 @@ def preview arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[
   Ok (axum.response_text (text.decode raw) 200)
 
 @derive(FromJson)
-struct Shift
-  ms: i64
+pub struct Shift
+  pub ms: i64
 
 ## Moves every line (the player's offset, saved to the file).
-def shift arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Shift] -> AppResult[Json[String]]
+pub def shift arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Shift] -> AppResult[Json[String]]
   mut state = arg.inner
   mut id = arg_2.inner
   mut s = arg_3.inner
@@ -321,7 +321,7 @@ def shift arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Shif
   record state id "subtitles.shifted" "Moved $path by ${_ben_fmt_float (((trunc_i64 s.ms) as f64) / 1000.0) 2} s"
   Ok (Json "Moved by ${_ben_fmt_float (((trunc_i64 s.ms) as f64) / 1000.0) 2} s.")
 
-def sync_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
+pub def sync_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[String]]
   mut state = arg.inner
   mut id = arg_2.inner
   (grown_up user)?
@@ -332,11 +332,11 @@ def sync_now arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult
   Ok (Json "Done: $m.")
 
 @derive(FromJson)
-struct Fix
+pub struct Fix
   ## hi (remove sound descriptions) or common (tidy)
-  what: String
+  pub what: String
 
-def fix arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Fix] -> AppResult[Json[String]]
+pub def fix arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Fix] -> AppResult[Json[String]]
   mut state = arg.inner
   mut id = arg_2.inner
   mut f = arg_3.inner
@@ -352,8 +352,8 @@ def fix arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Json[Fix] -
 
 @derive(FromJson, Default)
 @serde(default)
-struct DeleteQuery
-  blacklist: bool
+pub struct DeleteQuery
+  pub blacklist: bool
 
 impl DeleteQuery
   pub def default -> DeleteQuery
@@ -362,7 +362,7 @@ impl DeleteQuery
   pub def default_val -> DeleteQuery = DeleteQuery.default
 
 ## Deletes a subtitle file; with `blacklist`, that subtitle is never taken again (and another is looked for).
-def remove arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[DeleteQuery] -> AppResult[Json[String]]
+pub def remove arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[DeleteQuery] -> AppResult[Json[String]]
   mut state = arg.inner
   mut id = arg_2.inner
   mut q = arg_3.inner
@@ -398,21 +398,21 @@ def remove arg:State[AppState] user:User arg_2:axum.AxumPath[i64] arg_3:Query[De
   record state id "subtitles.deleted" "Deleted $path$formatted"
   Ok (Json "Deleted.")
 
-def record state:AppState id:i64 kind:String msg:String -> ()
+pub def record state:AppState id:i64 kind:String msg:String -> ()
   state.events.emit ((EventInput.new kind Level.Info "subtitles" msg).data (json.from_entries [("subtitle_id", json.from_i64 id)]))
 
-def wanted arg:State[AppState] user:User -> AppResult[Json[Array[SubtitleWanted]]]
+pub def wanted arg:State[AppState] user:User -> AppResult[Json[Array[SubtitleWanted]]]
   mut _state = arg.inner
   (grown_up user)?
   Ok (Json WANTED.get)
 
-def blacklist arg:State[AppState] user:User -> AppResult[Json[Array[SubtitleBlacklisted]]]
+pub def blacklist arg:State[AppState] user:User -> AppResult[Json[Array[SubtitleBlacklisted]]]
   mut state = arg.inner
   (grown_up user)?
   mut rows = ((sqlx.query "SELECT b.id, b.provider, b.provider_id, b.language, b.reason, b.at, COALESCE(t.title, '') AS title\n         FROM subtitle_blacklist b LEFT JOIN media_files f ON f.id = b.media_file_id LEFT JOIN titles t ON t.id = f.title_id ORDER BY b.id DESC").fetch_all state.db)?
   Ok (Json (rows.map (fn (r) = SubtitleBlacklisted { id: r.get_int_by "id", provider: r.get_text_by "provider", provider_id: r.get_text_by "provider_id", language: r.get_text_by "language", reason: r.get_text_by "reason", at: r.get_text_by "at", title: r.get_text_by "title" })))
 
-def unblacklist arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[()]]
+pub def unblacklist arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[()]]
   mut state = arg.inner
   mut id = arg_2.inner
   (grown_up user)?

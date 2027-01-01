@@ -1,0 +1,649 @@
+## Auto-ported QML Component `StreamsPanel` from StreamsPanel.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import datetime
+import regex
+import Async
+import App
+import Theme
+import GLabel
+import BusyDots
+import GSwitch
+import GButton
+import KineticWheel
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _qml_fmt_datetime ms:i64 -> String
+  dt_opt = datetime.DateTime.from_timestamp_millis ms
+  if dt_opt.is_some
+    return ((dt_opt.unwrap).to_local).format "%Y-%m-%d %H:%M"
+  return ""
+
+pub def _qml_rx p:String -> String = p
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct StreamsPanelProps
+  pub target: json.Json
+  pub reply: json.Json
+  pub error: String
+  pub busy: i64
+  pub instantOnly: bool
+  pub showBig: bool
+  pub sources: json.Json
+  pub searching: bool
+  pub fileInfo: json.Json
+  pub fileId: i64
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_stream: String
+  pub on_playFile: String
+
+pub def default_StreamsPanel_props -> StreamsPanelProps
+  mut _def_p = StreamsPanelProps
+    target: json.null_val
+    reply: json.null_val
+    error: ""
+    busy: 0
+    instantOnly: false
+    showBig: false
+    sources: json.null_val
+    searching: false
+    fileInfo: json.null_val
+    fileId: 0
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_stream: ""
+    on_playFile: ""
+  _def_p.target = json.null_val
+  _def_p.reply = json.null_val
+  _def_p.error = ""
+  _def_p.busy = (-1)
+  _def_p.instantOnly = false
+  _def_p.showBig = false
+  _def_p.sources = (if ((_def_p.reply.is_truthy)) == true then (json.from_array ((((_def_p.reply.get "sources")).items).filter (fn (s) = ((not _def_p.instantOnly) or ((s.get "cached").is_truthy))))) else json.empty_arr)
+  _def_p.searching = ((((_def_p.target.to_str) != "") and ((((_def_p.reply.to_str) == "") or (not ((_def_p.reply.get "done").is_truthy))))) and (_def_p.error == ""))
+  _def_p.fileInfo = json.null_val
+  _def_p.fileId = ((if ((((_def_p.target.is_truthy) and ((_def_p.target.get "file").is_truthy)) and (((_def_p.target.get "file").get "id").is_truthy))) == true then ((_def_p.target.get "file").get "id") else (json.from_i64 0)).to_i64)
+  _def_p
+
+pub def emit_stream props:StreamsPanelProps req:json.Json -> String
+  base = if (not props.on_stream.is_empty) == true then props.on_stream else "StreamsPanel:stream"
+  "$base:${req}"
+
+pub def emit_playFile props:StreamsPanelProps req:json.Json -> String
+  base = if (not props.on_playFile.is_empty) == true then props.on_playFile else "StreamsPanel:playFile"
+  "$base:${req}"
+
+pub def restart inout props:StreamsPanelProps fresh:String="" -> ()
+  props.reply = json.null_val
+  props.reply
+  props.error = ""
+  props.error
+  props.instantOnly = false
+  props.instantOnly
+  props.showBig = false
+  props.showBig
+  ()
+  if (props.target.is_truthy)
+    ask props "${(fresh == true)}"
+
+pub def ask inout props:StreamsPanelProps fresh:String="" -> ()
+  mut t = props.target
+  q = "${((if (((t.get "episode_id").is_truthy)) == true then "episode_id=${((t.get "episode_id").to_str)}" else "title_id=${((t.get "title_id").to_str)}"))}${((if ((not fresh.is_empty)) == true then "&fresh=true" else ""))}&device=computer${((if (props.showBig) == true then "&all=true" else ""))}"
+  mut _qcb0 = fn (r)
+    if (props.target != t)
+      return ()
+    props.reply = r
+    props.reply
+    if (not ((r.get "done").is_truthy))
+      ()
+  mut _qcb1 = fn (e)
+    if (props.target == t)
+      props.error = (e.to_str)
+      props.error
+  Async.get App.m "/api/sources?${q}" _qcb0 _qcb1
+
+pub def quality inout props:StreamsPanelProps s:json.Json=json.null_val -> String
+  res = (if ((((s.get "resolution").to_i64) >= 2160)) == true then "4K" else (if ((((s.get "resolution").to_i64) >= 1080)) == true then "1080p" else (if ((((s.get "resolution").to_i64) >= 720)) == true then "720p" else (if ((((s.get "resolution").to_i64) > 0)) == true then "${((s.get "resolution").to_str)}p" else ""))))
+  return (([res, ((((((if ((s.get "hdr").is_truthy) == true then (s.get "hdr") else json.empty_arr))).items).map (fn (_ji) = _ji.to_str)).string.join " "), (s.get "source"), (s.get "codec"), (s.get "audio")].filter (fn (x) = x)).string.join " · ")
+
+pub def fileLine inout props:StreamsPanelProps f:json.Json=json.null_val -> json.Json
+  mut i = props.fileInfo
+  if (not (i.is_truthy))
+    return (if (((f.is_truthy) and (((f.get "size").to_i64) > 0))) == true then (App.size (f.get "size")) else json.null_val)
+  pic = (if (((((i.get "width").to_i64) >= 3000) or (((i.get "height").to_i64) >= 2000))) == true then "4K" else (if (((((i.get "width").to_i64) >= 1800) or (((i.get "height").to_i64) >= 1000))) == true then "1080p" else (if (((((i.get "width").to_i64) >= 1200) or (((i.get "height").to_i64) >= 700))) == true then "720p" else "${((i.get "height").to_str)}p")))
+  mut a = (((if ((i.get "audio").is_truthy) == true then (i.get "audio") else json.empty_arr)).at (0))
+  ch = (if (((a.is_truthy) and ((a.get "channels").is_truthy))) == true then ((if ((((a.get "channels").to_i64) == 6)) == true then "5.1" else (if ((((a.get "channels").to_i64) == 8)) == true then "7.1" else (if ((((a.get "channels").to_i64) == 2)) == true then "stereo" else "${((a.get "channels").to_str)} ch")))) else "")
+  bits = (if ((regex.is_match (if ((i.get "pix_fmt").is_truthy) == true then ((i.get "pix_fmt").to_str) else "") (_qml_rx "10"))) == true then " 10-bit" else "")
+  line = ((["${pic} (${((i.get "width").to_str)}×${((i.get "height").to_str)})", "${(if ((i.get "video_codec").is_truthy) == true then ((i.get "video_codec").to_str) else "").to_upper}${bits}", (i.get "hdr"), (if ((a.is_truthy)) == true then ((((([(if ((a.get "codec").is_truthy) == true then ((a.get "codec").to_str) else "").to_upper, ch].filter (fn (x:String) = x))).items).map (fn (_ji) = _ji.to_str)).string.join " ") else ""), (if ((((i.get "size").to_i64) > 0)) == true then (App.size (i.get "size")) else json.null_val), (if ((((i.get "bitrate").to_i64) > 0)) == true then ("${(_ben_fmt_float ((((i.get "bitrate").to_f64) / 1.0e6)) 1)} Mbit/s".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))].filter (fn (x) = x)).string.join "  ·  ")
+  return "${line}${((if (((i.get "release").is_truthy)) == true then "\n${((i.get "release").to_str)}" else ""))}"
+
+pub def ref inout props:StreamsPanelProps s:json.Json=json.null_val -> json.Json
+  return (json.from_entries [("title", (s.get "title")), ("magnet", (s.get "magnet")), ("download", (s.get "download")), ("infohash", (s.get "infohash")), ("indexer_id", (s.get "indexer_id"))])
+
+pub def on_StreamsPanel_ontriggered_42 inout props:StreamsPanelProps -> ()
+  if (props.target.is_truthy)
+    ask props "${false}"
+
+pub def on_StreamsPanel_GSwitch_ontoggled_94 inout props:StreamsPanelProps tip_in:String="" -> ()
+  mut tip = tip_in
+  props.showBig = props.checked
+  props.showBig
+  ask props "${false}"
+
+pub def on_StreamsPanel_GSwitch_ontoggled_101 inout props:StreamsPanelProps tip_in:String="" -> ()
+  mut tip = tip_in
+  props.instantOnly = props.checked
+  props.instantOnly
+
+pub def on_StreamsPanel_ontapped_127 inout props:StreamsPanelProps -> ()
+  emit_playFile props (json.from_entries [("title_id", (props.target.get "title_id")), ("episode_id", (props.target.get "episode_id"))])
+
+pub def on_StreamsPanel_ontapped_160 inout props:StreamsPanelProps modelData_in:json.Json=json.null_val index_in:i64=0 -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  emit_stream props (json.from_entries [("title_id", (props.target.get "title_id")), ("episode_id", (props.target.get "episode_id")), ("source", ref props modelData)])
+
+pub def on_StreamsPanel_GButton_onclicked_211 inout props:StreamsPanelProps modelData_in:json.Json=json.null_val index_in:i64=0 forTitle_in:bool=false iconName_in:String="" tip_in:String="" -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut forTitle = forTitle_in
+  mut iconName = iconName_in
+  mut tip = tip_in
+  props.busy = index
+  props.busy
+  if forTitle
+    mut body = (json.from_entries [("title_id", (props.target.get "title_id")), ("episode_ids", (json.from_str "${(if (((props.target.get "episode_id").is_truthy)) == true then [(props.target.get "episode_id")] else [])}")), ("source", ref props modelData), ("size", (json.from_i64 (if ((modelData.get "size").is_truthy) == true then ((modelData.get "size").to_i64) else 0))), ("cached", (json.from_bool (((modelData.get "cached").is_truthy) == true)))])
+    mut _qcb0 = fn (r)
+      props.busy = (-1)
+      props.busy
+      App.toast (r.get "message")
+    mut _qcb1 = fn (e)
+      props.busy = (-1)
+      props.busy
+      App.toast e true
+    Async.send App.m "POST" "/api/acquire/grab" body _qcb0 _qcb1
+    return ()
+  mut _qcb2 = fn (r)
+    props.busy = (-1)
+    props.busy
+    mut one = (if ((((if (r.is_truthy) == true then r else json.empty_arr)).at (0)).is_truthy) == true then (((if (r.is_truthy) == true then r else json.empty_arr)).at (0)) else json.empty_obj)
+    App.toast (if (((one.get "ok").is_truthy)) == true then "Downloading: ${((one.get "message").to_str)}" else ((if ((one.get "message").is_truthy) == true then ((one.get "message").to_str) else "Couldn't add it."))) (not ((one.get "ok").is_truthy))
+  mut _qcb3 = fn (e)
+    props.busy = (-1)
+    props.busy
+    App.toast e true
+  Async.send App.m "POST" "/api/downloads/add" (json.from_entries [("links", (json.from_str "${[(if ((modelData.get "magnet").is_truthy) == true then (modelData.get "magnet") else (modelData.get "download"))]}")), ("route", (json.from_str "auto")), ("category", (json.from_str ""))]) _qcb2 _qcb3
+
+pub def on_StreamsPanel_GButton_onclicked_251 inout props:StreamsPanelProps tint_in:String="" tip_in:String="" -> ()
+  mut tint = tint_in
+  mut tip = tip_in
+  restart props "${true}"
+
+pub def on_StreamsPanel_ontargetchanged_22 inout props:StreamsPanelProps -> ()
+  restart props "${false}"
+
+pub def on_StreamsPanel_onfileidchanged_52 inout props:StreamsPanelProps -> ()
+  props.fileInfo = json.null_val
+  props.fileInfo
+  id = props.fileId
+  if (id > 0)
+    mut _qcb0 = fn (r)
+      if (id == props.fileId)
+        props.fileInfo = r
+        props.fileInfo
+    mut _qcb1 = fn ()
+      ()
+    Async.get App.m "/api/files/${id}/info" _qcb0 _qcb1
+
+pub def render_StreamsPanel props_in:StreamsPanelProps -> ui.El
+  mut props = props_in
+  mut poll = json.empty_obj
+  props.sources = (if ((props.reply.is_truthy)) == true then (json.from_array ((((props.reply.get "sources")).items).filter (fn (s) = ((not props.instantOnly) or ((s.get "cached").is_truthy))))) else json.empty_arr)
+  props.searching = ((((props.target.to_str) != "") and ((((props.reply.to_str) == "") or (not ((props.reply.get "done").is_truthy))))) and (props.error == ""))
+  props.fileId = ((if ((((props.target.is_truthy) and ((props.target.get "file").is_truthy)) and (((props.target.get "file").get "id").is_truthy))) == true then ((props.target.get "file").get "id") else (json.from_i64 0)).to_i64)
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.text = "Streams"
+  mut _cel1 = GLabel.render_GLabel _cp0
+  if _cp0.visible
+    _cel1.anchor_vcenter = "parent.verticalCenter"
+  mut _cp2 = BusyDots.default_BusyDots_props
+  _cp2.m = props.m
+  _cp2.running = props.searching
+  mut _cel3 = BusyDots.render_BusyDots _cp2
+  if _cp2.visible
+    _cel3.anchor_vcenter = "parent.verticalCenter"
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.visible = ((props.reply.to_str) != "")
+  _cp4.text = (if ((props.reply.is_truthy)) == true then ("${props.sources.length}${((if (props.searching) == true then " so far" else ""))}") else "")
+  _cp4.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel5 = GLabel.render_GLabel _cp4
+  if _cp4.visible
+    _cel5.anchor_vcenter = "parent.verticalCenter"
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.width = props.width
+  _cp6.text = ((if ((props.target.is_truthy)) == true then (props.target.get "label") else json.null_val).to_str)
+  _cp6.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp6.visible = (props.text != "")
+  _cel7 = GLabel.render_GLabel _cp6
+  mut _cp8 = GSwitch.default_GSwitch_props
+  _cp8.m = props.m
+  _cp8.visible = (((props.reply.to_str) != "") and (((((props.reply.get "hidden").to_i64) > 0) or props.showBig)))
+  _cp8.text = (if (props.showBig) == true then "Showing bigger ones" else "Show ${(((if ((props.reply.is_truthy)) == true then (props.reply.get "hidden") else (json.from_i64 0))).to_str)} over ${(((if ((props.reply.is_truthy)) == true then (props.reply.get "max_gb") else (json.from_i64 0))).to_str)} GB")
+  _cp8.tip = "Streams over the computer's size limit (Server Settings › Streaming) are hidden: full Blu-ray copies take long to start and fill the drive."
+  _cp8.checked = props.showBig
+  _cp8.action = "StreamsPanel:ontoggled"
+  _cel9 = GSwitch.render_GSwitch _cp8
+  mut _cp10 = GSwitch.default_GSwitch_props
+  _cp10.m = props.m
+  _cp10.visible = (((props.reply.to_str) != "") and (((((props.reply.get "sources")).items).any (fn (s) = (s.get "cached"))).is_truthy))
+  _cp10.text = "Instant only"
+  _cp10.tip = "Only releases Premiumize already has: they start straight away"
+  _cp10.checked = props.instantOnly
+  _cp10.action = "StreamsPanel:ontoggled"
+  _cel11 = GSwitch.render_GSwitch _cp10
+  mut _cp12 = GLabel.default_GLabel_props
+  _cp12.m = props.m
+  _cp12.text = "▶  On your drive"
+  _cel13 = GLabel.render_GLabel _cp12
+  mut _cp14 = GLabel.default_GLabel_props
+  _cp14.m = props.m
+  _cp14.width = props.width
+  _cp14.visible = (props.text != "")
+  _cp14.text = ((fileLine props (if ((props.target.is_truthy)) == true then (props.target.get "file") else json.null_val)).to_str)
+  _cp14.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp14.wrapMode = true
+  _cp14.elide = "none"
+  _cel15 = GLabel.render_GLabel _cp14
+  mut _cp16 = GLabel.default_GLabel_props
+  _cp16.m = props.m
+  _cp16.id = "atOnce"
+  _cp16.text = "plays at once"
+  _cp16.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  atOnce = _cp16
+  mut _cel17 = GLabel.render_GLabel _cp16
+  if _cp16.visible
+    _cel17.id = "atOnce"
+    _cel17.anchor_right = "parent.right"
+    _cel17.margin_right = 14
+    _cel17.anchor_vcenter = "parent.verticalCenter"
+  mut _cp18 = GLabel.default_GLabel_props
+  _cp18.m = props.m
+  _cp18.id = "instant"
+  _cp18.anchors_center_in = "parent"
+  _cp18.text = "INSTANT"
+  _cp18.color = (ui.rgb 255 255 255)
+  instant = _cp18
+  mut _cel19 = GLabel.render_GLabel _cp18
+  if _cp18.visible
+    _cel19.id = "instant"
+    _cel19.anchors_center_in = "parent"
+  mut _cp20 = GLabel.default_GLabel_props
+  _cp20.m = props.m
+  _cp20.text = (if (not (quality props modelData).is_empty) == true then (quality props modelData) else "Unknown quality")
+  _cel21 = GLabel.render_GLabel _cp20
+  mut _cp22 = GLabel.default_GLabel_props
+  _cp22.m = props.m
+  _cp22.width = props.width
+  _cp22.text = ((modelData.get "title").to_str)
+  _cp22.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp22.elide = "middle"
+  _cel23 = GLabel.render_GLabel _cp22
+  mut _cp24 = GLabel.default_GLabel_props
+  _cp24.m = props.m
+  _cp24.text = ((((([App.size (modelData.get "size"), (if (((((modelData.get "seeders").to_str) != "") and true)) == true then "👤 ${((modelData.get "seeders").to_str)}" else ""), (modelData.get "indexer")].filter (fn (x) = x))).items).map (fn (_ji) = _ji.to_str)).string.join "   ")
+  _cp24.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+  _cel25 = GLabel.render_GLabel _cp24
+  mut v = (modelData.get "verdict")
+  mut _cp26 = GLabel.default_GLabel_props
+  _cp26.m = props.m
+  _cp26.visible = ((v.is_truthy))
+  _cp26.width = props.width
+  _cp26.wrapMode = true
+  _cp26.elide = "none"
+  _cp26.color = (if ((((v.is_truthy) and ((v.get "rejections").is_truthy)) and ((v.get "rejections").length != 0))) == true then (ui.rgba 255 ((trunc_i32 (0.45 * 255.0)) as i64) ((trunc_i32 (0.45 * 255.0)) as i64) 255) else Theme.fgSecondary)
+  _cp26.text = (if ((not (v.is_truthy))) == true then ("".parse[f64] ?? 0.0) else (("${(([(v.get "quality"), "score ${(_qml_fmt_datetime (((v.get "score").to_f64) as i64))}", ((((((if ((v.get "formats").is_truthy) == true then (v.get "formats") else json.empty_arr))).items).map (fn (_ji) = _ji.to_str)).string.join ", ")].filter (fn (x) = x)).string.join "   ")}${((if ((((v.get "rejections").is_truthy) and ((v.get "rejections").length != 0))) == true then ("\nWouldn't be picked: ${(((((v.get "rejections")).items).map (fn (_ji) = _ji.to_str)).string.join "; ")}") else ""))}").parse[f64] ?? 0.0))
+  _cel27 = GLabel.render_GLabel _cp26
+  mut forTitle = (((App.role == "owner") and ((props.target.to_str) != "")) and (((props.target.get "title_id").to_i64) > 0))
+  mut _cp28 = GButton.default_GButton_props
+  _cp28.m = props.m
+  _cp28.id = "dlButton"
+  _cp28.opacity = (if (props.hovered) == true then 1 else 0)
+  _cp28.iconName = "download|folder-download"
+  _cp28.enabled = (props.busy < 0)
+  _cp28.tip = (if (forTitle) == true then ("Download this release as ${((if ((props.target.get "label").is_truthy) == true then ((props.target.get "label").to_str) else "this title"))}'s file (it replaces what's on the drive)") else "Download it to the drive instead (Premiumize if it has it, else qBittorrent)")
+  _cp28.action = "StreamsPanel:onclicked"
+  dlButton = _cp28
+  mut _cel29 = GButton.render_GButton _cp28
+  if _cp28.visible
+    _cel29.id = "dlButton"
+    _cel29.anchor_right = "parent.right"
+    _cel29.margin_right = 6
+    _cel29.anchor_vcenter = "parent.verticalCenter"
+  mut _cp30 = KineticWheel.default_KineticWheel_props
+  _cp30.m = props.m
+  _cp30.anchors_fill = "list"
+  _cp30.flickable = ""
+  _cp30.notch = 100
+  mut _cel31 = KineticWheel.render_KineticWheel _cp30
+  if _cp30.visible
+    _cel31.anchors_fill = "list"
+  mut _cp32 = GLabel.default_GLabel_props
+  _cp32.m = props.m
+  _cp32.width = props.width
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (not (props.reply.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    mut errs = (if ((props.reply.get "errors").is_truthy) == true then (props.reply.get "errors") else json.empty_arr)
+    mut slow = ((((json.from_array (((errs).items).filter (fn (e) = (((e.at (1)).to_str).starts_with "still searching"))))).items).map (fn (e) = (e.at (0))))
+    mut failed = ((((json.from_array (((errs).items).filter (fn (e) = (not ((((e.at (1)).to_str).starts_with "still searching").is_truthy)))))).items).map (fn (e) = (e.at (0))))
+    if not _qdn1
+      _qres0 = (([(if ((slow.length != 0)) == true then ("Still searching: ${((((slow).items).map (fn (_ji) = _ji.to_str)).string.join ", ")}") else ""), (if ((failed.length != 0)) == true then ("Couldn't search: ${((((failed).items).map (fn (_ji) = _ji.to_str)).string.join ", ")}") else "")].filter (fn (x) = x)).string.join "\n")
+      _qdn1 = true
+    _qres0
+  _cp32.text = _qdo2
+  _cp32.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+  _cp32.wrapMode = true
+  _cp32.elide = "none"
+  _cel33 = GLabel.render_GLabel _cp32
+  mut _cp34 = GButton.default_GButton_props
+  _cp34.m = props.m
+  _cp34.text = "Search Again"
+  _cp34.tint = (_qml_parse_color "${Theme.blue}" ui.color_none)
+  _cp34.tip = "A fresh search (slow sites' releases are in by now)"
+  _cp34.action = "StreamsPanel:onclicked"
+  _cel35 = GButton.render_GButton _cp34
+  mut _cp36 = GLabel.default_GLabel_props
+  _cp36.m = props.m
+  _cp36.anchors_center_in = "list"
+  _cp36.width = ((if (props.width > 0) == true then props.width else 120) - 20)
+  _cp36.visible = ((props.error != "") or (((((props.reply.to_str) != "") and ((props.reply.get "done").is_truthy)) and (props.sources.length == 0))))
+  _cp36.text = (if (not props.error.is_empty) == true then props.error else "No releases found.")
+  _cp36.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp36.horizontalAlignment = "AlignHCenter"
+  _cp36.wrapMode = true
+  _cp36.elide = "none"
+  mut _cel37 = GLabel.render_GLabel _cp36
+  if _cp36.visible
+    _cel37.anchors_center_in = "list"
+  mut _rkids38: Array[ui.El] = [ui.Column id="head" width=props.width spacing=6 children=[ui.Row width=props.width spacing=8 children=[_cel1, _cel3, _cel5], _cel7, _cel9, _cel11], ui.ListView id="list" anchor_top="head.bottom" margin_top=10 anchor_bottom="foot.visible?foot.top:parent.bottom" margin_bottom=8 width=props.width clip=true spacing=4 children=[(if ((props.height > 0)) == true then (ui.Box width=(if (props.width > 0) == true then props.width else 120) height=(if (((props.target.is_truthy) and ((props.target.get "onDrive").is_truthy))) == true then ((if (props.height > 0) == true then props.height else 24) + 4) else 0) children=[ui.Rectangle id="driveRow" width=props.width height=((trunc_i32 ((if ((((trunc_i32 (((((52 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) > (((if (props.height > 0) == true then props.height else 24) + 18) as f64)) == true then (((trunc_i32 (((((52 * Theme.pt)) as f64)) + 0.5)) as i64) as f64) else (((if (props.height > 0) == true then props.height else 24) + 18) as f64)))) as i64) radius=10 bg=(if (props.hovered) == true then (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.35 * 255.0)) as i64)) else (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.22 * 255.0)) as i64))) has_border=true border_width=1 border=(ui.rgba ((trunc_i32 (0.88 * 255.0)) as i64) ((trunc_i32 (0.14 * 255.0)) as i64) ((trunc_i32 (0.25 * 255.0)) as i64) ((trunc_i32 (0.5 * 255.0)) as i64)) children=[ui.MouseArea id="driveHover", ui.MouseArea action="StreamsPanel:ontapped", ui.Column id="driveCol" pos_x=14 width=(((props.width - 28) - (if (props.width > 0) == true then props.width else 120)) - 10) anchor_vcenter="parent.verticalCenter" spacing=2 children=[_cel13, _cel15], _cel17]]) else (ui.Box width=0 height=0)), ui.Rectangle width=(if (props.width > 0) == true then props.width else 120) height=((if (props.height > 0) == true then props.height else 24) + 16) radius=10 bg=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.07 * 255.0)) as i64)) else Theme.card) has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.05 * 255.0)) as i64)) children=[ui.MouseArea id="rowHover", ui.MouseArea action="StreamsPanel:ontapped", ui.Column id="col" pos_x=12 anchor_vcenter="parent.verticalCenter" width=((props.width - 24) - (if (props.width > 0) == true then props.width else 120)) spacing=3 children=[ui.Row spacing=7 children=[(if (((modelData.get "cached").is_truthy)) == true then (ui.Rectangle height=17 width=(instant.implicitWidth + 12) radius=((trunc_i32 (8.5)) as i64) bg=(_qml_parse_color "${Theme.blue}" ui.color_none) anchor_vcenter="parent.verticalCenter" children=[_cel19]) else (ui.Box width=0 height=0)), _cel21], _cel23, _cel25, _cel27], _cel29]], _cel31, (if (((((props.reply.to_str) != "") and ((props.reply.get "done").is_truthy)) and ((((if ((props.reply.get "errors").is_truthy) == true then (props.reply.get "errors") else json.empty_arr)).length > 0)))) == true then (ui.Column id="foot" anchor_bottom="parent.bottom" width=props.width spacing=6 children=[_cel33, _cel35]) else (ui.Box width=0 height=0)), _cel37]
+  for _rk in props.children
+    _rkids38.push _rk
+  return (ui.Box id="sp" action="StreamsPanel:onfileidchanged" children=_rkids38)
+
+pub def render -> ui.El
+  return (render_StreamsPanel default_StreamsPanel_props)

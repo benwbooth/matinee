@@ -30,19 +30,19 @@ pub def routes -> Router[AppState]
   ((((Router.new.route "/api/discover" (get rows)).route "/api/discover/genres" (get genres)).route "/api/discover/search" (get search)).route "/api/discover/row/{key}" (get row_page)).route "/api/discover/open" (axum.post open)
 
 @derive(FromJson)
-struct OpenRequest
-  kind: String
+pub struct OpenRequest
+  pub kind: String
   @serde(default)
-  tmdb_id: Option[i64]
+  pub tmdb_id: Option[i64]
   @serde(default)
-  tvdb_id: Option[i64]
+  pub tvdb_id: Option[i64]
   @serde(default)
-  imdb_id: Option[String]
+  pub imdb_id: Option[String]
 
 ## A Discover title's page: puts it in the catalog unmonitored (nothing is
 ## downloaded; its page then offers Stream and Add) and returns its id.
 ## Grown-ups only: kids ask for things instead.
-def open arg:State[AppState] user:User arg_2:Json[OpenRequest] -> AppResult[Json[i64]]
+pub def open arg:State[AppState] user:User arg_2:Json[OpenRequest] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut r = arg_2.inner
   scrutinee = user.role
@@ -127,9 +127,9 @@ pub def resolve_series_tvdb state:AppState tvdb_in:Option[i64] tmdb_in:Option[i6
     return Ok (found.first.and_then (fn (m) = m.tvdb_id.filter (fn (x) = x > 0)))
   Ok None
 
-const CINEMETA: String = "https://v3-cinemeta.strem.io"
-const TMDB: String = "https://api.themoviedb.org/3"
-const TMDB_IMG: String = "https://image.tmdb.org/t/p"
+pub const CINEMETA: String = "https://v3-cinemeta.strem.io"
+pub const TMDB: String = "https://api.themoviedb.org/3"
+pub const TMDB_IMG: String = "https://image.tmdb.org/t/p"
 ## The rows, in order (key, title).
 pub const ROWS: Array[(String, String)] = [("trending", "Trending"), ("popular_movies", "Popular movies"), ("popular_series", "Popular shows"), ("upcoming_movies", "Coming soon"), ("upcoming_series", "New shows"), ("top_movies", "Top rated movies"), ("top_series", "Top rated shows")]
 ## Genre rows after the main ones: (key, title, movie or series, Cinemeta's
@@ -140,18 +140,18 @@ pub const GENRE_ROWS: Array[(String, String, String, String, i64)] = [("genre_ac
 pub const EROTICA: (String, String) = ("genre_erotica", "Erotica")
 ## TMDB keywords: erotic, erotic movie, erotic film, erotica, erotic
 ## thriller, erotic romance, erotic comedy (TMDB has no erotica genre).
-const EROTICA_KEYWORDS: String = "256466%7C190370%7C343572%7C325693%7C207767%7C298666%7C302868"
+pub const EROTICA_KEYWORDS: String = "256466%7C190370%7C343572%7C325693%7C207767%7C298666%7C302868"
 ## Incognito is on for this grown-up's device.
-def incognito user:User -> bool
+pub def incognito user:User -> bool
   not user.tracked
 
-def is_erotica genre:Option[String] -> bool
+pub def is_erotica genre:Option[String] -> bool
   genre.is_some_and (fn (g:String) = g.eq_ignore_ascii_case EROTICA.1)
 
 ## The rows Discover shows: the main ones as `discover.rows` says (empty =
 ## all), then the genre rows (all of them unless that list names some),
 ## then Erotica while Incognito is on.
-def shown_rows state:AppState incognito:bool -> Array[(String, String)]
+pub def shown_rows state:AppState incognito:bool -> Array[(String, String)]
   mut enabled = state.settings.list "discover.rows"
   helper = fn (k:String)
     enabled.is_empty or (enabled.any (fn (e) = e == k))
@@ -173,13 +173,13 @@ def shown_rows state:AppState incognito:bool -> Array[(String, String)]
     out.push EROTICA
   out
 
-def known_row key:String incognito:bool -> bool
+pub def known_row key:String incognito:bool -> bool
   ((ROWS.any (fn (pair) = pair.0 == key)) or (GENRE_ROWS.any (fn (g) = g.0 == key))) or (incognito and (key == EROTICA.0))
 
 ## TMDB's movie genres aren't the TV ones: the movie ids (`a|b` = either)
 ## for a genre name, if movies have it. TV's combined genres ("Sci-Fi &
 ## Fantasy") are both movie genres, as Seerr shows them.
-def movie_genre_ids name:String -> Option[String]
+pub def movie_genre_ids name:String -> Option[String]
   mut n = name.to_lower
   match_val = match n
     "sci-fi & fantasy" -> "878|14"
@@ -190,7 +190,7 @@ def movie_genre_ids name:String -> Option[String]
   Some match_val
 
 ## TMDB's TV genres aren't the movie ones: the TV id for a genre name, if TV has it.
-def tv_genre_id name:String -> Option[i64]
+pub def tv_genre_id name:String -> Option[i64]
   mut n = name.to_lower
   match_val = match n
     "action" -> 10759
@@ -217,16 +217,16 @@ def tv_genre_id name:String -> Option[i64]
     _ -> return None
   Some match_val
 
-static mut CACHE: Mutex[Dict[String, (i64, json.Json)]] = Mutex.new (Dict {})
-static mut DIRECT: Client = (reqwest.Client.builder.user_agent indexers.USER_AGENT).build.expect "HTTP client"
+pub static mut CACHE: Mutex[Dict[String, (i64, json.Json)]] = Mutex.new (Dict {})
+pub static mut DIRECT: Client = (reqwest.Client.builder.user_agent indexers.USER_AGENT).build.expect "HTTP client"
 ## Catalog addresses being fetched in the background right now.
-static mut REFRESHING: Mutex[Set[String]] = Mutex.new (Set {})
-const FRESH: i64 = 1800 * 1000
+pub static mut REFRESHING: Mutex[Set[String]] = Mutex.new (Set {})
+pub const FRESH: i64 = 1800 * 1000
 ## A catalog, cached: fresh copies straight away; an older copy straight
 ## away too while a new one is fetched in the background (the VPN can take
 ## most of a minute for Cinemeta's 600 KB show catalog when it went through
 ## the VPN; Discover never waits on a fetch). Only the very first fetch waits.
-def fetch state:AppState url:String -> Result[json.Json, String]
+pub def fetch state:AppState url:String -> Result[json.Json, String]
   mut cached = CACHE.with_lock (fn (guard) = guard.get url)
   if let Some((mut at, mut v)) = cached
     if (os_monotonic_ms - at) >= FRESH
@@ -234,7 +234,7 @@ def fetch state:AppState url:String -> Result[json.Json, String]
     return Ok v
   fetch_now state url
 
-def fetch_now state:AppState url:String -> Result[json.Json, String]
+pub def fetch_now state:AppState url:String -> Result[json.Json, String]
   state
   mut v: json.Json = ((((DIRECT.get url).timeout (60 * 1000)).send?).error_for_status?).json?
   lock = CACHE
@@ -249,7 +249,7 @@ def fetch_now state:AppState url:String -> Result[json.Json, String]
   c.insert url (os_monotonic_ms, v)
   Ok v
 
-def refresh_later state:AppState url:String -> ()
+pub def refresh_later state:AppState url:String -> ()
   if not (REFRESHING.with_lock (fn (guard) = guard.insert url))
     return ()
   task = fn ()
@@ -286,13 +286,13 @@ pub def warm state:AppState -> Result[String, String]
       "$n rows ready; $formatted_2"
   Ok branch_val
 
-def tmdb_key state:AppState -> String
+pub def tmdb_key state:AppState -> String
   state.settings.text "tmdb.api_key"
 
-def s v:json.Json k:String -> String
+pub def s v:json.Json k:String -> String
   ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
 
-def from_cinemeta v:json.Json -> DiscoverItem
+pub def from_cinemeta v:json.Json -> DiscoverItem
   mut kind = if ((s v "type") == "series") == true then "series" else "movie"
   call_res = ((s v "releaseInfo").get 0..4).and_then fn (y)
     parsed = y.parse[i64]
@@ -324,8 +324,8 @@ def from_cinemeta v:json.Json -> DiscoverItem
   updated.tmdb_id = call_res_4
   updated
 
-static mut TMDB_GENRES: Dict[i64, String] = Dict { 28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy", 80: "Crime", 99: "Documentary", 18: "Drama", 10751: "Family", 14: "Fantasy", 36: "History", 27: "Horror", 10402: "Music", 9648: "Mystery", 10749: "Romance", 878: "Science Fiction", 53: "Thriller", 10752: "War", 37: "Western", 10759: "Action & Adventure", 10762: "Kids", 10763: "News", 10764: "Reality", 10765: "Sci-Fi & Fantasy", 10766: "Soap", 10767: "Talk", 10768: "War & Politics" }
-def from_tmdb v:json.Json default_kind:String -> Option[DiscoverItem]
+pub static mut TMDB_GENRES: Dict[i64, String] = Dict { 28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy", 80: "Crime", 99: "Documentary", 18: "Drama", 10751: "Family", 14: "Fantasy", 36: "History", 27: "Horror", 10402: "Music", 9648: "Mystery", 10749: "Romance", 878: "Science Fiction", 53: "Thriller", 10752: "War", 37: "Western", 10759: "Action & Adventure", 10762: "Kids", 10763: "News", 10764: "Reality", 10765: "Sci-Fi & Fantasy", 10766: "Soap", 10767: "Talk", 10768: "War & Politics" }
+pub def from_tmdb v:json.Json default_kind:String -> Option[DiscoverItem]
   mut media = ((v.get_opt "media_type").and_then (fn (_jv:json.Json) = _jv.as_str)) ?? default_kind
   mut kind = match media
     "movie" -> "movie"
@@ -357,11 +357,11 @@ def from_tmdb v:json.Json default_kind:String -> Option[DiscoverItem]
 ## Discover's filters (TMDB applies them to its discover lists itself; the
 ## rest are filtered after annotate, see `filtered`).
 @derive(Default)
-struct Filters
+pub struct Filters
   ## Only movies out on digital or disc (shows stay).
-  video: bool
+  pub video: bool
   ## Only what's out already (first release or first episode by today).
-  released: bool
+  pub released: bool
 
 impl Filters
   pub def default -> Filters
@@ -370,7 +370,7 @@ impl Filters
       released: false
   pub def default_val -> Filters = Filters.default
 
-def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters -> Result[Array[DiscoverItem], String]
+pub def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters -> Result[Array[DiscoverItem], String]
   mut tk = tmdb_key state
   mut video = f.video and (not tk.is_empty)
   ts_val = datetime.Utc.now.format "%Y-%m-%d"
@@ -506,10 +506,10 @@ def row_items state:AppState key:String page:i64 genre:Option[String] f:Filters 
   Ok (items.take 50)
 
 ## Library status, requests and blocklist for each item; kids lose blocked ones.
-def annotate state:AppState user:User items:Array[DiscoverItem] -> AppResult[Array[DiscoverItem]]
+pub def annotate state:AppState user:User items:Array[DiscoverItem] -> AppResult[Array[DiscoverItem]]
   annotate_with_wait state user items (3 * 1000)
 
-def annotate_with_wait state:AppState user:User items:Array[DiscoverItem] video_wait_ms:i64 -> AppResult[Array[DiscoverItem]]
+pub def annotate_with_wait state:AppState user:User items:Array[DiscoverItem] video_wait_ms:i64 -> AppResult[Array[DiscoverItem]]
   mut viewer = (family.viewer state user)?
   mut blocked_genres: Array[String] = []
   if viewer.kid
@@ -575,17 +575,17 @@ def annotate_with_wait state:AppState user:User items:Array[DiscoverItem] video_
     out.push it
   Ok out
 
-struct RowOutcome
-  key: String
-  title: String
-  items: Result[Array[DiscoverItem], String]
+pub struct RowOutcome
+  pub key: String
+  pub title: String
+  pub items: Result[Array[DiscoverItem], String]
 
-struct RowBatch
-  done: i64
-  by_idx: Dict[i64, RowOutcome]
+pub struct RowBatch
+  pub done: i64
+  pub by_idx: Dict[i64, RowOutcome]
 
 ## The rows the owner turned on, first page each (plus the person's watchlist).
-def rows arg:State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[Array[DiscoverRow]]]
+pub def rows arg:State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[Array[DiscoverRow]]]
   mut state = arg.inner
   (family.viewer state user)?
   mut f = Filters { video: q.video ?? false, released: q.released ?? false }
@@ -661,29 +661,29 @@ def rows arg:State[AppState] user:User q:Query[FilterQuery] -> AppResult[Json[Ar
   Ok (Json out)
 
 @derive(FromJson)
-struct PageQuery
+pub struct PageQuery
   @serde(default)
-  page: Option[i64]
-  genre: Option[String]
+  pub page: Option[i64]
+  pub genre: Option[String]
   ## Only movies out on digital or disc (shows stay).
   @serde(default)
-  video: Option[bool]
+  pub video: Option[bool]
   ## Only what's out already.
   @serde(default)
-  released: Option[bool]
+  pub released: Option[bool]
 
 @derive(FromJson)
-struct FilterQuery
+pub struct FilterQuery
   @serde(default)
-  video: Option[bool]
+  pub video: Option[bool]
   @serde(default)
-  released: Option[bool]
+  pub released: Option[bool]
 
 ## The filters, after annotate. On video: movies not out on digital or disc
 ## go; shows stay (without a TMDB key nothing is known, so nothing goes).
 ## Released only: anything dated after today goes, and TMDB titles with no
 ## date at all (announced, not out).
-def filtered state:AppState items_in:Array[DiscoverItem] f:Filters -> Array[DiscoverItem]
+pub def filtered state:AppState items_in:Array[DiscoverItem] f:Filters -> Array[DiscoverItem]
   mut items = items_in
   if f.video and (not (tmdb_key state).is_empty)
     items.retain (fn (i) = (i.kind != "movie") or i.on_video)
@@ -699,18 +699,18 @@ def filtered state:AppState items_in:Array[DiscoverItem] f:Filters -> Array[Disc
   items
 
 ## Lookups of TMDB release dates running now, and how many at once.
-static mut VIDEO_LOOKUPS: Mutex[Set[i64]] = Mutex.new (Set {})
-static mut VIDEO_PERMITS: Semaphore = sync.Semaphore.new 8
-struct VideoBatch
-  done: i64
-  found: Dict[i64, String]
+pub static mut VIDEO_LOOKUPS: Mutex[Set[i64]] = Mutex.new (Set {})
+pub static mut VIDEO_PERMITS: Semaphore = sync.Semaphore.new 8
+pub struct VideoBatch
+  pub done: i64
+  pub found: Dict[i64, String]
 
 ## When these movies first came out on digital or disc (tmdb id → date,
 ## possibly a future one), from the cache and else TMDB. A movie with none
 ## known (or only a future date) is asked again after a day; one that's out
 ## never again. Lookups still running after `wait` carry on in the
 ## background and are there next time.
-def video_dates state:AppState ids:Array[i64] wait:i64 -> Dict[i64, String]
+pub def video_dates state:AppState ids:Array[i64] wait:i64 -> Dict[i64, String]
   mut out = Dict {}
   mut tk = tmdb_key state
   if ids.is_empty or tk.is_empty
@@ -778,7 +778,7 @@ def video_dates state:AppState ids:Array[i64] wait:i64 -> Dict[i64, String]
   out
 
 ## One movie's earliest digital (4) or physical (5) release in any country.
-def video_lookup state:AppState tk:String id:i64 -> Result[Option[String], String]
+pub def video_lookup state:AppState tk:String id:i64 -> Result[Option[String], String]
   mut _permit = VIDEO_PERMITS.acquire?
   defer _permit.drop_permit
   mut v: json.Json = ((((DIRECT.get "$TMDB/movie/$id/release_dates?api_key=$tk").timeout (20 * 1000)).send?).error_for_status?).json?
@@ -793,7 +793,7 @@ def video_lookup state:AppState tk:String id:i64 -> Result[Option[String], Strin
   ((((sqlx.query "INSERT INTO video_releases (tmdb_id, released, checked_at) VALUES (?, ?, datetime('now')) ON CONFLICT (tmdb_id) DO UPDATE SET released = excluded.released, checked_at = excluded.checked_at").bind id).bind date).execute state.db)?
   Ok date
 
-def row_page arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[PageQuery] -> AppResult[Json[Array[DiscoverItem]]]
+pub def row_page arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[PageQuery] -> AppResult[Json[Array[DiscoverItem]]]
   mut state = arg.inner
   mut key = arg_2.inner
   if key == "watchlist"
@@ -808,7 +808,7 @@ def row_page arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[P
   mut items = ((row_items state key (if (max_val > max_val_2) == true then max_val else max_val_2) (q.genre.filter (fn (g) = not g.is_empty)) f).map_err (fn (e) = app_error.bad "Couldn't load that list: $e"))?
   Ok (Json (filtered state ((annotate state user items)?) f))
 
-def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
+pub def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
   mut state = arg.inner
   if not (tmdb_key state).is_empty
     mut g: Array[String] = TMDB_GENRES.values.map (fn (s) = "$s")
@@ -831,11 +831,11 @@ def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
   Ok (Json out)
 
 @derive(FromJson)
-struct SearchQuery
-  q: String
+pub struct SearchQuery
+  pub q: String
 
 ## Search movies and shows everywhere (not just the library).
-def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[DiscoverItem]]]
+pub def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[DiscoverItem]]]
   mut state = arg.inner
   mut term = q.q.trim
   if term.length < 2

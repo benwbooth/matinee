@@ -1,0 +1,116 @@
+## Auto-ported QML Singleton `Async` from Async.qml via ben-port v3.
+import ui
+import string
+import json
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub struct AsyncState
+  pub seq: i64
+  pub waiting: Dict[String, String]
+  pub hooked: json.Json
+  pub onError: json.Json
+
+pub static mut _sg_seq: i64 = 0
+pub static mut _sg_set_seq: bool = false
+pub def set_seq v:i64 -> ()
+  _sg_seq = v
+  _sg_set_seq = true
+
+pub def seq -> i64
+  if _sg_set_seq
+    return _sg_seq
+  _sg_seq = 0
+  _sg_set_seq = true
+  return _sg_seq
+
+pub static mut _sg_waiting: Dict[String, String] = Dict {}
+pub static mut _sg_set_waiting: bool = false
+pub def set_waiting v:Dict[String, String] -> ()
+  _sg_waiting = v
+  _sg_set_waiting = true
+
+pub def waiting -> Dict[String, String]
+  if _sg_set_waiting
+    return _sg_waiting
+  _sg_waiting = (Dict {})
+  _sg_set_waiting = true
+  return _sg_waiting
+
+pub static mut _sg_hooked: json.Json = json.null_val
+pub static mut _sg_set_hooked: bool = false
+pub def set_hooked v:json.Json -> ()
+  _sg_hooked = v
+  _sg_set_hooked = true
+
+pub def hooked -> json.Json
+  if _sg_set_hooked
+    return _sg_hooked
+  _sg_hooked = json.empty_arr
+  _sg_set_hooked = true
+  return _sg_hooked
+
+pub static mut _sg_onError: json.Json = json.null_val
+pub static mut _sg_set_onError: bool = false
+pub def set_onError v:json.Json -> ()
+  _sg_onError = v
+  _sg_set_onError = true
+
+pub def onError -> json.Json
+  if _sg_set_onError
+    return _sg_onError
+  _sg_onError = json.null_val
+  _sg_set_onError = true
+  return _sg_onError
+
+pub def call controller:json.Json=json.null_val start:json.Json=json.null_val done:json.Json=json.null_val -> String
+  if (not (controller.is_truthy))
+    return ()
+  if ((str_index_of (_sg_hooked.to_str) (controller.to_str)) < 0)
+    _sg_hooked.push controller
+    ()
+  _sg_seq += 1
+  k = "a${(_sg_seq)}"
+  if (done.is_truthy)
+    _sg_waiting[k] = done
+    _sg_waiting[k]
+  ()
+  return k
+
+pub def reply k:String="" json_arg:String="" -> ()
+  done = (_qml_dict_get _sg_waiting k "")
+  if (done.is_empty)
+    print "matinee async: reply nobody waited for"
+    return ()
+  _ = _sg_waiting.remove k
+  true
+  mut v = ""
+  v = ((json.parse json_arg).to_str)
+  v
+  ()
+
+pub def send m:json.Json=json.null_val method:String="" path:String="" body:String="" done:json.Json=json.null_val failed:json.Json=json.null_val -> String
+  mut _qcb0 = fn (r)
+    if ((r.get "ok").is_truthy)
+      if (done.is_truthy)
+        ()
+    elif (failed.is_truthy)
+      ()
+    elif ((_sg_onError.is_truthy) and (((r.get "status").to_i64) != 401))
+      _sg_onError (r.get "error")
+  return call m (fn (k) = json.null_val) _qcb0
+
+pub def get m:String="" path:String="" done:json.Json=json.null_val failed:json.Json=json.null_val -> String
+  return send (json.from_str m) "GET" path "" done failed
+
+pub def form m:json.Json=json.null_val path:String="" fields:String="" done:json.Json=json.null_val failed:json.Json=json.null_val -> String
+  mut _qcb0 = fn (r)
+    if ((r.get "ok").is_truthy)
+      if (done.is_truthy)
+        ()
+    elif (failed.is_truthy)
+      ()
+    elif ((_sg_onError.is_truthy) and (((r.get "status").to_i64) != 401))
+      _sg_onError (r.get "error")
+  return call m (fn (k) = json.null_val) _qcb0

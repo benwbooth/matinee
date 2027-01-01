@@ -1,0 +1,369 @@
+## Auto-ported from template.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import regex
+from regex import Regex
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## A template value: text, or a list (categories).
+@derive(Debug, Eq)
+pub enum Val
+  Str(String)
+  List(Array[String])
+
+impl Val
+  pub def truthy self -> bool
+    match self
+      Val.Str(mut s) ->
+        ((not s.is_empty) and (s != "false")) and (s != "0")
+      Val.List(mut l) ->
+        not l.is_empty
+
+  pub def text self -> String
+    match self
+      Val.Str(mut s) ->
+        s
+      Val.List(mut l) ->
+        formatted = l.join " "
+        "[$formatted]"
+
+
+## Everything a template can look at.
+@derive(Default, Debug)
+pub struct Vars
+  pub keywords: String
+  pub categories: Array[String]
+  pub config: Dict[String, String]
+  pub result: Dict[String, String]
+  pub query: Dict[String, String]
+  pub year: String
+  ## `.` inside a range.
+  pub dot: Option[String]
+
+impl Vars
+  pub def default -> Vars
+    Vars
+      keywords: ""
+      categories: []
+      config: Dict {}
+      result: Dict {}
+      query: Dict {}
+      year: ""
+      dot: None
+  pub def default_val -> Vars = Vars.default
+
+impl Vars
+  pub def lookup self path:String -> Val
+    match path
+      "." -> Val.Str (self.dot ?? "")
+      ".Keywords" -> Val.Str self.keywords
+      ".Categories" -> Val.List self.categories
+      ".Today.Year" -> Val.Str self.year
+      mut p if p.starts_with ".Config." ->
+        do
+          mut m: Dict[String, String] = self.config
+          mut k: String = p[8:]
+          Val.Str ((m.get k) ?? "")
+      mut p if p.starts_with ".Result." ->
+        do
+          mut m: Dict[String, String] = self.result
+          mut k: String = p[8:]
+          Val.Str ((m.get k) ?? "")
+      mut p if p.starts_with ".Query." ->
+        mut k = p[7:]
+        if k == "Keywords"
+          Val.Str self.keywords
+        else
+          do
+            mut m: Dict[String, String] = self.query
+            mut k: String = k
+            Val.Str ((m.get k) ?? "")
+      _ -> Val.Str ""
+
+
+@derive(Debug, Eq)
+pub enum Tok
+  Text(String)
+  Action(String)
+
+pub def tokenize src:String -> Array[Tok]
+  mut out = []
+  mut rest = src
+  while let Some(i) = rest.find "{{"
+    if i > 0
+      out.push (Tok.Text rest[:i])
+    mut after = rest[i + 2:]
+    let Some(mut j) = after.find "}}" else
+      out.push (Tok.Text rest[i:])
+      return out
+    mut inner = after[:j]
+    text = inner
+    prefix_str = "-"
+    inner = (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None) ?? inner
+    lhs_val = inner
+    suffix_str = "-"
+    inner = (if (lhs_val.ends_with suffix_str) == true then Some lhs_val[0:(lhs_val.length - suffix_str.length)] else None) ?? inner
+    out.push (Tok.Action inner.trim)
+    rest = after[j + 2:]
+  if not rest.is_empty
+    out.push (Tok.Text rest)
+  out
+
+@derive(Debug)
+pub enum Node
+  Text(String)
+  Expr(String)
+  If(Array[(String, Array[Node])], Array[Node])
+  Range(String, Array[Node], Array[Node])
+
+## Parses nodes until an `end`/`else` at this level; returns the nodes and the stopping action.
+pub def parse toks:Array[Tok] inout pos:i64 -> (Array[Node], Option[String])
+  mut nodes = []
+  while pos < toks.length
+    mut t = toks[pos]
+    pos += 1
+    match t
+      Tok.Text(mut s) ->
+        nodes.push (Node.Text s)
+      Tok.Action(mut a) ->
+        mut word = a.split_whitespace.next ?? ""
+        match word
+          "end" ->
+            return (nodes, Some "end")
+          "else" ->
+            return (nodes, Some a)
+          "if" ->
+            mut branches = []
+            mut cond = a[2:].trim
+            mut otherwise = []
+            while true
+              mut (body, stop) = parse toks pos
+              mut matched = false
+              if not matched
+                if (stop.is_some)
+                  mut s = (stop.unwrap)
+                  if (s.starts_with "else if")
+                    matched = true
+                    branches.push (cond, body)
+                    cond = s["else if".length:].trim
+              if not matched
+                if ((stop.is_some) and ((stop.unwrap) == "else"))
+                  matched = true
+                  branches.push (cond, body)
+                  mut (e, _) = parse toks pos
+                  otherwise = e
+                  break
+              if not matched
+                matched = true
+                branches.push (cond, body)
+                break
+            nodes.push (Node.If branches otherwise)
+          "range" ->
+            mut expr = a[5:].trim
+            mut (body, stop) = parse toks pos
+            mut otherwise = if (stop == (Some "else")) == true then (parse toks pos).0 else []
+            nodes.push (Node.Range expr body otherwise)
+          _ ->
+            nodes.push (Node.Expr a)
+  (nodes, None)
+
+## Splits an expression into words, keeping "quoted strings" and (groups) whole.
+pub def words expr:String -> Array[String]
+  mut out = []
+  mut cur = ""
+  mut chars = (_ben_utf8_chars expr).peekable
+  while let Some(c) = chars.next
+    mut matched = false
+    if not matched
+      if (c == "\"")
+        matched = true
+        mut s = "\""
+        while let Some(c) = chars.next
+          if c == "\\"
+            if let Some(mut n) = chars.next
+              match_val = match n
+                "n" -> "\n"
+                "t" -> "\t"
+                _ ->
+                  mut o = n
+                  o
+              s += match_val
+          elif c == "\""
+            break
+          else
+            s += c
+        out.push s
+    if not matched
+      if (c == "(")
+        matched = true
+        mut depth = 1
+        mut s = "("
+        for c in chars.by_ref
+          if c == "("
+            depth += 1
+          if c == ")"
+            depth -= 1
+            if depth == 0
+              break
+          s += c
+        out.push s
+    if not matched
+      mut c = c
+      if (c.is_whitespace)
+        matched = true
+        if not cur.is_empty
+          out.push cur
+    if not matched
+      mut c = c
+      matched = true
+      cur += c
+  if not cur.is_empty
+    out.push cur
+  out
+
+pub def arg w:String v:Vars -> Val
+  text = w
+  prefix_str = "\""
+  if let Some(mut s) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+    Val.Str s
+  else
+    text_2 = w
+    prefix_str_2 = "("
+    if let Some(mut inner) = if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
+      eval inner v
+    elif w.starts_with "."
+      v.lookup w
+    else
+      Val.Str w
+
+pub def eval expr:String v:Vars -> Val
+  mut ws = words expr
+  let Some(mut first) = ws.first else
+    return Val.Str ""
+  mut args: Array[Val] = ws[1:].map (fn (w) = arg w v)
+  match first
+    "and" ->
+      ((args.find (fn (a:Val) = not a.truthy)).or_else (fn () = args.last)) ?? (Val.Str "")
+    "or" ->
+      ((args.find (fn (a:Val) = a.truthy)).or_else (fn () = args.last)) ?? (Val.Str "")
+    "not" -> Val.Str (if (args.first.is_some_and Val.truthy) == true then "" else "true")
+    "eq" ->
+      Val.Str (if ((args.length >= 2) and (args[1:].any (fn (a) = a.text == args[0].text))) == true then "true" else "")
+    "ne" ->
+      Val.Str (if ((args.length >= 2) and (args[0].text != args[1].text)) == true then "true" else "")
+    "join" ->
+      match (args.first, args.get 1)
+        (Some(Val.List(l)), Some(mut sep)) -> Val.Str (l.join sep.text)
+        (Some(mut a), _) -> Val.Str a.text
+        _ -> Val.Str ""
+    "re_replace" ->
+      match (args.first, args.get 1, args.get 2)
+        (Some(mut s), Some(mut re), Some(mut with)) -> Val.Str (re_replace s.text re.text with.text)
+        _ -> Val.Str ""
+    _ if ws.length == 1 -> arg first v
+    _ -> arg first v
+
+## Go-style regex replace: $1 groups, (?i) etc. Bad patterns leave the text alone.
+pub def re_replace s:String pattern:String with:String -> String
+  match Regex.new (dotnet_regex pattern)
+    Ok(mut re) ->
+      re.replace_all s with
+    Err(_) ->
+      s
+
+## .NET regex dialect bits that Rust's regex spells differently.
+pub def dotnet_regex p:String -> String
+  ((p.replace "\\p{IsCJKUnifiedIdeographs}" "\\p{Han}").replace "\\p{IsCyrillic}" "\\p{Cyrillic}").replace "\\p{IsGreek}" "\\p{Greek}"
+
+pub def render_nodes nodes:Array[Node] v:Vars inout out:String -> ()
+  for n in nodes
+    match n
+      Node.Text(mut t) ->
+        out += t
+      Node.Expr(mut e) ->
+        out += (eval e v).text
+      Node.If(mut branches, mut otherwise) ->
+        scrutinee = branches.find (fn (pair) = (eval pair.0 v).truthy)
+        mut matched = false
+        if not matched
+          if (scrutinee.is_some)
+            mut body = ((scrutinee.unwrap)).1
+            matched = true
+            render_nodes body v out
+        if not matched
+          if (scrutinee.is_none)
+            matched = true
+            render_nodes otherwise v out
+      Node.Range(mut expr, mut body, mut otherwise) ->
+        mut items = match eval expr v
+          Val.List(l) -> l
+          Val.Str(s) if s.is_empty -> []
+          Val.Str(s) -> [s]
+          _ -> panic "non-exhaustive match"
+        if items.is_empty
+          render_nodes otherwise v out
+        for it in items
+          mut inner = v
+          inner.dot = Some it
+          render_nodes body inner out
+
+## Renders a template; text without `{{` comes back as is.
+pub def render src:String v:Vars -> String
+  if not (src.contains "{{")
+    return src
+  mut toks = tokenize src
+  mut pos = 0
+  mut (nodes, _) = parse toks pos
+  mut out = ""
+  render_nodes nodes v out
+  out
+
+pub def vars -> Vars
+  mut v = Vars { keywords: "dune 2021", categories: ["200", "207"], config: Dict {}, result: Dict {}, query: Dict {}, year: "2026", dot: None }
+  v.config.insert "apiurl" "apibay.org"
+  v.config.insert "sort" "date"
+  v.config.insert "type" "_desc"
+  v.config.insert "titleOnly" "true"
+  v.result.insert "_id" "42"
+  v
+
+@test
+pub def test_piratebay_path -> ()
+  mut t = "https://{{ .Config.apiurl }}/{{ if .Keywords }}q.php?q={{ .Keywords }}&cat={{ join .Categories \",\" }}{{ else }}precompiled/data_top100_{{ .Config.top100 }}.json{{ end }}"
+  assert_eq (render t vars) "https://apibay.org/q.php?q=dune 2021&cat=200,207"
+  mut v = vars
+  v.keywords = ""
+  v.config.insert "top100" "recent"
+  assert_eq (render t v) "https://apibay.org/precompiled/data_top100_recent.json"
+
+test "piratebay_path"
+  test_piratebay_path
+
+@test
+pub def test_range_and_functions -> ()
+  mut v = vars
+  assert_eq (render "{{ if .Categories }}{{ range .Categories }}f[]={{.}}&{{end}}{{ else }}f[]=-1{{ end }}" v) "f[]=200&f[]=207&"
+  assert_eq (render "{{ re_replace .Config.type \"_\" \"\" }}{{ .Config.sort }}" v) "descdate"
+  assert_eq (render "{{ if and .Config.titleOnly .Keywords }}title:({{ else }}{{ end }}x" v) "title:(x"
+  assert_eq (render "{{ if or .Query.IMDBID .Keywords }}yes{{ else }}no{{ end }}" v) "yes"
+  assert_eq (render "{{ if eq .Config.sort \"date\" }}d{{ else if eq .Config.sort \"size\" }}s{{ else }}o{{ end }}" v) "d"
+  assert_eq (render "details/{{ .Result._id }} {{ .Today.Year }}" v) "details/42 2026"
+
+test "range_and_functions"
+  test_range_and_functions

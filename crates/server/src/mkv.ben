@@ -1,0 +1,418 @@
+## Auto-ported from mkv.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import env
+import path
+import sync
+import process
+import reqwest
+from fs import SeekFrom
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub const SEGMENT: u32 = 0x18538067
+pub const SEEK_HEAD: u32 = 0x114D9B74
+pub const SEEK: u32 = 0x4DBB
+pub const SEEK_ID: u32 = 0x53AB
+pub const SEEK_POSITION: u32 = 0x53AC
+pub const INFO: u32 = 0x1549A966
+pub const TIMECODE_SCALE: u32 = 0x2AD7B1
+pub const TRACKS: u32 = 0x1654AE6B
+pub const TRACK_ENTRY: u32 = 0xAE
+pub const TRACK_NUMBER: u32 = 0xD7
+pub const TRACK_TYPE: u32 = 0x83
+pub const CUES: u32 = 0x1C53BB6B
+pub const CUE_POINT: u32 = 0xBB
+pub const CUE_TIME: u32 = 0xB3
+pub const CUE_TRACK_POSITIONS: u32 = 0xB7
+pub const CUE_TRACK: u32 = 0xF7
+pub const CLUSTER: u32 = 0x1F43B675
+## An element size meaning "unknown" (live-written files).
+pub const UNKNOWN: u64 = 0xffffffffffffffff
+pub def read_id[R] inout r:R -> Option[u32]
+  mut b = [0; 1]
+  (r.read_exact b).ok?
+  mut len = (trunc_i64 b[0].leading_zeros) + 1
+  if len > 4
+    return None
+  mut id = trunc_u32 b[0]
+  for _ in 1..len
+    (r.read_exact b).ok?
+    id = (id << 8) | (trunc_u32 b[0])
+  Some id
+
+pub def read_size[R] inout r:R -> Option[u64]
+  mut b = [0; 1]
+  (r.read_exact b).ok?
+  mut len = (trunc_i64 b[0].leading_zeros) + 1
+  if len > 8
+    return None
+  mut v = (trunc_u64 b[0]) & (0xFF >> len)
+  mut all_ones = v == (trunc_u64 (0xFF >> len))
+  for _ in 1..len
+    (r.read_exact b).ok?
+    v = (v << 8) | (trunc_u64 b[0])
+    all_ones = (all_ones & (b[0] == 0xFF))
+  Some (if (all_ones) == true then UNKNOWN else v)
+
+pub def uint data:Array[u8] -> u64
+  mut acc_2 = 0
+  for b in data
+    mut acc = acc_2
+    acc_2 = (acc << 8) | (trunc_u64 b)
+  acc_2
+
+## The children of an element's body: (id, body).
+pub def children data:Array[u8] -> Array[(u32, Array[u8])]
+  mut out = []
+  mut c = fs.Cursor.new data
+  while (trunc_i64 c.position) < data.length
+    let (Some(mut id), Some(mut size)) = (read_id c, read_size c) else
+      break
+    mut start = trunc_i64 c.position
+    mut r_end = do
+      if size == UNKNOWN
+        data.length
+      else
+        min_val = start + (trunc_i64 size)
+        min_val_2 = data.length
+        if (min_val < min_val_2) == true then min_val else min_val_2
+    out.push (id, data[start:r_end])
+    c.set_position (trunc_u64 r_end)
+  out
+
+## An element's whole body at `pos` (absolute), if it's `want` and not huge.
+pub def body_at[R] inout r:R pos:u64 want:u32 limit:u64 -> Option[Array[u8]]
+  (r.seek (SeekFrom.Start pos)).ok?
+  if ((read_id r)?) != want
+    return None
+  mut size = (read_size r)?
+  if (size == UNKNOWN) or (size > limit)
+    return None
+  mut buf = [0; trunc_i64 size]
+  (r.read_exact buf).ok?
+  Some buf
+
+## The video's keyframe times in seconds, sorted, from the file's Cues.
+## `None` when it isn't Matroska or has no usable index.
+pub def keyframes path:Path -> Option[Array[f64]]
+  keyframes_in ((fs.File.open path).ok?)
+
+## The same from anything seekable: a file, or an HTTP file read in byte
+## ranges (`RangeReader`, for debrid streams).
+pub def keyframes_in[R] inout r:R -> Option[Array[f64]]
+  mut r = r
+  (read_id r)?
+  mut head = (read_size r)?
+  (r.seek (SeekFrom.Current (trunc_i64 head))).ok?
+  if ((read_id r)?) != SEGMENT
+    return None
+  (read_size r)?
+  mut seg = r.stream_position.ok?
+  mut (info, tracks, cues_pos) = (None, None, None)
+  mut pos = seg
+  for _ in 0..64
+    (r.seek (SeekFrom.Start pos)).ok?
+    let Some(mut id) = read_id r else
+      break
+    let Some(mut size) = read_size r else
+      break
+    mut body = r.stream_position.ok?
+    mut matched = false
+    if not matched
+      if (id == CLUSTER)
+        matched = true
+        break
+    if not matched
+      if (id == SEEK_HEAD)
+        if ((size != UNKNOWN) and (size < (4 << 20)))
+          matched = true
+          mut buf = [0; trunc_i64 size]
+          (r.read_exact buf).ok?
+          match id
+            SEEK_HEAD ->
+              for (mut sid, mut s) in children buf
+                if sid != SEEK
+                  continue
+                mut kids = children s
+                mut target = (kids.find (fn (pair) = pair.0 == SEEK_ID)).map (fn (pair) = trunc_u32 (uint pair.1))
+                mut at = (kids.find (fn (pair) = pair.0 == SEEK_POSITION)).map (fn (pair) = uint pair.1)
+                scrutinee = (target, at)
+                mut matched_2 = false
+                if not matched_2
+                  if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == CUES)) and (scrutinee.1.is_some))
+                    mut at = (scrutinee.1.unwrap)
+                    matched_2 = true
+                    cues_pos = Some (seg + at)
+                if not matched_2
+                  if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == INFO)) and (scrutinee.1.is_some))
+                    mut at = (scrutinee.1.unwrap)
+                    if (info.is_none)
+                      matched_2 = true
+                      info = body_at r (seg + at) INFO (1 << 20)
+                if not matched_2
+                  if (((scrutinee.0.is_some) and ((scrutinee.0.unwrap) == TRACKS)) and (scrutinee.1.is_some))
+                    mut at = (scrutinee.1.unwrap)
+                    if (tracks.is_none)
+                      matched_2 = true
+                      tracks = body_at r (seg + at) TRACKS (4 << 20)
+                if not matched_2
+                  matched_2 = true
+                  ()
+            INFO ->
+              info = Some buf
+            _ ->
+              tracks = Some buf
+    if not matched
+      if (id == INFO)
+        if ((size != UNKNOWN) and (size < (4 << 20)))
+          matched = true
+          mut buf = [0; trunc_i64 size]
+          (r.read_exact buf).ok?
+          match id
+            SEEK_HEAD ->
+              for (mut sid, mut s) in children buf
+                if sid != SEEK
+                  continue
+                mut kids = children s
+                mut target = (kids.find (fn (pair) = pair.0 == SEEK_ID)).map (fn (pair) = trunc_u32 (uint pair.1))
+                mut at = (kids.find (fn (pair) = pair.0 == SEEK_POSITION)).map (fn (pair) = uint pair.1)
+                scrutinee_2 = (target, at)
+                mut matched_3 = false
+                if not matched_3
+                  if (((scrutinee_2.0.is_some) and ((scrutinee_2.0.unwrap) == CUES)) and (scrutinee_2.1.is_some))
+                    mut at = (scrutinee_2.1.unwrap)
+                    matched_3 = true
+                    cues_pos = Some (seg + at)
+                if not matched_3
+                  if (((scrutinee_2.0.is_some) and ((scrutinee_2.0.unwrap) == INFO)) and (scrutinee_2.1.is_some))
+                    mut at = (scrutinee_2.1.unwrap)
+                    if (info.is_none)
+                      matched_3 = true
+                      info = body_at r (seg + at) INFO (1 << 20)
+                if not matched_3
+                  if (((scrutinee_2.0.is_some) and ((scrutinee_2.0.unwrap) == TRACKS)) and (scrutinee_2.1.is_some))
+                    mut at = (scrutinee_2.1.unwrap)
+                    if (tracks.is_none)
+                      matched_3 = true
+                      tracks = body_at r (seg + at) TRACKS (4 << 20)
+                if not matched_3
+                  matched_3 = true
+                  ()
+            INFO ->
+              info = Some buf
+            _ ->
+              tracks = Some buf
+    if not matched
+      if (id == TRACKS)
+        if ((size != UNKNOWN) and (size < (4 << 20)))
+          matched = true
+          mut buf = [0; trunc_i64 size]
+          (r.read_exact buf).ok?
+          match id
+            SEEK_HEAD ->
+              for (mut sid, mut s) in children buf
+                if sid != SEEK
+                  continue
+                mut kids = children s
+                mut target = (kids.find (fn (pair) = pair.0 == SEEK_ID)).map (fn (pair) = trunc_u32 (uint pair.1))
+                mut at = (kids.find (fn (pair) = pair.0 == SEEK_POSITION)).map (fn (pair) = uint pair.1)
+                scrutinee_3 = (target, at)
+                mut matched_4 = false
+                if not matched_4
+                  if (((scrutinee_3.0.is_some) and ((scrutinee_3.0.unwrap) == CUES)) and (scrutinee_3.1.is_some))
+                    mut at = (scrutinee_3.1.unwrap)
+                    matched_4 = true
+                    cues_pos = Some (seg + at)
+                if not matched_4
+                  if (((scrutinee_3.0.is_some) and ((scrutinee_3.0.unwrap) == INFO)) and (scrutinee_3.1.is_some))
+                    mut at = (scrutinee_3.1.unwrap)
+                    if (info.is_none)
+                      matched_4 = true
+                      info = body_at r (seg + at) INFO (1 << 20)
+                if not matched_4
+                  if (((scrutinee_3.0.is_some) and ((scrutinee_3.0.unwrap) == TRACKS)) and (scrutinee_3.1.is_some))
+                    mut at = (scrutinee_3.1.unwrap)
+                    if (tracks.is_none)
+                      matched_4 = true
+                      tracks = body_at r (seg + at) TRACKS (4 << 20)
+                if not matched_4
+                  matched_4 = true
+                  ()
+            INFO ->
+              info = Some buf
+            _ ->
+              tracks = Some buf
+    if not matched
+      if (id == CUES)
+        matched = true
+        cues_pos = Some pos
+    if not matched
+      matched = true
+      ()
+    if size == UNKNOWN
+      break
+    pos = body + size
+  call_res = info.and_then fn (i)
+    ((children i).find (fn (pair) = pair.0 == TIMECODE_SCALE)).map (fn (pair) = uint pair.1)
+  mut scale = ((trunc_i64 (call_res ?? 1000000)) as f64) / 1.0e9
+  call_res_2 = ((children (tracks?)).filter (fn (pair) = pair.0 == TRACK_ENTRY)).find_map fn (pair)
+    mut t = pair.1
+    mut kids = children t
+    mut kind = (kids.find (fn (pair) = pair.0 == TRACK_TYPE)).map (fn (pair) = uint pair.1)
+    mut num = (kids.find (fn (pair) = pair.0 == TRACK_NUMBER)).map (fn (pair) = uint pair.1)
+    (if ((kind == (Some 1))) == true then Some num else None).flatten
+  mut video = call_res_2?
+  mut cues = (body_at r (cues_pos?) CUES (64 << 20))?
+  mut times: Array[f64] = ((children cues).filter (fn (pair) = pair.0 == CUE_POINT)).filter_map fn (pair)
+    mut p = pair.1
+    mut kids = children p
+    mut t = ((kids.find (fn (pair) = pair.0 == CUE_TIME)).map (fn (pair) = uint pair.1))?
+    mut for_video = (kids.filter (fn (pair) = pair.0 == CUE_TRACK_POSITIONS)).any fn (pair)
+      mut tp = pair.1
+      (children tp).any (fn ((a, b)) = (a == CUE_TRACK) and ((uint b) == video))
+    if (for_video) == true then Some (((trunc_i64 t) as f64) * scale) else None
+  times.sort_by (fn (a, b) = a.total_cmp b)
+  helper = fn (a, b)
+    abs_val = a - b
+    (if (abs_val < 0) == true then -abs_val else abs_val) < 0.001
+  times.dedup_by fn (a, b)
+    abs_val = a - b
+    (if (abs_val < 0) == true then -abs_val else abs_val) < 0.001
+  if ((times.length >= 2)) == true then Some times else None
+
+## An HTTP file read with Range requests, a block at a time (kept), for
+## reading a remote Matroska file's header and Cues without downloading it.
+## Blocking: call from `spawn_blocking` inside the Tokio runtime.
+pub struct RangeReader
+  pub url: String
+  pub http: Client
+  pub rt: sync.RuntimeHandle
+  pub pos: u64
+  pub blocks: Dict[u64, Array[u8]]
+  ## Requests made; a limit keeps a file without Cues from being read whole.
+  pub requests: i64
+
+pub const BLOCK: u64 = 1 << 20
+impl RangeReader
+  pub def new url:String http:Client rt:sync.RuntimeHandle -> RangeReader
+    RangeReader { url: url, http: http, rt: rt, pos: 0, blocks: Dict {}, requests: 0 }
+
+  pub def block inout self n:u64 -> Result[Array[u8], String]
+    if not (self.blocks.contains_key n)
+      if self.requests >= 24
+        return Err "too many range requests"
+      self.requests += 1
+      mut (r_from, to) = (n * BLOCK, ((n * BLOCK) + BLOCK) - 1)
+      mut req = (self.http.get self.url).r_header reqwest.r_header.RANGE "bytes=$r_from-$to"
+      block_val = do
+        mut r = (req.send?).error_for_status?
+        if (r.status != reqwest.StatusCode.PARTIAL_CONTENT) and (r_from > 0)
+          return Ok []
+        Ok (r.bytes?).to_vec
+      mut bytes = (block_val.map_err (fn (_e) = "$_e"))?
+      mut v = bytes
+      v.truncate (trunc_i64 BLOCK)
+      self.blocks.insert n v
+    Ok self.blocks[n]
+
+
+impl RangeReader
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    mut (n, off) = (self.pos / BLOCK, trunc_i64 (self.pos % BLOCK))
+    mut block = (self.block n)?
+    if off >= block.length
+      return Ok 0
+    min_val = buf.length
+    min_val_2 = block.length - off
+    mut len = if (min_val < min_val_2) == true then min_val else min_val_2
+    buf[:len].copy_from_slice block[off:off + len]
+    self.pos += trunc_u64 len
+    Ok len
+
+impl RangeReader
+  pub def seek inout self to:SeekFrom -> Result[u64, String]
+    match_val = match to
+      SeekFrom.Start(mut p) ->
+        p
+      SeekFrom.Current(mut d) ->
+        opt_val = self.pos.checked_add_signed d
+        (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err "seek before start")?
+      SeekFrom.End(_) -> return Err "no seeking from the end"
+    self.pos = match_val
+    Ok self.pos
+
+@test
+pub def test_vints -> ()
+  assert_eq (read_id [0x1A, 0x45, 0xDF, 0xA3][:]) (Some 0x1A45DFA3)
+  assert_eq (read_size [0x81][:]) (Some 1)
+  assert_eq (read_size [0x40, 0x02][:]) (Some 2)
+  assert_eq (read_size [0xFF][:]) (Some UNKNOWN)
+
+test "vints"
+  test_vints
+
+@test
+pub def test_not_matroska -> ()
+  mut dir = env.temp_dir.join "mkv-test-${process.id}"
+  (fs.mkdir_p dir).unwrap
+  mut f = dir.join "x.mp4"
+  (fs.write_bytes f [0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]).unwrap
+  assert (keyframes f).is_none
+  fs.remove_dir_all dir
+
+test "not_matroska"
+  test_not_matroska
+
+## MKV_TEST_FILE=/path/to.mkv cargo test -p matinee-server mkv::real_file -- --nocapture
+@test
+pub def test_prints_keyframes -> ()
+  let Ok(mut p) = env.var "MKV_TEST_FILE" else
+    return ()
+  mut t0 = os_monotonic_ms
+  mut k = (keyframes (Path p)).expect "keyframes"
+  min_val = k.length
+  min_val_2 = 12
+  print "${k.length} keyframes in ${os_monotonic_ms - t0}; first ${k[:if (min_val < min_val_2) == true then min_val else min_val_2]}; last ${k.last}"
+
+test "prints_keyframes"
+  test_prints_keyframes
+
+## MATINEE_TEST_MKV_URL=<an .mkv over HTTP> cargo test -p matinee-server range_keyframes -- --ignored
+@test
+pub def test_range_keyframes -> ()
+  url = (env.var "MATINEE_TEST_MKV_URL").expect "MATINEE_TEST_MKV_URL"
+  rt = sync.RuntimeHandle.current
+  mut t0 = os_monotonic_ms
+  task = fn ()
+    mut r = RangeReader.new url reqwest.Client.new rt
+    (keyframes_in r, r.requests)
+  mut (times, requests) = (Ok ((spawn task).join)).unwrap
+  mut times = times.expect "keyframes"
+  print "${times.length} keyframes, last ${_ben_fmt_float times.last.unwrap 1}s, $requests requests, ${os_monotonic_ms - t0}"
+  assert (times.length > 100)
+
+test "range_keyframes"
+  test_range_keyframes

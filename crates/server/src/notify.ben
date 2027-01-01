@@ -31,14 +31,14 @@ from web_push_native import Auth
 from web_push_native import WebPushBuilder
 from web_push_native import Request
 
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -57,7 +57,7 @@ def _ben_utf8_chars s:String -> Array[String]
     out.push s[i:end]
     i = end
   out
-def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
   mut out: Array[String] = []
   mut i: i64 = 0
   while i < xs.length and i < k
@@ -65,18 +65,18 @@ def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
     i += 1
   out
 @derive(FromJson)
-struct Ev
-  id: String
-  event: String
+pub struct Ev
+  pub id: String
+  pub event: String
   @serde(default)
-  message: String
+  pub message: String
 
 
-def http -> Client
+pub def http -> Client
   (reqwest.Client.builder.timeout (15 * 1000)).build.expect "HTTP client"
 
 ## The server's VAPID key pair, made once and kept in the data folder.
-def vapid_keypair state:AppState -> Result[ES256KeyPair, String]
+pub def vapid_keypair state:AppState -> Result[ES256KeyPair, String]
   mut path = state.config.data_dir.join "vapid.key"
   if let Ok(mut saved) = fs.read_text path
     mut bytes = ((Base64UrlUnpadded.decode_vec saved.trim).map_err (fn (e) = "$e"))?
@@ -92,18 +92,18 @@ pub def public_key state:AppState -> Result[String, String]
 
 @derive(Debug, FromJson, Json)
 pub struct Subscription
-  endpoint: String
-  keys: SubscriptionKeys
+  pub endpoint: String
+  pub keys: SubscriptionKeys
   ## "iPhone", "Android"... so people can tell their devices apart.
   @serde(default)
-  label: String
+  pub label: String
 
 @derive(Debug, FromJson, Json)
 pub struct SubscriptionKeys
-  p256dh: String
-  auth: String
+  pub p256dh: String
+  pub auth: String
 
-def builder_for endpoint:String p256dh:String auth:String -> Result[WebPushBuilder, String]
+pub def builder_for endpoint:String p256dh:String auth:String -> Result[WebPushBuilder, String]
   mut key = ((Base64UrlUnpadded.decode_vec p256dh).map_err (fn (e) = "p256dh: $e"))?
   mut auth = ((Base64UrlUnpadded.decode_vec auth).map_err (fn (e) = "auth: $e"))?
   if not (auth.length == 16)
@@ -114,14 +114,14 @@ def builder_for endpoint:String p256dh:String auth:String -> Result[WebPushBuild
 ## What the service worker turns into a notification.
 @derive(Debug, Json, FromJson, Eq, Default)
 pub struct Payload
-  title: String
-  body: String
+  pub title: String
+  pub body: String
   ## Opened when the notification is tapped.
-  url: String
-  tag: Option[String]
-  image: Option[String]
+  pub url: String
+  pub tag: Option[String]
+  pub image: Option[String]
   ## Buttons: the service worker POSTs to the URL (Android shows two).
-  actions: Array[PayloadAction]
+  pub actions: Array[PayloadAction]
 
 impl Payload
   pub def default -> Payload
@@ -136,10 +136,10 @@ impl Payload
 
 @derive(Debug, Json, FromJson, Eq)
 pub struct PayloadAction
-  title: String
-  url: String
+  pub title: String
+  pub url: String
 
-def public_url state:AppState -> String
+pub def public_url state:AppState -> String
   _ben_trim_end_matches (state.settings.text "general.public_url") "/"
 
 ## Web Push for an event, to those of these people who want that event.
@@ -172,7 +172,7 @@ pub def push state:AppState users:Array[i64] payload:Payload -> i64
       LAST_FAILURE.set (Some (datetime.Utc.now, "$e"))
       0
 
-def push_inner state:AppState users:Array[i64] payload:Payload -> Result[i64, String]
+pub def push_inner state:AppState users:Array[i64] payload:Payload -> Result[i64, String]
   if users.is_empty
     return Ok 0
   mut list = (users.map i64.to_string).join ","
@@ -246,7 +246,7 @@ pub def ntfy state:AppState title:String body:String click:Option[String] action
   if let Err(mut e) = req.send.and_then (fn (r) = r.error_for_status)
     log.warn "ntfy failed: $e"
 
-def reply_url state:AppState -> String
+pub def reply_url state:AppState -> String
   mut r = state.settings.text "notify.ntfy_reply_url"
   if r.is_empty
     formatted = _ben_trim_end_matches (state.settings.text "notify.ntfy_url") "/"
@@ -274,7 +274,7 @@ pub def follow_replies state:AppState -> ()
     ()
   spawn task
 
-def follow_once state:AppState -> Result[(), String]
+pub def follow_once state:AppState -> Result[(), String]
   mut since_path = state.config.data_dir.join "ntfy-since"
   mut since = (fs.read_text since_path) ?? "10m"
   mut req = (reqwest.Client.new.get "${reply_url state}/json").query [("since", since.trim)]
@@ -302,11 +302,11 @@ def follow_once state:AppState -> Result[(), String]
       fs.write_text since_path ev.id
   Ok ()
 
-def vapid arg:State[AppState] _user:User -> AppResult[Json[String]]
+pub def vapid arg:State[AppState] _user:User -> AppResult[Json[String]]
   mut state = arg.inner
   Ok (Json ((public_key state)?))
 
-def subscribe arg:State[AppState] user:User arg_2:Json[Subscription] -> AppResult[StatusCode]
+pub def subscribe arg:State[AppState] user:User arg_2:Json[Subscription] -> AppResult[StatusCode]
   mut state = arg.inner
   mut sub = arg_2.inner
   if not (sub.endpoint.starts_with "https://")
@@ -315,18 +315,18 @@ def subscribe arg:State[AppState] user:User arg_2:Json[Subscription] -> AppResul
   ((((((((sqlx.query "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at, label) VALUES (?, ?, ?, ?, ?, ?)\n         ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label").bind user.id).bind sub.endpoint).bind sub.keys.p256dh).bind sub.keys.auth).bind family.now_text).bind ((_ben_arr_take_str (_ben_utf8_chars sub.label) (40 as i64)).string.join "")).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def devices arg:State[AppState] user:User -> AppResult[Json[Array[matinee_core.PushDevice]]]
+pub def devices arg:State[AppState] user:User -> AppResult[Json[Array[matinee_core.PushDevice]]]
   mut state = arg.inner
   mut rows: Array[(i64, String, String)] = (((sqlx.query_as "SELECT id, label, created_at FROM push_subscriptions WHERE user_id = ? ORDER BY id").bind user.id).fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_text 1, _row.get_text 2)))?
   Ok (Json (rows.map (fn (pair) = matinee_core.PushDevice { id: pair.0, label: if (pair.1.is_empty) == true then "A browser" else pair.1, created_at: pair.2 })))
 
-def remove_device arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove_device arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2._0
   ((((sqlx.query "DELETE FROM push_subscriptions WHERE id = ? AND user_id = ?").bind id).bind user.id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def get_prefs arg:State[AppState] user:User -> AppResult[Json[matinee_core.NotifyPrefs]]
+pub def get_prefs arg:State[AppState] user:User -> AppResult[Json[matinee_core.NotifyPrefs]]
   mut state = arg.inner
   mut saved: Option[String] = (((sqlx.query_scalar "SELECT notify_events FROM user_rules WHERE user_id = ? AND notify_events IS NOT NULL").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
   helper = fn ()
@@ -334,7 +334,7 @@ def get_prefs arg:State[AppState] user:User -> AppResult[Json[matinee_core.Notif
   mut events = (saved.and_then (fn (s:String) = (json.try_parse s).ok)) ?? (matinee_core.NOTIFY_EVENTS.map (fn (pair) = "${pair.0}"))
   Ok (Json (matinee_core.NotifyPrefs { events: events }))
 
-def put_prefs arg:State[AppState] user:User arg_2:Json[matinee_core.NotifyPrefs] -> AppResult[StatusCode]
+pub def put_prefs arg:State[AppState] user:User arg_2:Json[matinee_core.NotifyPrefs] -> AppResult[StatusCode]
   mut state = arg.inner
   mut p = arg_2.inner
   mut events: Array[String] = p.events.filter fn (e)
@@ -342,7 +342,7 @@ def put_prefs arg:State[AppState] user:User arg_2:Json[matinee_core.NotifyPrefs]
   ((((sqlx.query "INSERT INTO user_rules (user_id, notify_events) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET notify_events = excluded.notify_events").bind user.id).bind (((Ok ("[" + ((events).map json.quote).string.join "," + "]")).map_err (fn (_e) = error.anyhow "$_e"))?)).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
-def test arg:State[AppState] user:User -> AppResult[Json[i64]]
+pub def test arg:State[AppState] user:User -> AppResult[Json[i64]]
   mut state = arg.inner
   mut n = push state [user.id] (Payload { title: "Matinee", body: "Notifications work on this device.", url: "${public_url state}/", tag: None, image: None, actions: [] })
   Ok (Json n)

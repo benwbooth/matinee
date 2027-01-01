@@ -1,0 +1,123 @@
+## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import path
+import process
+import api
+import bridge
+import mpv
+import session
+
+## Matinee for the desktop: browse the home media library and play it with
+## mpv (direct play of every file, Auto Crop, resume points).
+##
+## matinee-desktop                    open the window
+## matinee-desktop --title ID         open that title (in the running
+## window when there is one: Hearth's
+## Upcoming menu uses this)
+## matinee-desktop --show             bring the running window forward
+## (any start does: one Matinee per
+## person; a second one hands over
+## and quits)
+## matinee-desktop --screenshot FILE  (tests) grab the window and quit;
+## MATINEE_TEST="page=library;wait" runs
+## steps first (qml/Main.qml testSteps)
+##
+## MATINEE_SERVER / MATINEE_TOKEN override the saved server and sign-in
+## (tests); MATINEE_NO_KEYRING keeps the sign-in in a private file.
+def main -> ()
+  mut args: Array[String] = env.args.skip 1
+  mut i = 0
+  while i < args.length
+    scrutinee = args[i]
+    mut matched = false
+    if not matched
+      if (scrutinee == "--screenshot")
+        matched = true
+        if let Some(mut p) = args.get (i + 1)
+          mut abs = (env.current_dir ?? "").join p
+          env.set_var "MATINEE_SCREENSHOT" abs
+        i += 1
+    if not matched
+      if (scrutinee == "--title")
+        matched = true
+        call_res = (args.get (i + 1)).filter fn (a:String)
+          parsed = a.parse[i64]
+          (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").is_ok
+        if let Some(mut id) = call_res
+          env.set_var "MATINEE_OPEN_TITLE" id
+        i += 1
+    if not matched
+      mut a = scrutinee
+      mut cond = (a.starts_with "title=")
+      if cond
+        parsed_2 = a[6:].parse[i64]
+        cond = (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").is_ok
+      if (cond)
+        matched = true
+        env.set_var "MATINEE_OPEN_TITLE" a[6:]
+    if not matched
+      if (scrutinee == "--show")
+        matched = true
+        env.set_var "MATINEE_OPEN_TITLE" "0"
+    if not matched
+      if (scrutinee == "--help")
+        matched = true
+        print "matinee-desktop\n\nBrowse and play your Matinee library. Press F1 in the window for help and shortcuts."
+        return ()
+    if not matched
+      if (scrutinee == "-h")
+        matched = true
+        print "matinee-desktop\n\nBrowse and play your Matinee library. Press F1 in the window for help and shortcuts."
+        return ()
+    if not matched
+      if (scrutinee == "--version")
+        matched = true
+        formatted = env.get "CARGO_PKG_VERSION" ?? "0.1.0"
+        print "matinee-desktop $formatted"
+        return ()
+    if not matched
+      matched = true
+      ()
+    i += 1
+  mut config = ((env.get "XDG_CONFIG_HOME").map (fn (_p) = Path _p)) ?? ((Path ((env.get "HOME") ?? "")).join ".config")
+  if let Ok(mut t) = fs.read_text (config.join "hearth/settings.json")
+    if let Ok(mut v) = json.try_parse t
+      ts_val = v["appearance"]
+      env.set_var "MATINEE_HEARTH" "$ts_val"
+  set_qt_env "QT_QUICK_CONTROLS_STYLE" "Basic"
+  set_qt_env "QSG_RHI_BACKEND" "opengl"
+  mut deployed = deployed_bundle
+  if let Some(mut p) = ((env.get "MATINEE_QT_PLUGINS").filter (fn (_) = not deployed)).filter (fn (p) = (Path p).is_dir)
+    mut old = (env.var "QT_PLUGIN_PATH") ?? ""
+    set_qt_env "QT_PLUGIN_PATH" (if (old.is_empty) == true then "$p" else "$p:$old")
+  matinee_create_app
+  mut r_import = (((env.get "MATINEE_QT_QML").filter (fn (_) = not deployed)).filter (fn (p) = (Path p).exists)) ?? ""
+  mut code = matinee_run "qrc:/qt/qml/Matinee/qml/Main.qml" r_import
+  api.settle (3 * 1000)
+  process.exit code
+
+## True when running from a macdeployqt/windeployqt bundle (qt.conf beside
+## the binary, or in Contents/Resources on macOS).
+pub def deployed_bundle -> bool
+  call_res = env.current_exe.ok.and_then fn (e)
+    (Some (e.parent)).map (fn (d) = d.to_path_buf)
+  let Some(mut dir) = call_res else
+    return false
+  (dir.join "qt.conf").is_file or (dir.join "../Resources/qt.conf").is_file
+
+## Sets an environment variable Qt reads while starting, noting what it was
+## (as `__APP_ORIG_<name>`: empty = unset, else "=value") so the C++ side
+## puts it back once the window is loaded: programs this app starts get the
+## desktop's own.
+pub def set_qt_env name:String value:String -> ()
+  mut note = "__APP_ORIG_$name"
+  if (env.get note).is_none
+    call_res = (env.get name).map fn (v)
+      mut s = "="
+      s.push v
+      s
+    mut was = call_res ?? ""
+    env.set_var note was
+  env.set_var name value

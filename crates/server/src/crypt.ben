@@ -1,0 +1,72 @@
+## Auto-ported from crypt.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import env
+import path
+import process
+import aes_gcm
+import base64ct
+from aes_gcm import OsRng
+from aes_gcm import Aes256Gcm
+from aes_gcm import Key
+from aes_gcm import Nonce
+from base64ct import Base64
+
+pub const PREFIX: String = "enc1:"
+pub static mut CIPHER: Option[Aes256Gcm] = None
+## Loads (or makes) the key. Called once at startup.
+pub def init data_dir:Path -> Result[(), String]
+  mut path = data_dir.join "secret.key"
+  mut key: Array[u8] = match fs.read_bytes path
+    Ok(mut k) if k.length == 32 -> k
+    _ ->
+      mut k = (Aes256Gcm.generate_key OsRng).to_vec
+      (fs.mkdir_p data_dir).ok
+      (fs.write_bytes path k)?
+      (fs.set_permissions path (fs.from_mode 0o600)).ok
+      k
+  CIPHER = Some (Aes256Gcm.new (Key.from_slice key))
+  Ok ()
+  Ok ()
+
+pub def is_sealed v:String -> bool
+  v.starts_with PREFIX
+
+## Encrypts a value (empty and already-sealed values are left as they are).
+pub def seal v:String -> String
+  let Some(mut c) = CIPHER else
+    return v
+  if v.is_empty or (is_sealed v)
+    return v
+  mut nonce = Aes256Gcm.generate_nonce OsRng
+  match c.encrypt nonce v.bytes
+    Ok(mut ct) ->
+      "$PREFIX${Base64.encode_string [nonce.as_slice, ct].concat}"
+    Err(_) ->
+      v
+
+## Decrypts a sealed value; plain values come back unchanged.
+pub def open v:String -> String
+  text = v
+  prefix_str = PREFIX
+  let (Some(mut c), Some(mut b64)) = (CIPHER, if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None) else
+    return v
+  let Ok(mut raw) = Base64.decode_vec b64 else
+    return ""
+  if raw.length < 12
+    return ""
+  mut (nonce, ct) = raw.split_at 12
+  ((c.decrypt (Nonce.from_slice nonce) ct).ok.and_then (fn (p) = (String.from_utf8 p).ok)) ?? ""
+
+@test
+pub def test_round_trip -> ()
+  mut dir = env.temp_dir.join "matinee-crypt-${process.id}"
+  (init dir).unwrap
+  mut s = seal "hunter2"
+  assert ((s.starts_with "enc1:") and (not (s.contains "hunter2")))
+  assert_eq (open s) "hunter2"
+  assert_eq (open "plain") "plain"
+  assert_ne (seal "hunter2") s
+  (fs.remove_dir_all dir).ok
+
+test "round_trip"
+  test_round_trip

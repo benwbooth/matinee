@@ -25,30 +25,30 @@ from sync import Notify
 pub const PROVIDER: String = "premiumize"
 @derive(Debug)
 pub struct Row
-  id: i64
-  provider: String
-  transfer_id: Option[String]
-  folder_id: Option[String]
-  file_id: Option[String]
-  hash: Option[String]
-  name: String
-  src: String
-  category: String
-  dest: String
-  cloud_only: bool
-  state: String
-  paused: bool
-  cloud_progress: f64
-  done_bytes: i64
-  total_bytes: i64
-  files: String
-  error: Option[String]
-  attempts: i64
-  created_at: String
-  cloud_done_at: Option[String]
-  completed_at: Option[String]
-  cleanup_at: Option[String]
-  cleaned: bool
+  pub id: i64
+  pub provider: String
+  pub transfer_id: Option[String]
+  pub folder_id: Option[String]
+  pub file_id: Option[String]
+  pub hash: Option[String]
+  pub name: String
+  pub src: String
+  pub category: String
+  pub dest: String
+  pub cloud_only: bool
+  pub state: String
+  pub paused: bool
+  pub cloud_progress: f64
+  pub done_bytes: i64
+  pub total_bytes: i64
+  pub files: String
+  pub error: Option[String]
+  pub attempts: i64
+  pub created_at: String
+  pub cloud_done_at: Option[String]
+  pub completed_at: Option[String]
+  pub cleanup_at: Option[String]
+  pub cleaned: bool
 
 impl Row
   pub def from_row r:sqlite.Row -> Result[Row, String]
@@ -57,10 +57,10 @@ impl Row
 ## Bytes per second the downloader may use; 0 = unlimited, `PAUSED` = stop.
 pub const PAUSED: u64 = 0xffffffffffffffff
 @derive(Default)
-struct Live
+pub struct Live
   ## Download id → (bytes so far, speed sampler).
-  progress: Dict[i64, (u64, f64, i64, u64)]
-  running: Dict[i64, AbortHandle]
+  pub progress: Dict[i64, (u64, f64, i64, u64)]
+  pub running: Dict[i64, AbortHandle]
 
 impl Live
   pub def default -> Live
@@ -70,13 +70,13 @@ impl Live
   pub def default_val -> Live = Live.default
 
 pub struct Debrid
-  api: Premiumize
-  wake: Notify
-  live: Mutex[Live]
+  pub api: Premiumize
+  pub wake: Notify
+  pub live: Mutex[Live]
   ## Current speed limit (bytes/s), shared by every running download.
-  limit: Mutex[u64]
+  pub limit: Mutex[u64]
   ## Account info cache for health checks.
-  account: Mutex[Option[(i64, Result[Account, String])]]
+  pub account: Mutex[Option[(i64, Result[Account, String])]]
 
 impl Debrid
   pub def new base:String -> Debrid
@@ -106,14 +106,14 @@ impl Debrid
   pub def progress self id:i64 -> Option[(u64, f64)]
     (self.live.get.progress.get id).map (fn ((a, b)) = (a, b))
 
-  def set_progress self id:i64 bytes:u64 speed:f64 now_ms:i64 -> ()
+  pub def set_progress self id:i64 bytes:u64 speed:f64 now_ms:i64 -> ()
     lock = self.live
     mut live = lock.raw_lock
     live.progress.insert id (bytes, speed, now_ms, 0)
     lock.raw_store live
     lock.unlock
 
-  def finish_worker self id:i64 -> ()
+  pub def finish_worker self id:i64 -> ()
     lock = self.live
     mut live = lock.raw_lock
     _ = live.progress.remove id
@@ -160,7 +160,7 @@ pub def safe_rel path:String -> Path
       parts.push part
   Path (parts.join "/")
 
-def filter_files state:AppState files:Array[RemoteFile] -> (Array[RemoteFile], Array[String])
+pub def filter_files state:AppState files:Array[RemoteFile] -> (Array[RemoteFile], Array[String])
   mut re = (regex.Regex.new (state.settings.text "downloads.exclude_regex")).ok
   max_val = state.settings.number "downloads.min_file_mb"
   max_val_2 = 0
@@ -173,7 +173,7 @@ def filter_files state:AppState files:Array[RemoteFile] -> (Array[RemoteFile], A
     not bad
   (kept, skipped)
 
-def set state:AppState id:i64 sql:String binds:Array[json.Json] -> Result[(), String]
+pub def set state:AppState id:i64 sql:String binds:Array[json.Json] -> Result[(), String]
   mut q = sqlx.query sql
   for b in binds
     q = match b
@@ -188,7 +188,7 @@ def set state:AppState id:i64 sql:String binds:Array[json.Json] -> Result[(), St
   ((q.bind id).execute state.db)?
   Ok ()
 
-def r_fail state:AppState row:Row message:String -> Result[(), String]
+pub def r_fail state:AppState row:Row message:String -> Result[(), String]
   (set state row.id "UPDATE debrid_downloads SET state = 'failed', error = ?, cleanup_at = ? WHERE id = ?" [message, datetime.Utc.now.to_rfc3339])?
   mut hash_j199 = match row.hash
     Some(h) -> json.from_str h
@@ -196,7 +196,7 @@ def r_fail state:AppState row:Row message:String -> Result[(), String]
   state.events.emit ((EventInput.new "download.failed" Level.Warning "downloads" "${row.name}: $message").data (json.from_entries [("source", json.from_str PROVIDER), ("id", json.from_i64 row.id), ("hash", hash_j199)]))
   Ok ()
 
-def tick state:AppState -> Result[(), String]
+pub def tick state:AppState -> Result[(), String]
   mut key = key state
   if key.is_empty
     return Ok ()
@@ -224,7 +224,7 @@ def tick state:AppState -> Result[(), String]
       remove_cloud_copy state key row
   Ok ()
 
-def follow_cloud state:AppState key:String row:Row t:Option[Transfer] lifetime:TimeDelta -> Result[(), String]
+pub def follow_cloud state:AppState key:String row:Row t:Option[Transfer] lifetime:TimeDelta -> Result[(), String]
   let Some(mut t) = t else
     return r_fail state row "the transfer disappeared from Premiumize"
   mut age = ((datetime.DateTime.parse_from_rfc3339 row.created_at).map (fn (c) = datetime.Utc.now.signed_duration_since c.to_utc)) ?? (TimeDelta.seconds 0)
@@ -382,11 +382,11 @@ pub def forget_private state:AppState key:String link:String hash:String -> ()
     mut id = entry
     drop_private state key id
 
-def drop_private state:AppState key:String id:i64 -> ()
+pub def drop_private state:AppState key:String id:i64 -> ()
   drop_row state key id true
 
 ## Removes a transfer from Premiumize (its cloud copy too) and from Matinee.
-def drop_row state:AppState key:String id:i64 private_only:bool -> ()
+pub def drop_row state:AppState key:String id:i64 private_only:bool -> ()
   if let Ok(mut rows) = rows state "WHERE id = $id"
     if let Some(mut row) = rows.next
       mut api = state.debrid.api
@@ -433,7 +433,7 @@ pub def sweep_private state:AppState -> String
   else
     "; removed ${ids.length} Incognito transfer(s) from Premiumize"
 
-def remove_cloud_copy state:AppState key:String row:Row -> ()
+pub def remove_cloud_copy state:AppState key:String row:Row -> ()
   mut api = state.debrid.api
   if let Some(mut t) = row.transfer_id
     api.delete_transfer key t
@@ -446,7 +446,7 @@ def remove_cloud_copy state:AppState key:String row:Row -> ()
     state.events.emit ((EventInput.new "download.cloud_removed" Level.Info "downloads" "Removed ${row.name} from Premiumize").data (json.from_entries [("id", json.from_i64 row.id)]))
 
 ## Start downloading a row if a slot is free and it isn't already running.
-def ensure_download state:AppState row:Row -> ()
+pub def ensure_download state:AppState row:Row -> ()
   mut debrid = state.debrid
   if debrid.limit.get == PAUSED
     return ()
@@ -486,7 +486,7 @@ def ensure_download state:AppState row:Row -> ()
   mut handle = spawn task
   live.running.insert id handle.abort_handle
 
-def download state:AppState row:Row -> Result[i64, String]
+pub def download state:AppState row:Row -> Result[i64, String]
   mut files: Array[RemoteFile] = (json.try_parse row.files)?
   mut base = Path row.dest
   mut done_before: u64 = 0
@@ -517,7 +517,7 @@ def download state:AppState row:Row -> Result[i64, String]
   Ok (trunc_i64 done_before)
 
 ## One file, streaming directly to a `.part` file on disk (resuming if present, at the shared speed limit).
-def fetch state:AppState id:i64 file:RemoteFile path:Path before:u64 -> Result[i64, String]
+pub def fetch state:AppState id:i64 file:RemoteFile path:Path before:u64 -> Result[i64, String]
   ext = path.extension
   formatted = ((if (ext.is_empty) == true then None else Some ext).map (fn (e:String) = "$e.")) ?? ""
   mut part = path.with_extension "${formatted}part"
@@ -580,7 +580,7 @@ def fetch state:AppState id:i64 file:RemoteFile path:Path before:u64 -> Result[i
   Ok got
 
 @test
-def test_remote_paths_stay_inside -> ()
+pub def test_remote_paths_stay_inside -> ()
   assert_eq (safe_rel "../../etc/passwd") (Path "etc/passwd")
   assert_eq (safe_rel "/Show/./S01E01.mkv") (Path "Show/S01E01.mkv")
   assert_eq (safe_rel "a\\..\\b") (Path "a/b")

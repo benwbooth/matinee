@@ -32,14 +32,14 @@ from matinee_core import TitleAcquire
 from naming import Naming
 from events import EventInput
 
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
@@ -52,18 +52,18 @@ pub def routes -> Router[AppState]
 @derive(FromJson, Default)
 @serde(default)
 pub struct AddSeries
-  tvdb: i64
-  monitored: Option[bool]
-  profile_id: Option[i64]
+  pub tvdb: i64
+  pub monitored: Option[bool]
+  pub profile_id: Option[i64]
   ## Which episodes to monitor when the show is new here: all, future,
   ## missing, pilot, first, latest or none. `seasons` overrides it.
-  monitor: String
+  pub monitor: String
   ## Monitor exactly these seasons (a request for seasons 1 and 2).
-  seasons: Array[i64]
+  pub seasons: Array[i64]
   ## standard, daily or anime; guessed when left out.
-  series_type: Option[String]
+  pub series_type: Option[String]
   ## Look for what's wanted straight away.
-  search: bool
+  pub search: bool
 
 impl AddSeries
   pub def default -> AddSeries
@@ -77,7 +77,7 @@ impl AddSeries
       search: false
   pub def default_val -> AddSeries = AddSeries.default
 
-def save_details state:AppState id:i64 m:MetaTitle -> Result[(), String]
+pub def save_details state:AppState id:i64 m:MetaTitle -> Result[(), String]
   (((((((((((((((((sqlx.query "UPDATE titles SET title = ?, sort_title = ?, year = COALESCE(?, year), overview = ?, status = ?, certification = ?, runtime = COALESCE(?, runtime),\n            genres = ?, studio = ?, poster = COALESCE(?, poster), fanart = COALESCE(?, fanart), first_aired = ?, last_aired = ?, updated_at = ? WHERE id = ?").bind m.title).bind (_ben_trim_start_matches m.title.to_lower "the ")).bind m.year).bind m.overview).bind m.status).bind m.certification).bind m.runtime).bind ((Ok (m.genres.to_json))?)).bind m.network).bind m.poster).bind m.fanart).bind m.first_aired).bind m.last_aired).bind datetime.Utc.now.to_rfc3339).bind id).execute state.db)?
   for (mut k, mut v) in [("tvdb", m.tvdb_id.map (fn (x) = "$x")), ("tmdb", m.tmdb_id.map (fn (x) = "$x")), ("imdb", m.imdb_id)]
     if let Some(mut v) = v
@@ -90,14 +90,14 @@ def save_details state:AppState id:i64 m:MetaTitle -> Result[(), String]
 
 ## Episodes Skyhook has and Matinee doesn't yet get no file: their id is
 ## the TVDB episode id, or (without one) a negative id that can't collide.
-def episode_key e:matinee_core.MetaEpisode -> i64
+pub def episode_key e:matinee_core.MetaEpisode -> i64
   e.tvdb_id ?? (-((1000000000 + (e.season * 100000)) + e.number))
 
 @derive(Default, Debug, Eq)
 pub struct EpisodeSync
-  added: i64
-  updated: i64
-  removed: i64
+  pub added: i64
+  pub updated: i64
+  pub removed: i64
 
 impl EpisodeSync
   pub def default -> EpisodeSync
@@ -155,7 +155,7 @@ pub def sync_episodes state:AppState id:i64 m:MetaTitle monitor_new:bool -> Resu
   Ok out
 
 ## Which episodes a new show monitors (Sonarr's "Monitor" choice when adding).
-def monitor_for choice:String seasons:Array[i64] e:matinee_core.MetaEpisode all:Array[matinee_core.MetaEpisode] -> bool
+pub def monitor_for choice:String seasons:Array[i64] e:matinee_core.MetaEpisode all:Array[matinee_core.MetaEpisode] -> bool
   mut now = datetime.Utc.now
   ts_val = now.format "%Y-%m-%d"
   mut today = "$ts_val"
@@ -218,7 +218,7 @@ pub def add_series state:AppState req:AddSeries -> Result[i64, String]
     spawn task
   Ok id
 
-def add_api arg:State[AppState] unused:Owner arg_2:Json[AddSeries] -> AppResult[Json[i64]]
+pub def add_api arg:State[AppState] unused:Owner arg_2:Json[AddSeries] -> AppResult[Json[i64]]
   mut state = arg.inner
   mut req = arg_2.inner
   if req.tvdb <= 0
@@ -252,9 +252,9 @@ pub def refresh state:AppState -> Result[String, String]
 
 @derive(FromJson, Default)
 @serde(default)
-struct SeasonUpdate
-  monitored: bool
-  search: Option[bool]
+pub struct SeasonUpdate
+  pub monitored: bool
+  pub search: Option[bool]
 
 impl SeasonUpdate
   pub def default -> SeasonUpdate
@@ -264,7 +264,7 @@ impl SeasonUpdate
   pub def default_val -> SeasonUpdate = SeasonUpdate.default
 
 ## Monitors (or stops monitoring) a whole season.
-def season_api arg:State[AppState] unused:Owner arg_2:axum.AxumPath[(i64, i64)] arg_3:Json[SeasonUpdate] -> AppResult[Json[TitleAcquire]]
+pub def season_api arg:State[AppState] unused:Owner arg_2:axum.AxumPath[(i64, i64)] arg_3:Json[SeasonUpdate] -> AppResult[Json[TitleAcquire]]
   mut state = arg.inner
   mut id = (arg_2.inner).0
   mut season = (arg_2.inner).1

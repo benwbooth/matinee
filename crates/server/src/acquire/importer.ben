@@ -1,0 +1,312 @@
+## Auto-ported from importer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import fs
+import path
+import datetime
+import sqlx
+import regex
+import engine
+import naming
+import quality
+import sports
+import retention
+from catalog import Catalog
+from catalog import Episode
+from engine import Candidate
+from indexers import release
+from datetime import Utc
+from matinee_core import ReleaseDecision
+from naming import Naming
+from sports import SportsNaming
+
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub const VIDEO: Array[String] = ["avi", "divx", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "webm", "wmv"]
+## Never in a real release: a program wearing a video's name.
+pub const DANGEROUS: Array[String] = ["bat", "cmd", "com", "exe", "lnk", "msi", "ps1", "scr", "sh", "vbs"]
+## No unpacker by design: an archive only ever hides one of the above.
+pub const ARCHIVE: Array[String] = ["7z", "arj", "cab", "lzh", "rar", "zip", "zipx"]
+## Why a download can't be imported.
+@derive(Debug, Eq)
+pub enum Problem
+  ## A program among the files: refuse at once.
+  Dangerous(String)
+  ## Nothing to watch (only archives, text, images): refuse at once.
+  NoVideo(String)
+  ## The download folder's drive looks unmounted: never act on it.
+  DeadMount(String)
+  ## Videos, but none for this title's episodes.
+  Unmatched(String)
+  ## What's on disk is as good or better now.
+  NotUpgrade(String)
+  Other(String)
+
+impl Problem
+  ## Refuse straight away (no grace period).
+  pub def immediate self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        Problem.Dangerous(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    if not matched
+      match self
+        Problem.NoVideo(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+  pub def text self -> String
+    match self
+      Problem.Dangerous(mut s) ->
+        "Has a program in it ($s)"
+      Problem.NoVideo(mut s) ->
+        "No video in it ($s)"
+      Problem.DeadMount(mut s) ->
+        "The download drive looks unmounted ($s); waiting"
+      Problem.Unmatched(mut s) ->
+        s
+      Problem.NotUpgrade(mut s) ->
+        s
+      Problem.Other(mut s) ->
+        s
+
+
+## One file to bring in.
+@derive(Debug)
+pub struct Planned
+  pub src: Path
+  pub dest: Path
+  pub title_id: i64
+  pub episode_ids: Array[i64]
+  pub quality: String
+  pub size: u64
+  ## Files on disk it replaces.
+  pub replaces: Array[String]
+  ## Sports: the card part ("Main Card") and its number (pt3).
+  pub part: Option[String]
+  pub part_number: Option[i64]
+
+pub def ext p:Path -> String
+  ext_2 = p.extension
+  ((if (ext_2.is_empty) == true then None else Some ext_2).map (fn (e:String) = e.to_lower)) ?? ""
+
+pub def walk dir:Path inout out:Array[(Path, u64)] -> Result[(), String]
+  if dir.is_file
+    out.push (dir, (dir.metadata?).length)
+    return Ok ()
+  for e in (fs.read_dir dir)?
+    mut e = e?
+    mut p = e.path
+    if e.file_name.starts_with "."
+      continue
+    mut m = e.metadata?
+    if m.is_dir
+      (walk p out)?
+    elif m.is_file
+      out.push (p, m.length)
+  Ok ()
+
+## The janitor's dead-mount guard: the path is missing and so is its parent
+## (or the parent is empty): the drive isn't there, the download may be fine.
+pub def dead_mount path:Path -> bool
+  if path.exists
+    return false
+  match Some (path.parent)
+    Some(mut parent) ->
+      mut cond = (not parent.exists)
+      if not cond
+        call_res = (fs.read_dir parent).map fn (d_in)
+          mut d = d_in
+          d.next.is_none
+        cond = (call_res ?? true)
+      cond
+    None ->
+      true
+
+pub def is_sample p:Path size:u64 largest:u64 -> bool
+  mut name = p.to_lower
+  mut word = (regex.Regex.new r"(^|[^a-z])sample([^a-z]|$)").unwrap
+  ((word.is_match name) and (size < largest)) or ((largest > 0) and ((size * 20) < largest))
+
+pub def episodes_for_file cat:Catalog title_id:i64 file:Path grabbed:Array[i64] only_file:bool -> Array[i64]
+  stem_2 = file.file_stem
+  mut stem = ((if (stem_2.is_empty) == true then None else Some stem_2).map (fn (s:String) = s)) ?? ""
+  mut eps: Array[Episode] = cat.episodes_of title_id
+  mut p = release.parse (stem.replace ["_"] " ")
+  mut ids: Array[i64] = do
+    if let Some(mut s) = p.season
+      if p.episodes.is_empty
+        []
+      else
+        (eps.filter (fn (e:Episode) = (e.season == s) and (p.episodes.contains e.number))).map (fn (e:Episode) = e.id)
+    elif let Some(mut a) = p.absolute
+      (eps.filter (fn (e:Episode) = e.absolute == (Some a))).map (fn (e:Episode) = e.id)
+    else
+      []
+  if ids.is_empty and only_file
+    ids = grabbed.to_vec
+  if not grabbed.is_empty
+    ids.retain (fn (e) = grabbed.contains e)
+  ids
+
+pub def library_root state:AppState kind:String -> String
+  _ben_trim_end_matches (state.settings.text (if (kind == "movie") == true then "naming.movie_root" else "naming.tv_root")) "/"
+
+## Works out what to import from a finished download (nothing is touched).
+pub def plan state:AppState cat:Catalog title_id:i64 grabbed:Array[i64] release_title:String src:Path -> Result[Array[Planned], Problem]
+  if dead_mount src
+    return Err (Problem.DeadMount "${src.display}")
+  if not src.exists
+    return Err (Problem.Other "The download is gone from ${src.display}")
+  let Some(mut t) = cat.titles.get title_id else
+    return Err (Problem.Other "That title is no longer in the library")
+  mut files = []
+  ((walk src files).map_err (fn (e) = Problem.Other "Can't read the download: $e"))?
+  if let Some(entry) = files.find (fn (pair) = DANGEROUS.contains (ext pair.0))
+    mut p = entry.0
+    return Err (Problem.Dangerous (p.file_name ?? ""))
+  mut videos: Array[(Path, u64)] = files.filter (fn (pair) = VIDEO.contains (ext pair.0))
+  if videos.is_empty
+    mut archive = files.any (fn (pair) = ARCHIVE.contains (ext pair.0))
+    branch_val = do
+      if (archive and true)
+        "only an archive"
+      elif files.is_empty
+        "empty"
+      else
+        "no video files"
+    return Err (Problem.NoVideo branch_val)
+  mut largest = (videos.map (fn (pair) = pair.1)).max ?? 0
+  mut videos: Array[(Path, u64)] = videos.filter (fn ((a, b)) = not (is_sample a b largest))
+  mut n = Naming.from_settings state
+  mut rename = state.settings.bool "naming.rename"
+  mut rel = release.parse release_title
+  mut q_release = quality.parse_for release_title (if (t.kind == "movie") == true then "movie" else "series")
+  mut proper = (regex.Regex.new r"(?i)\bPROPER\b").unwrap.is_match release_title
+  mut repack = (regex.Regex.new r"(?i)\b(REPACK|RERIP)\b").unwrap.is_match release_title
+  mut base = t.path_or (library_root state t.kind) n
+  let Some(mut profile) = cat.profile t else
+    return Err (Problem.Other "No quality profile")
+  mut out: Array[Planned] = []
+  mut skipped = []
+  if t.kind == "movie"
+    opt_val = videos.max_by_key (fn (pair) = pair.1)
+    mut (p, size) = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err (Problem.NoVideo "no video files"))?
+    mut q = if (q_release.name == "Unknown") == true then (quality.parse_for p "movie").name else q_release.name
+    mut replaces: Array[String] = (cat.movie_file t.id).map (fn (f) = f.path)
+    if let Some(mut existing) = (cat.movie_file t.id).and_then (fn (f) = cat.file_decision t f t.runtime) and not (is_upgrade cat t profile release_title q size existing)
+      return Err (Problem.NotUpgrade "The movie on disk is as good or better now")
+    mut name = do
+      if (rename and true)
+        mut m = naming.MovieName { title: t.title, year: t.year, quality_full: naming.quality_full q "movie" proper repack, release_group: rel.group, imdb: t.imdb, tmdb: t.tmdb, edition: "" }
+        "${naming.movie_file n m}.${ext p}"
+      else
+        p.file_name ?? ""
+    out.push (Planned { dest: (Path base).join name, src: p, title_id: title_id, episode_ids: [], quality: q, size: size, replaces: replaces, part: None, part_number: None })
+    return Ok out
+  if t.kind == "sports"
+    let Some(mut e) = grabbed.first.and_then (fn (id) = cat.episodes.get id) else
+      return Err (Problem.Unmatched "No event for this download")
+    opt_val_2 = videos.max_by_key (fn (pair) = pair.1)
+    mut (p, size) = (if (opt_val_2.is_some) == true then Ok (opt_val_2.unwrap) else Err (Problem.NoVideo "no video files"))?
+    mut part = sports.part_of_release release_title
+    mut ty = (e.event_type) ?? (sports.event_type e.name)
+    mut part_number = sports.part_number ty part
+    mut q = if (q_release.name == "Unknown") == true then (quality.parse_for p "series").name else q_release.name
+    mut existing = cat.part_file e part
+    call_res = existing.and_then fn (f)
+      cat.file_decision t f (e.runtime.or_else (fn () = t.runtime))
+    if let Some(mut d) = call_res and not (is_upgrade cat t profile release_title q size d)
+      formatted = if (part.is_empty) == true then "event" else part
+      return Err (Problem.NotUpgrade "The $formatted on disk is as good or better now")
+    mut sn = SportsNaming.from_settings state
+    mut name = do
+      if (rename and true)
+        mut n = sports.EventName { league: t.title, season: e.season, episode: e.number, part_number: part_number, event_title: e.name, quality_full: naming.quality_full q "series" proper repack, event_id: e.event_id }
+        "${sports.event_file sn n}.${ext p}"
+      else
+        p.file_name ?? ""
+    out.push (Planned { dest: ((Path base).join (sports.season_folder sn e.season)).join name, src: p, title_id: title_id, episode_ids: [e.id], quality: q, size: size, replaces: existing.map (fn (f) = f.path), part: if ((not part.is_empty)) == true then Some part else None, part_number: part_number })
+    return Ok out
+  mut only_file = videos.length == 1
+  for (mut p, mut size) in videos
+    mut eps = episodes_for_file cat title_id p grabbed only_file
+    if eps.is_empty
+      continue
+    mut file_q = quality.parse_for p "series"
+    mut q = if (q_release.name == "Unknown") == true then file_q.name else q_release.name
+    mut ep_rows: Array[Episode] = eps.filter_map (fn (e) = cat.episodes.get e)
+    ep_rows.sort_by_key (fn (e) = (e.season, e.number))
+    mut existing: Array[(String, ReleaseDecision)] = ep_rows.filter_map (fn (e:Episode) = Some ((cat.episode_path e)?, (cat.episode_file_decision e)?))
+    if existing.any (fn (pair) = not (is_upgrade cat t profile release_title q size pair.1))
+      skipped.push (p.file_name ?? "")
+      continue
+    mut season = (ep_rows.first.map (fn (e:Episode) = e.season)) ?? 1
+    mut name = do
+      if (rename and true)
+        mut e = naming.EpisodeName { series_title: t.title, series_year: t.year, series_type: t.series_type, episodes: ep_rows.map (fn (e:Episode) = (e.season, e.number, e.name, e.air_date, e.absolute)), quality_full: naming.quality_full q "series" proper repack, release_group: rel.group }
+        "${naming.episode_file n e}.${ext p}"
+      else
+        p.file_name ?? ""
+    mut replaces: Array[String] = existing.map (fn (pair) = pair.0)
+    replaces.dedup
+    out.push (Planned { src: p, dest: ((Path base).join (naming.season_folder n season)).join name, title_id: title_id, episode_ids: ep_rows.map (fn (e:Episode) = e.id), quality: q, size: size, replaces: replaces, part: None, part_number: None })
+  if out.is_empty
+    branch_val_2 = do
+      if skipped.is_empty
+        Problem.Unmatched "None of the ${videos.length} video files is for ${t.title}"
+      else
+        formatted_2 = skipped.join ", "
+        Problem.NotUpgrade "What's on disk is as good or better ($formatted_2)"
+    return Err branch_val_2
+  Ok out
+
+pub def is_upgrade cat:Catalog t:Title profile:matinee_core.QualityProfile release_title:String q:String size:u64 existing:ReleaseDecision -> bool
+  mut updated = Candidate.default
+  updated.title = release_title
+  updated.size = size
+  updated.kind = if (t.kind == "movie") == true then "movie" else "series"
+  updated.in_library = true
+  mut c = updated
+  mut d = engine.decide cat.rules profile c None
+  d.quality = q
+  d.rank = engine.rank profile q
+  mut cond = (d.rank > existing.rank)
+  if not cond
+    mut cond_2 = (d.rank == existing.rank)
+    if cond_2
+      max_val = profile.min_upgrade_format_score
+      max_val_2 = 1
+      cond_2 = (d.score >= (existing.score + (if (max_val > max_val_2) == true then max_val else max_val_2)))
+    cond = cond_2
+  cond
+
+## Hardlinks (or copies) the files into place and records them.
+pub def apply state:AppState plans:Array[Planned] release_title:String -> Result[i64, String]
+  mut group = (release.parse release_title).group
+  mut now = datetime.Utc.now.to_rfc3339
+  for p in plans
+    if let Some(mut dir) = Some (p.dest.parent)
+      (fs.mkdir_p dir)?
+    for old in p.replaces
+      if (Path old) != p.src.as_path
+        ((retention.r_discard state old "Replaced by $release_title" false).map_err (fn (e) = "couldn't remove the old file $old: $e"))?
+      (((sqlx.query "UPDATE media_files SET present = 0 WHERE path = ?").bind old).execute state.db)?
+    if p.dest.exists
+      (fs.remove_file p.dest)?
+    if (fs.hard_link p.src p.dest).is_err
+      (fs.copy_file p.src p.dest)?
+    mut dest = p.dest.raw
+    (((((((((((sqlx.query "INSERT INTO media_files (title_id, episode_id, path, size, quality, release_group, added_at, present, part, part_number) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)\n             ON CONFLICT (path) DO UPDATE SET title_id = excluded.title_id, episode_id = excluded.episode_id, size = excluded.size, quality = excluded.quality,\n                release_group = excluded.release_group, added_at = excluded.added_at, present = 1, probe = NULL, duration_secs = NULL, part = excluded.part, part_number = excluded.part_number").bind p.title_id).bind p.episode_ids.first).bind dest).bind (trunc_i64 p.size)).bind p.quality).bind group).bind now).bind p.part).bind p.part_number).execute state.db)?
+    for e in p.episode_ids.filter (fn (_) = p.part.is_none)
+      ((((sqlx.query "UPDATE episodes SET file_path = ? WHERE id = ?").bind dest).bind e).execute state.db)?
+  Ok plans.length

@@ -1,0 +1,350 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import json
+import env
+import sync
+import crypto
+import matinee_core
+import reqwest
+from matinee_core import ClientCaps
+from matinee_core import LoginRequest
+from matinee_core import PlayRequest
+from matinee_core import ProgressReport
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## The session cookie the server sets at sign-in (the web app's too).
+pub const COOKIE: String = "matinee_session"
+@derive(Debug)
+pub enum MatineeError
+  ## No session, or it ended: sign in again.
+  SignIn
+  Offline(message: String)
+  Failed(message: String)
+
+pub def runtime -> Runtime
+  mut RT: Option[Runtime] = None
+  helper = fn ()
+    crypto.tls_default_provider.install_default
+    ((sync.RuntimeBuilder.new_multi_thread.worker_threads 2).thread_name "matinee-client").enable_all.build.expect "tokio runtime"
+  block_val = do
+    crypto.tls_default_provider.install_default
+    ((sync.RuntimeBuilder.new_multi_thread.worker_threads 2).thread_name "matinee-client").enable_all.build.expect "tokio runtime"
+  RT ?? block_val
+
+## "https://host" from whatever was typed ("host", "host:8797/", …); a bare
+## name gets the server's own port.
+pub def normalize_server s:String -> String
+  mut s = _ben_trim_end_matches s.trim "/"
+  if s.is_empty
+    ""
+  elif s.contains "://"
+    s
+  elif s.contains ":"
+    "http://$s"
+  else
+    "http://$s:8797"
+
+## Why a request didn't get through: reqwest's own top line ("error sending
+## request") says nothing, the cause underneath does.
+pub def offline_message e:Error -> String
+  mut causes = []
+  mut src: Option[String] = Error.source e
+  while let Some(s) = src
+    mut t = "$s"
+    if (not t.is_empty) and (not (causes.contains t))
+      causes.push t
+    src = s.source
+  (causes.last) ?? "$e"
+
+## A server's error reply in words (its own message when it sent a short one).
+pub def plain_error status:u16 body:String -> String
+  mut body = body.trim
+  mut text = do
+    if ((body.is_empty or (body.length > 300)) or (body.starts_with "<")) or (body.starts_with "{")
+      call_res = (json.try_parse body).ok.and_then fn (v)
+        ((v.get "error").and_then (fn (e) = e)).map (fn (_s) = "$_s")
+      helper = fn ()
+        match status
+          401 -> "Sign in first."
+          403 -> "This account can't do that."
+          404 -> "Not found."
+          _ -> "The server answered $status."
+      match_val = match status
+        401 -> "Sign in first."
+        403 -> "This account can't do that."
+        404 -> "Not found."
+        _ -> "The server answered $status."
+      call_res ?? match_val
+    else
+      body
+  mut c = _ben_utf8_chars text
+  match c.next
+    Some(mut f) ->
+      (f.to_upper.string.join "") + c
+    None ->
+      text
+
+## What iPhones and iPads play themselves (AVPlayer): H.264, HEVC (with
+## HDR), AAC, AC-3 and E-AC-3 in MP4 or HLS; no Matroska, VP9, Opus or FLAC
+## in video. `max_height` is the screen's (pixels).
+pub def apple_caps max_height:u32 -> ClientCaps
+  ClientCaps { h264: true, hevc: true, av1: false, vp9: false, aac: true, ac3: true, eac3: true, opus: false, flac: false, hdr: true, mkv: false, max_height: max_height, max_bitrate: 0 }
+
+## What to play, for `POST /api/play`.
+@derive(Debug, Default)
+pub struct PlayTarget
+  pub title_id: Option[i64]
+  pub episode_id: Option[i64]
+  pub file_id: Option[i64]
+  ## Seconds in; none = where this person left off.
+  pub start: Option[f64]
+  ## Audio stream (among audio streams).
+  pub audio: Option[u32]
+  pub max_height: u32
+  ## A picture subtitle (PGS, VobSub) to burn into the video (among
+  ## subtitle streams); text ones are drawn by the app.
+  pub burn_subtitle: Option[u32]
+  ## A release to stream from Premiumize instead of a library file.
+  pub source: Option[PlaySource]
+  ## Nothing about this playback is recorded (owners and adults).
+  pub incognito: bool
+  ## Only if Premiumize already has `source`: never fetched or torrented.
+  pub debrid_only: bool
+
+impl PlayTarget
+  pub def default -> PlayTarget
+    PlayTarget
+      title_id: None
+      episode_id: None
+      file_id: None
+      start: None
+      audio: None
+      max_height: 0
+      burn_subtitle: None
+      source: None
+      incognito: false
+      debrid_only: false
+  pub def default_val -> PlayTarget = PlayTarget.default
+
+## A release from an indexer search (`Source` in matinee-core).
+@derive(Debug, Default)
+pub struct PlaySource
+  pub title: String
+  pub magnet: Option[String]
+  pub download: Option[String]
+  pub infohash: Option[String]
+  pub indexer_id: i64
+
+impl PlaySource
+  pub def default -> PlaySource
+    PlaySource
+      title: ""
+      magnet: None
+      download: None
+      infohash: None
+      indexer_id: 0
+  pub def default_val -> PlaySource = PlaySource.default
+
+pub def play_request t:PlayTarget -> PlayRequest
+  mut updated = PlayRequest.default
+  updated.file_id = t.file_id
+  updated.episode_id = t.episode_id
+  updated.title_id = t.title_id
+  updated.start = t.start
+  updated.caps = apple_caps t.max_height
+  updated.audio = t.audio.map (fn (a:u32) = trunc_i64 a)
+  updated.burn_subtitle = t.burn_subtitle.map (fn (s:u32) = trunc_i64 s)
+  updated.vod_hls = true
+  updated.source = t.source.map (fn (s:PlaySource) = matinee_core.SourceRef { title: s.title, magnet: s.magnet, download: s.download, infohash: s.infohash, indexer_id: s.indexer_id })
+  updated.private = t.incognito
+  updated.debrid_only = t.debrid_only
+  updated
+
+## One Matinee server and this device's session on it.
+pub struct MatineeClient
+  pub server: String
+  pub token: Mutex[String]
+  pub http: Client
+
+impl MatineeClient
+  ## `token` is a saved session ("" none).
+  pub def new server:String token:String -> MatineeClient
+    crypto.tls_default_provider.install_default
+    mut http = (((reqwest.Client.builder.connect_timeout (8 * 1000)).timeout (60 * 1000)).user_agent ("matinee-ios/" + (env.get "CARGO_PKG_VERSION" ?? "0.1.0"))).build.expect "http client"
+    MatineeClient { server: normalize_server server, token: Mutex.new token, http: http }
+
+  pub def server self -> String
+    self.server
+
+  ## The session (to keep in the Keychain, and as the cookie the image
+  ## and video loads send).
+  pub def token self -> String
+    self.token.get
+
+  pub def sign_out self -> ()
+    self.token.with_lock (fn (guard) = guard.clear)
+
+  ## Signs in; the session is kept here and returned.
+  pub def login self username:String password:String device:String -> Result[String, MatineeError]
+    mut body = ((Ok ((LoginRequest { username: username, password: password, device: device }).to_json)).map_err (fn (e) = MatineeError.Failed e))?
+    mut (status, cookie, text) = (self.send "POST" "/api/login" (Some (body, "application/json")))?
+    if not ((status >= 200) and (status < 300))
+      return Err (MatineeError.Failed (plain_error status text))
+    mut token = (if (cookie.is_some) == true then Ok (cookie.unwrap) else Err (MatineeError.Failed "The server didn't start a session."))?
+    self.token.set token
+    Ok token
+
+  ## A GET, DELETE or POST to the API (`path` like "/api/library/home");
+  ## `body` is JSON. The reply's JSON ("" for none).
+  pub def call self method:String path:String body:Option[String] -> Result[String, MatineeError]
+    mut (status, cookie, text) = (self.send method path (body.map (fn (b:String) = (b, "application/json"))))?
+    if let Some(mut c) = cookie
+      self.token.set c
+    match status
+      200..=299 -> Ok text
+      401 -> Err MatineeError.SignIn
+      _ -> Err (MatineeError.Failed (plain_error status text))
+
+  ## A form POST (`form` like "hashes=abc&deleteFiles=false"), for
+  ## qBittorrent's API through `/api/qbit/...`. The reply's text.
+  pub def form self path:String form:String -> Result[String, MatineeError]
+    mut (status, _, text) = (self.send "POST" path (Some (form, "application/x-www-form-urlencoded")))?
+    match status
+      200..=299 -> Ok text
+      401 -> Err MatineeError.SignIn
+      _ -> Err (MatineeError.Failed (plain_error status text))
+
+  ## Starts playing (`POST /api/play`): the server's PlayInfo as JSON.
+  pub def play self target:PlayTarget -> Result[String, MatineeError]
+    mut body = ((Ok ((play_request target).to_json)).map_err (fn (e) = MatineeError.Failed e))?
+    self.call "POST" "/api/play" (Some body)
+
+  ## Where this person is in a file (`POST /api/progress`).
+  pub def progress self file_id:i64 position:f64 duration:f64 ended:bool session:Option[String] -> Result[(), MatineeError]
+    mut body = ((Ok ((ProgressReport { file_id: file_id, position: position, duration: duration, ended: ended, session: session }).to_json)).map_err (fn (e) = MatineeError.Failed e))?
+    (self.call "POST" "/api/progress" (Some body)).map (fn (_) = ())
+
+  ## Ends a playing session (the server stops its transcode).
+  pub def stop self session:String -> Result[(), MatineeError]
+    (self.call "DELETE" "/api/play/$session" None).map (fn (_) = ())
+
+  ## An image through the server's resizing cache (needs the session cookie).
+  pub def image_url self src:String width:u32 -> String
+    if src.is_empty
+      return ""
+    mut enc: String = src.bytes.map fn (b)
+      match b
+        65..=90 | 97..=122 | 48..=57 | 45 | 95 | 46 | 126 -> b as String
+        _ -> "%${_ben_fmt_hex (b as i64) 2 true}"
+    max_val = 1
+    "${self.server}/api/img?src=$enc&w=${if (width > max_val) == true then width else max_val}"
+
+  ## A server path ("/api/stream/…") as a full URL.
+  pub def absolute self path:String -> String
+    if path.contains "://"
+      path
+    else
+      "${self.server}$path"
+
+
+impl MatineeClient
+  pub def send self method:String path:String body:Option[(String, String)] -> Result[(u16, Option[String], String), MatineeError]
+    if self.server.is_empty
+      return Err (MatineeError.Failed "No server set.")
+    mut url = "${self.server}$path"
+    mut method = ((reqwest.Method.from_bytes method.bytes).map_err (fn (e) = MatineeError.Failed e))?
+    mut token = self.token
+    mut req = self.http.request method url
+    if not token.is_empty
+      req = req.r_header "Cookie" "$COOKIE=$token"
+    if let Some((mut b, mut ctype)) = body
+      req = (req.r_header "Content-Type" ctype).body b
+    mut fut = do
+      mut resp = (req.send.map_err (fn (e) = MatineeError.Offline (offline_message e)))?
+      mut status = resp.status.as_u16
+      call_res = ((resp.headers.get_all "set-cookie").filter_map (fn (v) = v.to_str.ok)).find_map fn (c)
+        text_2 = ((c.split ";").next?).trim
+        prefix_str = "$COOKIE="
+        (if (text_2.starts_with prefix_str) == true then Some text_2[prefix_str.length:] else None).map (fn (_s) = "$_s")
+      mut cookie = call_res.filter (fn (t) = not t.is_empty)
+      mut text = resp.text ?? ""
+      Ok (status, cookie, text)
+    ((runtime.spawn fut).map_err (fn (e) = MatineeError.Failed e))?
+
+
+@test
+pub def test_servers_typed_loosely -> ()
+  assert_eq (normalize_server "nas") "http://nas:8797"
+  assert_eq (normalize_server "nas:9000/") "http://nas:9000"
+  assert_eq (normalize_server "https://m.example.org/") "https://m.example.org"
+
+test "servers_typed_loosely"
+  test_servers_typed_loosely
+
+@test
+pub def test_apple_devices_never_get_matroska -> ()
+  mut r = play_request (PlayTarget { title_id: Some 3, episode_id: None, file_id: None, start: None, audio: None, max_height: 1206, burn_subtitle: None, source: None, incognito: false, debrid_only: false })
+  assert (((r.caps.h264 and r.caps.hevc) and (not r.caps.mkv)) and (not r.caps.opus))
+  assert_eq r.title_id (Some 3)
+
+test "apple_devices_never_get_matroska"
+  test_apple_devices_never_get_matroska
+
+@test
+pub def test_server_errors_in_words -> ()
+  assert_eq (plain_error 400 "{\"error\":\"that user name and password don't match.\"}") "That user name and password don't match."
+  assert_eq (plain_error 404 "") "Not found."
+
+test "server_errors_in_words"
+  test_server_errors_in_words
+
+@test
+pub def test_image_urls_escape_the_source -> ()
+  mut c = MatineeClient.new "https://m.example.org" ""
+  assert_eq (c.image_url "https://img/a b.jpg" 300) "https://m.example.org/api/img?src=https%3A%2F%2Fimg%2Fa%20b.jpg&w=300"
+
+test "image_urls_escape_the_source"
+  test_image_urls_escape_the_source

@@ -1,0 +1,185 @@
+## Auto-ported from columns.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import format
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+@derive(Eq, Debug)
+pub enum Align
+  Left
+  Right
+
+pub struct Column
+  pub id: String
+  pub label: String
+  pub tip: String
+  pub width: u32
+  pub align: Align
+  pub shown: bool
+
+pub const def col id:String label:String tip:String width:u32 align:Align shown:bool -> Column
+  Column { id: id, label: label, tip: tip, width: width, align: align, shown: shown }
+
+pub const COLUMNS: Array[Column] = [col "priority" "#" "Queue position (when queueing is on)" 44 Align.Right false, col "name" "Name" "Torrent name" 380 Align.Left true, col "size" "Size" "Size of the files selected for download" 90 Align.Right true, col "total_size" "Total size" "Size of every file in the torrent" 90 Align.Right false, col "progress" "Progress" "How much is downloaded" 150 Align.Left true, col "state" "Status" "What it's doing" 140 Align.Left true, col "num_seeds" "Seeds" "Seeds connected (in the swarm)" 80 Align.Right true, col "num_leechs" "Peers" "Peers connected (in the swarm)" 80 Align.Right true, col "dlspeed" "Down" "Download speed" 95 Align.Right true, col "upspeed" "Up" "Upload speed" 95 Align.Right true, col "eta" "ETA" "Time left to finish" 80 Align.Right true, col "ratio" "Ratio" "Uploaded ÷ downloaded" 64 Align.Right true, col "popularity" "Popularity" "Ratio per month seeded" 80 Align.Right false, col "category" "Category" "Category" 110 Align.Left true, col "tags" "Tags" "Tags" 120 Align.Left true, col "added_on" "Added" "When it was added" 150 Align.Left true, col "completion_on" "Completed" "When it finished downloading" 150 Align.Left false, col "tracker" "Tracker" "The tracker currently working" 160 Align.Left false, col "dl_limit" "Down limit" "Download speed limit" 90 Align.Right false, col "up_limit" "Up limit" "Upload speed limit" 90 Align.Right false, col "downloaded" "Downloaded" "Downloaded in total" 95 Align.Right false, col "uploaded" "Uploaded" "Uploaded in total" 95 Align.Right false, col "downloaded_session" "Session down" "Downloaded since qBittorrent started" 100 Align.Right false, col "uploaded_session" "Session up" "Uploaded since qBittorrent started" 100 Align.Right false, col "amount_left" "Remaining" "Still to download" 95 Align.Right false, col "time_active" "Time active" "How long it has been running" 100 Align.Right false, col "seeding_time" "Seeding time" "How long it has seeded" 100 Align.Right false, col "save_path" "Save path" "Where it's saved" 220 Align.Left false, col "download_path" "Incomplete path" "Where it downloads before moving" 220 Align.Left false, col "completed" "Completed size" "Bytes completed" 100 Align.Right false, col "max_ratio" "Ratio limit" "Share ratio limit" 80 Align.Right false, col "seen_complete" "Last seen complete" "Last time a full copy was in the swarm" 150 Align.Left false, col "last_activity" "Last activity" "Last time data moved" 150 Align.Left false, col "availability" "Availability" "Copies of the torrent in the swarm" 90 Align.Right false, col "infohash_v1" "Info hash v1" "SHA-1 info hash" 320 Align.Left false, col "infohash_v2" "Info hash v2" "SHA-256 info hash" 320 Align.Left false, col "reannounce" "Reannounce in" "Time to the next tracker announce" 100 Align.Right false, col "private" "Private" "Private torrent (no DHT/PeX)" 70 Align.Left false]
+pub def column id:String -> Option[Column]
+  COLUMNS.find (fn (c) = c.id == id)
+
+## The text a cell shows.
+pub def text id:String t:T -> String
+  match id
+    "priority" ->
+      match i t "priority"
+        mut p if p > 0 -> "$p"
+        _ -> "*"
+    "name" ->
+      s t "name"
+    "size" ->
+      bytes (f t id)
+    "total_size" ->
+      bytes (f t id)
+    "downloaded" ->
+      bytes (f t id)
+    "uploaded" ->
+      bytes (f t id)
+    "downloaded_session" ->
+      bytes (f t id)
+    "uploaded_session" ->
+      bytes (f t id)
+    "amount_left" ->
+      bytes (f t id)
+    "completed" ->
+      bytes (f t id)
+    "progress" ->
+      percent (f t "progress")
+    "state" ->
+      (state (s t "state")).0
+    "num_seeds" ->
+      formatted = i t "num_seeds"
+      formatted_2 = i t "num_complete"
+      "$formatted ($formatted_2)"
+    "num_leechs" ->
+      formatted_3 = i t "num_leechs"
+      formatted_4 = i t "num_incomplete"
+      "$formatted_3 ($formatted_4)"
+    "dlspeed" ->
+      speed (f t id)
+    "upspeed" ->
+      speed (f t id)
+    "dl_limit" ->
+      limit (f t id)
+    "up_limit" ->
+      limit (f t id)
+    "eta" ->
+      if is_completed t
+        "—"
+      else
+        duration (i t "eta")
+    "ratio" ->
+      ratio (f t id)
+    "popularity" ->
+      ratio (f t id)
+    "max_ratio" ->
+      match f t "max_ratio"
+        mut r if r < 0.0 -> "∞"
+        mut r -> "${_ben_fmt_float r 2}"
+    "category" ->
+      s t "category"
+    "tags" ->
+      (tags t).join ", "
+    "added_on" ->
+      date (i t id)
+    "completion_on" ->
+      date (i t id)
+    "seen_complete" ->
+      date (i t id)
+    "last_activity" ->
+      date (i t id)
+    "tracker" ->
+      host (s t "tracker")
+    "time_active" ->
+      duration (i t id)
+    "seeding_time" ->
+      duration (i t id)
+    "reannounce" ->
+      duration (i t id)
+    "save_path" ->
+      s t id
+    "download_path" ->
+      s t id
+    "infohash_v1" ->
+      s t id
+    "infohash_v2" ->
+      s t id
+    "availability" ->
+      match f t "availability"
+        mut a if a < 0.0 -> "—"
+        mut a -> "${_ben_fmt_float a 3}"
+    "private" ->
+      if (b t "private") == true then "Yes" else "No"
+    _ ->
+      ""
+
+## What a column sorts by.
+@derive(Eq, Ord)
+pub enum Key
+  Num(f64)
+  Text(String)
+
+pub def key id:String t:T -> Key
+  match id
+    "name" ->
+      Key.Text (text id t).to_lower
+    "category" ->
+      Key.Text (text id t).to_lower
+    "tags" ->
+      Key.Text (text id t).to_lower
+    "save_path" ->
+      Key.Text (text id t).to_lower
+    "download_path" ->
+      Key.Text (text id t).to_lower
+    "infohash_v1" ->
+      Key.Text (text id t).to_lower
+    "infohash_v2" ->
+      Key.Text (text id t).to_lower
+    "tracker" ->
+      Key.Text (host (s t "tracker"))
+    "state" ->
+      Key.Text (s t "state")
+    "priority" ->
+      match_val = match i t "priority"
+        mut p if p > 0 -> (trunc_i64 p) as f64
+        _ -> 1.7976931348623157e308
+      Key.Num match_val
+    "num_seeds" ->
+      Key.Num (((f t "num_seeds") * 1.0e6) + (f t "num_complete"))
+    "num_leechs" ->
+      Key.Num (((f t "num_leechs") * 1.0e6) + (f t "num_incomplete"))
+    "eta" ->
+      Key.Num (if (is_completed t) == true then 1.7976931348623157e308 else (f t "eta"))
+    "private" ->
+      Key.Num (if (b t "private") == true then 1.0 else 0.0)
+    _ ->
+      mut other = id
+      Key.Num (f t other)

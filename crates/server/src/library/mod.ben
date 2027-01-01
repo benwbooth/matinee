@@ -20,7 +20,7 @@ from axum import Json
 from axum import Router
 from sqlx import Row
 
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -39,23 +39,23 @@ pub def routes -> Router[AppState]
   (((((Router.new.route "/api/library" (get browse)).route "/api/library/home" (get home)).route "/api/library/genres" (get genres)).route "/api/library/unmatched" (get unmatched)).route "/api/titles/{id}" (get detail)).route "/api/img" (get images.image)
 
 ## The SELECT for cards; `?` = the viewer's user id.
-const CARD: String = "SELECT t.id, t.kind, t.title, t.year, t.poster, t.fanart, t.certification, t.rating,\n    CASE WHEN t.kind = 'movie' THEN (SELECT COUNT(*) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NULL)\n         ELSE (SELECT COUNT(DISTINCT f.episode_id) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NOT NULL) END AS files,\n    CASE WHEN t.kind = 'movie' THEN 1 ELSE (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0) END AS episodes,\n    CASE WHEN t.kind = 'movie' THEN COALESCE((SELECT w.played FROM watch_state w WHERE w.user_id = ?1 AND w.title_id = t.id), 0)\n         ELSE COALESCE((SELECT CAST(COUNT(*) AS REAL) FROM watch_state w JOIN episodes e ON e.id = w.episode_id\n              WHERE w.user_id = ?1 AND e.title_id = t.id AND w.played = 1 AND e.season > 0), 0)\n              / MAX(1, (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0)) END AS watched\n    FROM titles t"
-def card r:SqliteRow -> TitleCard
+pub const CARD: String = "SELECT t.id, t.kind, t.title, t.year, t.poster, t.fanart, t.certification, t.rating,\n    CASE WHEN t.kind = 'movie' THEN (SELECT COUNT(*) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NULL)\n         ELSE (SELECT COUNT(DISTINCT f.episode_id) FROM media_files f WHERE f.title_id = t.id AND f.present = 1 AND f.episode_id IS NOT NULL) END AS files,\n    CASE WHEN t.kind = 'movie' THEN 1 ELSE (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0) END AS episodes,\n    CASE WHEN t.kind = 'movie' THEN COALESCE((SELECT w.played FROM watch_state w WHERE w.user_id = ?1 AND w.title_id = t.id), 0)\n         ELSE COALESCE((SELECT CAST(COUNT(*) AS REAL) FROM watch_state w JOIN episodes e ON e.id = w.episode_id\n              WHERE w.user_id = ?1 AND e.title_id = t.id AND w.played = 1 AND e.season > 0), 0)\n              / MAX(1, (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id AND e.season > 0)) END AS watched\n    FROM titles t"
+pub def card r:SqliteRow -> TitleCard
   TitleCard { id: r.get_int_by "id", kind: r.get_text_by "kind", title: r.get_text_by "title", year: r.get_opt_int_by "year", poster: r.get_opt_text_by "poster", fanart: r.get_opt_text_by "fanart", certification: r.get_text_by "certification", rating: r.get_opt_float_by "rating", files: r.get_int_by "files", episodes: r.get_int_by "episodes", watched: (Ok (r.get_float_by "watched")) ?? 0.0, position: None, subtitle: None, episode_id: None, playable: false, locked: (Ok (r.get_bool_by "locked")) ?? false }
 
 @derive(FromJson)
-struct BrowseQuery
-  kind: Option[String]
-  q: Option[String]
-  genre: Option[String]
-  sort: Option[String]
+pub struct BrowseQuery
+  pub kind: Option[String]
+  pub q: Option[String]
+  pub genre: Option[String]
+  pub sort: Option[String]
   ## Only titles with something on disk.
   @serde(default)
-  on_disk: bool
-  offset: Option[i64]
-  limit: Option[i64]
+  pub on_disk: bool
+  pub offset: Option[i64]
+  pub limit: Option[i64]
 
-def browse arg:State[AppState] user:User arg_2:Query[BrowseQuery] -> AppResult[Json[LibraryPage]]
+pub def browse arg:State[AppState] user:User arg_2:Query[BrowseQuery] -> AppResult[Json[LibraryPage]]
   mut state = arg.inner
   mut q = arg_2.inner
   mut v = (family.viewer state user)?
@@ -103,20 +103,20 @@ def browse arg:State[AppState] user:User arg_2:Query[BrowseQuery] -> AppResult[J
   mut rows = (query.fetch_all state.db)?
   Ok (Json (LibraryPage { items: rows.map card, total: (count.fetch_one_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0)))? }))
 
-def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
+pub def genres arg:State[AppState] user:User -> AppResult[Json[Array[String]]]
   mut state = arg.inner
   (family.viewer state user)?
   Ok (Json (((sqlx.query_scalar "SELECT DISTINCT value FROM titles, json_each(titles.genres) ORDER BY value").fetch_all_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?))
 
 ## Cards matching `filter`, as this viewer may see them (kids: locked ones
 ## only when `with_locked` and their parent shows locked titles).
-def cards_where state:AppState v:Viewer filter:String order:String limit:i64 with_locked:bool -> AppResult[Array[TitleCard]]
+pub def cards_where state:AppState v:Viewer filter:String order:String limit:i64 with_locked:bool -> AppResult[Array[TitleCard]]
   mut locked = v.locked_expr
   mut hide = if (v.kid and (not (with_locked and v.show_locked))) == true then " AND NOT $locked" else ""
   mut sql = "SELECT c.*, $locked AS locked FROM ($CARD) c WHERE $filter$hide ORDER BY $order LIMIT $limit"
   Ok (((((sqlx.query sql).bind v.id).fetch_all state.db)?).map card)
 
-def home arg:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
+pub def home arg:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
   mut state = arg.inner
   mut v = (family.viewer state user)?
   mut uid = user.id
@@ -166,10 +166,10 @@ def home arg:State[AppState] user:User -> AppResult[Json[Array[HomeRow]]]
       rows.push (HomeRow { key: kind, title: label, items: items })
   Ok (Json rows)
 
-def file_info r:SqliteRow -> FileInfo
+pub def file_info r:SqliteRow -> FileInfo
   FileInfo { id: r.get_int_by "id", path: r.get_text_by "path", size: r.get_int_by "size", quality: r.get_text_by "quality", resolution: r.get_text_by "resolution", video_codec: r.get_text_by "video_codec", audio_codec: r.get_text_by "audio_codec", audio_channels: r.get_opt_float_by "audio_channels", hdr: r.get_text_by "hdr", languages: r.get_text_by "languages", subtitles: r.get_text_by "subtitles", duration: r.get_text_by "duration", release_group: r.get_text_by "release_group", present: r.get_bool_by "present" }
 
-def detail arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[TitleDetail]]
+pub def detail arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[TitleDetail]]
   mut state = arg.inner
   mut id = arg_2.inner
   mut v = (family.viewer state user)?
@@ -201,7 +201,7 @@ def detail arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[J
   mut ws = ((((sqlx.query "SELECT played, position, favorite FROM watch_state WHERE user_id = ? AND title_id = ?").bind uid).bind id).fetch_optional state.db)?
   Ok (Json (TitleDetail { card: card, original_title: t.get_opt_text_by "original_title", overview: t.get_text_by "overview", status: t.get_text_by "status", runtime: t.get_int_by "runtime", genres: (json.try_parse (t.get_text_by "genres")) ?? json.null_val, studio: t.get_text_by "studio", first_aired: t.get_opt_text_by "first_aired", last_aired: t.get_opt_text_by "last_aired", release_digital: t.get_opt_text_by "release_digital", release_physical: t.get_opt_text_by "release_physical", in_cinemas: t.get_opt_text_by "in_cinemas", path: t.get_opt_text_by "path", monitored: t.get_bool_by "monitored", monitor_new: t.get_text_by "monitor_new", source: t.get_text_by "source", trailer: t.get_opt_text_by "trailer", ids: ids, episodes: episodes, files: files, credits: credits, collections: collections, played: (ws.map (fn (r) = r.get_bool_by "played")) ?? false, position: (ws.map (fn (r) = r.get_int_by "position")) ?? 0, favorite: (ws.map (fn (r) = r.get_bool_by "favorite")) ?? false }))
 
-def unmatched arg:State[AppState] user:User -> AppResult[Json[Array[UnmatchedFile]]]
+pub def unmatched arg:State[AppState] user:User -> AppResult[Json[Array[UnmatchedFile]]]
   mut state = arg.inner
   if user.role != Role.Owner
     return Err AppError.Forbidden

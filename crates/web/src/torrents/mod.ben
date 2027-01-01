@@ -1,0 +1,1633 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import fs
+import log
+import js_sys
+import web_sys
+import leptos
+import wasm_bindgen
+import regex
+import add
+import columns
+import details
+import dialogs
+import extra
+import format
+import options
+import qapi
+import store
+import api
+import lib
+from lib import ctx
+from columns import COLUMNS
+from columns import Key
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+from store import Store
+from columns import Align
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+## The torrents page: everything qBittorrent's own web UI does, through
+## Matinee's pass-through, laid out for desktop and phone.
+@derive(Eq, Debug)
+pub enum Status
+  All
+  Downloading
+  Seeding
+  Completed
+  Running
+  Stopped
+  Active
+  Inactive
+  Stalled
+  StalledUp
+  StalledDown
+  Checking
+  Moving
+  Errored
+
+impl Status
+  pub def ALL -> Array[Status] = [Status.All, Status.Downloading, Status.Seeding, Status.Completed, Status.Running, Status.Stopped, Status.Active, Status.Inactive, Status.Stalled, Status.StalledUp, Status.StalledDown, Status.Checking, Status.Moving, Status.Errored]
+  pub def label self -> String
+    match self
+      Status.All ->
+        "All"
+      Status.Downloading ->
+        "Downloading"
+      Status.Seeding ->
+        "Seeding"
+      Status.Completed ->
+        "Completed"
+      Status.Running ->
+        "Running"
+      Status.Stopped ->
+        "Stopped"
+      Status.Active ->
+        "Active"
+      Status.Inactive ->
+        "Inactive"
+      Status.Stalled ->
+        "Stalled"
+      Status.StalledUp ->
+        "Stalled uploading"
+      Status.StalledDown ->
+        "Stalled downloading"
+      Status.Checking ->
+        "Checking"
+      Status.Moving ->
+        "Moving"
+      Status.Errored ->
+        "Errored"
+
+  pub def matches self t:T -> bool
+    mut st = s t "state"
+    mut st = st
+    match self
+      Status.All ->
+        true
+      Status.Downloading ->
+        (is_downloading st) and (not (is_stopped st))
+      Status.Seeding ->
+        (st == "uploading") or (st == "forcedUP") or (st == "stalledUP") or (st == "queuedUP") or (st == "checkingUP")
+      Status.Completed ->
+        is_completed t
+      Status.Running ->
+        not (is_stopped st)
+      Status.Stopped ->
+        is_stopped st
+      Status.Active ->
+        is_active t
+      Status.Inactive ->
+        not (is_active t)
+      Status.Stalled ->
+        (st == "stalledUP") or (st == "stalledDL")
+      Status.StalledUp ->
+        st == "stalledUP"
+      Status.StalledDown ->
+        st == "stalledDL"
+      Status.Checking ->
+        (st == "checkingUP") or (st == "checkingDL") or (st == "checkingResumeData")
+      Status.Moving ->
+        st == "moving"
+      Status.Errored ->
+        (st == "error") or (st == "missingFiles")
+
+
+## What a dialog is about.
+@derive(Debug, Eq)
+pub enum Dialog
+  Add(String)
+  Delete(Array[String])
+  Location(Array[String])
+  Rename(String)
+  RenameFiles(String)
+  Comment(Array[String])
+  Category(edit: Option[String], parent: Option[String], assign: Array[String])
+  NewTag(Array[String])
+  Limit(hashes: Array[String], upload: bool)
+  ShareLimits(Array[String])
+  GlobalLimits
+  Columns
+  AddTrackers(String)
+  AddPeers(String)
+
+pub struct Ui
+  pub store: Store
+  pub selected: RwSignal[Set[String]]
+  pub anchor: RwSignal[Option[String]]
+  ## The torrent the detail panel shows.
+  pub focus: RwSignal[Option[String]]
+  pub status: RwSignal[Status]
+  ## None = all; Some("") = uncategorized.
+  pub category: RwSignal[Option[String]]
+  pub tag: RwSignal[Option[String]]
+  ## None = all; Some("") = trackerless; otherwise a host.
+  pub tracker: RwSignal[Option[String]]
+  pub search: RwSignal[String]
+  pub search_field: RwSignal[String]
+  pub regex: RwSignal[bool]
+  pub sort: RwSignal[(String, bool)]
+  ## Shown columns in order, with widths.
+  pub columns: RwSignal[Array[(String, u32)]]
+  pub dialog: RwSignal[Option[Dialog]]
+  pub menu: RwSignal[Option[(f64, f64)]]
+  pub prefs: RwSignal[Option[json.Json]]
+  pub sidebar_open: RwSignal[bool]
+  ## Show only Matinee's own torrents (its categories and grabs); the
+  ## rest of qBittorrent is one switch away.
+  pub mine_only: RwSignal[bool]
+  ## Matinee's categories and hashes (GET /api/downloads/mine).
+  pub mine: RwSignal[Option[(Array[String], Set[String])]]
+
+pub const MINE_KEY: String = "matinee.torrents.mine_only"
+pub const COLUMNS_KEY: String = "matinee.torrents.columns"
+pub const SORT_KEY: String = "matinee.torrents.sort"
+pub def storage -> Option[Storage]
+  (web_sys.window?).local_storage.ok.flatten
+
+## The "Matinee's torrents only" switch, saved per browser (on by default).
+pub def mine_only_saved -> bool
+  (storage.and_then (fn (s:Storage) = (s.get_item MINE_KEY).ok.flatten)) != (Some "false")
+
+pub def save_mine_only on:bool -> ()
+  if let Some(mut s) = storage
+    s.set_item MINE_KEY (if (on) == true then "true" else "false")
+
+## Matinee's categories and torrent hashes (lowercase).
+pub def fetch_mine -> Option[(Array[String], Set[String])]
+  mut v = (api.get[json.Json] "/api/downloads/mine").ok?
+  call_res = ((v.get "categories").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+    a.filter_map fn (c:json.Json)
+      c.as_str.map (fn (_s) = "$_s")
+  mut cats = call_res ?? ""
+  call_res_2 = ((v.get "hashes").and_then (fn (_jv:json.Json) = _jv.as_array)).map fn (a:Array[json.Json])
+    a.filter_map fn (c:json.Json)
+      c.as_str.map (fn (_s:String) = _s.to_lower)
+  mut hashes = call_res_2 ?? ""
+  Some (cats, hashes)
+
+## Is this torrent Matinee's?
+pub def is_mine mine:(Array[String], Set[String]) hash:String category:String -> bool
+  mut (cats, hashes) = mine
+  (hashes.contains hash.to_lower) or (cats.any (fn (c:String) = (category == c) or (category.starts_with "$c/")))
+
+impl Ui
+  pub def new -> Ui
+    helper = fn ()
+      (COLUMNS.filter (fn (c) = c.shown)).map (fn (c) = (c.id, c.width))
+    mut columns = (((storage.and_then (fn (s:Storage) = (s.get_item COLUMNS_KEY).ok.flatten)).and_then (fn (v) = (json.try_parse v).ok)).filter (fn (v) = not v.is_empty)) ?? ((COLUMNS.filter (fn (c) = c.shown)).map (fn (c) = (c.id, c.width)))
+    mut sort = ((storage.and_then (fn (s:Storage) = (s.get_item SORT_KEY).ok.flatten)).and_then (fn (v) = (json.try_parse v).ok)) ?? ("added_on", false)
+    Ui { store: Store.new, selected: leptos.RwSignal.new (Set {}), anchor: leptos.RwSignal.new None, focus: leptos.RwSignal.new None, status: leptos.RwSignal.new Status.All, category: leptos.RwSignal.new None, tag: leptos.RwSignal.new None, tracker: leptos.RwSignal.new None, search: leptos.RwSignal.new "", search_field: leptos.RwSignal.new "name", regex: leptos.RwSignal.new false, sort: leptos.RwSignal.new sort, columns: leptos.RwSignal.new columns, dialog: leptos.RwSignal.new None, menu: leptos.RwSignal.new None, prefs: leptos.RwSignal.new None, sidebar_open: leptos.RwSignal.new false, mine_only: leptos.RwSignal.new mine_only_saved, mine: leptos.RwSignal.new None }
+
+  ## Which torrents are Matinee's (asked again now and then: new grabs).
+  pub def load_mine self -> ()
+    task = fn ()
+      if let Some(mut m) = fetch_mine
+        self.mine.set (Some m)
+        ()
+      else
+        ()
+    spawn task
+
+  pub def set_mine_only self on:bool -> ()
+    self.mine_only.set on
+    save_mine_only on
+
+  pub def save_columns self -> ()
+    if let Some(mut s) = storage
+      s.set_item COLUMNS_KEY ((Ok (self.columns.get_untracked.to_json)) ?? "")
+
+  pub def save_sort self -> ()
+    if let Some(mut s) = storage
+      s.set_item SORT_KEY ((Ok (self.sort.get_untracked.to_json)) ?? "")
+
+  pub def selection self -> Array[String]
+    self.selected.get_untracked
+
+  pub def load_prefs self -> ()
+    task = fn ()
+      if let Ok(mut p) = qapi.get "app/preferences"
+        self.prefs.set (Some p)
+        ()
+      else
+        ()
+    spawn task
+
+  pub def pref_bool self key:String -> bool
+    self.prefs.with_untracked fn (p)
+      ((p.and_then (fn (p) = p.get key)).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+
+  ## Run a torrent action and report errors.
+  pub def act self path:String hashes:Array[String] extra:Array[(String, String)] -> ()
+    mut ctx = ctx
+    task = fn ()
+      mut extra: Array[(String, String)] = extra.map (fn ((a, b)) = (a, b))
+      if let Err(mut e) = qapi.act path hashes extra
+        ctx.r_fail e
+        ()
+      else
+        ()
+    spawn task
+
+  pub def matches_filters self hash:String t:T -> bool
+    if not (self.status.with (fn (st) = st.matches t))
+      return false
+    if self.mine_only.get
+      mut ours = self.mine.with fn (m)
+        match m
+          Some(mut m) ->
+            is_mine m hash (s t "category")
+          None -> true
+      if not ours
+        return false
+    if let Some(mut c) = self.category.get
+      mut tc = s t "category"
+      if c.is_empty
+        if not tc.is_empty
+          return false
+      elif (tc != c) and (not (tc.starts_with "$c/"))
+        return false
+    if let Some(mut tag) = self.tag.get
+      mut tt = tags t
+      if tag.is_empty
+        if not tt.is_empty
+          return false
+      elif not (tt.contains tag)
+        return false
+    if let Some(mut tr) = self.tracker.get
+      mut hosts: Array[String] = self.store.trackers.with fn (m)
+        call_res = m.filter fn (pair)
+          mut hs = pair.1
+          hs.any (fn (h) = h == hash)
+        call_res.map (fn (pair) = host pair.0)
+      if tr.is_empty
+        if not hosts.is_empty
+          return false
+      elif not (hosts.contains tr)
+        return false
+    mut q = self.search.get
+    if not q.is_empty
+      mut field = self.search_field.get
+      mut hay = match field
+        "save_path" -> s t "save_path"
+        "hash" ->
+          formatted = s t "infohash_v1"
+          formatted_2 = s t "infohash_v2"
+          "$hash $formatted $formatted_2"
+        _ -> s t "name"
+      if self.regex.get
+        mut re = js_sys.RegExp.new q "i"
+        if not (re.test hay)
+          return false
+      else
+        mut hay = hay.to_lower
+        if not (q.to_lower.split_whitespace.all (fn (w) = hay.contains w))
+          return false
+    true
+
+  ## The hashes shown, filtered and sorted.
+  pub def visible self -> Memo[Array[String]]
+    leptos.Memo.new fn (_)
+      self.store.tick.track
+      mut (sort, asc) = self.sort.get
+      mut map = self.store.torrents.get
+      mut rows: Array[(String, Key)] = map.filter_map fn ((mut h, mut sig))
+        mut t = sig.get_untracked
+        if ((self.matches_filters h t)) == true then Some (h, columns.key sort t) else None
+      rows.sort_by fn (a, b)
+        mut o = (Some (if (a.1 < b.1) == true then -1 else (if (a.1 > b.1) == true then 1 else 0))) ?? 0
+        if (asc and true)
+          o
+        else
+          o.reverse
+      rows.map (fn (pair) = pair.0)
+
+
+pub def ui -> Ui
+  expect_context
+
+pub def TorrentsPage -> ui.El
+  mut ui = Ui.new
+  provide_context ui
+  ui.store.run
+  ui.load_prefs
+  ui.load_mine
+  mut tick = (set_interval_with_handle (fn () = ui.load_mine) (60 * 1000)).ok
+  on_cleanup fn ()
+    if let Some(mut t) = tick
+      t.clear
+    else
+      ()
+  if let Some(extra.AddRequest(req)) = use_context[extra.AddRequest]
+    leptos.Effect.new fn (_)
+      if let Some(mut link) = req.get
+        ui.dialog.set (Some (Dialog.Add link))
+        req.set None
+        ()
+      else
+        ()
+  mut visible = ui.visible
+  leptos.Effect.new fn (_)
+    mut (dl, ul) = ui.store.server.with (fn (s) = (f s "dl_info_speed", f s "up_info_speed"))
+    if let Some(mut doc) = web_sys.window.and_then (fn (w) = w.document)
+      doc.set_title "[D: ${speed dl}, U: ${speed ul}] Matinee"
+      ()
+    else
+      ()
+  on_cleanup fn ()
+    if let Some(mut doc) = web_sys.window.and_then (fn (w) = w.document)
+      doc.set_title "Matinee"
+      ()
+    else
+      ()
+  leptos.Effect.new fn (_)
+    mut map = ui.store.torrents.get
+    call_res = ui.selected.with_untracked fn (s)
+      s.any (fn (h) = not (map.contains_key h))
+    if (call_res and true)
+      ui.selected.update fn (inout s)
+        s.retain (fn (h) = map.contains_key h)
+    call_res_2 = ui.focus.with_untracked fn (f)
+      f.is_some_and (fn (h) = not (map.contains_key h))
+    if (call_res_2 and true)
+      ui.focus.set None
+      ()
+    else
+      ()
+  mut mobile = fn () = ctx.mobile
+  _on_click35 = fn (_)
+    ui.menu.set None
+  _on_keydown36 = fn (ev) = keyboard ui visible ev
+  call_res_3 = ui.store.error.get.map fn (e)
+    val = "qBittorrent: $e"
+    ui.Column children=[ui.Label text="$val"]
+  ui.Column children=[Toolbar visible=visible, ui.Column children=[Sidebar, ui.Column children=[ui.Label text="$call_res_3", Table visible=visible, ui.focus.get.map (fn (h) = details.Details hash=h)]], StatusBar, ui.menu.get.map (fn ((a, b)) = ContextMenu x=a y=b), ui.dialog.get.map (fn (d) = dialogs.DialogHost dialog=d)]
+
+pub def keyboard ui:Ui visible:Memo[Array[String]] ev:leptos.DomEvent -> ()
+  mut target_is_input = (ev.target.and_then (fn (t) = (wasm_bindgen.JsCast.dyn_into t).ok)).is_some_and fn (e)
+    e.tag_name is "INPUT" | "TEXTAREA" | "SELECT"
+  if target_is_input or ui.dialog.get_untracked.is_some
+    return ()
+  match ev.key
+    "a" if ev.ctrl_key or ev.meta_key ->
+      ev.prevent_default
+      ui.selected.set visible.get_untracked
+    "Delete" ->
+      mut sel = ui.selection
+      if not sel.is_empty
+        ui.dialog.set (Some (Dialog.Delete sel))
+    "Escape" ->
+      ui.menu.set None
+      ui.selected.set (Set {})
+    _ -> ()
+pub def Toolbar visible:Memo[Array[String]] -> ui.El
+  mut ui = ui
+  helper = fn ()
+    ui.selected.with (fn (s) = s.is_empty)
+  helper_2 = fn ()
+    ui.store.server.with (fn (s) = b s "queueing")
+  helper_3 = fn (icon:String, label:String, tip:String, run:fn () -> (), needs_sel:bool)
+    _on_click45 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond = needs_sel
+    if cond
+      cond = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond) action="button:click"
+  _on_click49 = fn (ev)
+    ev.stop_propagation
+    ui.sidebar_open.update fn (inout o)
+      o = not o
+    ()
+  _on_click50 = fn (_)
+    ui.dialog.set (Some (Dialog.Add ""))
+  arg_val = do
+    mut icon: String = "M7 5v14l11-7z"
+    mut label: String = "Start"
+    mut tip: String = "Start the selected torrents"
+    mut run: fn () -> () = fn () = ui.act "torrents/start" ui.selection []
+    mut needs_sel: bool = true
+    _on_click51 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_2 = needs_sel
+    if cond_2
+      cond_2 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_2) action="button:click"
+  arg_val_2 = do
+    mut icon: String = "M7 5h3v14H7zM14 5h3v14h-3z"
+    mut label: String = "Stop"
+    mut tip: String = "Stop the selected torrents"
+    mut run: fn () -> () = fn () = ui.act "torrents/stop" ui.selection []
+    mut needs_sel: bool = true
+    _on_click55 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_3 = needs_sel
+    if cond_3
+      cond_3 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_3) action="button:click"
+  helper_4 = fn ()
+    ui.dialog.set (Some (Dialog.Delete ui.selection))
+  arg_val_3 = do
+    mut icon: String = "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"
+    mut label: String = "Remove"
+    mut tip: String = "Remove the selected torrents"
+    mut run: fn () -> () = helper_4
+    mut needs_sel: bool = true
+    _on_click59 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_4 = needs_sel
+    if cond_4
+      cond_4 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_4) action="button:click"
+  arg_val_4 = do
+    ui.store.server.with (fn (s) = b s "queueing")
+  helper_5 = fn ()
+    arg_val_5 = do
+      mut icon: String = "M12 19V5M5 12l7-7 7 7M5 3h14"
+      mut label: String = ""
+      mut tip: String = "Move to the top of the queue"
+      mut run: fn () -> () = fn () = ui.act "torrents/topPrio" ui.selection []
+      mut needs_sel: bool = true
+      _on_click64 = fn (ev)
+        ev.stop_propagation
+        run
+        ()
+      mut cond_5 = needs_sel
+      if cond_5
+        cond_5 = do
+          ui.selected.with (fn (s) = s.is_empty)
+      ui.Button text="tool" enabled=(not cond_5) action="button:click"
+    arg_val_6 = do
+      mut icon: String = "M12 19V5M5 12l7-7 7 7"
+      mut label: String = ""
+      mut tip: String = "Move up the queue"
+      mut run: fn () -> () = fn () = ui.act "torrents/increasePrio" ui.selection []
+      mut needs_sel: bool = true
+      _on_click68 = fn (ev)
+        ev.stop_propagation
+        run
+        ()
+      mut cond_6 = needs_sel
+      if cond_6
+        cond_6 = do
+          ui.selected.with (fn (s) = s.is_empty)
+      ui.Button text="tool" enabled=(not cond_6) action="button:click"
+    arg_val_7 = do
+      mut icon: String = "M12 5v14M5 12l7 7 7-7"
+      mut label: String = ""
+      mut tip: String = "Move down the queue"
+      mut run: fn () -> () = fn () = ui.act "torrents/decreasePrio" ui.selection []
+      mut needs_sel: bool = true
+      _on_click72 = fn (ev)
+        ev.stop_propagation
+        run
+        ()
+      mut cond_7 = needs_sel
+      if cond_7
+        cond_7 = do
+          ui.selected.with (fn (s) = s.is_empty)
+      ui.Button text="tool" enabled=(not cond_7) action="button:click"
+    arg_val_8 = do
+      mut icon: String = "M12 5v14M5 12l7 7 7-7M5 21h14"
+      mut label: String = ""
+      mut tip: String = "Move to the bottom of the queue"
+      mut run: fn () -> () = fn () = ui.act "torrents/bottomPrio" ui.selection []
+      mut needs_sel: bool = true
+      _on_click76 = fn (ev)
+        ev.stop_propagation
+        run
+        ()
+      mut cond_8 = needs_sel
+      if cond_8
+        cond_8 = do
+          ui.selected.with (fn (s) = s.is_empty)
+      ui.Button text="tool" enabled=(not cond_8) action="button:click"
+    ui.Label text=("$arg_val_5" + "$arg_val_6" + "$arg_val_7" + "$arg_val_8")
+  arg_val_9 = do
+    mut icon: String = "M12 19V5M5 12l7-7 7 7M5 3h14"
+    mut label: String = ""
+    mut tip: String = "Move to the top of the queue"
+    mut run: fn () -> () = fn () = ui.act "torrents/topPrio" ui.selection []
+    mut needs_sel: bool = true
+    _on_click81 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_9 = needs_sel
+    if cond_9
+      cond_9 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_9) action="button:click"
+  arg_val_10 = do
+    mut icon: String = "M12 19V5M5 12l7-7 7 7"
+    mut label: String = ""
+    mut tip: String = "Move up the queue"
+    mut run: fn () -> () = fn () = ui.act "torrents/increasePrio" ui.selection []
+    mut needs_sel: bool = true
+    _on_click85 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_10 = needs_sel
+    if cond_10
+      cond_10 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_10) action="button:click"
+  arg_val_11 = do
+    mut icon: String = "M12 5v14M5 12l7 7 7-7"
+    mut label: String = ""
+    mut tip: String = "Move down the queue"
+    mut run: fn () -> () = fn () = ui.act "torrents/decreasePrio" ui.selection []
+    mut needs_sel: bool = true
+    _on_click89 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_11 = needs_sel
+    if cond_11
+      cond_11 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_11) action="button:click"
+  arg_val_12 = do
+    mut icon: String = "M12 5v14M5 12l7 7 7-7M5 21h14"
+    mut label: String = ""
+    mut tip: String = "Move to the bottom of the queue"
+    mut run: fn () -> () = fn () = ui.act "torrents/bottomPrio" ui.selection []
+    mut needs_sel: bool = true
+    _on_click93 = fn (ev)
+      ev.stop_propagation
+      run
+      ()
+    mut cond_12 = needs_sel
+    if cond_12
+      cond_12 = do
+        ui.selected.with (fn (s) = s.is_empty)
+    ui.Button text="tool" enabled=(not cond_12) action="button:click"
+  val = if (arg_val_4) == true then Some (ui.Label text=("$arg_val_9" + "$arg_val_10" + "$arg_val_11" + "$arg_val_12")) else None
+  _on_input98 = fn (ev)
+    ui.search.set (event_target_value ev)
+  _on_change99 = fn (ev)
+    ui.search_field.set (event_target_value ev)
+  _on_click100 = fn (_)
+    ui.regex.update fn (inout r)
+      r = not r
+  block_val = do
+    mut n = visible.with (fn (v) = v.length)
+    mut sel = ui.selected.with (fn (s) = s.length)
+    if sel > 0
+      "$sel of $n selected"
+    else
+      "$n torrents"
+  _on_click102 = fn (_)
+    ui.dialog.set (Some Dialog.Columns)
+  ui.Row children=[ui.Button text="ghost sidebar-toggle" action="button:click", ui.Button text="primary" primary=true action="button:click", ui.Label text="$arg_val", ui.Label text="$arg_val_2", ui.Label text="$arg_val_3", ui.Label text="$val", ui.Column children=[Icon path="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5", ui.TextField text=ui.search.get placeholder="Filter torrents…" action="input:input", ui.ComboBox action="select:change", ui.Button text=".*" action="button:click"], ui.Label text=block_val, ui.Button text="ghost" action="button:click"]
+
+pub def Sidebar -> ui.El
+  mut ui = ui
+  mut counts = leptos.Memo.new fn (_)
+    ui.store.tick.track
+    mut map = ui.store.torrents.get
+    mut all: Array[T] = map.values.map (fn (s) = s.get_untracked)
+    Status.ALL.map fn (st)
+      (all.filter (fn (t:T) = st.matches t)).length
+  mut cat_counts = leptos.Memo.new fn (_)
+    ui.store.tick.track
+    mut counts: Dict[String, i64] = Dict {}
+    for sig in ui.store.torrents.get.values
+      mut c = sig.with_untracked (fn (t) = s t "category")
+      (counts.entry c).or_default += 1
+    counts
+  mut tag_counts = leptos.Memo.new fn (_)
+    ui.store.tick.track
+    mut counts: Dict[String, i64] = Dict {}
+    mut untagged = 0
+    for sig in ui.store.torrents.get.values
+      mut tt = sig.with_untracked tags
+      if tt.is_empty
+        untagged += 1
+      for t in tt
+        (counts.entry t).or_default += 1
+    (counts, untagged)
+  mut tracker_counts = leptos.Memo.new fn (_)
+    mut total = ui.store.torrents.with (fn (m) = m.length)
+    mut hosts: Dict[String, Set[String]] = Dict {}
+    mut with = Set {}
+    for (mut url, mut hashes) in ui.store.trackers.get
+      mut h = host url
+      for hash in hashes
+        with.insert hash
+        (hosts.entry h).or_default.insert hash
+    lhs_val = with.length
+    (hosts.map (fn ((a, b)) = (a, b.length)), if (total > lhs_val) == true then (total - lhs_val) else 0)
+  helper = fn (label:String, count:i64, active:Signal[bool], pick:fn () -> ())
+    _on_click110 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  helper_2 = fn ()
+    ui.store.torrents.with (fn (m) = m.length)
+  mut total = helper_2
+  _on_click113 = fn (ev) = ev.stop_propagation
+  _on_change114 = fn (ev) = ui.set_mine_only (event_target_checked ev)
+  call_res = Status.ALL.enumerate.filter fn ((mut i, mut st))
+    ((st == Status.All) or ((counts.with (fn (c) = c[i])) > 0)) or ((st == Status.Downloading) or (st == Status.Seeding) or (st == Status.Completed) or (st == Status.Stopped))
+  call_res_2 = call_res.map fn ((mut i, mut st))
+    mut st = st
+    helper_3 = fn ()
+      ui.status.set st
+    do
+      mut label: String = st.label
+      mut count: i64 = counts.with (fn (c) = c[i])
+      mut active: Signal[bool] = leptos.signal_derive (fn () = ui.status.get == st)
+      mut pick: fn () -> () = helper_3
+      _on_click116 = fn (ev)
+        ev.stop_propagation
+        pick
+        ui.sidebar_open.set false
+        ()
+      ui.Button text="filter-item" action="button:click"
+  _on_click119 = fn (ev)
+    ev.stop_propagation
+    ui.dialog.set (Some (Dialog.Category None None []))
+    ()
+  arg_val = do
+    ui.store.torrents.with (fn (m) = m.length)
+  helper_4 = fn ()
+    ui.category.set None
+  arg_val_2 = do
+    mut label: String = "All"
+    mut count: i64 = arg_val
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.category.get.is_none)
+    mut pick: fn () -> () = helper_4
+    _on_click121 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  helper_5 = fn ()
+    ui.category.set (Some "")
+  arg_val_3 = do
+    mut label: String = "Uncategorized"
+    mut count: i64 = cat_counts.with (fn (c) = (c.get "") ?? 0)
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.category.get == (Some ""))
+    mut pick: fn () -> () = helper_5
+    _on_click123 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  block_val = do
+    mut cats: Array[String] = ui.store.categories.with (fn (c) = c.keys)
+    cats.sort_by_key (fn (c) = c.to_lower)
+    cats.map fn (c:String)
+      mut depth = (c.matches "/").length
+      mut short = (c.rsplit "/").next ?? c
+      mut n = cat_counts.with fn (m)
+        ((m.filter (fn (pair) = (pair.0 == c) or (pair.0.starts_with "$c/"))).map (fn (pair) = pair.1)).sum
+      mut (c1, c2, c3, c4) = (c, c, c, c)
+      helper_6 = fn ()
+        ui.category.set (Some c2)
+      arg_val_4 = do
+        mut label: String = short
+        mut count: i64 = n
+        mut active: Signal[bool] = leptos.signal_derive (fn () = ui.category.get == (Some c1))
+        mut pick: fn () -> () = helper_6
+        _on_click126 = fn (ev)
+          ev.stop_propagation
+          pick
+          ui.sidebar_open.set false
+          ()
+        ui.Button text="filter-item" action="button:click"
+      ui.Row children=[ui.Label text="$arg_val_4", ui.Label text=()]
+  _on_click130 = fn (_)
+    mut unused: Array[String] = (ui.store.categories.with_untracked (fn (c) = c.keys)).filter fn (c)
+      cat_counts.with_untracked fn (m)
+        not (m.keys.any (fn (k) = (k == c) or (k.starts_with "$c/")))
+    if not unused.is_empty
+      task = fn ()
+        qapi.post "torrents/removeCategories" [("categories", unused.join "\n")]
+        ()
+      spawn task
+      ()
+    else
+      ()
+  _on_click133 = fn (ev)
+    ev.stop_propagation
+    ui.dialog.set (Some (Dialog.NewTag []))
+    ()
+  arg_val_5 = do
+    ui.store.torrents.with (fn (m) = m.length)
+  helper_7 = fn ()
+    ui.tag.set None
+  arg_val_6 = do
+    mut label: String = "All"
+    mut count: i64 = arg_val_5
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tag.get.is_none)
+    mut pick: fn () -> () = helper_7
+    _on_click135 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  helper_8 = fn ()
+    ui.tag.set (Some "")
+  arg_val_7 = do
+    mut label: String = "Untagged"
+    mut count: i64 = tag_counts.with (fn (c) = c.1)
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tag.get == (Some ""))
+    mut pick: fn () -> () = helper_8
+    _on_click137 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  call_res_3 = ui.store.tags.get.map fn (t)
+    mut n = tag_counts.with (fn (c) = (c.0.get t) ?? 0)
+    mut (t1, t2, t3) = (t, t, t)
+    helper_9 = fn ()
+      ui.tag.set (Some t2)
+    arg_val_8 = do
+      mut label: String = t
+      mut count: i64 = n
+      mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tag.get == (Some t1))
+      mut pick: fn () -> () = helper_9
+      _on_click139 = fn (ev)
+        ev.stop_propagation
+        pick
+        ui.sidebar_open.set false
+        ()
+      ui.Button text="filter-item" action="button:click"
+    ui.Row children=[ui.Label text="$arg_val_8", ui.Label text=()]
+  _on_click142 = fn (_)
+    mut unused: Array[String] = ui.store.tags.get_untracked.filter fn (t)
+      tag_counts.with_untracked (fn (c) = not (c.0.contains_key t))
+    if not unused.is_empty
+      task_2 = fn ()
+        qapi.post "torrents/deleteTags" [("tags", unused.join ",")]
+        ()
+      spawn task_2
+      ()
+    else
+      ()
+  arg_val_9 = do
+    ui.store.torrents.with (fn (m) = m.length)
+  helper_10 = fn ()
+    ui.tracker.set None
+  arg_val_10 = do
+    mut label: String = "All"
+    mut count: i64 = arg_val_9
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tracker.get.is_none)
+    mut pick: fn () -> () = helper_10
+    _on_click146 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  helper_11 = fn ()
+    ui.tracker.set (Some "")
+  arg_val_11 = do
+    mut label: String = "Trackerless"
+    mut count: i64 = tracker_counts.with (fn (c) = c.1)
+    mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tracker.get == (Some ""))
+    mut pick: fn () -> () = helper_11
+    _on_click148 = fn (ev)
+      ev.stop_propagation
+      pick
+      ui.sidebar_open.set false
+      ()
+    ui.Button text="filter-item" action="button:click"
+  call_res_4 = tracker_counts.get.0.map fn ((mut h, mut n))
+    mut (h1, h2) = (h, h)
+    helper_12 = fn ()
+      ui.tracker.set (Some h2)
+    do
+      mut label: String = h
+      mut count: i64 = n
+      mut active: Signal[bool] = leptos.signal_derive (fn () = ui.tracker.get == (Some h1))
+      mut pick: fn () -> () = helper_12
+      _on_click150 = fn (ev)
+        ev.stop_propagation
+        pick
+        ui.sidebar_open.set false
+        ()
+      ui.Button text="filter-item" action="button:click"
+  ui.Row action="aside:click" children=[ui.Row children=[ui.CheckBox checked=ui.mine_only.get action="input:change", ui.Label text="Matinee's torrents only"], ui.Label text="Status" size=15 bold=true, ui.Label text="$call_res_2", ui.Row children=[ui.Label text="Categories" size=15 bold=true, ui.Button text="+" action="button:click"], ui.Label text="$arg_val_2", ui.Label text="$arg_val_3", ui.Label text="$block_val", ui.Button text="Remove unused categories" action="button:click", ui.Row children=[ui.Label text="Tags" size=15 bold=true, ui.Button text="+" action="button:click"], ui.Label text="$arg_val_6", ui.Label text="$arg_val_7", ui.Label text="$call_res_3", ui.Button text="Remove unused tags" action="button:click", ui.Label text="Trackers" size=15 bold=true, ui.Label text="$arg_val_10", ui.Label text="$arg_val_11", ui.Label text="$call_res_4"]
+
+pub def Table visible:Memo[Array[String]] -> ui.El
+  mut ui = ui
+  helper = fn ()
+    ui.columns.get.map fn (pair)
+      mut id = pair.0
+      mut width = pair.1
+      let Some(mut c) = columns.column id else
+        return ().into_any
+      mut id2 = id
+      mut id3 = id
+      mut right = c.align == Align.Right
+      _on_click154 = fn (_)
+        ui.sort.update fn (inout pair)
+          mut col = pair.0
+          mut asc = pair.1
+          if col == id2
+            asc = not asc
+          else
+            col = id2
+            asc = not ((id2 == "dlspeed") or (id2 == "upspeed") or (id2 == "size") or (id2 == "added_on") or (id2 == "progress") or (id2 == "ratio"))
+            ()
+          pair = (col, asc)
+        ui.save_sort
+        ()
+      block_val = do
+        mut (col, asc) = ui.sort.get
+        if ((col == id3)) == true then Some (if (asc) == true then " ▲" else " ▼") else None
+      _on_click158 = fn (ev) = ev.stop_propagation
+      _on_mousedown159 = do
+        mut id = id
+        fn (ev:leptos.DomEvent) = start_resize ui id ev
+      (ui.Column children=[ui.Label text="${c.label}", ui.Label text="$block_val", ui.Label text=""]).into_any
+  mut r_header = helper
+  helper_2 = fn ()
+    ui.columns.with fn (c)
+      (c.map (fn (pair) = (trunc_u32 pair.1) + 0)).sum + 36
+  helper_3 = fn ()
+    mut v = visible.get
+    mut cond = (not v.is_empty)
+    if cond
+      cond = ui.selected.with fn (s)
+        v.all (fn (h) = s.contains h)
+    cond
+  mut all_checked = helper_3
+  _on_change167 = fn (ev)
+    if event_target_checked ev
+      ui.selected.set visible.get_untracked
+      ()
+    else
+      ui.selected.set (Set {})
+      ()
+  helper_4 = fn ()
+    val = if (ui.store.torrents.with (fn (m) = m.is_empty)) == true then "No torrents yet. Add one with the Add button or paste a magnet link." else "No torrents match these filters."
+    ui.Row children=[ui.Label text="$val"]
+  val_2 = if (ui.store.torrents.with (fn (m) = m.is_empty)) == true then "No torrents yet. Add one with the Add button or paste a magnet link." else "No torrents match these filters."
+  val_3 = if ((ui.store.loaded.get and (visible.with (fn (v) = v.is_empty)))) == true then Some (ui.Row children=[ui.Label text="$val_2"]) else None
+  ui.Column children=[ui.Column children=[ui.Column children=[ui.CheckBox checked=all_checked action="input:change"], ui.Label text="$r_header"], ui.Column children=[ui.Column children=(visible.get.map (fn (_item) = Row hash=hash visible=visible)), ui.Label text="$val_3"]]
+
+pub def start_resize ui:Ui id:String ev:leptos.DomEvent -> ()
+  ev.prevent_default
+  ev.stop_propagation
+  mut start_x = ev.client_x
+  mut start_w = ui.columns.with_untracked fn (c)
+    ((c.find (fn (pair) = pair.0 == id)).map (fn (pair) = pair.1)) ?? 100
+  mut id2 = id
+  mut mv = window_event_listener "mousemove" fn (e)
+    max_val = ((trunc_i32 start_w) + e.client_x) - start_x
+    max_val_2 = 40
+    mut w = trunc_u32 (if (max_val > max_val_2) == true then max_val else max_val_2)
+    ui.columns.update fn (inout c)
+      if let Some(mut col) = c.find (fn (pair) = pair.0 == id2)
+        col.1 = w
+        ()
+      else
+        ()
+    ()
+  mut mv = Some mv
+  mut up_handle: Option[WindowListenerHandle] = None
+  mut up_handle2 = up_handle
+  mut up = window_event_listener "mouseup" fn (_)
+    if let Some(mut h) = mv.take
+      h.remove
+    if let Some(mut h) = up_handle2.take
+      h.remove
+    ui.save_columns
+    ()
+  up_handle = Some up
+
+pub def Row hash:String visible:Memo[Array[String]] -> ui.El
+  mut ui = ui
+  let Some(mut sig) = ui.store.torrents.with_untracked (fn (m) = m.get hash) else
+    return ().into_any
+  mut h = hash
+  mut selected = leptos.Memo.new fn (_)
+    ui.selected.with (fn (s) = s.contains h)
+  mut h_click = hash
+  helper = fn (ev:leptos.DomEvent)
+    ev.stop_propagation
+    mut h = h_click
+    if ev.shift_key
+      if let Some(mut anchor) = ui.anchor.get_untracked
+        mut v = visible.get_untracked
+        if let (Some(mut a), Some(mut b)) = (v.position (fn (x) = x == anchor), v.position (fn (x) = x == h))
+          mut (lo, hi) = (if (a < b) == true then a else b, if (a > b) == true then a else b)
+          ui.selected.set v[lo:(hi + 1)]
+          return ()
+    if ev.ctrl_key or ev.meta_key
+      ui.selected.update fn (inout s)
+        if not (s.remove h)
+          s.insert h
+          ()
+        else
+          ()
+    else
+      ui.selected.set [h]
+      ui.focus.set (Some h)
+    ui.anchor.set (Some h)
+    ()
+  mut click = helper
+  mut h_menu = hash
+  helper_2 = fn (ev:leptos.DomEvent)
+    ev.prevent_default
+    ev.stop_propagation
+    if not (ui.selected.with_untracked (fn (s) = s.contains h_menu))
+      ui.selected.set [h_menu]
+    ui.menu.set (Some ((trunc_i64 ev.client_x) as f64, (trunc_i64 ev.client_y) as f64))
+    ()
+  mut menu = helper_2
+  mut h_check = hash
+  mut h_dbl = hash
+  mut h_more = hash
+  helper_3 = fn ()
+    mut t = sig.get
+    ui.columns.get.map fn ((mut id, mut width))
+      mut right = (columns.column id).is_some_and (fn (c) = c.align == Align.Right)
+      mut style = "width: ${width}px"
+      match id
+        "progress" ->
+          mut p = f t "progress"
+          mut (_, cls) = state (s t "state")
+          (ui.Column children=[ui.Column children=[ui.Column children=[], ui.Label text="${percent p}"]]).into_any
+        "state" ->
+          mut (label, cls) = state (s t "state")
+          mut forced = (s t "state").starts_with "forced"
+          val = if (forced) == true then Some " ⚡" else None
+          (ui.Column children=[ui.Label text="$label", ui.Label text="$val"]).into_any
+        "name" ->
+          mut name = s t "name"
+          mut (_, cls) = state (s t "state")
+          mut title = name
+          (ui.Column children=[ui.Label text="", ui.Label text="$name"]).into_any
+        "category" ->
+          block_val = do
+            mut c = s t "category"
+            if ((not c.is_empty)) == true then Some (ui.Label text="$c") else None
+          (ui.Column children=[ui.Label text="$block_val"]).into_any
+        "tags" ->
+          (ui.Column children=[ui.Column children=((tags t).map (fn (x) = ui.Label text="$x"))]).into_any
+        _ ->
+          val_2 = columns.text id t
+          (ui.Column children=[ui.Label text="$val_2"]).into_any
+  helper_4 = fn ()
+    mut t = sig.get
+    mut (label, cls) = state (s t "state")
+    mut p = f t "progress"
+    val_3 = s t "name"
+    formatted = bytes (f t "size")
+    helper_5 = fn ()
+      formatted_2 = speed (f t "dlspeed")
+      ui.Label text="↓ $formatted_2"
+    formatted_3 = speed (f t "dlspeed")
+    val_4 = if (((f t "dlspeed") > 0.0)) == true then Some (ui.Label text="↓ $formatted_3") else None
+    helper_6 = fn ()
+      formatted_4 = speed (f t "upspeed")
+      ui.Label text="↑ $formatted_4"
+    formatted_5 = speed (f t "upspeed")
+    val_5 = if (((f t "upspeed") > 0.0)) == true then Some (ui.Label text="↑ $formatted_5") else None
+    helper_7 = fn ()
+      val_6 = duration (i t "eta")
+      ui.Label text="$val_6"
+    val_7 = duration (i t "eta")
+    val_8 = if (((not (is_completed t)) and ((i t "eta") < 8640000))) == true then Some (ui.Label text="$val_7") else None
+    ui.Row children=[ui.Row children=[ui.Label text="$val_3"], ui.Column children=[ui.Column children=[]], ui.Column children=[ui.Label text="$label", ui.Label text="${percent p} of $formatted", ui.Label text="$val_4", ui.Label text="$val_5", ui.Label text="$val_8"]]
+  _on_click210 = click
+  _on_contextmenu211 = menu
+  _on_dblclick212 = fn (_)
+    ui.focus.set (Some h_dbl)
+  _on_click213 = fn (ev) = ev.stop_propagation
+  _on_change214 = fn (ev)
+    mut h = h_check
+    if event_target_checked ev
+      ui.selected.update fn (inout s)
+        s.insert h
+      ()
+    else
+      ui.selected.update fn (inout s)
+        s.remove h
+      ()
+  branch_val = do
+    if ctx.mobile
+      arg_val = do
+        mut t = sig.get
+        mut (label, cls) = state (s t "state")
+        mut p = f t "progress"
+        val_9 = s t "name"
+        formatted_6 = bytes (f t "size")
+        helper_8 = fn ()
+          formatted_7 = speed (f t "dlspeed")
+          ui.Label text="↓ $formatted_7"
+        formatted_8 = speed (f t "dlspeed")
+        val_10 = if (((f t "dlspeed") > 0.0)) == true then Some (ui.Label text="↓ $formatted_8") else None
+        helper_9 = fn ()
+          formatted_9 = speed (f t "upspeed")
+          ui.Label text="↑ $formatted_9"
+        formatted_10 = speed (f t "upspeed")
+        val_11 = if (((f t "upspeed") > 0.0)) == true then Some (ui.Label text="↑ $formatted_10") else None
+        helper_10 = fn ()
+          val_12 = duration (i t "eta")
+          ui.Label text="$val_12"
+        val_13 = duration (i t "eta")
+        val_14 = if (((not (is_completed t)) and ((i t "eta") < 8640000))) == true then Some (ui.Label text="$val_13") else None
+        ui.Row children=[ui.Row children=[ui.Label text="$val_9"], ui.Column children=[ui.Column children=[]], ui.Column children=[ui.Label text="$label", ui.Label text="${percent p} of $formatted_6", ui.Label text="$val_10", ui.Label text="$val_11", ui.Label text="$val_14"]]
+      arg_val.into_any
+    else
+      arg_val_2 = do
+        mut t = sig.get
+        ui.columns.get.map fn ((mut id, mut width))
+          mut right = (columns.column id).is_some_and (fn (c) = c.align == Align.Right)
+          mut style = "width: ${width}px"
+          match id
+            "progress" ->
+              mut p = f t "progress"
+              mut (_, cls) = state (s t "state")
+              (ui.Column children=[ui.Column children=[ui.Column children=[], ui.Label text="${percent p}"]]).into_any
+            "state" ->
+              mut (label, cls) = state (s t "state")
+              mut forced = (s t "state").starts_with "forced"
+              val_15 = if (forced) == true then Some " ⚡" else None
+              (ui.Column children=[ui.Label text="$label", ui.Label text="$val_15"]).into_any
+            "name" ->
+              mut name = s t "name"
+              mut (_, cls) = state (s t "state")
+              mut title = name
+              (ui.Column children=[ui.Label text="", ui.Label text="$name"]).into_any
+            "category" ->
+              block_val_2 = do
+                mut c = s t "category"
+                if ((not c.is_empty)) == true then Some (ui.Label text="$c") else None
+              (ui.Column children=[ui.Label text="$block_val_2"]).into_any
+            "tags" ->
+              (ui.Column children=[ui.Column children=((tags t).map (fn (x) = ui.Label text="$x"))]).into_any
+            _ ->
+              val_16 = columns.text id t
+              (ui.Column children=[ui.Label text="$val_16"]).into_any
+      arg_val_2.into_any
+  _on_click258 = fn (ev)
+    ev.stop_propagation
+    if not (ui.selected.with_untracked (fn (s) = s.contains h_more))
+      ui.selected.set [h_more]
+    ui.menu.set (Some ((trunc_i64 ev.client_x) as f64, (trunc_i64 ev.client_y) as f64))
+    ()
+  (ui.Column children=[ui.Column children=[ui.CheckBox checked=selected.get action="input:change"], ui.Label text="$branch_val", ui.Button text="⋯" action="button:click"]).into_any
+
+pub def StatusBar -> ui.El
+  mut ui = ui
+  helper = fn (k:String)
+    ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+  helper_2 = fn ()
+    arg_val = do
+      mut k: String = "use_alt_speed_limits"
+      ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+    arg_val.as_bool ?? false
+  mut alt = helper_2
+  helper_3 = fn (_)
+    task = fn ()
+      if let Err(mut e) = qapi.post "transfer/toggleSpeedLimitsMode" []
+        ctx.r_fail e
+        ()
+      else
+        ()
+    spawn task
+    ()
+  mut toggle_alt = helper_3
+  helper_4 = fn ()
+    mut samples = ui.store.speeds.get
+    call_res = samples.map fn ((mut d, mut u))
+      if (d > u) == true then d else u
+    mut max = call_res.fold 1.0 f64.max
+    mut n = (trunc_i64 store.HISTORY) as f64
+    helper_5 = fn (pick:fn ((f64, f64)) -> f64)
+      (samples.enumerate.map (fn ((idx, item)) = "${_ben_fmt_float ((((((trunc_i64 idx) as f64) + n) - ((trunc_i64 samples.length) as f64)) / (n - 1.0)) * 100.0) 1},${_ben_fmt_float (24.0 - (((pick item) / max) * 22.0)) 1}")).join " "
+    ui.Column children=[ui.Column children=[], ui.Column children=[]]
+  mut graph = helper_4
+  block_val = do
+    arg_val_2 = do
+      mut k: String = "connection_status"
+      ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+    mut c = arg_val_2 ?? "disconnected"
+    match_val = match c
+      "connected" -> ("dot ok", "Connected")
+      "firewalled" -> ("dot warn", "Firewalled")
+      _ -> ("dot bad", "Disconnected")
+    mut (cls, label) = match_val
+    ui.Column children=[ui.Label text="", ui.Label text=label]
+  arg_val_3 = do
+    mut k: String = "dht_nodes"
+    ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+  arg_val_4 = do
+    mut k: String = "free_space_on_disk"
+    ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+  block_val_2 = do
+    arg_val_5 = do
+      mut k: String = "last_external_address_v4"
+      ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+    mut ip = arg_val_5 ?? ""
+    if ip.is_empty
+      ""
+    else
+      "IP $ip"
+  _on_click275 = fn (ev)
+    ev.stop_propagation
+    ui.dialog.set (Some Dialog.GlobalLimits)
+    ()
+  arg_val_6 = do
+    mut k: String = "dl_info_speed"
+    ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+  val = "↓ ${speed (arg_val_6.as_f64 ?? 0.0)}"
+  block_val_3 = do
+    arg_val_7 = do
+      mut k: String = "dl_rate_limit"
+      ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+    mut l = arg_val_7.as_f64 ?? 0.0
+    if ((l > 0.0)) == true then Some " [${limit l}]" else None
+  _on_click281 = fn (ev)
+    ev.stop_propagation
+    ui.dialog.set (Some Dialog.GlobalLimits)
+    ()
+  arg_val_8 = do
+    mut k: String = "up_info_speed"
+    ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+  val_2 = "↑ ${speed (arg_val_8.as_f64 ?? 0.0)}"
+  block_val_4 = do
+    arg_val_9 = do
+      mut k: String = "up_rate_limit"
+      ui.store.server.with (fn (s) = (s.get k) ?? json.null_val)
+    mut l = arg_val_9.as_f64 ?? 0.0
+    if ((l > 0.0)) == true then Some " [${limit l}]" else None
+  _on_click287 = toggle_alt
+  ui.Row children=[ui.Label text="$block_val", ui.Label text="DHT $arg_val_3", ui.Label text="Free ${bytes (arg_val_4.as_f64 ?? 0.0)}", ui.Label text=block_val_2, ui.Label text="", ui.Label text="$graph", ui.Button text=("$val" + "$block_val_3") action="button:click", ui.Button text=("$val_2" + "$block_val_4") action="button:click", ui.Button text="ghost alt" action="button:click"]
+
+## Right-click (or ⋯) menu for the selected torrents.
+pub def ContextMenu x:f64 y:f64 -> ui.El
+  mut ui = ui
+  mut sel = ui.selection
+  mut n = sel.length
+  mut first = sel.first ?? ""
+  mut t = (ui.store.get first) ?? ""
+  mut all_seq = sel.all fn (h)
+    (ui.store.get h).is_some_and (fn (t) = b t "seq_dl")
+  mut all_fl = sel.all fn (h)
+    (ui.store.get h).is_some_and (fn (t) = b t "f_l_piece_prio")
+  mut all_auto = sel.all fn (h)
+    (ui.store.get h).is_some_and (fn (t) = b t "auto_tmm")
+  mut all_super = sel.all fn (h)
+    (ui.store.get h).is_some_and (fn (t) = b t "super_seeding")
+  mut queueing = ui.store.server.with_untracked (fn (s) = b s "queueing")
+  mut cats: Array[String] = do
+    mut c: Array[String] = ui.store.categories.with_untracked (fn (c) = c.keys)
+    c.sort_by_key (fn (x) = x.to_lower)
+    c
+  mut tags_all = ui.store.tags.get_untracked
+  helper = fn (label:String, run:fn () -> ())
+    _on_click293 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  mut s1 = sel
+  helper_2 = fn (path:String)
+    mut s = s1
+    fn () = ui.act path s []
+  helper_3 = fn (d:Dialog)
+    fn ()
+      ui.dialog.set (Some d)
+  helper_4 = fn (text:String)
+    fn () = copy_text text
+  helper_5 = fn (f:fn (T, String) -> String)
+    call_res = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res.join "\n"
+  mut names = do
+    mut f: fn (T, String) -> String = fn (t, _) = s t "name"
+    call_res_2 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_2.join "\n"
+  helper_6 = fn (t, h)
+    mut v = s t "infohash_v1"
+    if v.is_empty
+      h
+    else
+      v
+  mut hashes_v1 = do
+    mut f: fn (T, String) -> String = helper_6
+    call_res_3 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_3.join "\n"
+  mut hashes_v2 = do
+    mut f: fn (T, String) -> String = fn (t, _) = s t "infohash_v2"
+    call_res_4 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_4.join "\n"
+  mut magnets = do
+    mut f: fn (T, String) -> String = fn (t, _) = s t "magnet_uri"
+    call_res_5 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_5.join "\n"
+  mut ids = do
+    mut f: fn (T, String) -> String = fn (_, h) = h
+    call_res_6 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_6.join "\n"
+  mut comments = do
+    mut f: fn (T, String) -> String = fn (t, _) = s t "comment"
+    call_res_7 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_7.join "\n"
+  mut paths = do
+    mut f: fn (T, String) -> String = fn (t, _) = s t "content_path"
+    call_res_8 = sel.filter_map fn (h)
+      (ui.store.get h).map (fn (t) = f t h)
+    call_res_8.join "\n"
+  call_res_9 = web_sys.window.map fn (w)
+    ((w.inner_width.ok.and_then (fn (v) = v.as_f64)) ?? 1000.0, (w.inner_height.ok.and_then (fn (v) = v.as_f64)) ?? 800.0)
+  mut (w, h) = call_res_9 ?? (1000.0, 800.0)
+  mut style = do
+    if ctx.mobile
+      ""
+    else
+      min_val = w - 260.0
+      max_val = if (x < min_val) == true then x else min_val
+      max_val_2 = 4.0
+      min_val_2 = h - 520.0
+      max_val_3 = if (y < min_val_2) == true then y else min_val_2
+      max_val_4 = 4.0
+      "left: ${if (max_val > max_val_2) == true then max_val else max_val_2}px; top: ${if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4}px"
+  mut sel2 = sel
+  mut sel3 = sel
+  mut sel4 = sel
+  mut sel_cat_new = sel
+  mut sel_cat_reset = sel
+  mut sel_tag_add = sel
+  mut sel_tag_clear = sel
+  mut sel_queue = sel
+  _on_click328 = fn (_)
+    ui.menu.set None
+  _on_contextmenu329 = fn (ev)
+    ev.prevent_default
+    ui.menu.set None
+    ()
+  _on_click330 = fn (ev) = ev.stop_propagation
+  val = if (n == 1) == true then (s t "name") else "$n torrents"
+  arg_val = do
+    mut path: String = "torrents/start"
+    mut s = s1
+    fn () = ui.act path s []
+  arg_val_2 = do
+    mut label: String = "Start"
+    mut run: fn () -> () = arg_val
+    _on_click333 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_3 = do
+    mut path: String = "torrents/stop"
+    mut s = s1
+    fn () = ui.act path s []
+  arg_val_4 = do
+    mut label: String = "Stop"
+    mut run: fn () -> () = arg_val_3
+    _on_click336 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  block_val = do
+    mut s = sel
+    fn () = ui.act "torrents/setForceStart" s [("value", "true")]
+  arg_val_5 = do
+    mut label: String = "Force start"
+    mut run: fn () -> () = block_val
+    _on_click339 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_6 = do
+    mut d: Dialog = Dialog.Delete sel
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_7 = do
+    mut label: String = "Remove…"
+    mut run: fn () -> () = arg_val_6
+    _on_click342 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_8 = do
+    mut d: Dialog = Dialog.Location sel
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_9 = do
+    mut label: String = "Set location…"
+    mut run: fn () -> () = arg_val_8
+    _on_click345 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  helper_7 = fn ()
+    arg_val_10 = do
+      mut d: Dialog = Dialog.Rename first
+      fn ()
+        ui.dialog.set (Some d)
+    do
+      mut label: String = "Rename…"
+      mut run: fn () -> () = arg_val_10
+      _on_click348 = fn (ev)
+        ev.stop_propagation
+        ui.menu.set None
+        run
+        ()
+      ui.Button text=label action="button:click"
+  arg_val_11 = do
+    mut d: Dialog = Dialog.Rename first
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_12 = do
+    mut label: String = "Rename…"
+    mut run: fn () -> () = arg_val_11
+    _on_click352 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  val_2 = if ((n == 1)) == true then Some arg_val_12 else None
+  helper_8 = fn ()
+    arg_val_13 = do
+      mut d: Dialog = Dialog.RenameFiles first
+      fn ()
+        ui.dialog.set (Some d)
+    do
+      mut label: String = "Rename files…"
+      mut run: fn () -> () = arg_val_13
+      _on_click356 = fn (ev)
+        ev.stop_propagation
+        ui.menu.set None
+        run
+        ()
+      ui.Button text=label action="button:click"
+  arg_val_14 = do
+    mut d: Dialog = Dialog.RenameFiles first
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_15 = do
+    mut label: String = "Rename files…"
+    mut run: fn () -> () = arg_val_14
+    _on_click360 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  val_3 = if ((n == 1)) == true then Some arg_val_15 else None
+  arg_val_16 = do
+    mut d: Dialog = Dialog.Comment sel
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_17 = do
+    mut label: String = "Edit comment…"
+    mut run: fn () -> () = arg_val_16
+    _on_click364 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  block_val_2 = do
+    mut s = sel
+    fn () = ui.act "torrents/setAutoManagement" s [("enable", "${not all_auto}")]
+  arg_val_18 = do
+    mut label: String = if (all_auto) == true then "✓ Automatic torrent management" else "Automatic torrent management"
+    mut run: fn () -> () = block_val_2
+    _on_click367 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_19 = do
+    mut d: Dialog = Dialog.Limit sel false
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_20 = do
+    mut label: String = "Limit download rate…"
+    mut run: fn () -> () = arg_val_19
+    _on_click370 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_21 = do
+    mut d: Dialog = Dialog.Limit sel true
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_22 = do
+    mut label: String = "Limit upload rate…"
+    mut run: fn () -> () = arg_val_21
+    _on_click373 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_23 = do
+    mut d: Dialog = Dialog.ShareLimits sel
+    fn ()
+      ui.dialog.set (Some d)
+  arg_val_24 = do
+    mut label: String = "Limit share ratio…"
+    mut run: fn () -> () = arg_val_23
+    _on_click376 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  block_val_3 = do
+    mut s = sel
+    fn () = ui.act "torrents/setSuperSeeding" s [("value", "${not all_super}")]
+  arg_val_25 = do
+    mut label: String = if (all_super) == true then "✓ Super seeding mode" else "Super seeding mode"
+    mut run: fn () -> () = block_val_3
+    _on_click379 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_26 = do
+    mut path: String = "torrents/toggleSequentialDownload"
+    mut s = s1
+    fn () = ui.act path s []
+  arg_val_27 = do
+    mut label: String = if (all_seq) == true then "✓ Download in sequential order" else "Download in sequential order"
+    mut run: fn () -> () = arg_val_26
+    _on_click382 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_28 = do
+    mut path: String = "torrents/toggleFirstLastPiecePrio"
+    mut s = s1
+    fn () = ui.act path s []
+  arg_val_29 = do
+    mut label: String = if (all_fl) == true then "✓ Download first and last pieces first" else "Download first and last pieces first"
+    mut run: fn () -> () = arg_val_28
+    _on_click385 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  block_val_4 = do
+    mut s = sel
+    fn ()
+      if (not (ui.pref_bool "confirm_torrent_recheck")) or (confirm "Check these torrents' files again? It can take a while.")
+        ui.act "torrents/recheck" s []
+        ()
+      else
+        ()
+  arg_val_30 = do
+    mut label: String = "Force recheck"
+    mut run: fn () -> () = block_val_4
+    _on_click388 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  arg_val_31 = do
+    mut path: String = "torrents/reannounce"
+    mut s = s1
+    fn () = ui.act path s []
+  arg_val_32 = do
+    mut label: String = "Force reannounce"
+    mut run: fn () -> () = arg_val_31
+    _on_click391 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  val_4 = if (queueing) == true then Some (Submenu label="Queue") else None
+  helper_9 = fn ()
+    for h in sel4
+      open_url "/api/qbit/torrents/export?hash=$h"
+    ()
+  arg_val_33 = do
+    mut label: String = "Export .torrent"
+    mut run: fn () -> () = helper_9
+    _on_click394 = fn (ev)
+      ev.stop_propagation
+      ui.menu.set None
+      run
+      ()
+    ui.Button text=label action="button:click"
+  ui.Column children=[ui.Column children=[ui.Column children=[ui.Label text="$val"], ui.Label text="$arg_val_2", ui.Label text="$arg_val_4", ui.Label text="$arg_val_5", ui.Column children=[], ui.Label text="$arg_val_7", ui.Column children=[], ui.Label text="$arg_val_9", ui.Label text="$val_2", ui.Label text="$val_3", ui.Label text="$arg_val_17", Submenu label="Category", Submenu label="Tags", ui.Label text="$arg_val_18", ui.Column children=[], ui.Label text="$arg_val_20", ui.Label text="$arg_val_22", ui.Label text="$arg_val_24", ui.Label text="$arg_val_25", ui.Column children=[], ui.Label text="$arg_val_27", ui.Label text="$arg_val_29", ui.Column children=[], ui.Label text="$arg_val_30", ui.Label text="$arg_val_32", ui.Label text="$val_4", Submenu label="Copy", ui.Label text="$arg_val_33"]]
+
+pub def Submenu label:String children:ChildrenFn -> ui.El
+  mut open = leptos.RwSignal.new false
+  _on_mouseenter396 = fn (_)
+    open.set true
+  _on_mouseleave397 = fn (_)
+    open.set false
+  _on_click398 = fn (ev)
+    ev.stop_propagation
+    open.update fn (inout o)
+      o = not o
+    ()
+  val = if (open.get) == true then Some (ui.Column children=[ui.Label text="$children"]) else None
+  ui.Column children=[ui.Button text="menu-item has-sub" action="button:click", ui.Label text="$val"]
+
+pub def confirm message:String -> bool
+  (web_sys.window.and_then (fn (w) = (w.confirm_with_message message).ok)) ?? false
+
+pub def copy_text text:String -> ()
+  if let Some(mut w) = web_sys.window
+    w.navigator.clipboard.write_text text
+    lib.ctx.say "Copied." true
+
+pub def open_url url:String -> ()
+  if let Some(mut w) = web_sys.window
+    w.open_with_url url

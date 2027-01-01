@@ -34,7 +34,7 @@ from axum import Router
 from sqlx import Row
 from url import FormUrlEncoded, form_urlencoded
 
-def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
   if val == 0
     mut z = "0"
@@ -52,21 +52,21 @@ def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
   while out.length < width
     out = "0$out"
   out
-def _ben_trim_start_matches s:String pat:String -> String
+pub def _ben_trim_start_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.starts_with pat
     cur = cur[pat.length:]
   cur
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -91,7 +91,7 @@ def _ben_utf8_chars s:String -> Array[String]
 ## built-in subtitles use (no account; matches by file hash and release).
 pub const OS_BASE: String = "https://opensubtitles-v3.strem.io"
 ## Downloads we've offered, by id (only these can be fetched: no open proxy).
-static mut OFFERED: Mutex[Dict[String, String]] = Mutex.new (Dict {})
+pub static mut OFFERED: Mutex[Dict[String, String]] = Mutex.new (Dict {})
 ## Subtitle sites, directly: only torrent traffic goes through the VPN.
 pub def http _state:AppState -> Result[Client, String]
   Ok (((reqwest.Client.builder.user_agent indexers.USER_AGENT).timeout (20 * 1000)).build?)
@@ -104,7 +104,7 @@ pub def os_hash size:u64 head:Array[u8] tail:Array[u8] -> String
       h = h + (u64.from_le_bytes w.try_into.unwrap)
   "${_ben_fmt_hex (h as i64) 16 false}"
 
-const BLOCK: u64 = 65536
+pub const BLOCK: u64 = 65536
 ## Hash and size of a local file.
 pub def hash_local path:String -> Result[(String, u64), String]
   mut f = (fs.open path)?
@@ -117,7 +117,7 @@ pub def hash_local path:String -> Result[(String, u64), String]
   Ok (os_hash size head tail, size)
 
 ## Hash and size over HTTP with two range reads (debrid link, or our torrent feed).
-def hash_url url:String -> Result[(String, u64), String]
+pub def hash_url url:String -> Result[(String, u64), String]
   mut c = (reqwest.Client.builder.timeout (90 * 1000)).build?
   mut first = ((c.get url).r_header "range" "bytes=0-${BLOCK - 1}").send?
   call_res = (((first.headers.get "content-range").and_then (fn (v) = v.to_str.ok)).and_then (fn (v) = (v.rsplit "/").next)).and_then fn (v)
@@ -186,14 +186,14 @@ pub def language_name code:String -> String
       other
 
 @derive(FromJson)
-struct SearchQuery
+pub struct SearchQuery
   ## A stream session (debrid or torrent, or a transcode of a drive file).
-  session: Option[String]
+  pub session: Option[String]
   ## A file on the drive (direct play has no session).
-  file_id: Option[i64]
+  pub file_id: Option[i64]
 
 ## Subtitles for what's playing, best first, in the household's languages.
-def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
+pub def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[Array[MediaTrack]]]
   mut state = arg.inner
   if let Role.Kid | Role.Guest = user.role
     return Err AppError.Forbidden
@@ -313,9 +313,9 @@ def search arg:State[AppState] user:User q:Query[SearchQuery] -> AppResult[Json[
   Ok (Json out)
 
 @derive(FromJson, Default)
-struct OffsetQuery
+pub struct OffsetQuery
   @serde(default)
-  offset: f64
+  pub offset: f64
 
 impl OffsetQuery
   pub def default -> OffsetQuery
@@ -323,7 +323,7 @@ impl OffsetQuery
       offset: 0.0
   pub def default_val -> OffsetQuery = OffsetQuery.default
 
-def cache_path state:AppState id:String -> Path
+pub def cache_path state:AppState id:String -> Path
   ((state.config.data_dir.join "subtitles").join "online").join "$id.vtt"
 
 ## SRT → WebVTT (timestamps use a dot; numbering lines are harmless).
@@ -334,7 +334,7 @@ pub def srt_to_vtt srt:String -> String
   "WEBVTT\n\n$formatted"
 
 ## An online subtitle as WebVTT (downloaded once, then cached).
-def online arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[OffsetQuery] -> AppResult[Response]
+pub def online arg:State[AppState] user:User arg_2:axum.AxumPath[String] q:Query[OffsetQuery] -> AppResult[Response]
   mut state = arg.inner
   mut id = arg_2.inner
   if let Role.Kid | Role.Guest = user.role
@@ -368,7 +368,7 @@ pub def routes -> Router[AppState]
   ((Router.new.route "/api/subtitles/search" (get search)).route "/api/subtitles/online/{id}" (get online)).merge api.routes
 
 @test
-def test_hash_and_vtt -> ()
+pub def test_hash_and_vtt -> ()
   assert_eq (os_hash 100 [0; 8] [0; 8]) "0000000000000064"
   leb_val = 1
   leb_val_2 = 2

@@ -1,0 +1,143 @@
+## Auto-ported from debrid.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import sync
+import axum
+import net
+import common
+import matinee_server.debrid
+from axum import Query
+from axum import State
+from axum import HeaderMap
+from axum import StatusCode
+from axum import get
+from axum import post
+from axum import Json
+from axum import Router
+from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+## Premiumize downloads end to end, against a fake Premiumize.
+pub const CACHED: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+pub const VIDEO: Array[u8] = [112, 114, 101, 116, 101, 110, 100, 32, 116, 104, 105, 115, 32, 105, 115, 32, 97, 32, 118, 105, 100, 101, 111, 32, 102, 105, 108, 101, 44, 32, 108, 111, 110, 103, 32, 101, 110, 111, 117, 103, 104, 32, 116, 111, 32, 114, 101, 115, 117, 109, 101, 32, 104, 97, 108, 102, 119, 97, 121]
+@derive(Default)
+pub struct Fake
+  pub lists: i64
+  pub deleted: Array[String]
+  pub base: String
+
+impl Fake
+  pub def default -> Fake
+    Fake
+      lists: 0
+      deleted: []
+      base: ""
+  pub def default_val -> Fake = Fake.default
+
+pub type S = Mutex[Fake]
+pub def cache arg:Query[Array[(String, String)]] -> Json[json.Json]
+  mut q = arg.inner
+  mut answers: Array[bool] = (q.filter (fn (pair) = pair.0 == "items[]")).map (fn (pair) = pair.1 == CACHED)
+  Json (Dict { "status": "success", "response": answers })
+
+pub def create -> Json[json.Json]
+  Json (Dict { "status": "success", "id": "t1", "name": "Some.Show.S01E01", "type": "torrent" })
+
+pub def list arg:State[S] -> Json[json.Json]
+  mut s = arg.inner
+  lock = s
+  mut f = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store f
+      lock.unlock
+  f.lists += 1
+  mut t = if (f.lists < 2) == true then (Dict { "id": "t1", "name": "Some.Show.S01E01", "status": "running", "progress": 0.4, "message": "Downloading" }) else (Dict { "id": "t1", "name": "Some.Show.S01E01", "status": "finished", "progress": 1, "folder_id": "f1" })
+  Json (Dict { "status": "success", "transfers": [t] })
+
+pub def folder arg:State[S] arg_2:Query[Dict[String, String]] -> Json[json.Json]
+  mut s = arg.inner
+  mut q = arg_2.inner
+  mut base = s.get.base
+  mut content = match (q.get "id").map (fn (_s:String) = _s)
+    Some("f1") ->
+      [Dict { "id": "i1", "name": "Some.Show.S01E01.mkv", "type": "file", "size": VIDEO.length, "link": "$base/dl/video" }, Dict { "id": "f2", "name": "Extras", "type": "folder" }, Dict { "id": "i2", "name": "setup.exe", "type": "file", "size": 4, "link": "$base/dl/exe" }]
+    Some("f2") ->
+      [Dict { "id": "i3", "name": "info.nfo", "type": "file", "size": 3, "link": "$base/dl/nfo" }]
+    _ -> []
+  Json (Dict { "status": "success", "content": content })
+
+pub def video headers:HeaderMap -> IntoResponse
+  call_res = ((headers.get "range").and_then (fn (v) = v.to_str.ok)).and_then fn (r)
+    text = r
+    prefix_str = "bytes="
+    if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+  call_res_2 = call_res.and_then fn (r)
+    parsed = (_ben_trim_end_matches r "-").parse[i64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  if let Some(mut start) = call_res_2
+    return axum.response_text "" StatusCode.PARTIAL_CONTENT.code
+  VIDEO.to_vec.into_response
+
+pub def deleted arg:State[S] arg_2:Form[Dict[String, String]] -> Json[json.Json]
+  mut s = arg.inner
+  mut f = arg_2._0
+  s.get.deleted.push ((f.get "id") ?? "")
+  Json (Dict { "status": "success" })
+
+@test
+pub def test_premiumize_download_end_to_end -> ()
+  mut fake: S = Arc.default_val
+  mut listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
+  mut base = "http://${listener.local_addr.unwrap}"
+  fake.get.base = base
+  call_res = get fn ()
+    "MZ!!"
+  call_res_2 = get fn ()
+    "nfo"
+  mut mock = (((((((((Router.new.route "/cache/check" (get cache)).route "/transfer/create" (post create)).route "/transfer/list" (get list)).route "/folder/list" (get folder)).route "/transfer/delete" (post deleted)).route "/folder/delete" (post deleted)).route "/dl/video" (get video)).route "/dl/exe" call_res).route "/dl/nfo" call_res_2).with_state fake
+  task = fn ()
+    (axum.serve listener mock).unwrap
+  spawn task
+  env.set_var "MATINEE_PREMIUMIZE_URL" base
+  env.set_var "MATINEE_DEBRID_TICK_MS" "100"
+  mut app = app
+  mut owner = setup_owner app
+  mut dir = fs.TempDir.new.unwrap
+  mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "premiumize.api_key": "test-key", "downloads.debrid_dir": dir.path, "downloads.debrid_cleanup_minutes": 0, "qbit.url": "http://127.0.0.1:9" }))
+  assert_eq s StatusCode.OK
+  matinee_server.debrid.Debrid.start app.state
+  mut (s, results, _) = app.call "POST" "/api/downloads/add" (Some owner) (Some (Dict { "links": ["magnet:?xt=urn:btih:$CACHED&dn=Some.Show.S01E01", "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "route": "auto", "category": "tv" }))
+  assert_eq s StatusCode.OK
+  assert_eq results[0]["route"] "premiumize"
+  assert_eq results[0]["ok"] true
+  assert_eq results[1]["route"] "qbittorrent"
+  mut last = json.null_val
+  for _ in 0..100
+    mut (_, listing, _) = app.call "GET" "/api/downloads" (Some owner) None
+    last = (listing["items"].as_array.unwrap.find (fn (i:json.Json) = i["source"] == "premiumize")) ?? json.null_val
+    if (last["state"] == "Completed") and (not fake.get.deleted.is_empty)
+      break
+    sync.sleep_ms 100
+  assert_eq last["state"] "Completed"
+  mut base_dir = (dir.path.join "tv").join "Some.Show.S01E01"
+  assert_eq (fs.read_bytes (base_dir.join "Some.Show.S01E01.mkv")).unwrap VIDEO
+  assert_eq (fs.read_bytes (base_dir.join "Extras/info.nfo")).unwrap [110, 102, 111]
+  assert (not (base_dir.join "setup.exe").exists)
+  mut deleted = fake.get.deleted
+  assert ((deleted.contains "t1") and (deleted.contains "f1"))
+  mut (_, history, _) = app.call "GET" "/api/history?kind=download." (Some owner) None
+  mut kinds: Array[String] = history["events"].as_array.unwrap.map (fn (e:json.Json) = e["kind"].as_str.unwrap)
+  for k in ["download.added", "download.filtered", "download.completed", "download.cloud_removed"]
+    assert (kinds.contains k)
+
+test "premiumize_download_end_to_end"
+  test_premiumize_download_end_to_end

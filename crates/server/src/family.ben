@@ -29,7 +29,7 @@ from sqlx import Row
 from events import EventInput
 from datetime import NaiveDate
 
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -50,10 +50,10 @@ pub def now_text -> String
 ## Who's looking, and (for kids) the SQL condition on `t` (a titles row) that
 ## says a title is allowed.
 pub struct Viewer
-  id: i64
-  kid: bool
-  filter: Option[String]
-  show_locked: bool
+  pub id: i64
+  pub kid: bool
+  pub filter: Option[String]
+  pub show_locked: bool
 
 ## The allowed-title condition for a kid: approved for them (or all kids, or
 ## the sibling they inherit from), or within their auto-allow rules.
@@ -137,7 +137,7 @@ pub def hours_allow v:json.Json now:NaiveDateTime -> bool
   else
     (now >= r_from) or (now < to)
 
-def rules_dto state:AppState uid:i64 -> AppResult[FamilyRules]
+pub def rules_dto state:AppState uid:i64 -> AppResult[FamilyRules]
   mut r = (((sqlx.query "SELECT * FROM user_rules WHERE user_id = ?").bind uid).fetch_optional state.db)?
   helper = fn (r:SqliteRow, k:String)
     ((json.try_parse (r.get_text_by k)).map (fn (_ja) = (_ja.items).map (fn (_ji) = _ji.to_str))) ?? ""
@@ -159,12 +159,12 @@ def rules_dto state:AppState uid:i64 -> AppResult[FamilyRules]
       updated
   Ok match_val
 
-def get_rules arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[FamilyRules]]
+pub def get_rules arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[FamilyRules]]
   mut state = arg.inner
   mut uid = arg_2.inner
   Ok (Json ((rules_dto state uid)?))
 
-def put_rules arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[i64] arg_4:Json[FamilyRules] -> AppResult[Json[FamilyRules]]
+pub def put_rules arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[i64] arg_4:Json[FamilyRules] -> AppResult[Json[FamilyRules]]
   mut state = arg.inner
   mut owner = arg_2._0
   mut uid = arg_3.inner
@@ -187,13 +187,13 @@ def put_rules arg:State[AppState] arg_2:Owner arg_3:axum.AxumPath[i64] arg_4:Jso
   state.events.emit ((EventInput.new "family.rules" Level.Info "family" "Changed $name's family rules").by owner.id)
   Ok (Json ((rules_dto state uid)?))
 
-def list_grants arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[Grant]]]
+pub def list_grants arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[Grant]]]
   mut state = arg.inner
   mut uid = arg_2.inner
   mut rows = ((((sqlx.query "SELECT g.*, t.title, t.poster FROM grants g JOIN titles t ON t.id = g.title_id\n         WHERE (g.user_id = ? OR g.user_id IS NULL) AND (g.until IS NULL OR g.until > ?) ORDER BY g.granted_at DESC").bind uid).bind now_text).fetch_all state.db)?
   Ok (Json (rows.map grant_dto))
 
-def grant_dto r:SqliteRow -> Grant
+pub def grant_dto r:SqliteRow -> Grant
   Grant { id: r.get_int_by "id", user_id: r.get_opt_int_by "user_id", title_id: r.get_int_by "title_id", title: r.get_text_by "title", poster: r.get_opt_text_by "poster", season: r.get_opt_int_by "season", until: r.get_opt_text_by "until", granted_at: r.get_text_by "granted_at" }
 
 ## Allow a title for a kid (or every kid), optionally for a while.
@@ -204,32 +204,32 @@ pub def grant state:AppState by:i64 user_id:Option[i64] title_id:i64 season:Opti
   (((((((((sqlx.query "INSERT INTO grants (user_id, title_id, season, until, granted_by, granted_at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)").bind user_id).bind title_id).bind season).bind until).bind by).bind now_text).bind request_id).execute state.db)?
   Ok ()
 
-def add_grant arg:State[AppState] arg_2:Owner arg_3:Json[GrantRequest] -> AppResult[StatusCode]
+pub def add_grant arg:State[AppState] arg_2:Owner arg_3:Json[GrantRequest] -> AppResult[StatusCode]
   mut state = arg.inner
   mut owner = arg_2._0
   mut g = arg_3.inner
   (grant state owner.id g.user_id g.title_id g.season g.hours None)?
   Ok StatusCode.NO_CONTENT
 
-def remove_grant arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def remove_grant arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (((sqlx.query "DELETE FROM grants WHERE id = ?").bind id).execute state.db)?
   Ok StatusCode.NO_CONTENT
 
 ## What someone watched lately (the parent's activity page).
-def activity arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[PlayRecord]]]
+pub def activity arg:State[AppState] unused:Owner arg_2:axum.AxumPath[i64] -> AppResult[Json[Array[PlayRecord]]]
   mut state = arg.inner
   mut uid = arg_2.inner
   Ok (Json ((plays_of state uid)?))
 
 ## Your own history (newest first).
-def my_history arg:State[AppState] user:User -> AppResult[Json[Array[PlayRecord]]]
+pub def my_history arg:State[AppState] user:User -> AppResult[Json[Array[PlayRecord]]]
   mut state = arg.inner
   Ok (Json ((plays_of state user.id)?))
 
 ## Clearing history: grown-ups only (a parent's activity page relies on a kid's).
-def may_clear user:User -> AppResult[()]
+pub def may_clear user:User -> AppResult[()]
   if User.may_go_private user.role
     Ok ()
   else
@@ -237,7 +237,7 @@ def may_clear user:User -> AppResult[()]
 
 ## Removes one play from your history, and its resume point if unfinished
 ## (so it leaves Continue Watching too). Watched marks stay.
-def forget_play arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
+pub def forget_play arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppResult[StatusCode]
   mut state = arg.inner
   mut id = arg_2.inner
   (may_clear user)?
@@ -250,7 +250,7 @@ def forget_play arg:State[AppState] user:User arg_2:axum.AxumPath[i64] -> AppRes
   Ok StatusCode.NO_CONTENT
 
 ## Clears your whole history and Continue Watching. Watched marks stay.
-def clear_history arg:State[AppState] user:User -> AppResult[StatusCode]
+pub def clear_history arg:State[AppState] user:User -> AppResult[StatusCode]
   mut state = arg.inner
   (may_clear user)?
   (((sqlx.query "DELETE FROM plays WHERE user_id = ?").bind user.id).execute state.db)?
@@ -258,7 +258,7 @@ def clear_history arg:State[AppState] user:User -> AppResult[StatusCode]
   state.watch.bump user.id
   Ok StatusCode.NO_CONTENT
 
-def plays_of state:AppState uid:i64 -> AppResult[Array[PlayRecord]]
+pub def plays_of state:AppState uid:i64 -> AppResult[Array[PlayRecord]]
   mut rows = (((sqlx.query "SELECT p.id, COALESCE(p.title_id, e.title_id) AS title_id, p.episode_id, p.device, p.started_at, p.last_seen, p.position,\n                t.title, t.poster, e.season, e.number, e.name AS episode_name FROM plays p\n         LEFT JOIN episodes e ON e.id = p.episode_id LEFT JOIN titles t ON t.id = COALESCE(p.title_id, e.title_id)\n         WHERE p.user_id = ? ORDER BY p.last_seen DESC LIMIT 300").bind uid).fetch_all state.db)?
   call_res = rows.map fn (r)
     call_res_2 = (r.get_opt_int_by "season").map fn (s)
@@ -281,7 +281,7 @@ pub def routes -> Router[AppState]
   ((((((Router.new.route "/api/family/{uid}/rules" ((get get_rules).put put_rules)).route "/api/family/{uid}/grants" (get list_grants)).route "/api/family/{uid}/activity" (get activity)).route "/api/me/history" ((get my_history).delete clear_history)).route "/api/me/history/{id}" (delete forget_play)).route "/api/family/grants" (post add_grant)).route "/api/family/grants/{id}" (delete remove_grant)
 
 @test
-def test_viewing_hours -> ()
+pub def test_viewing_hours -> ()
   mut v = Dict { "weekday": ["07:00", "20:00"], "weekend": ["18:00", "01:00"] }
   arg_val = do
     mut d: u32 = 1

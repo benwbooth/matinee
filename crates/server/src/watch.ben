@@ -19,11 +19,11 @@ from axum import Router
 from datetime import Utc
 
 pub struct WatchFeed
-  revs: Mutex[Dict[i64, u64]]
-  tx: Channel[i64]
+  pub revs: Mutex[Dict[i64, u64]]
+  pub tx: Channel[i64]
   ## Counters start from the boot time, so a client's old `since` never
   ## matches after a restart.
-  base: u64
+  pub base: u64
 
 impl WatchFeed
   pub def default -> WatchFeed
@@ -63,10 +63,10 @@ pub def routes -> Router[AppState]
   (Router.new.route "/api/watch/changes" (get changes)).route "/api/watched" (post mark)
 
 @derive(FromJson)
-struct Since
-  since: Option[u64]
+pub struct Since
+  pub since: Option[u64]
 
-def changes arg:State[AppState] user:User arg_2:Query[Since] -> Json[json.Json]
+pub def changes arg:State[AppState] user:User arg_2:Query[Since] -> Json[json.Json]
   mut state = arg.inner
   mut q = arg_2.inner
   mut feed = state.watch
@@ -111,14 +111,14 @@ def changes arg:State[AppState] user:User arg_2:Query[Since] -> Json[json.Json]
 ## earlier episode of the show (catching up on where you are).
 @derive(FromJson)
 pub struct MarkRequest
-  title_id: Option[i64]
-  episode_id: Option[i64]
-  season: Option[i64]
-  played: bool
+  pub title_id: Option[i64]
+  pub episode_id: Option[i64]
+  pub season: Option[i64]
+  pub played: bool
   @serde(default)
-  up_to: bool
+  pub up_to: bool
 
-def mark arg:State[AppState] user:User arg_2:Json[MarkRequest] -> AppResult[StatusCode]
+pub def mark arg:State[AppState] user:User arg_2:Json[MarkRequest] -> AppResult[StatusCode]
   mut state = arg.inner
   mut r = arg_2.inner
   if not user.tracked
@@ -156,11 +156,11 @@ pub def mark_watched state:AppState user_id:i64 r:MarkRequest -> AppResult[u64]
   tx.commit?
   Ok (trunc_u64 episodes.length)
 
-def set_one state:AppState user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[()]
+pub def set_one state:AppState user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[()]
   mut c = state.db.acquire?
   set_one_in c user_id t e played now
 
-def set_one_in inout c:SqliteConnection user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[()]
+pub def set_one_in inout c:SqliteConnection user_id:i64 t:Option[i64] e:Option[i64] played:bool now:String -> AppResult[()]
   mut conflict = if (t.is_some) == true then "(user_id, title_id) WHERE title_id IS NOT NULL" else "(user_id, episode_id) WHERE episode_id IS NOT NULL"
   if (played and true)
     ((((((sqlx.query "INSERT INTO watch_state (user_id, title_id, episode_id, played, position, play_count, last_played) VALUES (?, ?, ?, 1, 0, 1, ?)\n             ON CONFLICT $conflict DO UPDATE SET play_count = MAX(watch_state.play_count, 1), played = 1, position = 0,\n                last_played = CASE WHEN watch_state.played = 1 THEN watch_state.last_played ELSE excluded.last_played END").bind user_id).bind t).bind e).bind now).execute c)?

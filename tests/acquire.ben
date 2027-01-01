@@ -1,0 +1,553 @@
+## Auto-ported from acquire.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import path
+import sync
+import datetime
+import common
+import matinee_core
+import matinee_server.library
+import matinee_server.acquire
+import axum.extract as AxPath
+from matinee_server.acquire import catalog
+from matinee_server.acquire import importer
+from matinee_server.acquire import store
+from matinee_server import AppState
+from axum.routing import get
+from axum import Json
+from axum import Router
+from sync import Ordering
+from axum.app_http import StatusCode
+from axum.response import IntoResponse
+from matinee_server.acquire.leagues import refresh_one
+from stdlib.net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## The importer, in a temporary library and download folder (never a real drive).
+pub def title state:AppState kind:String name:String year:i64 path:Path -> i64
+  ((((((((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, year, monitored, path, added_at, updated_at, source, source_id, runtime) VALUES (?, ?, ?, ?, 1, ?, '2026-01-01', '2026-01-01', 'test', ?, 45) RETURNING id").bind kind).bind name).bind name.to_lower).bind year).bind "${path.to_string_lossy}").bind year).fetch_one state.db).unwrap
+
+pub def episode state:AppState t:i64 season:i64 number:i64 name:String -> i64
+  (((((((sqlx.query_scalar "INSERT INTO episodes (title_id, season, number, name, air_date, air_date_utc, monitored, source_id, runtime) VALUES (?, ?, ?, ?, '2025-01-01', '2025-01-01T00:00:00Z', 1, ?, 45) RETURNING id").bind t).bind season).bind number).bind name).bind ((season * 100) + number)).fetch_one state.db).unwrap
+
+pub def write p:Path bytes:i64 -> ()
+  (fs.mkdir_p (Some (p.parent)).unwrap).unwrap
+  (fs.write_text p [0; bytes]).unwrap
+
+@test
+pub def test_imports_like_sonarr_and_radarr -> ()
+  mut app = app
+  mut state = app.state
+  (store.seed state).unwrap
+  mut root = tempfile.tempdir.unwrap
+  mut lib = root.path.join "Media/TV/Star Trek - Voyager"
+  mut dl = root.path.join "Downloads"
+  mut show = title state "series" "Star Trek: Voyager" 1995 lib
+  mut e1 = episode state show 3 7 "Sacred Ground"
+  mut e2 = episode state show 3 8 "Future's End (1)"
+  mut e3 = episode state show 3 9 "Future's End (2)"
+  write (dl.join "Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP/Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv") 4000
+  mut cat = (catalog.load state).unwrap
+  mut rel = "Star.Trek.Voyager.S03E07.1080p.WEB-DL.DDP5.1.H.264-GRP"
+  mut plans = (importer.plan state cat show [e1] rel (dl.join rel)).unwrap
+  assert_eq plans.length 1
+  mut want = lib.join "Season 3/Star Trek - Voyager - S03E07 - Sacred Ground WEBDL-1080p.mkv"
+  assert_eq plans[0].dest want
+  (importer.apply state plans rel).unwrap
+  assert want.exists
+  assert ((dl.join rel).join "$rel.mkv").exists
+  mut fp: Option[String] = (((sqlx.query_scalar "SELECT file_path FROM episodes WHERE id = ?").bind e1).fetch_one state.db).unwrap
+  assert_eq fp.as_deref (Some want.to_string_lossy)
+  mut worse = "Star.Trek.Voyager.S03E07.720p.HDTV.x264-LOL"
+  write ((dl.join worse).join "$worse.mkv") 3000
+  mut cat = (catalog.load state).unwrap
+  assert (importer.plan state cat show [e1] worse (dl.join worse) is Err(importer.Problem.NotUpgrade(_)))
+  mut better = "Star.Trek.Voyager.S03E07.2160p.WEB-DL.DDP5.1.H.265-GRP"
+  write ((dl.join better).join "$better.mkv") 9000
+  mut plans = (importer.plan state cat show [e1] better (dl.join better)).unwrap
+  assert_eq plans[0].replaces ["${want.to_string_lossy}"]
+  (importer.apply state plans better).unwrap
+  assert (not want.exists)
+  assert (lib.join "Season 3/Star Trek - Voyager - S03E07 - Sacred Ground WEBDL-2160p.mkv").exists
+  mut pack = "Star.Trek.Voyager.S03E08-E09.1080p.BluRay.x264-GRP"
+  write ((dl.join pack).join "$pack.mkv") 8000
+  write ((dl.join pack).join "sample/sample.mkv") 100
+  write ((dl.join pack).join "info.nfo") 10
+  mut cat = (catalog.load state).unwrap
+  mut plans = (importer.plan state cat show [e2, e3] pack (dl.join pack)).unwrap
+  assert_eq plans.length 1
+  assert_eq plans[0].episode_ids [e2, e3]
+  assert_eq plans[0].dest (lib.join "Season 3/Star Trek - Voyager - S03E08-E09 - Future's End Bluray-1080p.mkv")
+  mut bad = "Star.Trek.Voyager.S03E08.1080p.WEB-DL-EVIL"
+  write ((dl.join bad).join "video.mkv.exe") 50
+  write ((dl.join bad).join "readme.txt") 5
+  mut p = (importer.plan state cat show [e2] bad (dl.join bad)).unwrap_err
+  mut cond = p.immediate
+  if cond
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match p
+        importer.Problem.Dangerous(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    cond = (match_result ?? false)
+  assert cond
+  mut arc = "Star.Trek.Voyager.S03E08.1080p.WEB-DL-RAR"
+  write ((dl.join arc).join "part.rar") 50
+  mut p = (importer.plan state cat show [e2] arc (dl.join arc)).unwrap_err
+  mut cond_2 = p.immediate
+  if cond_2
+    mut match_result_2: Option[bool] = Some false
+    mut matched_2 = false
+    if not matched_2
+      match p
+        importer.Problem.NoVideo(_) ->
+          matched_2 = true
+          match_result_2 = Some (true)
+        _ -> ()
+    cond_2 = (match_result_2 ?? false)
+  assert cond_2
+  mut gone = root.path.join "Unmounted/Downloads/x"
+  assert (importer.plan state cat show [e2] "x" gone is Err(importer.Problem.DeadMount(_)))
+  mut mdir = root.path.join "Media/Movies/Star Trek - Insurrection (1998)"
+  mut movie = title state "movie" "Star Trek: Insurrection" 1998 mdir
+  mut mrel = "Star.Trek.Insurrection.1998.2160p.UHD.BluRay.REMUX.HDR.HEVC-GRP"
+  write ((dl.join mrel).join "$mrel.mkv") 20000
+  write ((dl.join mrel).join "extras.mkv") 300
+  mut cat = (catalog.load state).unwrap
+  mut plans = (importer.plan state cat movie [] mrel (dl.join mrel)).unwrap
+  assert_eq plans.length 1
+  assert_eq plans[0].dest (mdir.join "Star Trek - Insurrection (1998) Remux-2160p.mkv")
+
+test "imports_like_sonarr_and_radarr"
+  test_imports_like_sonarr_and_radarr
+
+@test
+pub def test_sports_parts_like_sportarr -> ()
+  mut app = app
+  mut state = app.state
+  (store.seed state).unwrap
+  mut root = tempfile.tempdir.unwrap
+  mut lib = root.path.join "Media/Sports/UFC"
+  mut dl = root.path.join "Downloads"
+  mut ufc = title state "sports" "UFC" 1993 lib
+  (((sqlx.query "UPDATE titles SET monitored_parts = 'Main Card' WHERE id = ?").bind ufc).execute state.db).unwrap
+  mut ppv = episode state ufc 2026 26 "UFC 329 McGregor vs Holloway 2"
+  mut fnight = episode state ufc 2026 34 "UFC Fight Night 285 Hernandez vs Rodrigues"
+  (((sqlx.query "UPDATE episodes SET event_id = 'ev-1662647', event_type = 'ppv' WHERE id = ?").bind ppv).execute state.db).unwrap
+  (((sqlx.query "UPDATE episodes SET event_id = 'ev-2291638', event_type = 'fightnight' WHERE id = ?").bind fnight).execute state.db).unwrap
+  mut cat = (catalog.load state).unwrap
+  assert_eq (cat.match_release "UFC.329.McGregor.vs.Holloway.2.Main.Card.1080p.WEB-DL.H264-nVa") (Some (ufc, [ppv]))
+  mut e = cat.episodes[ppv]
+  assert (cat.sports_want e "Main Card" true).is_some
+  assert (cat.sports_want e "Prelims" true).is_none
+  mut rel = "UFC.329.McGregor.vs.Holloway.2.Main.Card.1080p.WEB-DL.H264-nVa"
+  write ((dl.join rel).join "$rel.mkv") 9000
+  mut plans = (importer.plan state cat ufc [ppv] rel (dl.join rel)).unwrap
+  assert_eq plans[0].dest (lib.join "Season 2026/UFC - S2026E26 - pt3 - UFC 329 McGregor vs Holloway 2 - WEBDL-1080p - {sportarr-ev-1662647}.mkv")
+  (importer.apply state plans rel).unwrap
+  mut cat = (catalog.load state).unwrap
+  assert (cat.sports_want cat.episodes[ppv] "Main Card" false is Some(catalog.Want.Upgrade(_)))
+  mut rel = "UFC.Fight.Night.285.Main.Card.720p.WEB.h264-VERUM"
+  write ((dl.join rel).join "$rel.mkv") 5000
+  mut plans = (importer.plan state cat ufc [fnight] rel (dl.join rel)).unwrap
+  assert_eq plans[0].dest.file_name.unwrap.to_string_lossy "UFC - S2026E34 - pt2 - UFC Fight Night 285 Hernandez vs Rodrigues - WEBDL-720p - {sportarr-ev-2291638}.mkv"
+
+test "sports_parts_like_sportarr"
+  test_sports_parts_like_sportarr
+
+@test
+pub def test_takes_over_from_radarr -> ()
+  mut media = tempfile.tempdir.unwrap
+  mut busy = sync.AtomicUsize.new 1
+  mut b2 = busy
+  call_res = get fn ()
+    Json [Dict { "id": 3, "title": "A Film", "sortTitle": "a film", "year": 2024, "tmdbId": 333, "path": "/data/Media/Movies/A Film (2024)", "monitored": true, "minimumAvailability": "released", "hasFile": false }]
+  call_res_2 = get fn ()
+    mut b = b2.load 0
+    Json (Dict { "totalRecords": b, "records": [] })
+  call_res_3 = get fn ()
+    Json (Dict { "records": [Dict { "movieId": 3, "sourceTitle": "A.Film.2024.1080p.WEB-DL-BAD", "date": "2026-11-01T00:00:00Z", "message": "stalled" }] })
+  call_res_4 = get fn ()
+    Json (Dict { "records": [Dict { "eventType": "grabbed", "sourceTitle": "A.Film.2024.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "movieId": 3 }] })
+  mut radarr = (((Router.new.route "/api/v3/movie" call_res).route "/api/v3/queue" call_res_2).route "/api/v3/blocklist" call_res_3).route "/api/v3/history" call_res_4
+  mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+  mut url = "http://${l.local_addr.unwrap}"
+  spawn (fn () = (axum.serve l radarr).unwrap)
+  mut config = media.path.join "config.xml"
+  (fs.write_text config "<Config><ApiKey>k</ApiKey></Config>").unwrap
+  mut app = app
+  mut state = app.state
+  mut m = "${media.path.to_string_lossy}"
+  mut set = matinee_core.SettingsUpdate.new
+  for (mut k, mut v) in [("library.radarr_url", url), ("library.radarr_config", config.to_string_lossy), ("library.sonarr_url", ""), ("library.sportarr_url", ""), ("library.jellyfin_url", ""), ("library.path_map", ["/data => $m"])]
+    set.insert k v
+  (state.settings.update state.db set None).unwrap
+  (matinee_server.library.r_import.run state).unwrap
+  mut err = (matinee_server.acquire.movies.takeover_radarr state).unwrap_err
+  assert ("$err".contains "still downloading")
+  busy.store 0 0
+  mut msg = (matinee_server.acquire.movies.takeover_radarr state).unwrap
+  assert (msg.contains "Took over 1 movies, 1 blocklisted releases and 1 history entries")
+  mut (source, sid) = ((sqlx.query_as "SELECT source, source_id FROM titles WHERE title = 'A Film'").fetch_one state.db).unwrap
+  assert_eq (source, sid) ("matinee", 333)
+  assert_eq (state.settings.text "acquire.movie_mode") "matinee"
+  assert_eq (state.settings.text "library.radarr_url") ""
+  mut blocked: i64 = ((sqlx.query_scalar "SELECT COUNT(*) FROM release_blocklist WHERE release_title = 'A.Film.2024.1080p.WEB-DL-BAD' AND title_id IS NOT NULL").fetch_one state.db).unwrap
+  assert_eq blocked 1
+  (matinee_server.library.r_import.run state).ok
+  mut n: i64 = ((sqlx.query_scalar "SELECT COUNT(*) FROM titles WHERE kind = 'movie'").fetch_one state.db).unwrap
+  assert_eq n 1
+
+test "takes_over_from_radarr"
+  test_takes_over_from_radarr
+
+@test
+pub def test_takes_over_from_sonarr -> ()
+  mut media = tempfile.tempdir.unwrap
+  mut busy = sync.AtomicUsize.new 1
+  mut b2 = busy
+  arg_val = do
+    mut id: i64 = 70
+    mut s: i64 = 1
+    mut n: i64 = 1
+    mut name: String = "Pilot"
+    Dict { "id": id, "seriesId": 7, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": "2025-01-01", "airDateUtc": "2025-01-01T00:00:00Z", "monitored": true, "episodeFileId": 0 }
+  arg_val_2 = do
+    mut id: i64 = 71
+    mut s: i64 = 1
+    mut n: i64 = 2
+    mut name: String = "Second"
+    Dict { "id": id, "seriesId": 7, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": "2025-01-01", "airDateUtc": "2025-01-01T00:00:00Z", "monitored": true, "episodeFileId": 0 }
+  arg_val_3 = do
+    mut id: i64 = 72
+    mut s: i64 = 1
+    mut n: i64 = 3
+    mut name: String = "Gone From TVDB"
+    Dict { "id": id, "seriesId": 7, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": "2025-01-01", "airDateUtc": "2025-01-01T00:00:00Z", "monitored": true, "episodeFileId": 0 }
+  mut eps = [arg_val, arg_val_2, arg_val_3]
+  call_res = get fn ()
+    Json [Dict { "id": 7, "title": "A Show", "sortTitle": "a show", "year": 2025, "tvdbId": 777, "path": "/data/Media/TV/A Show (2025)", "monitored": true, "seriesType": "standard", "monitorNewItems": "all", "statistics": Dict { "episodeFileCount": 0 } }]
+  call_res_2 = get fn ()
+    mut e = eps
+    Json e
+  call_res_3 = get fn ()
+    mut b = b2.load 0
+    Json (Dict { "totalRecords": b, "records": [Dict { "title": "A.Show.S01E02.1080p" }] })
+  call_res_4 = get fn ()
+    Json (Dict { "records": [Dict { "seriesId": 7, "sourceTitle": "A.Show.S01E01.1080p.WEB-DL-BAD", "date": "2026-11-01T00:00:00Z" }] })
+  call_res_5 = get fn ()
+    Json (Dict { "records": [Dict { "eventType": "downloadFolderImported", "sourceTitle": "A.Show.S01E01.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "seriesId": 7, "episodeId": 70 }] })
+  mut sonarr = ((((Router.new.route "/api/v3/series" call_res).route "/api/v3/episode" call_res_2).route "/api/v3/queue" call_res_3).route "/api/v3/blocklist" call_res_4).route "/api/v3/history" call_res_5
+  call_res_6 = get fn (pair:AxPath[i64])
+    mut e = fn (id:i64, s:i64, n:i64, name:String, air:String) = Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+    match_val = match tvdb
+      777 ->
+        arg_val_4 = do
+          mut id: i64 = 9001
+          mut s: i64 = 1
+          mut n: i64 = 1
+          mut name: String = "Pilot"
+          mut air: String = "2025-01-01"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        arg_val_5 = do
+          mut id: i64 = 9002
+          mut s: i64 = 1
+          mut n: i64 = 2
+          mut name: String = "Second (Renamed)"
+          mut air: String = "2025-01-08"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        arg_val_6 = do
+          mut id: i64 = 9003
+          mut s: i64 = 2
+          mut n: i64 = 1
+          mut name: String = "New Season"
+          mut air: String = "2099-01-01"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        arg_val_7 = do
+          mut id: i64 = 9004
+          mut s: i64 = 0
+          mut n: i64 = 1
+          mut name: String = "A Special"
+          mut air: String = "2025-06-01"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        Dict { "tvdbId": 777, "title": "A Show", "firstAired": "2025-01-01", "status": "continuing", "seasons": [Dict { "seasonNumber": 1 }, Dict { "seasonNumber": 2 }], "episodes": [arg_val_4, arg_val_5, arg_val_6, arg_val_7] }
+      _ ->
+        arg_val_8 = do
+          mut id: i64 = 1
+          mut s: i64 = 1
+          mut n: i64 = 1
+          mut name: String = "One"
+          mut air: String = "2020-01-01"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        arg_val_9 = do
+          mut id: i64 = 2
+          mut s: i64 = 2
+          mut n: i64 = 1
+          mut name: String = "Two"
+          mut air: String = "2021-01-01"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        arg_val_10 = do
+          mut id: i64 = 3
+          mut s: i64 = 2
+          mut n: i64 = 2
+          mut name: String = "Three"
+          mut air: String = "2021-01-08"
+          Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
+        Dict { "tvdbId": tvdb, "title": "Another Show", "firstAired": "2020-01-01", "originalLanguage": "ja", "genres": ["Anime"], "episodes": [arg_val_8, arg_val_9, arg_val_10] }
+    Json match_val
+  mut skyhook = Router.new.route "/v1/tvdb/shows/en/{tvdb}" call_res_6
+  helper = fn (r:Router)
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut sonarr_url = do
+    mut r: Router = sonarr
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut skyhook_url = do
+    mut r: Router = skyhook
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut config = media.path.join "config.xml"
+  (fs.write_text config "<Config><ApiKey>k</ApiKey></Config>").unwrap
+  mut app = app
+  mut state = app.state
+  mut m = "${media.path.to_string_lossy}"
+  mut set = matinee_core.SettingsUpdate.new
+  for (mut k, mut v) in [("library.sonarr_url", sonarr_url), ("library.sonarr_config", config.to_string_lossy), ("library.radarr_url", ""), ("library.sportarr_url", ""), ("library.jellyfin_url", ""), ("library.path_map", ["/data => $m"]), ("metadata.skyhook_url", skyhook_url), ("naming.tv_root", "$m/Media/TV")]
+    set.insert k v
+  (state.settings.update state.db set None).unwrap
+  (matinee_server.library.r_import.run state).unwrap
+  mut err = (matinee_server.acquire.series.takeover_sonarr state).unwrap_err
+  assert ("$err".contains "still has 1 in its queue (A.Show.S01E02.1080p)")
+  busy.store 0 0
+  mut msg = (matinee_server.acquire.series.takeover_sonarr state).unwrap
+  assert (msg.contains "Took over 1 shows (1 refreshed from TVDB), 1 blocklisted releases and 1 history entries")
+  mut (id, source, sid) = ((sqlx.query_as "SELECT id, source, source_id FROM titles WHERE title = 'A Show'").fetch_one state.db).unwrap
+  assert_eq (source, sid) ("matinee", 777)
+  assert_eq (state.settings.text "acquire.series_mode") "matinee"
+  assert_eq (state.settings.text "library.sonarr_url") ""
+  mut eps: Array[(i64, i64, i64, String, bool)] = (((sqlx.query_as "SELECT source_id, season, number, name, monitored FROM episodes WHERE title_id = ? ORDER BY season, number").bind id).fetch_all state.db).unwrap
+  assert_eq eps [(9004, 0, 1, "A Special", false), (9001, 1, 1, "Pilot", true), (9002, 1, 2, "Second (Renamed)", true), (9003, 2, 1, "New Season", true)]
+  mut blocked: i64 = (((sqlx.query_scalar "SELECT COUNT(*) FROM release_blocklist WHERE title_id = ?").bind id).fetch_one state.db).unwrap
+  assert_eq blocked 1
+  mut again = (matinee_server.acquire.series.refresh_one state id 777).unwrap
+  assert_eq (again.added, again.removed) (0, 0)
+  mut updated = matinee_server.acquire.series.AddSeries.default
+  updated.tvdb = 888
+  updated.seasons = [2]
+  mut add = updated
+  mut other = (matinee_server.acquire.series.add_series state add).unwrap
+  mut (path, kind) = (((sqlx.query_as "SELECT path, series_type FROM titles WHERE id = ?").bind other).fetch_one state.db).unwrap
+  assert (path.starts_with "$m/Media/TV/Another Show")
+  assert_eq kind "anime"
+  mut monitored: Array[(i64, i64, bool)] = (((sqlx.query_as "SELECT season, number, monitored FROM episodes WHERE title_id = ? ORDER BY season, number").bind other).fetch_all state.db).unwrap
+  assert_eq monitored [(1, 1, false), (2, 1, true), (2, 2, true)]
+  mut updated_2 = matinee_server.acquire.series.AddSeries.default
+  updated_2.tvdb = 888
+  mut add = updated_2
+  (matinee_server.acquire.series.add_series state add).unwrap
+  mut n: i64 = (((sqlx.query_scalar "SELECT SUM(monitored) FROM episodes WHERE title_id = ?").bind other).fetch_one state.db).unwrap
+  assert_eq n 3
+
+test "takes_over_from_sonarr"
+  test_takes_over_from_sonarr
+
+@test
+pub def test_takes_over_from_sportarr -> ()
+  mut media = tempfile.tempdir.unwrap
+  arg_val = do
+    mut id: i64 = 10
+    mut n: i64 = 1
+    mut name: String = "UFC 324 Gaethje vs Pimblett"
+    mut date: String = "2026-01-24"
+    Dict { "id": id, "seriesId": 1, "seasonNumber": 2026, "episodeNumber": n, "title": name, "airDate": date, "airDateUtc": "${date}T00:00:00Z", "monitored": true, "episodeFileId": 0 }
+  arg_val_2 = do
+    mut id: i64 = 11
+    mut n: i64 = 2
+    mut name: String = "UFC Fight Night 290 Old Name"
+    mut date: String = "2026-11-21"
+    Dict { "id": id, "seriesId": 1, "seasonNumber": 2026, "episodeNumber": n, "title": name, "airDate": date, "airDateUtc": "${date}T00:00:00Z", "monitored": true, "episodeFileId": 0 }
+  mut eps = [arg_val, arg_val_2]
+  call_res = get fn ()
+    Json [Dict { "id": 1, "title": "UFC", "sortTitle": "ufc", "year": 1993, "tvdbId": 900000079, "path": "/data/Media/Sports/UFC", "monitored": true, "seriesType": "standard", "statistics": Dict { "episodeFileCount": 0 } }]
+  call_res_2 = get fn ()
+    mut e = eps
+    Json e
+  call_res_3 = get fn ()
+    Json (Dict { "totalRecords": 0, "records": [] })
+  call_res_4 = get fn ()
+    Json (Dict { "records": [Dict { "eventType": "downloadFolderImported", "sourceTitle": "UFC.324.Main.Card.1080p", "date": "2026-01-25T00:00:00Z", "seriesId": 0, "episodeId": 10 }] })
+  call_res_5 = get fn ()
+    Json [Dict { "id": 1, "externalId": "lg-000079", "monitoredParts": "Main Card", "monitoredEventTypes": "PPV,FightNight" }]
+  call_res_6 = get fn ()
+    Json [Dict { "id": 10, "externalId": "ev-487491", "title": "UFC 324 Gaethje vs Pimblett", "monitoredParts": "Main Card", "files": [] }, Dict { "id": 11, "externalId": "ev-2609704", "title": "UFC Fight Night 290 Old Name", "monitoredParts": "Main Card", "files": [] }]
+  call_res_7 = get fn ()
+    Json (Dict { "blocklist": [Dict { "eventId": 11, "title": "UFC.Fight.Night.290.1080p-BAD", "message": "qBittorrent error", "blockedAt": "2026-08-03T03:12:46Z" }] })
+  mut sportarr = ((((((Router.new.route "/api/v3/series" call_res).route "/api/v3/episode" call_res_2).route "/api/v3/queue" call_res_3).route "/api/v3/history" call_res_4).route "/api/leagues" call_res_5).route "/api/events" call_res_6).route "/api/blocklist" call_res_7
+  call_res_8 = get fn (pair:AxPath[(String, i64)])
+    assert_eq league "lg-000079"
+    mut e = fn (id:String, name:String, date:String) = Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+    branch_val = do
+      if season == ((trunc_i64 (datetime.Datelike.year datetime.Utc.now)) + 1)
+        arg_val_3 = do
+          mut id: String = "ev-9000001"
+          mut name: String = "UFC 340 Future vs Fight"
+          mut date: String = "2099-03-01"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+        arg_val_4 = do
+          mut id: String = "ev-9000002"
+          mut name: String = "Dana Whites Contender Series Week 1"
+          mut date: String = "2099-08-01"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+        arg_val_5 = do
+          mut id: String = "ev-9000003"
+          mut name: String = "UFC Fight Night 300 Main vs Event"
+          mut date: String = "2099-02-01"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+        [arg_val_3, arg_val_4, arg_val_5]
+      elif season == 2026
+        arg_val_6 = do
+          mut id: String = "ev-487491"
+          mut name: String = "UFC 324 Gaethje vs Pimblett"
+          mut date: String = "2026-01-24"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+        arg_val_7 = do
+          mut id: String = "ev-2609704"
+          mut name: String = "UFC Fight Night 294 Procházka vs Stirling"
+          mut date: String = "2026-11-21"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
+        [arg_val_6, arg_val_7]
+      else
+        []
+    Json (Dict { "data": Dict { "schedule": branch_val } })
+  mut hub = Router.new.route "/api/v2/json/schedule/league/{league}/{season}" call_res_8
+  helper = fn (r:Router)
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut sportarr_url = do
+    mut r: Router = sportarr
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut hub_url = do
+    mut r: Router = hub
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut config = media.path.join "config.xml"
+  (fs.write_text config "<Config><ApiKey>k</ApiKey></Config>").unwrap
+  mut app = app
+  mut state = app.state
+  mut m = "${media.path.to_string_lossy}"
+  mut set = matinee_core.SettingsUpdate.new
+  for (mut k, mut v) in [("library.sportarr_url", sportarr_url), ("library.sportarr_config", config.to_string_lossy), ("library.sonarr_url", ""), ("library.radarr_url", ""), ("library.jellyfin_url", ""), ("library.path_map", ["/data => $m"]), ("metadata.sports_url", hub_url), ("metadata.espn_url", "")]
+    set.insert k v
+  (state.settings.update state.db set None).unwrap
+  (matinee_server.library.r_import.run state).unwrap
+  mut msg = (matinee_server.acquire.leagues.takeover_sportarr state).unwrap
+  assert (msg.contains "Took over 1 leagues (3 new events from sportarr.net), 1 blocklisted releases and 1 history entries")
+  mut (id, source, sid) = ((sqlx.query_as "SELECT id, source, source_id FROM titles WHERE title = 'UFC'").fetch_one state.db).unwrap
+  assert_eq (source, sid) ("matinee", 79)
+  assert_eq (state.settings.text "acquire.sports_mode") "matinee"
+  assert_eq (state.settings.text "library.sportarr_url") ""
+  mut eps: Array[(String, i64, i64, String, bool, Option[String])] = (((sqlx.query_as "SELECT event_id, season, number, name, monitored, monitored_parts FROM episodes WHERE title_id = ? ORDER BY season, number").bind id).fetch_all state.db).unwrap
+  mut main = Some "Main Card"
+  mut next = trunc_i64 ((datetime.Datelike.year datetime.Utc.now) + 1)
+  min_val = 2099
+  min_val_2 = 2099
+  min_val_3 = 2099
+  assert_eq eps ([("ev-487491", 2026, 1, "UFC 324 Gaethje vs Pimblett", true, main), ("ev-2609704", 2026, 2, "UFC Fight Night 294 Procházka vs Stirling", true, main), ("ev-9000003", if (next < min_val) == true then next else min_val, 1, "UFC Fight Night 300 Main vs Event", true, main), ("ev-9000001", if (next < min_val_2) == true then next else min_val_2, 2, "UFC 340 Future vs Fight", true, main), ("ev-9000002", if (next < min_val_3) == true then next else min_val_3, 3, "Dana Whites Contender Series Week 1", false, main)].map (fn (pair:(String, i64, i64, String, bool, Option[String])) = (pair.0, if (pair.1 == 2026) == true then 2026 else 2099, pair.2, pair.3, pair.4, pair.5)))
+  mut blocked: i64 = (((sqlx.query_scalar "SELECT COUNT(*) FROM release_blocklist WHERE title_id = ? AND episode_ids IS NOT NULL").bind id).fetch_one state.db).unwrap
+  assert_eq blocked 1
+  mut again = (matinee_server.acquire.leagues.refresh_one state id "lg-000079").unwrap
+  assert_eq again.added 0
+
+test "takes_over_from_sportarr"
+  test_takes_over_from_sportarr
+
+@test
+pub def test_espn_fills_in_sports_events -> ()
+  mut y = (trunc_i64 (datetime.Datelike.year datetime.Utc.now)) + 1
+  mut round = AtomicU8.new 0
+  mut r2 = round
+  call_res = get fn (pair:AxPath[(String, i64)])
+    mut r = r2.load 0
+    if r == 2
+      return StatusCode.INTERNAL_SERVER_ERROR.into_response
+    mut list = []
+    if season == y
+      arg_val = do
+        mut id: String = "ev-1"
+        mut name: String = "UFC 400 Alpha vs Bravo"
+        mut date: String = "$y-03-01"
+        Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "$season" }
+      list.push arg_val
+      if r >= 1
+        arg_val_2 = do
+          mut id: String = "ev-2"
+          mut name: String = "UFC Fight Night 300 Charlie vs Delta"
+          mut date: String = "$y-03-08"
+          Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "$season" }
+        list.push arg_val_2
+    (Json (Dict { "data": Dict { "schedule": list } })).into_response
+  mut hub = Router.new.route "/api/v2/json/schedule/league/{league}/{season}" call_res
+  call_res_2 = get fn (q:Query[Dict[String, String]])
+    mut season: i64 = ((q.get "dates").and_then (fn (d) = d.parse[i64].ok)) ?? 0
+    mut list = (if (season == y) == true then [Dict { "id": "601", "date": "$y-03-01T22:00Z", "name": "UFC 400: Alpha vs. Bravo" }, Dict { "id": "602", "date": "$y-03-08T22:00Z", "name": "UFC Fight Night: Charlie vs. Delta" }] else [])
+    Json (Dict { "events": list })
+  mut espn = Router.new.route "/apis/site/v2/sports/mma/ufc/scoreboard" call_res_2
+  helper = fn (r:Router)
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut hub_url = do
+    mut r: Router = hub
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut espn_url = do
+    mut r: Router = espn
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut app = app
+  mut state = app.state
+  mut set = matinee_core.SettingsUpdate.new
+  set.insert "metadata.sports_url" hub_url
+  set.insert "metadata.espn_url" espn_url
+  (state.settings.update state.db set None).unwrap
+  mut id: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, monitored, added_at, updated_at, source, source_id, monitored_parts, event_types) VALUES ('sports', 'UFC', 'ufc', 1, '2026-01-01', '2026-01-01', 'matinee', 79, 'Main Card', 'PPV,FightNight') RETURNING id").fetch_one state.db).unwrap
+  helper_2 = fn ()
+    (((sqlx.query_as "SELECT event_id, number, name, monitored, event_type FROM episodes WHERE title_id = ? ORDER BY number").bind id).fetch_all state.db).unwrap
+  (refresh_one state id "lg-1").unwrap
+  arg_val_3 = do
+    (((sqlx.query_as "SELECT event_id, number, name, monitored, event_type FROM episodes WHERE title_id = ? ORDER BY number").bind id).fetch_all state.db).unwrap
+  assert_eq arg_val_3 [("ev-1", 1, "UFC 400 Alpha vs Bravo", true, "ppv"), ("espn-602", 2, "UFC Fight Night Charlie vs Delta", true, "fightnight")]
+  round.store 1 0
+  (refresh_one state id "lg-1").unwrap
+  arg_val_4 = do
+    (((sqlx.query_as "SELECT event_id, number, name, monitored, event_type FROM episodes WHERE title_id = ? ORDER BY number").bind id).fetch_all state.db).unwrap
+  assert_eq arg_val_4 [("ev-1", 1, "UFC 400 Alpha vs Bravo", true, "ppv"), ("ev-2", 2, "UFC Fight Night 300 Charlie vs Delta", true, "fightnight")]
+  round.store 2 0
+  (refresh_one state id "lg-1").unwrap
+  arg_val_5 = do
+    (((sqlx.query_as "SELECT event_id, number, name, monitored, event_type FROM episodes WHERE title_id = ? ORDER BY number").bind id).fetch_all state.db).unwrap
+  assert_eq arg_val_5.length 2
+
+test "espn_fills_in_sports_events"
+  test_espn_fills_in_sports_events

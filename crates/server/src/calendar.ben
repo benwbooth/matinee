@@ -25,7 +25,7 @@ from datetime import TimeDelta
 from datetime import Utc
 from sqlx import Row
 
-def _ben_fmt_dec val:i64 width:i64 -> String
+pub def _ben_fmt_dec val:i64 width:i64 -> String
   mut neg = false
   mut v = val
   if v < 0
@@ -38,14 +38,14 @@ def _ben_fmt_dec val:i64 width:i64 -> String
   if neg
     return "-$s"
   s
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -68,11 +68,11 @@ def _ben_utf8_chars s:String -> Array[String]
 @serde(default)
 pub struct Range
   ## YYYY-MM-DD (default: a week ago).
-  start: Option[String]
+  pub start: Option[String]
   ## YYYY-MM-DD, exclusive (default: four weeks ahead).
-  r_end: Option[String]
+  pub r_end: Option[String]
   ## Include unmonitored ones.
-  unmonitored: bool
+  pub unmonitored: bool
 
 impl Range
   pub def default -> Range
@@ -82,7 +82,7 @@ impl Range
       unmonitored: false
   pub def default_val -> Range = Range.default
 
-def date s:Option[String] default:NaiveDate -> NaiveDate
+pub def date s:Option[String] default:NaiveDate -> NaiveDate
   (s.and_then (fn (s:String) = (datetime.NaiveDate.parse_from_str ((s.get 0..10) ?? s) "%Y-%m-%d").ok)) ?? default
 
 ## Every event between two dates that this person may see.
@@ -177,7 +177,7 @@ pub def events state:AppState viewer:Viewer r_from:NaiveDate to:NaiveDate unmoni
     if (cmp_ord != 0) == true then cmp_ord else (if (x.title < y.title) == true then -1 else (if (x.title > y.title) == true then 1 else 0))
   Ok out
 
-def list arg:State[AppState] user:User arg_2:Query[Range] -> AppResult[Json[Array[CalendarEvent]]]
+pub def list arg:State[AppState] user:User arg_2:Query[Range] -> AppResult[Json[Array[CalendarEvent]]]
   mut state = arg.inner
   mut q = arg_2.inner
   mut viewer = (family.viewer state user)?
@@ -188,11 +188,11 @@ def list arg:State[AppState] user:User arg_2:Query[Range] -> AppResult[Json[Arra
     return Err (bad "Pick a range of up to a year.")
   Ok (Json ((events state viewer r_from to q.unmonitored)?))
 
-def feed_urls state:AppState token:String -> (String, String)
+pub def feed_urls state:AppState token:String -> (String, String)
   mut base = _ben_trim_end_matches (state.settings.text "general.public_url") "/"
   ("$base/feed/calendar/$token.ics", "$base/feed/calendar/$token.json")
 
-def feed_info arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
+pub def feed_info arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
   mut state = arg.inner
   mut r: Option[(String, Option[String])] = (((sqlx.query_as "SELECT created_at, last_used FROM calendar_feeds WHERE user_id = ?").bind user.id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0, _row.get_opt_text 1)))?
   match_val = match r
@@ -207,7 +207,7 @@ def feed_info arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
   Ok (Json match_val)
 
 ## Makes (or replaces) this person's private feed address; the old one stops working.
-def feed_new arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
+pub def feed_new arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
   mut state = arg.inner
   (family.viewer state user)?
   mut token = new_token
@@ -216,16 +216,16 @@ def feed_new arg:State[AppState] user:User -> AppResult[Json[CalendarFeed]]
   mut (ics, json) = feed_urls state token
   Ok (Json (CalendarFeed { ics: Some ics, json: Some json, exists: true, created_at: Some now, last_used: None }))
 
-def feed_delete arg:State[AppState] user:User -> AppResult[Json[()]]
+pub def feed_delete arg:State[AppState] user:User -> AppResult[Json[()]]
   mut state = arg.inner
   (((sqlx.query "DELETE FROM calendar_feeds WHERE user_id = ?").bind user.id).execute state.db)?
   Ok (Json ())
 
 ## iCal text escaping and 75-octet line folding (RFC 5545).
-def ics_text s:String -> String
+pub def ics_text s:String -> String
   (((s.replace "\\" "\\\\").replace ";" "\\;").replace "," "\\,").replace "\n" "\\n"
 
-def fold line:String -> String
+pub def fold line:String -> String
   mut out = ""
   mut n = 0
   for ch in _ben_utf8_chars line
@@ -285,10 +285,10 @@ pub def ics name:String events:Array[CalendarEvent] base:String -> String
 
 @derive(FromJson, Default)
 @serde(default)
-struct FeedQuery
-  past_days: Option[i64]
-  future_days: Option[i64]
-  unmonitored: bool
+pub struct FeedQuery
+  pub past_days: Option[i64]
+  pub future_days: Option[i64]
+  pub unmonitored: bool
 
 impl FeedQuery
   pub def default -> FeedQuery
@@ -299,7 +299,7 @@ impl FeedQuery
   pub def default_val -> FeedQuery = FeedQuery.default
 
 ## The private feed: `/feed/calendar/{token}.ics` or `.json` (no sign-in; the token is the key).
-def feed arg:State[AppState] arg_2:axum.AxumPath[String] arg_3:Query[FeedQuery] -> AppResult[Response]
+pub def feed arg:State[AppState] arg_2:axum.AxumPath[String] arg_3:Query[FeedQuery] -> AppResult[Response]
   mut state = arg.inner
   mut file = arg_2.inner
   mut q = arg_3.inner
@@ -343,7 +343,7 @@ pub def routes -> Router[AppState]
   ((Router.new.route "/api/calendar" (get list)).route "/api/calendar/feed" (((get feed_info).post feed_new).delete feed_delete)).route "/feed/calendar/{file}" (get feed)
 
 @test
-def test_ics_format -> ()
+pub def test_ics_format -> ()
   mut updated = CalendarEvent.default
   updated.kind = "episode"
   updated.title_id = 3

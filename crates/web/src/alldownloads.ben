@@ -1,0 +1,738 @@
+## Auto-ported from alldownloads.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import string
+import ui
+import json
+import path
+import js_sys
+import web_sys
+import leptos
+import gloo_net
+import torrents
+from api import ApiError
+from lib import ctx
+from torrents.format import bytes
+from torrents.format import duration
+from torrents.format import percent
+from torrents.format import speed
+from torrents.store import sleep
+from gloo_net import Request
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub def _ben_trim_start_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.starts_with pat
+    cur = cur[pat.length:]
+  cur
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+pub def get url:String -> Result[json.Json, ApiError]
+  mut r = ((Request.get url).send.map_err (fn (e) = ApiError.Message e))?
+  if r.status == 401
+    return Err ApiError.Unauthorized
+  if not r.ok
+    return Err (ApiError.Message (r.text ?? ""))
+  r.json.map_err (fn (e) = ApiError.Message e)
+
+pub def post url:String body:json.Json -> Result[json.Json, ApiError]
+  mut r = (((((Request.post url).json body).map_err (fn (e) = ApiError.Message e))?).send.map_err (fn (e) = ApiError.Message e))?
+  if r.status == 401
+    return Err ApiError.Unauthorized
+  if not r.ok
+    return Err (ApiError.Message (r.text ?? ""))
+  Ok (r.json ?? json.null_val)
+
+pub def sv v:json.Json k:String -> String
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+pub def fv v:json.Json k:String -> f64
+  ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0
+
+## Open the browser's magnet links with Matinee (needs HTTPS or localhost).
+pub def register_magnet_handler -> bool
+  let Some(mut w) = web_sys.window else
+    return false
+  mut origin = w.location.origin ?? ""
+  (w.navigator.register_protocol_handler "magnet" "$origin/add?link=%s" "Matinee").is_ok
+
+pub def AllDownloads prefill:String -> ui.El
+  mut prefill = if ((not prefill.is_empty)) == true then Some prefill else None
+  mut ctx = ctx
+  mut listing = leptos.RwSignal.new json.null_val
+  mut account = leptos.RwSignal.new json.null_val
+  mut filter = leptos.RwSignal.new "all"
+  mut adding = leptos.RwSignal.new prefill.is_some
+  mut links = leptos.RwSignal.new (prefill ?? "")
+  mut route = leptos.RwSignal.new "auto"
+  mut category = leptos.RwSignal.new ""
+  mut cloud_only = leptos.RwSignal.new false
+  mut vec_val: Array[json.Json] = []
+  mut results = leptos.RwSignal.new vec_val
+  mut mine_only = leptos.RwSignal.new torrents.mine_only_saved
+  mut mine = leptos.RwSignal.new None
+  mut alive = leptos.StoredValue.new true
+  on_cleanup (fn () = alive.set_value false)
+  helper = fn ()
+    match get "/api/downloads"
+      Ok(mut v) ->
+        listing.set v
+      Err(mut e) ->
+        ctx.r_fail e
+  task = fn ()
+    if let Ok(mut a) = get "/api/downloads/debrid/account"
+      account.set a
+    mut n = 0
+    while alive.get_value
+      if (n % 30) == 0
+        if let Some(mut m) = torrents.fetch_mine
+          mine.set (Some m)
+      n += 1
+      do
+        match get "/api/downloads"
+          Ok(mut v) ->
+            listing.set v
+          Err(mut e) ->
+            ctx.r_fail e
+      sleep 2000
+    ()
+  spawn task
+  helper_2 = fn (mode:String)
+    task_2 = fn ()
+      match post "/api/downloads/speed" (Dict { "mode": mode })
+        Ok(_) ->
+          do
+            match get "/api/downloads"
+              Ok(mut v) ->
+                listing.set v
+              Err(mut e) ->
+                ctx.r_fail e
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  helper_3 = fn (id:String, action:String, files:bool)
+    task_3 = fn ()
+      mut n = _ben_trim_start_matches id "pm:"
+      formatted = if (files) == true then "?files=true" else ""
+      mut url = "/api/downloads/debrid/$n/$action$formatted"
+      match post url (Dict {})
+        Ok(_) ->
+          do
+            match get "/api/downloads"
+              Ok(mut v) ->
+                listing.set v
+              Err(mut e) ->
+                ctx.r_fail e
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+  helper_4 = fn (_)
+    mut body = Dict { "links": ((str_lines links.get_untracked).map (fn (_s) = _s.trim)).filter (fn (l) = not l.is_empty), "route": route.get_untracked, "category": category.get_untracked, "cloud_only": cloud_only.get_untracked }
+    task_4 = fn ()
+      match post "/api/downloads/add" body
+        Ok(json.Json.Array(mut r)) ->
+          mut all_ok = r.all fn (x)
+            ((x.get "ok").and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+          results.set r
+          if (all_ok and true)
+            links.set ""
+            adding.set false
+            ctx.say "Added." true
+          do
+            match get "/api/downloads"
+              Ok(mut v) ->
+                listing.set v
+              Err(mut e) ->
+                ctx.r_fail e
+          ()
+        Ok(_) -> ()
+        Err(e) -> ctx.r_fail e
+    spawn task_4
+    ()
+  mut submit = helper_4
+  helper_5 = fn ()
+    mut f = filter.get
+    call_res = listing.with fn (l)
+      ((l.get "items").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+    call_res_2 = call_res.filter fn (i)
+      if ((sv i "source") != "qbittorrent") or (not mine_only.get)
+        return true
+      mine.with fn (m)
+        m.is_none_or (fn (m) = torrents.is_mine m (_ben_trim_start_matches (sv i "id") "qbit:") (sv i "category"))
+    call_res_2.filter fn (i)
+      match f
+        "active" ->
+          sv i "class" is "dl" | "cloud" | "stalled" | "checking"
+        "done" ->
+          sv i "class" is "done" | "up"
+        "failed" -> (sv i "class") == "error"
+        "premiumize" -> (sv i "source") == "premiumize"
+        "qbittorrent" -> (sv i "source") == "qbittorrent"
+        _ -> true
+  helper_6 = fn ()
+    listing.with fn (l)
+      ((l.get "speed").map (fn (s) = sv s "mode")) ?? "auto"
+  mut mode = helper_6
+  call_res_3 = listing.with fn (l)
+    ((l.get "guard").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (_s) = "$_s")
+  _on_click38 = fn (_)
+    adding.update fn (inout a)
+      a = not a
+  call_res_4 = [("auto", "Follow windows"), ("full", "Full speed"), ("slow", "Slow")].map fn ((mut m, mut l))
+    _on_click39 = fn (_)
+      do
+        mut mode: String = m
+        task_5 = fn ()
+          match post "/api/downloads/speed" (Dict { "mode": mode })
+            Ok(_) ->
+              do
+                match get "/api/downloads"
+                  Ok(mut v) ->
+                    listing.set v
+                  Err(mut e) ->
+                    ctx.r_fail e
+            Err(mut e) ->
+              ctx.r_fail e
+        spawn task_5
+    ui.Button text="$l" action="button:click"
+  call_res_5 = listing.with fn (l)
+    (l.get "speed").map fn (s)
+      formatted_2 = sv s "effective"
+      formatted_3 = sv s "reason"
+      "Now: $formatted_2 · $formatted_3"
+  val = call_res_5 ?? ""
+  _on_change50 = fn (ev)
+    mut on = event_target_checked ev
+    mine_only.set on
+    torrents.save_mine_only on
+    ()
+  _on_click51 = fn (_)
+    if (register_magnet_handler and true)
+      ctx.say "This browser will ask to open magnet links with Matinee." true
+      ()
+    else
+      ctx.say "This browser won't let Matinee handle magnet links." false
+      ()
+  helper_7 = fn ()
+    _on_input52 = fn (ev)
+      links.set (event_target_value ev)
+    _on_change53 = fn (ev)
+      route.set (event_target_value ev)
+    _on_input54 = fn (ev)
+      category.set (event_target_value ev)
+    _on_change55 = fn (ev)
+      cloud_only.set (event_target_checked ev)
+    call_res_6 = results.get.map fn (r)
+      formatted_4 = (_ben_arr_take_str (_ben_utf8_chars (sv r "link")) (60 as i64)).string.join ""
+      formatted_5 = sv r "route"
+      formatted_6 = sv r "message"
+      ui.Label text="$formatted_4 → $formatted_5: $formatted_6"
+    _on_click60 = fn (_)
+      adding.set false
+    _on_click61 = submit
+    ui.Column children=[ui.Row children=[ui.Label text="Magnet links or URLs (one per line)", ui.TextArea text=links.get action="textarea:input"], ui.Column children=[ui.Row children=[ui.Label text="Send to", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Category", ui.TextField text=category.get placeholder="tv, movies…" action="input:input"]], ui.Row children=[ui.CheckBox checked=cloud_only.get action="input:change", ui.Label text="Premiumize only: keep it in the cloud for streaming, don't download"], ui.Label text="$call_res_6", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Add" primary=true action="button:click"]]
+  _on_input63 = fn (ev)
+    links.set (event_target_value ev)
+  _on_change64 = fn (ev)
+    route.set (event_target_value ev)
+  _on_input65 = fn (ev)
+    category.set (event_target_value ev)
+  _on_change66 = fn (ev)
+    cloud_only.set (event_target_checked ev)
+  call_res_7 = results.get.map fn (r)
+    formatted_7 = (_ben_arr_take_str (_ben_utf8_chars (sv r "link")) (60 as i64)).string.join ""
+    formatted_8 = sv r "route"
+    formatted_9 = sv r "message"
+    ui.Label text="$formatted_7 → $formatted_8: $formatted_9"
+  _on_click71 = fn (_)
+    adding.set false
+  _on_click72 = submit
+  val_2 = if (adding.get) == true then Some (ui.Column children=[ui.Row children=[ui.Label text="Magnet links or URLs (one per line)", ui.TextArea text=links.get action="textarea:input"], ui.Column children=[ui.Row children=[ui.Label text="Send to", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Category", ui.TextField text=category.get placeholder="tv, movies…" action="input:input"]], ui.Row children=[ui.CheckBox checked=cloud_only.get action="input:change", ui.Label text="Premiumize only: keep it in the cloud for streaming, don't download"], ui.Label text="$call_res_7", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Add" primary=true action="button:click"]]) else None
+  block_val = do
+    mut a = account.get
+    helper_8 = fn ()
+      mut text = do
+        if let Some(mut e) = (a.get "error").and_then (fn (_jv:json.Json) = _jv.as_str)
+          "Premiumize: $e"
+        else
+          mut days = (((a.get "premium_until").and_then (fn (_jv:json.Json) = _jv.as_f64)).map (fn (t) = (t - (js_sys.Date.now / 1000.0)) / 86400.0)) ?? 0.0
+          formatted_10 = _ben_fmt_float ((fv a "limit_used") * 100.0) 0
+          formatted_11 = bytes (fv a "space_used")
+          "Premiumize: premium for ${_ben_fmt_float days 0} more days · $formatted_10% fair use · $formatted_11 in the cloud"
+      ui.Label text=text
+    block_val_2 = do
+      mut text = do
+        if let Some(mut e) = (a.get "error").and_then (fn (_jv:json.Json) = _jv.as_str)
+          "Premiumize: $e"
+        else
+          mut days = (((a.get "premium_until").and_then (fn (_jv:json.Json) = _jv.as_f64)).map (fn (t) = (t - (js_sys.Date.now / 1000.0)) / 86400.0)) ?? 0.0
+          formatted_12 = _ben_fmt_float ((fv a "limit_used") * 100.0) 0
+          formatted_13 = bytes (fv a "space_used")
+          "Premiumize: premium for ${_ben_fmt_float days 0} more days · $formatted_12% fair use · $formatted_13 in the cloud"
+      ui.Label text=text
+    if ((((a.get "configured").and_then (fn (_jv:json.Json) = _jv.as_bool)) == (Some true))) == true then Some block_val_2 else None
+  call_res_8 = [("all", "All"), ("active", "Active"), ("done", "Done"), ("failed", "Failed"), ("qbittorrent", "qBittorrent"), ("premiumize", "Premiumize")].map fn ((mut v, mut l))
+    _on_click86 = fn (_)
+      filter.set v
+    ui.Button text="$l" action="button:click"
+  block_val_3 = do
+    mut list = do
+      mut f = filter.get
+      call_res_9 = listing.with fn (l)
+        ((l.get "items").and_then (fn (_jv:json.Json) = _jv.as_array)) ?? []
+      call_res_10 = call_res_9.filter fn (i)
+        if ((sv i "source") != "qbittorrent") or (not mine_only.get)
+          return true
+        mine.with fn (m)
+          m.is_none_or (fn (m) = torrents.is_mine m (_ben_trim_start_matches (sv i "id") "qbit:") (sv i "category"))
+      call_res_10.filter fn (i)
+        match f
+          "active" ->
+            sv i "class" is "dl" | "cloud" | "stalled" | "checking"
+          "done" ->
+            sv i "class" is "done" | "up"
+          "failed" -> (sv i "class") == "error"
+          "premiumize" -> (sv i "source") == "premiumize"
+          "qbittorrent" -> (sv i "source") == "qbittorrent"
+          _ -> true
+    if list.is_empty
+      return (ui.Column children=[ui.Label text="Nothing here."]).into_any
+    call_res_11 = list.map fn (i)
+      mut id = sv i "id"
+      mut pm = (sv i "source") == "premiumize"
+      mut r_class = sv i "class"
+      mut p = fv i "progress"
+      mut eta = (i.get "eta").and_then (fn (_jv:json.Json) = _jv.as_i64)
+      mut (a, b, c, d, e) = (id, id, id, id, id)
+      val_3 = sv i "name"
+      formatted_14 = bytes (fv i "size")
+      val_4 = " ${percent p} of $formatted_14"
+      helper_9 = fn ()
+        formatted_15 = speed (fv i "speed")
+        " · ↓ $formatted_15"
+      formatted_16 = speed (fv i "speed")
+      val_5 = if (((fv i "speed") > 0.0)) == true then Some " · ↓ $formatted_16" else None
+      helper_10 = fn ()
+        formatted_17 = sv i "category"
+        " · $formatted_17"
+      formatted_18 = sv i "category"
+      val_6 = if ((not (sv i "category").is_empty)) == true then Some " · $formatted_18" else None
+      helper_11 = fn ()
+        mut path = sv i "path"
+        mut copy = path
+        _on_click105 = fn (_)
+          if let Some(mut w) = web_sys.window
+            w.navigator.clipboard.write_text copy
+          ctx.say "Path copied" true
+          ()
+        ui.Column children=[ui.Label text=path mono=true, ui.Button text="Copy path" action="button:click"]
+      block_val_4 = do
+        mut path = sv i "path"
+        mut copy = path
+        _on_click108 = fn (_)
+          if let Some(mut w) = web_sys.window
+            w.navigator.clipboard.write_text copy
+          ctx.say "Path copied" true
+          ()
+        ui.Column children=[ui.Label text=path mono=true, ui.Button text="Copy path" action="button:click"]
+      val_7 = if ((not (sv i "path").is_empty)) == true then Some block_val_4 else None
+      helper_12 = fn ()
+        helper_13 = fn ()
+          _on_click112 = fn (_)
+            do
+              mut id: String = a
+              mut action: String = "pause"
+              mut files: bool = false
+              task_6 = fn ()
+                mut n = _ben_trim_start_matches id "pm:"
+                formatted_19 = if (files) == true then "?files=true" else ""
+                mut url = "/api/downloads/debrid/$n/$action$formatted_19"
+                match post url (Dict {})
+                  Ok(_) ->
+                    do
+                      match get "/api/downloads"
+                        Ok(mut v) ->
+                          listing.set v
+                        Err(mut e) ->
+                          ctx.r_fail e
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_6
+          ui.Button text="⏸" action="button:click"
+        _on_click120 = fn (_)
+          do
+            mut id: String = a
+            mut action: String = "pause"
+            mut files: bool = false
+            task_7 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_20 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_20"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_7
+        val_8 = if ((r_class == "dl")) == true then Some (ui.Button text="⏸" action="button:click") else None
+        helper_14 = fn ()
+          _on_click128 = fn (_)
+            do
+              mut id: String = b
+              mut action: String = "resume"
+              mut files: bool = false
+              task_8 = fn ()
+                mut n = _ben_trim_start_matches id "pm:"
+                formatted_21 = if (files) == true then "?files=true" else ""
+                mut url = "/api/downloads/debrid/$n/$action$formatted_21"
+                match post url (Dict {})
+                  Ok(_) ->
+                    do
+                      match get "/api/downloads"
+                        Ok(mut v) ->
+                          listing.set v
+                        Err(mut e) ->
+                          ctx.r_fail e
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_8
+          ui.Button text="▶" action="button:click"
+        _on_click136 = fn (_)
+          do
+            mut id: String = b
+            mut action: String = "resume"
+            mut files: bool = false
+            task_9 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_22 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_22"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_9
+        val_9 = if ((r_class == "stopped")) == true then Some (ui.Button text="▶" action="button:click") else None
+        helper_15 = fn ()
+          _on_click144 = fn (_)
+            do
+              mut id: String = c
+              mut action: String = "retry"
+              mut files: bool = false
+              task_10 = fn ()
+                mut n = _ben_trim_start_matches id "pm:"
+                formatted_23 = if (files) == true then "?files=true" else ""
+                mut url = "/api/downloads/debrid/$n/$action$formatted_23"
+                match post url (Dict {})
+                  Ok(_) ->
+                    do
+                      match get "/api/downloads"
+                        Ok(mut v) ->
+                          listing.set v
+                        Err(mut e) ->
+                          ctx.r_fail e
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_10
+          ui.Button text="↻" action="button:click"
+        _on_click152 = fn (_)
+          do
+            mut id: String = c
+            mut action: String = "retry"
+            mut files: bool = false
+            task_11 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_24 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_24"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_11
+        val_10 = if ((r_class == "error")) == true then Some (ui.Button text="↻" action="button:click") else None
+        helper_16 = fn ()
+          _on_click160 = fn (_)
+            do
+              mut id: String = d
+              mut action: String = "download"
+              mut files: bool = false
+              task_12 = fn ()
+                mut n = _ben_trim_start_matches id "pm:"
+                formatted_25 = if (files) == true then "?files=true" else ""
+                mut url = "/api/downloads/debrid/$n/$action$formatted_25"
+                match post url (Dict {})
+                  Ok(_) ->
+                    do
+                      match get "/api/downloads"
+                        Ok(mut v) ->
+                          listing.set v
+                        Err(mut e) ->
+                          ctx.r_fail e
+                  Err(mut e) ->
+                    ctx.r_fail e
+              spawn task_12
+          ui.Button text="⤓" action="button:click"
+        _on_click168 = fn (_)
+          do
+            mut id: String = d
+            mut action: String = "download"
+            mut files: bool = false
+            task_13 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_26 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_26"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_13
+        val_11 = if ((r_class == "up")) == true then Some (ui.Button text="⤓" action="button:click") else None
+        ui.Label text=("$val_8" + "$val_9" + "$val_10" + "$val_11")
+      helper_17 = fn ()
+        _on_click177 = fn (_)
+          do
+            mut id: String = a
+            mut action: String = "pause"
+            mut files: bool = false
+            task_14 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_27 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_27"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_14
+        ui.Button text="⏸" action="button:click"
+      _on_click185 = fn (_)
+        do
+          mut id: String = a
+          mut action: String = "pause"
+          mut files: bool = false
+          task_15 = fn ()
+            mut n = _ben_trim_start_matches id "pm:"
+            formatted_28 = if (files) == true then "?files=true" else ""
+            mut url = "/api/downloads/debrid/$n/$action$formatted_28"
+            match post url (Dict {})
+              Ok(_) ->
+                do
+                  match get "/api/downloads"
+                    Ok(mut v) ->
+                      listing.set v
+                    Err(mut e) ->
+                      ctx.r_fail e
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_15
+      val_12 = if ((r_class == "dl")) == true then Some (ui.Button text="⏸" action="button:click") else None
+      helper_18 = fn ()
+        _on_click193 = fn (_)
+          do
+            mut id: String = b
+            mut action: String = "resume"
+            mut files: bool = false
+            task_16 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_29 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_29"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_16
+        ui.Button text="▶" action="button:click"
+      _on_click201 = fn (_)
+        do
+          mut id: String = b
+          mut action: String = "resume"
+          mut files: bool = false
+          task_17 = fn ()
+            mut n = _ben_trim_start_matches id "pm:"
+            formatted_30 = if (files) == true then "?files=true" else ""
+            mut url = "/api/downloads/debrid/$n/$action$formatted_30"
+            match post url (Dict {})
+              Ok(_) ->
+                do
+                  match get "/api/downloads"
+                    Ok(mut v) ->
+                      listing.set v
+                    Err(mut e) ->
+                      ctx.r_fail e
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_17
+      val_13 = if ((r_class == "stopped")) == true then Some (ui.Button text="▶" action="button:click") else None
+      helper_19 = fn ()
+        _on_click209 = fn (_)
+          do
+            mut id: String = c
+            mut action: String = "retry"
+            mut files: bool = false
+            task_18 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_31 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_31"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_18
+        ui.Button text="↻" action="button:click"
+      _on_click217 = fn (_)
+        do
+          mut id: String = c
+          mut action: String = "retry"
+          mut files: bool = false
+          task_19 = fn ()
+            mut n = _ben_trim_start_matches id "pm:"
+            formatted_32 = if (files) == true then "?files=true" else ""
+            mut url = "/api/downloads/debrid/$n/$action$formatted_32"
+            match post url (Dict {})
+              Ok(_) ->
+                do
+                  match get "/api/downloads"
+                    Ok(mut v) ->
+                      listing.set v
+                    Err(mut e) ->
+                      ctx.r_fail e
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_19
+      val_14 = if ((r_class == "error")) == true then Some (ui.Button text="↻" action="button:click") else None
+      helper_20 = fn ()
+        _on_click225 = fn (_)
+          do
+            mut id: String = d
+            mut action: String = "download"
+            mut files: bool = false
+            task_20 = fn ()
+              mut n = _ben_trim_start_matches id "pm:"
+              formatted_33 = if (files) == true then "?files=true" else ""
+              mut url = "/api/downloads/debrid/$n/$action$formatted_33"
+              match post url (Dict {})
+                Ok(_) ->
+                  do
+                    match get "/api/downloads"
+                      Ok(mut v) ->
+                        listing.set v
+                      Err(mut e) ->
+                        ctx.r_fail e
+                Err(mut e) ->
+                  ctx.r_fail e
+            spawn task_20
+        ui.Button text="⤓" action="button:click"
+      _on_click233 = fn (_)
+        do
+          mut id: String = d
+          mut action: String = "download"
+          mut files: bool = false
+          task_21 = fn ()
+            mut n = _ben_trim_start_matches id "pm:"
+            formatted_34 = if (files) == true then "?files=true" else ""
+            mut url = "/api/downloads/debrid/$n/$action$formatted_34"
+            match post url (Dict {})
+              Ok(_) ->
+                do
+                  match get "/api/downloads"
+                    Ok(mut v) ->
+                      listing.set v
+                    Err(mut e) ->
+                      ctx.r_fail e
+              Err(mut e) ->
+                ctx.r_fail e
+          spawn task_21
+      val_15 = if ((r_class == "up")) == true then Some (ui.Button text="⤓" action="button:click") else None
+      val_16 = if (pm) == true then Some (ui.Label text=("$val_12" + "$val_13" + "$val_14" + "$val_15")) else None
+      ui.Column children=[ui.Label text=(if (pm) == true then "PM" else "qB"), ui.Row children=[ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Column children=[]], ui.Column children=[ui.Label text=(sv i "state"), ui.Label text="$val_4", ui.Label text="$val_5", ui.Column children=(eta.map (fn (t) = " · ${duration t}")), ui.Label text="$val_6"], ui.Column children=(((i.get "error").and_then (fn (_jv:json.Json) = _jv.as_str)).map (fn (e:String) = ui.Column children=[ui.Label text="$e"])), ui.Label text="$val_7"], ui.Label text="$val_16"]
+    call_res_11.into_any
+  ui.Column children=[ui.Column children=(call_res_3.map (fn (g) = ui.Column children=[ui.Label text="$g"])), ui.Row children=[ui.Button text="Add" primary=true action="button:click", ui.Column children=[ui.Label text="$call_res_4"], ui.Label text="$val", ui.Label text="", ui.Row children=[ui.CheckBox checked=mine_only.get action="input:change", ui.Label text="Matinee's torrents only"], ui.Button text="Open magnet links here" action="button:click"], ui.Label text="$val_2", ui.Label text="$block_val", ui.Column children=[ui.Label text="$call_res_8"], ui.Column children=[ui.Column children=[ui.Label text="$block_val_3"]]]

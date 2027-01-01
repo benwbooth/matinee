@@ -21,14 +21,14 @@ from matinee_core import ArrSwitch
 from matinee_core import Level
 from sqlx import Row
 
-def _ben_trim_end_matches s:String pat:String -> String
+pub def _ben_trim_end_matches s:String pat:String -> String
   if pat.is_empty
     return s
   mut cur = s
   while cur.ends_with pat
     cur = cur[0:(cur.length - pat.length)]
   cur
-def _ben_utf8_chars s:String -> Array[String]
+pub def _ben_utf8_chars s:String -> Array[String]
   mut out: Array[String] = []
   n = s.length
   mut i: i64 = 0
@@ -50,9 +50,9 @@ def _ben_utf8_chars s:String -> Array[String]
 pub def routes -> Router[AppState]
   ((Router.new.route "/api/indexers/arrs" (get preview)).route "/api/indexers/arrs/switch" (post switch)).route "/api/indexers/arrs/switch-back" (post switch_back)
 
-const APPS: Array[(String, String, u32)] = [("sonarr", "Sonarr", 5000), ("radarr", "Radarr", 2000), ("sportarr", "Sportarr", 5000)]
+pub const APPS: Array[(String, String, u32)] = [("sonarr", "Sonarr", 5000), ("radarr", "Radarr", 2000), ("sportarr", "Sportarr", 5000)]
 ## "Jackett - The Pirate Bay (Prowlarr)" → "thepiratebay".
-def squash name:String -> String
+pub def squash name:String -> String
   mut n = name.trim
   text = n
   prefix_str = "Jackett - "
@@ -60,12 +60,12 @@ def squash name:String -> String
   mut n = _ben_trim_end_matches (_ben_trim_end_matches n " (Prowlarr)") " (Matinee)"
   (((_ben_utf8_chars n).filter (fn (c:String) = c.is_alphanumeric)).string.join "").to_lower
 
-def field ix:json.Json name:String -> Option[json.Json]
+pub def field ix:json.Json name:String -> Option[json.Json]
   call_res = (((ix.get_opt "fields")?).as_array?).find fn (f:json.Json)
     ((f.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some name)
   (call_res?).get_opt "value"
 
-def set_field inout ix:json.Json name:String value:json.Json -> ()
+pub def set_field inout ix:json.Json name:String value:json.Json -> ()
   if let Some(mut fields) = (ix.get_mut "fields").and_then (fn (_jv:json.Json) = _jv.as_array_mut)
     call_res = fields.find fn (f)
       ((f.get_opt "name").and_then (fn (_jv:json.Json) = _jv.as_str)) == (Some name)
@@ -75,11 +75,11 @@ def set_field inout ix:json.Json name:String value:json.Json -> ()
       None ->
         fields.push (Dict { "name": name, "value": value })
 
-def feed_url_of state:AppState id:i64 -> String
+pub def feed_url_of state:AppState id:i64 -> String
   "${feed_base state}/torznab/$id/"
 
 ## Which Matinee indexer a feed in the app already points at, if any.
-def matinee_id_in state:AppState ix:json.Json -> Option[i64]
+pub def matinee_id_in state:AppState ix:json.Json -> Option[i64]
   mut base = ((field ix "baseUrl")?).as_str?
   mut prefix = "${feed_base state}/torznab/"
   text = base
@@ -87,21 +87,21 @@ def matinee_id_in state:AppState ix:json.Json -> Option[i64]
   parsed = (_ben_trim_end_matches ((if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None)?) "/").parse[i64]
   (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
 
-struct Mine
-  id: i64
-  name: String
-  cats: Array[u32]
+pub struct Mine
+  pub id: i64
+  pub name: String
+  pub cats: Array[u32]
   ## Its last search worked (only working ones are added to the apps).
-  working: bool
+  pub working: bool
 
-def mine state:AppState -> AppResult[Array[Mine]]
+pub def mine state:AppState -> AppResult[Array[Mine]]
   mut rows = ((sqlx.query "SELECT id, name, definition, last_error IS NULL AS working FROM indexers WHERE enabled = 1").fetch_all state.db)?
   call_res = rows.map fn (r)
     Mine { id: r.get_int_by "id", name: r.get_text_by "name", cats: ((state.indexers.get (r.get_text_by "definition")).map (fn (d) = d.top_categories)) ?? [], working: r.get_bool_by "working" }
   Ok call_res
 
 ## Plans (and with `apply`, makes) the change for one app.
-def plan state:AppState app:String label:String want_cat:u32 apply:bool -> ArrSwitch
+pub def plan state:AppState app:String label:String want_cat:u32 apply:bool -> ArrSwitch
   mut updated = ArrSwitch.default
   updated.app = label
   mut out = updated
@@ -183,11 +183,11 @@ def plan state:AppState app:String label:String want_cat:u32 apply:bool -> ArrSw
             out.left.push "${m.name} (the app refused it: $why)"
   out
 
-def preview arg:State[AppState] unused:Owner -> AppResult[Json[Array[ArrSwitch]]]
+pub def preview arg:State[AppState] unused:Owner -> AppResult[Json[Array[ArrSwitch]]]
   mut state = arg.inner
   Ok (Json (switch_over state false None))
 
-def switch arg:State[AppState] arg_2:Owner -> AppResult[Json[Array[ArrSwitch]]]
+pub def switch arg:State[AppState] arg_2:Owner -> AppResult[Json[Array[ArrSwitch]]]
   mut state = arg.inner
   mut owner = arg_2._0
   Ok (Json (switch_over state true (Some owner.id)))
@@ -205,7 +205,7 @@ pub def switch_over state:AppState apply:bool by:Option[i64] -> Array[ArrSwitch]
     state.events.emit ev
   out
 
-def switch_back arg:State[AppState] arg_2:Owner -> AppResult[Json[Array[ArrSwitch]]]
+pub def switch_back arg:State[AppState] arg_2:Owner -> AppResult[Json[Array[ArrSwitch]]]
   mut state = arg.inner
   mut owner = arg_2._0
   Ok (Json ((switch_back_all state (Some owner.id))?))

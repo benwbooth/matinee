@@ -1,0 +1,270 @@
+## Auto-ported from quality.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import regex
+from matinee_core import QualityDef
+from regex import Regex
+
+pub static mut SOURCE: Regex = (Regex.new "(?ix)\\b(?:\n    (?P<bluray>M?Blu[-_.\\ ]?Ray|HDDVD|BD(?:ISO|Mux|25|50)?|UHD-?BD|BR[-_.\\ ]?DISK|UHD[-_.\\ ]?Blu-?Ray)|\n    (?P<webdl>WEB[-_.\\ ]?DL(?:mux)?|WEBHD|AmazonHD|iTunesHD|NetflixU?HD|(?:AMZN|NF|DSNP|HMAX|ATVP|PCOK|PMTP|HULU|MAX|iT|STAN|CRAV|DSNY|APTV|ROKU)[-_.\\ ]WEB)|\n    (?P<webrip>WEB[-_.\\ ]?Rip|WEBMux)|\n    (?P<web>WEB[-_.\\ ](?:[xh][-_.\\ ]?26[45]|AVC|HEVC|DDP?[-_.\\ ]?[25][-_.\\ ]?[01]|AAC|Atmos)|(?:720|1080|2160)p[-_.\\ ]WEB|WEB[-_.\\ ](?:720|1080|2160)p|WEB\$|WEB-[A-Za-z0-9]+\$)|\n    (?P<hdtv>HDTV)|\n    (?P<bdrip>BDRip|BDLight)|\n    (?P<brrip>BRRip)|\n    (?P<dvdr>DVD-?R|DVD5|DVD9|VIDEO_TS)|\n    (?P<dvd>DVD|DVDRip|NTSC|PAL|xvidvd)|\n    (?P<dsr>WS[-_.\\ ]DSR|DSR)|\n    (?P<regional>R[5-6]|REGIONAL)|\n    (?P<scr>SCR|SCREENER|DVDSCR|DVDSCREENER|BDSCR)|\n    (?P<ts>TS|TELESYNCH?|HD-?TS|PDVD|TSRip|HDTSRip)|\n    (?P<tc>TC|TELECINE|HD-?TC)|\n    (?P<cam>CAMRip|(?:NEW)?CAM|HD-?CAM(?:Rip)?|HQCAM)|\n    (?P<wp>WORKPRINT|WP)|\n    (?P<pdtv>PDTV|SDTV|TVRip)\n)\\b").unwrap
+pub static mut REMUX: Regex = (Regex.new r"(?i)\b(?:(?:BD|UHD)[-_. ]?)?Remux\b|Blu-?ray[-_. ]?Remux").unwrap
+pub static mut BRDISK: Regex = (Regex.new r"(?i)\b(?:COMPLETE[-_. ](?:UHD[-_. ])?BLU-?RAY|BDISO|BD25|BD50|BD66|BD100|BDMV|ISO|M2TS)\b").unwrap
+pub static mut ENCODED: Regex = (Regex.new r"(?i)\b(?:x26[45]|h\.?26[45]|HEVC|AVC|XviD|DivX|AV1|VC-?1)\b").unwrap
+pub static mut RAWHD: Regex = (Regex.new r"(?i)\b(?:RawHD|Raw[-_. ]HD|1080i[-_. ](?:HDTV|Raw|MPEG-?2)|TrollHD)\b").unwrap
+pub static mut RES_2160: Regex = (Regex.new r"(?i)\b(?:2160p|3840x2160)\b").unwrap
+pub static mut RES_UHD: Regex = (Regex.new r"(?i)\b(?:4k|UHD)\b").unwrap
+pub static mut RES_1080: Regex = (Regex.new r"(?i)\b(?:1080[pi]|1920x1080|1440p|FHD)\b").unwrap
+pub static mut RES_720: Regex = (Regex.new r"(?i)\b(?:720p|1280x720|960p)\b").unwrap
+pub static mut RES_576: Regex = (Regex.new r"(?i)\b576[pi]\b").unwrap
+pub static mut RES_480: Regex = (Regex.new r"(?i)\b(?:480[pi]|640x480|848x480|360p|540p)\b").unwrap
+pub static mut LOW_CODEC: Regex = (Regex.new r"(?i)\b(?:XviD|DivX)\b").unwrap
+pub static mut X26: Regex = (Regex.new r"(?i)\b(?:[xh][-_. ]?26[45])\b").unwrap
+pub static mut DISC_CODEC: Regex = (Regex.new r"(?i)\b(?:AVC|HEVC|VC[-_. ]?1|MVC|MPEG[-_. ]?2|BDMV|ISO)\b").unwrap
+pub static mut DISC_WORD: Regex = (Regex.new r"(?i)\b(?:Blu[-_. ]?ray|BD|HD[-_. ]?DVD)\b").unwrap
+pub static mut NOT_DISC: Regex = (Regex.new r"(?i)\b(?:BDRip|720p|MKV|XviD|WMV|(?:BD)?REMUX|[xh][-_. ]?26[45])\b").unwrap
+pub static mut HEVC_1080: Regex = (Regex.new r"(?i)\b1080p\b.*\bHEVC\b|\bHEVC\b.*\b1080p\b").unwrap
+## A release's quality: its name in Matinee's list, source and resolution.
+@derive(Debug, Eq, Default)
+pub struct Parsed
+  pub name: String
+  ## web, webrip, bluray, tv, dvd, cam, telesync, telecine, workprint, unknown
+  pub source: String
+  ## remux, brdisk, regional, screener, rawhd or ""
+  pub modifier: String
+  pub resolution: u32
+  ## The resolution written in the title (Radarr scores this, even for a CAM).
+  pub title_resolution: u32
+
+impl Parsed
+  pub def default -> Parsed
+    Parsed
+      name: ""
+      source: ""
+      modifier: ""
+      resolution: 0
+      title_resolution: 0
+  pub def default_val -> Parsed = Parsed.default
+
+pub def resolution title:String -> u32
+  if RES_2160.is_match title
+    2160
+  elif RES_1080.is_match title
+    1080
+  elif RES_720.is_match title
+    720
+  elif RES_576.is_match title
+    576
+  elif RES_480.is_match title
+    480
+  elif RES_UHD.is_match title
+    2160
+  else
+    0
+
+pub def q name:String source:String modifier:String resolution:u32 -> Parsed
+  Parsed { name: name, source: source, modifier: modifier, resolution: resolution, title_resolution: 0 }
+
+## Reads the quality from a release title or file name.
+pub def parse title:String -> Parsed
+  parse_for title "series"
+
+## For movies, an untouched Blu-ray (AVC/HEVC without an x264/x265 encode) is
+## a BR-DISK, as Radarr reads it.
+pub def parse_for title:String kind:String -> Parsed
+  mut p = parse_inner title
+  if ((((((kind == "movie") and (p.source == "bluray")) and p.modifier.is_empty) and (DISC_WORD.is_match title)) and (DISC_CODEC.is_match title)) and (not (NOT_DISC.is_match title))) and (not (HEVC_1080.is_match title))
+    p = q "BR-DISK" "bluray" "brdisk" 1080
+  p.title_resolution = resolution (title.replace "_" " ")
+  p
+
+pub def parse_inner title:String -> Parsed
+  mut t = title.replace ["_"] " "
+  mut res = resolution t
+  mut remux = REMUX.is_match t
+  mut caps = SOURCE.captures_iter t
+  helper = fn (g:String)
+    caps.any (fn (c) = (c.name g).is_some)
+  helper_2 = fn (prefix:String, source:String, default:u32) -> Parsed
+    mut r = if (res == 0) == true then default else res
+    mut r = if ((r == 576) and (prefix != "Bluray")) == true then 480 else r
+    q "$prefix-${r}p" source "" r
+  if RAWHD.is_match t
+    return q "Raw-HD" "tv" "rawhd" 1080
+  mut cond = do
+    mut g: String = "bluray"
+    caps.any (fn (c) = (c.name g).is_some)
+  if not cond
+    cond = do
+      mut g: String = "bdrip"
+      caps.any (fn (c) = (c.name g).is_some)
+  mut cond_2 = cond
+  if not cond_2
+    cond_2 = do
+      mut g: String = "brrip"
+      caps.any (fn (c) = (c.name g).is_some)
+  if cond_2 or remux
+    if (remux and true)
+      return match res
+        2160 -> q "Remux-2160p" "bluray" "remux" 2160
+        1080 -> q "Remux-1080p" "bluray" "remux" 1080
+        _ -> q "Unknown" "unknown" "" 0
+    arg_val = do
+      mut g: String = "bluray"
+      caps.any (fn (c) = (c.name g).is_some)
+    if (arg_val and (BRDISK.is_match t)) and (not (ENCODED.is_match t))
+      return q "BR-DISK" "bluray" "brdisk" (if (res == 2160) == true then 2160 else 1080)
+    mut cond_3 = (res == 0)
+    if cond_3
+      mut cond_4 = (LOW_CODEC.is_match t)
+      if not cond_4
+        arg_val_2 = do
+          mut g: String = "bluray"
+          caps.any (fn (c) = (c.name g).is_some)
+        cond_4 = (not arg_val_2)
+      cond_3 = cond_4
+    if (cond_3 and true)
+      return q "Bluray-480p" "bluray" "" 480
+    return match res
+      2160 -> q "Bluray-2160p" "bluray" "" 2160
+      1080 -> q "Bluray-1080p" "bluray" "" 1080
+      576 -> q "Bluray-576p" "bluray" "" 576
+      480 -> q "Bluray-480p" "bluray" "" 480
+      _ -> q "Bluray-720p" "bluray" "" 720
+  arg_val_3 = do
+    mut g: String = "webrip"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_3 and true)
+    arg_val_4 = do
+      mut prefix: String = "WEBRip"
+      mut source: String = "webrip"
+      mut default: u32 = 480
+      mut r = if (res == 0) == true then default else res
+      mut r = if ((r == 576) and (prefix != "Bluray")) == true then 480 else r
+      q "$prefix-${r}p" source "" r
+    return arg_val_4
+  mut cond_5 = do
+    mut g: String = "webdl"
+    caps.any (fn (c) = (c.name g).is_some)
+  if not cond_5
+    cond_5 = do
+      mut g: String = "web"
+      caps.any (fn (c) = (c.name g).is_some)
+  if (cond_5 and true)
+    arg_val_5 = do
+      mut prefix: String = "WEBDL"
+      mut source: String = "web"
+      mut default: u32 = 480
+      mut r = if (res == 0) == true then default else res
+      mut r = if ((r == 576) and (prefix != "Bluray")) == true then 480 else r
+      q "$prefix-${r}p" source "" r
+    return arg_val_5
+  arg_val_6 = do
+    mut g: String = "scr"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_6 and true)
+    return q "DVDSCR" "dvd" "screener" 480
+  mut cond_6 = do
+    mut g: String = "regional"
+    caps.any (fn (c) = (c.name g).is_some)
+  if cond_6
+    arg_val_7 = do
+      mut g: String = "hdtv"
+      caps.any (fn (c) = (c.name g).is_some)
+    cond_6 = (not arg_val_7)
+  if (cond_6 and true)
+    return q "REGIONAL" "dvd" "regional" 480
+  arg_val_8 = do
+    mut g: String = "cam"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_8 and true)
+    return q "CAM" "cam" "" 0
+  arg_val_9 = do
+    mut g: String = "ts"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_9 and true)
+    return q "TELESYNC" "telesync" "" 0
+  arg_val_10 = do
+    mut g: String = "tc"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_10 and true)
+    return q "TELECINE" "telecine" "" 0
+  arg_val_11 = do
+    mut g: String = "wp"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_11 and true)
+    return q "WORKPRINT" "workprint" "" 0
+  arg_val_12 = do
+    mut g: String = "hdtv"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_12 and true)
+    return match res
+      2160 -> q "HDTV-2160p" "tv" "" 2160
+      1080 -> q "HDTV-1080p" "tv" "" 1080
+      720 -> q "HDTV-720p" "tv" "" 720
+      _ -> q "SDTV" "tv" "" 480
+  arg_val_13 = do
+    mut g: String = "dvdr"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_13 and true)
+    return q "DVD-R" "dvd" "remux" 480
+  arg_val_14 = do
+    mut g: String = "dvd"
+    caps.any (fn (c) = (c.name g).is_some)
+  if (arg_val_14 and true)
+    return q "DVD" "dvd" "" 480
+  mut cond_7 = do
+    mut g: String = "dsr"
+    caps.any (fn (c) = (c.name g).is_some)
+  if not cond_7
+    cond_7 = do
+      mut g: String = "pdtv"
+      caps.any (fn (c) = (c.name g).is_some)
+  if (cond_7 and true)
+    return if (res == 720) == true then (q "HDTV-720p" "tv" "" 720) else (q "SDTV" "tv" "" 480)
+  match res
+    2160 -> q "HDTV-2160p" "tv" "" 2160
+    1080 -> q "HDTV-1080p" "tv" "" 1080
+    720 -> q "HDTV-720p" "tv" "" 720
+    480 | 576 -> q "SDTV" "tv" "" 480
+    _ if X26.is_match t -> q "SDTV" "tv" "" 480
+    _ -> q "Unknown" "unknown" "" 0
+
+## The built-in qualities, lowest first, with the size limits Sonarr ships
+## (MB per minute) and the 10 MB/min 4K floor from today's setup.
+pub def builtin -> Array[QualityDef]
+  mut list: Array[(String, String, u32, f64, Option[f64])] = [("Unknown", "unknown", 0, 1.0, Some 199.9), ("WORKPRINT", "workprint", 0, 0.0, Some 100.0), ("CAM", "cam", 0, 0.0, Some 100.0), ("TELESYNC", "telesync", 0, 0.0, Some 100.0), ("TELECINE", "telecine", 0, 0.0, Some 100.0), ("REGIONAL", "dvd", 480, 0.0, Some 100.0), ("DVDSCR", "dvd", 480, 0.0, Some 100.0), ("SDTV", "tv", 480, 2.0, Some 100.0), ("DVD", "dvd", 480, 2.0, Some 100.0), ("DVD-R", "dvd", 480, 0.0, Some 100.0), ("WEBDL-480p", "web", 480, 2.0, Some 100.0), ("WEBRip-480p", "webrip", 480, 2.0, Some 100.0), ("Bluray-480p", "bluray", 480, 2.0, Some 100.0), ("Bluray-576p", "bluray", 576, 2.0, Some 100.0), ("HDTV-720p", "tv", 720, 3.0, Some 125.0), ("WEBDL-720p", "web", 720, 3.0, Some 130.0), ("WEBRip-720p", "webrip", 720, 3.0, Some 130.0), ("Bluray-720p", "bluray", 720, 4.0, Some 130.0), ("HDTV-1080p", "tv", 1080, 4.0, Some 125.0), ("WEBDL-1080p", "web", 1080, 4.0, Some 130.0), ("WEBRip-1080p", "webrip", 1080, 4.0, Some 130.0), ("Bluray-1080p", "bluray", 1080, 4.0, Some 155.0), ("Remux-1080p", "bluray", 1080, 35.0, None), ("BR-DISK", "bluray", 1080, 0.0, None), ("Raw-HD", "tv", 1080, 4.0, None), ("HDTV-2160p", "tv", 2160, 10.0, Some 199.9), ("WEBDL-2160p", "web", 2160, 10.0, None), ("WEBRip-2160p", "webrip", 2160, 10.0, None), ("Bluray-2160p", "bluray", 2160, 10.0, None), ("Remux-2160p", "bluray", 2160, 10.0, None)]
+  list.enumerate.map fn (pair)
+    mut i = pair.0
+    mut name = (pair.1).0
+    mut source = (pair.1).1
+    mut res = (pair.1).2
+    mut min = (pair.1).3
+    mut max = (pair.1).4
+    QualityDef { name: name, title: name, source: source, resolution: res, min_mb_min: min, preferred_mb_min: Some 95.0, max_mb_min: max, rank: trunc_i64 i }
+
+## Sonarr's name for one of Matinee's qualities (Remux is named differently).
+pub def sonarr_name name:String -> String
+  match name
+    "Remux-1080p" ->
+      "Bluray-1080p Remux"
+    "Remux-2160p" ->
+      "Bluray-2160p Remux"
+    _ ->
+      mut n = name
+      n
+
+## And back.
+pub def from_app_name name:String -> String
+  match name
+    "Bluray-1080p Remux" ->
+      "Remux-1080p"
+    "Bluray-2160p Remux" ->
+      "Remux-2160p"
+    _ ->
+      mut n = name
+      n
+
+@test
+pub def test_common_releases -> ()
+  for (mut title, mut want) in [("Severance.S02E03.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX", "WEBDL-2160p"), ("Black.Mirror.S03E01.1080p.NF.WEBRip.DDP5.1.x264-NTb", "WEBRip-1080p"), ("Show.S01E01.720p.HDTV.x264-KILLERS", "HDTV-720p"), ("Show.S01E01.HDTV.x264-LOL", "SDTV"), ("Dune.2021.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-EPSiLON", "Remux-2160p"), ("Dune.2021.1080p.BluRay.x264-SPARKS", "Bluray-1080p"), ("Dune.2021.HDCAM.x264-GRP", "CAM"), ("Movie.2023.HDTS.x264", "TELESYNC"), ("Movie.2023.DVDRip.XviD-GRP", "DVD"), ("Black Mirror S03E01 Nosedive 1080p NF WEB-DL DD 5 1 H 264-playWEB", "WEBDL-1080p"), ("Show S01E01 1080p WEB H264-GRP", "WEBDL-1080p"), ("Show.S01E01.1080p.x265-GRP", "HDTV-1080p"), ("Companion 2025 UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10 x265-SM737", "Bluray-1080p"), ("Bill.and.Ted.Face.the.Music.2020.BDRip.x264-SOIGNEUR", "Bluray-480p"), ("Black Mirror S03E01 XviD AFG", "Unknown"), ("Some.Movie.2019.COMPLETE.UHD.BLURAY-GRP", "BR-DISK")]
+    assert_eq (parse title).name want
+
+test "common_releases"
+  test_common_releases

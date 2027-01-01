@@ -1,0 +1,268 @@
+## Auto-ported from calendar.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import datetime
+import leptos
+import api
+import matinee_core
+import library
+from lib import ctx
+from lib import when
+from datetime import Duration
+from datetime import Local
+from datetime import NaiveDate
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def local_day e:CalendarEvent -> NaiveDate
+  if e.all_day
+    return (datetime.NaiveDate.parse_from_str e.start "%Y-%m-%d") ?? NaiveDate.default_val
+  ((datetime.DateTime.parse_from_rfc3339 e.start).map (fn (t) = t.to_local.date_naive)) ?? NaiveDate.default_val
+
+pub def local_time e:CalendarEvent -> String
+  if e.all_day
+    return ""
+  call_res = (datetime.DateTime.parse_from_rfc3339 e.start).map fn (t)
+    ts_val = t.to_local.format "%-I:%M %p"
+    "$ts_val"
+  call_res ?? ""
+
+pub def status_word s:String -> String
+  match s
+    "downloaded" ->
+      "On the drive"
+    "missing" ->
+      "Not downloaded"
+    "airing" ->
+      "On now"
+    "unmonitored" ->
+      "Not monitored"
+    _ ->
+      "Coming up"
+
+pub def Calendar -> ui.El
+  mut ctx = ctx
+  mut today = datetime.Local.now.date_naive
+  mut month_view = leptos.RwSignal.new (not ctx.mobile)
+  mut anchor = leptos.RwSignal.new today
+  mut unmonitored = leptos.RwSignal.new false
+  mut kinds = leptos.RwSignal.new ["episode", "sports", "movie"]
+  mut opt_val: Option[Array[CalendarEvent]] = None
+  mut events = leptos.RwSignal.new opt_val
+  helper = fn ()
+    mut a = anchor.get
+    if month_view.get
+      mut first = (a.with_day 1) ?? a
+      mut start = first - (datetime.Duration.days (trunc_i64 first.weekday.num_days_from_sunday))
+      (start, start + (datetime.Duration.days 42))
+    else
+      (a - (datetime.Duration.days 1), a + (datetime.Duration.days 30))
+  leptos.Effect.new fn (_)
+    arg_val = do
+      mut a = anchor.get
+      if month_view.get
+        mut first = (a.with_day 1) ?? a
+        mut start = first - (datetime.Duration.days (trunc_i64 first.weekday.num_days_from_sunday))
+        (start, start + (datetime.Duration.days 42))
+      else
+        (a - (datetime.Duration.days 1), a + (datetime.Duration.days 30))
+    mut (s, e) = arg_val
+    mut un = unmonitored.get
+    task = fn ()
+      ts_val = s.format "%Y-%m-%d"
+      ts_val_2 = e.format "%Y-%m-%d"
+      match api.calendar "$ts_val" "$ts_val_2" un
+        Ok(mut list) ->
+          events.set (Some list)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  helper_2 = fn ()
+    mut k = kinds.get
+    (events.get ?? "").filter fn (e)
+      match_val = match e.kind
+        "episode" -> "episode"
+        "sports" -> "sports"
+        _ -> "movie"
+      k.contains match_val
+  helper_3 = fn (dir:i64)
+    anchor.update fn (inout a)
+      a = do
+        if month_view.get_untracked
+          mut m = (a.with_day 1) ?? a
+          if dir > 0
+            ((m + (datetime.Duration.days 32)).with_day 1) ?? m
+          else
+            ((m - (datetime.Duration.days 1)).with_day 1) ?? m
+        else
+          a + (datetime.Duration.days (30 * dir))
+  helper_4 = fn (k:String)
+    kinds.update fn (inout v)
+      if (v.contains k) == true then (v.retain (fn (x) = x != k)) else (v.push k)
+  _on_click17 = fn (_)
+    month_view.set false
+  _on_click18 = fn (_)
+    month_view.set true
+  _on_click19 = fn (_)
+    do
+      mut dir: i64 = -1
+      anchor.update fn (inout a)
+        a = do
+          if month_view.get_untracked
+            mut m = (a.with_day 1) ?? a
+            if dir > 0
+              ((m + (datetime.Duration.days 32)).with_day 1) ?? m
+            else
+              ((m - (datetime.Duration.days 1)).with_day 1) ?? m
+          else
+            a + (datetime.Duration.days (30 * dir))
+  _on_click23 = fn (_)
+    anchor.set today
+  _on_click24 = fn (_)
+    do
+      mut dir: i64 = 1
+      anchor.update fn (inout a)
+        a = do
+          if month_view.get_untracked
+            mut m = (a.with_day 1) ?? a
+            if dir > 0
+              ((m + (datetime.Duration.days 32)).with_day 1) ?? m
+            else
+              ((m - (datetime.Duration.days 1)).with_day 1) ?? m
+          else
+            a + (datetime.Duration.days (30 * dir))
+  branch_val = do
+    if month_view.get
+      ts_val_3 = anchor.get.format "%B %Y"
+      "$ts_val_3"
+    else
+      formatted = anchor.get.format "%b %-d"
+      "From $formatted"
+  call_res = [("episode", "Shows"), ("movie", "Movies"), ("sports", "Sports")].map fn ((mut k, mut l))
+    _on_click33 = fn (_)
+      do
+        mut k: String = k
+        kinds.update fn (inout v)
+          if (v.contains k) == true then (v.retain (fn (x) = x != k)) else (v.push k)
+    ui.Button text="$l" action="button:click"
+  _on_click36 = fn (_)
+    unmonitored.update fn (inout u)
+      u = not u
+  branch_val_2 = do
+    if month_view.get
+      arg_val_2 = do
+        mut a = anchor.get
+        if month_view.get
+          mut first = (a.with_day 1) ?? a
+          mut start = first - (datetime.Duration.days (trunc_i64 first.weekday.num_days_from_sunday))
+          (start, start + (datetime.Duration.days 42))
+        else
+          (a - (datetime.Duration.days 1), a + (datetime.Duration.days 30))
+      mut (start, _) = arg_val_2
+      mut month = anchor.get.month
+      mut list = do
+        mut k = kinds.get
+        (events.get ?? "").filter fn (e)
+          match_val_2 = match e.kind
+            "episode" -> "episode"
+            "sports" -> "sports"
+            _ -> "movie"
+          k.contains match_val_2
+      call_res_2 = (0..42).map fn (i)
+        mut day = start + (datetime.Duration.days i)
+        mut items: Array[CalendarEvent] = list.filter (fn (e) = (local_day e) == day)
+        val = day.day
+        call_res_3 = items.map fn (e:CalendarEvent)
+          val_2 = if (e.live) == true then Some (ui.Label text="") else None
+          ui.Column children=[ui.Label text="$val_2", ui.Label text="${e.title}"]
+        ui.Column children=[ui.Column children=[ui.Label text="$val"], ui.Label text="$call_res_3"]
+      (ui.Column children=[ui.Column children=((["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map (fn (d) = ui.Column children=[ui.Label text="$d"]))), ui.Label text="$call_res_2"]).into_any
+    else
+      mut list = do
+        mut k = kinds.get
+        (events.get ?? "").filter fn (e)
+          match_val_3 = match e.kind
+            "episode" -> "episode"
+            "sports" -> "sports"
+            _ -> "movie"
+          k.contains match_val_3
+      if events.get.is_none
+        return (ui.Label text="Loading\u{2026}").into_any
+      if list.is_empty
+        return (ui.Label text="Nothing in the next month.").into_any
+      mut days: Array[(NaiveDate, Array[CalendarEvent])] = []
+      for e in list
+        mut d = local_day e
+        match days.last_mut
+          Some((mut last, mut v)) if last == d -> v.push e
+          _ -> days.push (d, [e])
+      call_res_4 = days.map fn ((mut d, mut list))
+        branch_val_3 = do
+          if d == today
+            "Today"
+          elif d == (today + (datetime.Duration.days 1))
+            "Tomorrow"
+          else
+            ts_val_4 = d.format "%A, %B %-d"
+            "$ts_val_4"
+        call_res_5 = list.map fn (e)
+          val_3 = e.title
+          val_4 = e.subtitle
+          formatted_2 = if (e.all_day) == true then (status_word e.status) else " · ${status_word e.status}"
+          val_5 = "${local_time e}$formatted_2"
+          val_6 = if (e.live) == true then Some (ui.Label text="Live now") else None
+          ui.Column children=[ui.Column children=(e.poster.map (fn (p) = ui.Image path=(library.img p 92))), ui.Row children=[ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Label text="$val_4"], ui.Column children=[ui.Label text="$val_5"]], ui.Label text="$val_6"]
+        ui.Column children=[ui.Label text=branch_val_3 size=15 bold=true, ui.Column children=[ui.Label text="$call_res_5"]]
+      (ui.Column children=[ui.Label text="$call_res_4"]).into_any
+  ui.Column children=[ui.Row children=[ui.Label text="Calendar" size=22 bold=true, ui.Column children=[ui.Button text="List" action="button:click", ui.Button text="Month" action="button:click"]], ui.Row children=[ui.Button text="\u{2039}" action="button:click", ui.Button text="Today" action="button:click", ui.Button text="\u{203a}" action="button:click", ui.Label text=branch_val bold=true, ui.Label text="", ui.Column children=[ui.Label text="$call_res", ui.Button text="Unmonitored" action="button:click"]], ui.Label text="$branch_val_2", FeedCard]
+
+## The private calendar feed (iCal for phones and Almanac, JSON for Hearth).
+pub def FeedCard -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[CalendarFeed] = None
+  mut feed = leptos.RwSignal.new opt_val
+  task = fn ()
+    if let Ok(mut f) = api.calendar_feed
+      feed.set (Some f)
+      ()
+    else
+      ()
+  spawn task
+  helper = fn (_)
+    task_2 = fn ()
+      match api.calendar_feed_new
+        Ok(mut f) ->
+          feed.set (Some f)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  mut make = helper
+  helper_2 = fn (_)
+    task_3 = fn ()
+      match api.calendar_feed_delete
+        Ok(()) -> feed.set (Some CalendarFeed.default_val)
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task_3
+  mut stop = helper_2
+  call_res = feed.get.map fn (f)
+    match (f.exists, f.ics)
+      (_, Some(mut ics)) ->
+        mut webcal = (ics.replacen "https://" "webcal://" 1).replacen "http://" "webcal://" 1
+        _on_focus77 = fn (ev)
+          (event_target ev).select
+          ()
+        _on_focus78 = fn (ev)
+          (event_target ev).select
+          ()
+        (ui.Column children=[ui.Label text="Your private address. Keep it to yourself: anyone with it can see your calendar. It's only shown now; make a new one if you lose it.", ui.Row children=[ui.Label text="iCal (phones, Almanac, Google Calendar)", ui.TextField text=ics action="input:focus"], ui.Row children=[ui.Label text="JSON (Hearth widget)", ui.TextField text=(f.json ?? "") action="input:focus"], ui.Row children=[ui.Column children=[ui.Label text="Subscribe on this device"]]]).into_any
+      (true, None) ->
+        formatted = (f.last_used.map (fn (l) = ", last read ${when l}")) ?? ""
+        _on_click80 = make
+        _on_click81 = stop
+        (ui.Column children=[ui.Label text="You have a feed address$formatted. Make a new one to see it again (the old one stops working).", ui.Row children=[ui.Button text="Make a new address" action="button:click", ui.Button text="Turn off the feed" action="button:click"]]).into_any
+      (false, None) ->
+        _on_click82 = make
+        (ui.Column children=[ui.Label text="Get a private address to see this calendar in your phone's calendar, Almanac or Hearth.", ui.Button text="Make my feed address" primary=true action="button:click"]).into_any
+      _ -> panic "non-exhaustive match"
+  ui.Column children=[ui.Label text="Calendar feed" size=15 bold=true, ui.Label text="$call_res"]

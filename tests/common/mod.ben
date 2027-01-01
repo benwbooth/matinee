@@ -1,0 +1,51 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import matinee_server.open_db as open_db
+import matinee_server.router as router
+from axum.body import Body
+from axum.app_http import Request
+from axum.app_http import StatusCode
+from axum.app_http import r_header
+from http_body_util import BodyExt
+from matinee_server import AppState
+from matinee_server.config import Config
+from tower import ServiceExt
+
+pub struct App
+  pub app: axum.Router
+  pub state: AppState
+  pub _dir: tempfile.TempDir
+
+pub def app -> App
+  mut dir = tempfile.tempdir.unwrap
+  formatted = (dir.path.join "t.db").display
+  mut url = "sqlite://$formatted"
+  mut config = Config { listen: "", db_url: url, data_dir: dir.path, web_dir: None, ram_dir: dir.path.join "ram" }
+  mut pool = (open_db url).unwrap
+  mut state = (AppState.new pool config ()).unwrap
+  App { app: router state, state: state, _dir: dir }
+
+impl App
+  ## Returns status, JSON body (or Null), and the session cookie if one was set.
+  pub def call self method:String path:String cookie:Option[String] body:Option[json.Json] -> (StatusCode, json.Json, Option[String])
+    mut req = (Request.builder.method method).uri path
+    if let Some(mut c) = cookie
+      req = req.r_header r_header.COOKIE c
+    match_val = match body
+      Some(mut b) ->
+        (req.r_header r_header.CONTENT_TYPE "application/json").body (Body.r_from "$b")
+      None -> req.body Body.empty
+    mut req = match_val.unwrap
+    mut res = (self.app.oneshot req).unwrap
+    mut status = res.status
+    mut cookie = ((res.headers.get r_header.SET_COOKIE).and_then (fn (v) = v.to_str.ok)).map (fn (v) = (v.split ";").next.unwrap)
+    mut bytes = res.into_body.unwrap.to_bytes
+    mut json = (json.try_parse bytes) ?? json.null_val
+    (status, json, cookie)
+
+
+pub def setup_owner app:App -> String
+  mut (s, me, cookie) = app.call "POST" "/api/setup" None (Some (Dict { "username": "ben", "display_name": "Ben", "password": "longpassword" }))
+  assert_eq s StatusCode.OK
+  assert_eq me["role"] "owner"
+  cookie.unwrap

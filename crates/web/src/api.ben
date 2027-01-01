@@ -1,0 +1,546 @@
+## Auto-ported from api.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import js_sys
+import web_sys
+import gloo_net
+import matinee_core
+from gloo_net import Request
+from gloo_net import Response
+
+@derive(Debug)
+pub enum ApiError
+  ## Not signed in, or the session ended.
+  Unauthorized
+  Message(String)
+
+impl Display for ApiError
+  def fmt self inout f:Formatter -> Result
+    match self
+      ApiError.Unauthorized ->
+        f += "Please sign in again."
+      ApiError.Message(mut m) ->
+        f += "$m"
+
+pub type ApiResult[T] = Result[T, ApiError]
+## The UI version the server named in its first reply since this page loaded.
+pub static mut UI_VERSION: Option[String] = None
+## The server was upgraded while this page was open: load the new UI rather
+## than misread the new API. Returns true when a reload is under way.
+pub def reload_if_upgraded resp:Response -> bool
+  let Some(mut version) = resp.headers.get "x-matinee-ui" else
+    return false
+  callback = fn (v_in:Option[String])
+    mut v = v_in
+    mut v = v
+    match v
+      None ->
+        v = Some version
+        false
+      Some(mut old) ->
+        old != version
+  mut upgraded = callback UI_VERSION
+  if (upgraded and true)
+    if let Some(mut w) = web_sys.window
+      w.location.reload
+  upgraded
+
+pub def check resp:Result[Response, Error] -> ApiResult[Response]
+  mut resp = (resp.map_err (fn (e) = ApiError.Message "Can't reach Matinee ($e)."))?
+  if reload_if_upgraded resp
+    return Err (ApiError.Message "Matinee was updated; reloading\u{2026}")
+  match resp.status
+    200..=299 -> Ok resp
+    401 -> Err ApiError.Unauthorized
+    429 -> Err (ApiError.Message "Too many wrong tries. Wait a few minutes and try again.")
+    _ ->
+      mut text = resp.text ?? ""
+      Err (ApiError.Message (if (text.is_empty) == true then "Error ${resp.status}" else text))
+
+pub def json[T] resp:Response -> ApiResult[T]
+  resp.json.map_err (fn (e) = ApiError.Message "Unexpected reply ($e).")
+
+pub def get[T] url:String -> ApiResult[T]
+  json ((check (Request.get url).send)?)
+
+pub def send[B] method:String url:String body:B -> ApiResult[Response]
+  mut builder = match method
+    "PATCH" -> Request.patch url
+    "DELETE" -> Request.delete url
+    "PUT" -> Request.put url
+    _ -> Request.post url
+  mut req = ((builder.json body).map_err (fn (e) = ApiError.Message e))?
+  mut resp = (check req.send)?
+  if ((url.starts_with "/api/requests") or (url.starts_with "/api/issues")) or (url.starts_with "/api/blocklist")
+    if let Some(mut w) = web_sys.window
+      if let Ok(mut ev) = web_sys.WebEvent.new "matinee-badges"
+        w.dispatch_event ev
+  Ok resp
+
+## Mark watched / not watched (POST /api/watched).
+pub def mark_watched body:json.Json -> ApiResult[()]
+  (send "POST" "/api/watched" body).map (fn (_x) = ())
+
+pub def setup_state -> ApiResult[SetupState]
+  get "/api/setup"
+
+pub def setup req:SetupRequest -> ApiResult[Me]
+  json ((send "POST" "/api/setup" req)?)
+
+pub def login req:LoginRequest -> ApiResult[Me]
+  json ((send "POST" "/api/login" req)?)
+
+pub def logout -> ApiResult[()]
+  (send "POST" "/api/logout" ()).map (fn (_x) = ())
+
+pub def me -> ApiResult[Me]
+  get "/api/me"
+
+pub def update_me update:UserUpdate -> ApiResult[Me]
+  json ((send "PATCH" "/api/me" update)?)
+
+pub def change_password change:PasswordChange -> ApiResult[()]
+  (send "POST" "/api/me/password" change).map (fn (_x) = ())
+
+pub def set_private on:bool -> ApiResult[Me]
+  json ((send "POST" "/api/me/private" (PrivateMode { on: on }))?)
+
+pub def change_pin pin:String -> ApiResult[()]
+  (send "POST" "/api/me/pin" (PinChange { pin: pin })).map (fn (_x) = ())
+
+pub def sessions -> ApiResult[Array[SessionRow]]
+  get "/api/me/sessions"
+
+pub def end_session id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/me/sessions/$id" ()).map (fn (_x) = ())
+
+pub def profiles -> ApiResult[Array[Profile]]
+  get "/api/profiles"
+
+pub def switch id:i64 secret:String -> ApiResult[Me]
+  json ((send "POST" "/api/switch" (SwitchRequest { id: id, secret: secret }))?)
+
+pub def users -> ApiResult[Array[UserRow]]
+  get "/api/users"
+
+pub def create_user user:NewUser -> ApiResult[UserRow]
+  json ((send "POST" "/api/users" user)?)
+
+pub def update_user id:i64 update:UserUpdate -> ApiResult[UserRow]
+  json ((send "PATCH" "/api/users/$id" update)?)
+
+pub def my_history -> ApiResult[Array[PlayRecord]]
+  get "/api/me/history"
+
+pub def forget_play id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/me/history/$id" ()).map (fn (_x) = ())
+
+pub def clear_history -> ApiResult[()]
+  (send "DELETE" "/api/me/history" ()).map (fn (_x) = ())
+
+pub def delete_user id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/users/$id" ()).map (fn (_x) = ())
+
+pub def settings -> ApiResult[Array[Setting]]
+  get "/api/settings"
+
+## Try a TMDB or OMDb key before saving it; Ok is a message saying it works.
+pub def check_key service:String key:String -> ApiResult[String]
+  json ((send "POST" "/api/keys/check" (Dict { "service": service, "key": key }))?)
+
+pub def update_settings update:SettingsUpdate -> ApiResult[Array[Setting]]
+  json ((send "PATCH" "/api/settings" update)?)
+
+pub def tags -> ApiResult[Array[Tag]]
+  get "/api/tags"
+
+pub def create_tag input:TagInput -> ApiResult[Tag]
+  json ((send "POST" "/api/tags" input)?)
+
+pub def update_tag id:i64 input:TagInput -> ApiResult[Tag]
+  json ((send "PATCH" "/api/tags/$id" input)?)
+
+pub def delete_tag id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/tags/$id" ()).map (fn (_x) = ())
+
+pub def encode s:String -> String
+  (js_sys.encode_uri_component s).as_string ?? ""
+
+pub def history before:Option[i64] level:String kind:String q:String -> ApiResult[HistoryPage]
+  mut url = "/api/history?limit=100&level=${encode level}"
+  if let Some(mut b) = before
+    url += "&before=$b"
+  if not kind.is_empty
+    url += "&kind=${encode kind}"
+  if not q.is_empty
+    url += "&q=${encode q}"
+  get url
+
+pub def tasks -> ApiResult[Array[TaskInfo]]
+  get "/api/tasks"
+
+pub def run_task name:String -> ApiResult[()]
+  (send "POST" "/api/tasks/$name/run" ()).map (fn (_x) = ())
+
+pub def cancel_task name:String -> ApiResult[()]
+  (send "POST" "/api/tasks/$name/cancel" ()).map (fn (_x) = ())
+
+pub def health -> ApiResult[HealthReport]
+  get "/api/health"
+
+pub def backups -> ApiResult[Array[BackupFile]]
+  get "/api/backups"
+
+pub def backup_now -> ApiResult[BackupFile]
+  json ((send "POST" "/api/backups" ())?)
+
+pub def delete_backup name:String -> ApiResult[()]
+  (send "DELETE" "/api/backups/${encode name}" ()).map (fn (_x) = ())
+
+pub def restore_backup name:String -> ApiResult[()]
+  (send "POST" "/api/backups/${encode name}/restore" ()).map (fn (_x) = ())
+
+pub def upload_backup file:File -> ApiResult[BackupFile]
+  mut req = ((((Request.post "/api/backups/upload").r_header "content-type" "application/octet-stream").body file).map_err (fn (e) = ApiError.Message e))?
+  json ((check req.send)?)
+
+pub def logs level:String q:String -> ApiResult[Array[LogLine]]
+  get "/api/logs?limit=1000&level=${encode level}&q=${encode q}"
+
+pub def tokens -> ApiResult[Array[AccessToken]]
+  get "/api/me/tokens"
+
+pub def create_token name:String -> ApiResult[CreatedToken]
+  json ((send "POST" "/api/me/tokens" (NewAccessToken { name: name }))?)
+
+pub def revoke_token id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/me/tokens/$id" ()).map (fn (_x) = ())
+
+pub def sources title_id:Option[i64] episode_id:Option[i64] -> ApiResult[SourcesReply]
+  mut q = match (episode_id, title_id)
+    (Some(mut e), _) -> "episode_id=$e"
+    (None, Some(mut t)) -> "title_id=$t"
+    _ -> ""
+  get "/api/sources?$q"
+
+pub def download_links links:Array[String] -> ApiResult[Array[json.Json]]
+  json ((send "POST" "/api/downloads/add" (Dict { "links": links, "route": "auto", "category": "" }))?)
+
+pub def indexers -> ApiResult[Array[IndexerInfo]]
+  get "/api/indexers"
+
+pub def indexer_catalog -> ApiResult[Array[DefinitionInfo]]
+  get "/api/indexers/definitions"
+
+pub def save_indexer id:Option[i64] s:IndexerSave -> ApiResult[()]
+  match id
+    Some(mut id) ->
+      (send "PUT" "/api/indexers/$id" s).map (fn (_x) = ())
+    None ->
+      (send "POST" "/api/indexers" s).map (fn (_x) = ())
+
+pub def delete_indexer id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/indexers/$id" ()).map (fn (_x) = ())
+
+pub def test_indexer id:i64 -> ApiResult[String]
+  json ((send "POST" "/api/indexers/$id/test" ())?)
+
+pub def import_indexers r_from:String -> ApiResult[String]
+  json ((send "POST" "/api/indexers/import?from=$r_from" ())?)
+
+pub def sync_definitions -> ApiResult[String]
+  json ((send "POST" "/api/indexers/sync" ())?)
+
+pub def test_all_indexers -> ApiResult[Array[(i64, bool, String)]]
+  json ((send "POST" "/api/indexers/test" ())?)
+
+pub def retry_indexer id:i64 -> ApiResult[()]
+  (send "POST" "/api/indexers/$id/retry" ()).map (fn (_x) = ())
+
+pub def indexer_stats days:i64 -> ApiResult[Array[IndexerStats]]
+  get "/api/indexers/stats?days=$days"
+
+pub def indexer_history indexer:Option[i64] kind:String failed:bool before:Option[i64] -> ApiResult[Array[QueryLog]]
+  mut q = "kind=$kind&failed=$failed&limit=100"
+  if let Some(mut i) = indexer
+    q += "&indexer=$i"
+  if let Some(mut b) = before
+    q += "&before=$b"
+  get "/api/indexers/history?$q"
+
+pub def feed_key -> ApiResult[String]
+  get "/api/indexers/feed-key"
+
+pub def arrs_preview -> ApiResult[Array[ArrSwitch]]
+  get "/api/indexers/arrs"
+
+pub def arrs_switch back:bool -> ApiResult[Array[ArrSwitch]]
+  json ((send "POST" (if (back) == true then "/api/indexers/arrs/switch-back" else "/api/indexers/arrs/switch") ())?)
+
+## The Search page.
+pub def manual_search q:String kind:String cats:String indexers:String -> ApiResult[SourcesReply]
+  arg_val = do
+    mut s: String = q
+    (js_sys.encode_uri_component s).as_string ?? ""
+  get "/api/search?q=$arg_val&kind=$kind&cats=$cats&indexers=$indexers"
+
+pub def grab source:SourceRef route:String -> ApiResult[String]
+  json ((send "POST" "/api/search/grab" (Dict { "source": source, "route": route }))?)
+
+pub def requests scope:String -> ApiResult[Array[MediaRequest]]
+  get "/api/requests?scope=$scope"
+
+pub def create_request r:NewRequest -> ApiResult[MediaRequest]
+  json ((send "POST" "/api/requests" r)?)
+
+pub def decide_request id:i64 approve:bool d:Decision -> ApiResult[MediaRequest]
+  formatted = if (approve) == true then "approve" else "deny"
+  json ((send "POST" "/api/requests/$id/$formatted" d)?)
+
+pub def cancel_request id:i64 -> ApiResult[()]
+  (send "POST" "/api/requests/$id/cancel" ()).map (fn (_x) = ())
+
+pub def lookup q:String -> ApiResult[Array[LookupResult]]
+  get "/api/requests/lookup?q=${js_sys.encode_uri_component q}"
+
+pub def family_rules uid:i64 -> ApiResult[FamilyRules]
+  get "/api/family/$uid/rules"
+
+pub def save_family_rules uid:i64 r:FamilyRules -> ApiResult[FamilyRules]
+  json ((send "PUT" "/api/family/$uid/rules" r)?)
+
+pub def grants uid:i64 -> ApiResult[Array[Grant]]
+  get "/api/family/$uid/grants"
+
+pub def remove_grant id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/family/grants/$id" ()).map (fn (_x) = ())
+
+pub def activity uid:i64 -> ApiResult[Array[PlayRecord]]
+  get "/api/family/$uid/activity"
+
+pub def push_key -> ApiResult[String]
+  get "/api/push/key"
+
+pub def push_subscribe sub_json:String -> ApiResult[()]
+  mut v: json.Json = ((json.try_parse sub_json).map_err (fn (e) = ApiError.Message e))?
+  (send "POST" "/api/push/subscribe" v).map (fn (_x) = ())
+
+pub def push_test -> ApiResult[i64]
+  json ((send "POST" "/api/push/test" ())?)
+
+pub def discover_rows video:bool released:bool -> ApiResult[Array[DiscoverRow]]
+  get "/api/discover?video=$video&released=$released"
+
+pub def discover_row key:String page:i64 genre:String video:bool released:bool -> ApiResult[Array[DiscoverItem]]
+  get "/api/discover/row/$key?page=$page&genre=${js_sys.encode_uri_component genre}&video=$video&released=$released"
+
+pub def discover_genres -> ApiResult[Array[String]]
+  get "/api/discover/genres"
+
+## A Discover title's catalog id (put in the catalog unmonitored if needed).
+pub def discover_open body:json.Json -> ApiResult[i64]
+  json ((send "POST" "/api/discover/open" body)?)
+
+pub def discover_search q:String -> ApiResult[Array[DiscoverItem]]
+  get "/api/discover/search?q=${js_sys.encode_uri_component q}"
+
+pub def watchlist_add e:ListEntry -> ApiResult[ListEntry]
+  json ((send "POST" "/api/watchlist" e)?)
+
+pub def watchlist -> ApiResult[Array[ListEntry]]
+  get "/api/watchlist"
+
+pub def watchlist_remove id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/watchlist/$id" ()).map (fn (_x) = ())
+
+pub def watchlist_remove_title title_id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/watchlist/title/$title_id" ()).map (fn (_x) = ())
+
+pub def blocklist -> ApiResult[Array[ListEntry]]
+  get "/api/blocklist"
+
+pub def block e:ListEntry -> ApiResult[ListEntry]
+  json ((send "POST" "/api/blocklist" e)?)
+
+pub def unblock id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/blocklist/$id" ()).map (fn (_x) = ())
+
+pub def issues status:String -> ApiResult[Array[Issue]]
+  get "/api/issues?status=$status"
+
+pub def issue id:i64 -> ApiResult[Issue]
+  get "/api/issues/$id"
+
+pub def report_issue n:NewIssue -> ApiResult[Issue]
+  json ((send "POST" "/api/issues" n)?)
+
+pub def issue_comment id:i64 body:String -> ApiResult[Issue]
+  json ((send "POST" "/api/issues/$id/comments" (Dict { "body": body }))?)
+
+pub def issue_status id:i64 resolve:bool -> ApiResult[Issue]
+  formatted = if (resolve) == true then "resolve" else "reopen"
+  json ((send "POST" "/api/issues/$id/$formatted" ())?)
+
+pub def quota -> ApiResult[Quota]
+  get "/api/requests/quota"
+
+pub def badges -> ApiResult[Badges]
+  get "/api/badges"
+
+pub def delete_request id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/requests/$id" ()).map (fn (_x) = ())
+
+pub def retry_request id:i64 -> ApiResult[MediaRequest]
+  json ((send "POST" "/api/requests/$id/retry" ())?)
+
+pub def import_seerr -> ApiResult[String]
+  json ((send "POST" "/api/requests/import-seerr" ())?)
+
+pub def notify_prefs -> ApiResult[NotifyPrefs]
+  get "/api/notifications"
+
+pub def save_notify_prefs p:NotifyPrefs -> ApiResult[()]
+  (send "PUT" "/api/notifications" p).map (fn (_x) = ())
+
+pub def push_devices -> ApiResult[Array[PushDevice]]
+  get "/api/push/devices"
+
+pub def remove_push_device id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/push/devices/$id" ()).map (fn (_x) = ())
+
+pub def quality_setup -> ApiResult[QualitySetup]
+  get "/api/quality"
+
+pub def save_qualities list:Array[QualityDef] -> ApiResult[()]
+  (send "PUT" "/api/quality/qualities" list).map (fn (_x) = ())
+
+pub def save_format f:CustomFormat -> ApiResult[()]
+  if f.id > 0
+    (send "PUT" "/api/quality/formats/${f.id}" f).map (fn (_x) = ())
+  else
+    (send "POST" "/api/quality/formats" f).map (fn (_x) = ())
+
+pub def delete_format id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/quality/formats/$id" ()).map (fn (_x) = ())
+
+pub def import_formats app:String json:json.Json -> ApiResult[String]
+  json ((send "POST" "/api/quality/formats/import?app=$app" json)?)
+
+pub def save_profile p:QualityProfile -> ApiResult[()]
+  if p.id > 0
+    (send "PUT" "/api/quality/profiles/${p.id}" p).map (fn (_x) = ())
+  else
+    (send "POST" "/api/quality/profiles" p).map (fn (_x) = ())
+
+pub def delete_profile id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/quality/profiles/$id" ()).map (fn (_x) = ())
+
+pub def save_release_profile p:ReleaseProfile -> ApiResult[()]
+  if p.id > 0
+    (send "PUT" "/api/quality/release-profiles/${p.id}" p).map (fn (_x) = ())
+  else
+    (send "POST" "/api/quality/release-profiles" p).map (fn (_x) = ())
+
+pub def delete_release_profile id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/quality/release-profiles/$id" ()).map (fn (_x) = ())
+
+pub def try_release t:TryRelease -> ApiResult[ReleaseDecision]
+  json ((send "POST" "/api/quality/try" t)?)
+
+pub def wanted reason:String kind:String -> ApiResult[WantedReply]
+  get "/api/acquire/wanted?reason=$reason&kind=$kind"
+
+pub def shadow verdict:String -> ApiResult[Array[ShadowDecision]]
+  get "/api/acquire/shadow?verdict=$verdict"
+
+pub def shadow_summary -> ApiResult[ShadowSummary]
+  get "/api/acquire/summary"
+
+pub def acquire_run job:String -> ApiResult[String]
+  json ((send "POST" "/api/acquire/run/$job" ())?)
+
+pub def acquire_queue -> ApiResult[Array[QueueItem]]
+  get "/api/acquire/queue"
+
+pub def release_blocklist -> ApiResult[Array[BlocklistEntry]]
+  get "/api/acquire/blocklist"
+
+pub def release_unblock id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/acquire/blocklist/$id" ()).map (fn (_x) = ())
+
+pub def naming_check -> ApiResult[NamingCheck]
+  get "/api/acquire/naming-check"
+
+pub def title_acquire id:i64 -> ApiResult[TitleAcquire]
+  get "/api/acquire/title/$id"
+
+pub def set_title_acquire id:i64 update:json.Json -> ApiResult[TitleAcquire]
+  json ((send "PATCH" "/api/acquire/title/$id" update)?)
+
+pub def set_season_monitored id:i64 season:i64 monitored:bool -> ApiResult[TitleAcquire]
+  json ((send "PATCH" "/api/acquire/title/$id/season/$season" (Dict { "monitored": monitored }))?)
+
+pub def search_title id:i64 -> ApiResult[String]
+  json ((send "POST" "/api/acquire/title/$id/search" ())?)
+
+pub def cleanup -> ApiResult[CleanupStatus]
+  get "/api/cleanup"
+
+pub def cleanup_run -> ApiResult[String]
+  json ((send "POST" "/api/cleanup/run" ())?)
+
+pub def cleanup_import_legacy -> ApiResult[String]
+  json ((send "POST" "/api/cleanup/import-legacy" ())?)
+
+pub def recycle_restore id:i64 -> ApiResult[String]
+  json ((send "POST" "/api/cleanup/recycle/$id/restore" ())?)
+
+pub def recycle_purge id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/cleanup/recycle/$id" ()).map (fn (_x) = ())
+
+pub def title_subtitles title:i64 -> ApiResult[Array[FileSubtitles]]
+  get "/api/subtitles/title/$title"
+
+pub def subtitle_search file:i64 -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/file/$file/search" ())?)
+
+pub def subtitle_offers file:i64 lang:String -> ApiResult[Array[SubtitleOffer]]
+  get "/api/subtitles/file/$file/offers?lang=${encode lang}"
+
+pub def subtitle_download file:i64 key:String -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/file/$file/download" (Dict { "key": key }))?)
+
+pub def subtitle_extract file:i64 track:i64 -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/file/$file/extract" (Dict { "track": track }))?)
+
+pub def subtitle_shift id:i64 ms:i64 -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/saved/$id/shift" (Dict { "ms": ms }))?)
+
+pub def subtitle_sync id:i64 -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/saved/$id/sync" ())?)
+
+pub def subtitle_fix id:i64 what:String -> ApiResult[String]
+  json ((send "POST" "/api/subtitles/saved/$id/fix" (Dict { "what": what }))?)
+
+pub def subtitle_delete id:i64 blacklist:bool -> ApiResult[String]
+  json ((send "DELETE" "/api/subtitles/saved/$id?blacklist=$blacklist" ())?)
+
+pub def subtitles_wanted -> ApiResult[Array[SubtitleWanted]]
+  get "/api/subtitles/wanted"
+
+pub def subtitle_blacklist -> ApiResult[Array[SubtitleBlacklisted]]
+  get "/api/subtitles/blacklist"
+
+pub def subtitle_unblacklist id:i64 -> ApiResult[()]
+  (send "DELETE" "/api/subtitles/blacklist/$id" ()).map (fn (_x) = ())
+
+pub def calendar start:String r_end:String unmonitored:bool -> ApiResult[Array[CalendarEvent]]
+  get "/api/calendar?start=$start&end=$r_end&unmonitored=$unmonitored"
+
+pub def calendar_feed -> ApiResult[CalendarFeed]
+  get "/api/calendar/feed"
+
+pub def calendar_feed_new -> ApiResult[CalendarFeed]
+  json ((send "POST" "/api/calendar/feed" ())?)
+
+pub def calendar_feed_delete -> ApiResult[()]
+  (send "DELETE" "/api/calendar/feed" ()).map (fn (_x) = ())

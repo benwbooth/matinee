@@ -1,0 +1,142 @@
+## Auto-ported from session.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import env
+import path
+import dbus
+import api
+
+pub def config_dir -> Path
+  call_res = ((env.get "XDG_CONFIG_HOME").map (fn (_p) = Path _p)).or_else fn ()
+    None
+  helper = fn ()
+    mut home = ((env.get "HOME").or_else (fn () = env.get "USERPROFILE")) ?? ""
+    (Path home).join ".config"
+  block_val = do
+    mut home = ((env.get "HOME").or_else (fn () = env.get "USERPROFILE")) ?? ""
+    (Path home).join ".config"
+  mut base = call_res ?? block_val
+  base.join "matinee-desktop"
+
+## The app's own settings (server address, appearance, player choices).
+pub def load_settings -> json.Json
+  (((fs.read_text (config_dir.join "settings.json")).ok.and_then (fn (t) = (json.try_parse t).ok)).filter json.empty_obj) ?? (Dict {})
+
+pub def save_settings v:json.Json -> Result[(), String]
+  mut dir = config_dir
+  (fs.mkdir_p dir)?
+  mut tmp = dir.join "settings.json.new"
+  (fs.write_text tmp ((Ok (json.stringify v))?))?
+  (fs.rename tmp (dir.join "settings.json"))?
+  Ok ()
+
+pub def attrs server:String -> Dict[String, String]
+  Dict { "application": "matinee-desktop", "server": server }
+
+pub def token_file -> Path
+  config_dir.join "session"
+
+pub def keyring_disabled -> bool
+  (env.get "MATINEE_NO_KEYRING").is_some
+
+## Open the keyring. `oo7::Keyring::new()` takes the portal's file keyring
+## whenever GTK_USE_PORTAL=1 is set (Hearth sets it session-wide) and then
+## fails with "Incorrect secret": only a real Flatpak or Snap goes there,
+## everything else talks to the Secret Service directly (as canopy).
+pub def open_keyring -> Result[dbus.Oo7Keyring, String]
+  mut sandboxed = (Path "/.flatpak-info").exists or (env.get "SNAP").is_some
+  if (sandboxed and true)
+    return dbus.Oo7Keyring.new
+  mut service = dbus.Oo7Service.new?
+  Ok (dbus.Oo7Keyring.from_dbus (service.default_collection?))
+
+pub def store_token server:String user:String token:String -> Result[(), String]
+  if not keyring_disabled
+    mut r: Result[(), String] = do
+      mut k = open_keyring?
+      (k.create_item "Matinee ($user on $server)" (attrs server) token true)?
+      Ok ()
+    mut matched = false
+    if not matched
+      if ((r.is_ok) and ((r.unwrap) == ()))
+        matched = true
+        fs.remove_file token_file
+        return Ok ()
+    if not matched
+      match r
+        Err(e) ->
+          matched = true
+          eprint "matinee: no keyring ($e); keeping the sign-in in a private file"
+        _ -> ()
+  mut p = token_file
+  (fs.mkdir_p (Some (p.parent)).unwrap)?
+  mut opts = fs.OpenOptions.new
+  ((opts.create true).write true).truncate true
+  opts.mode 0o600
+  mut f = (opts.open p)?
+  (f.write_all token.bytes)?
+  Ok ()
+
+pub def load_token server:String -> Result[String, String]
+  if let Ok(mut t) = fs.read_text token_file
+    return Ok t.trim
+  if (keyring_disabled and true)
+    return (Err "not signed in")
+  return do
+    mut k = open_keyring?
+    mut items = (k.search_items (attrs server))?
+    let Some(mut it) = items.first else
+      return Err "not signed in"
+    mut s = it.secret?
+    Ok s.bytes
+  ()
+
+pub def forget_token server:String -> ()
+  fs.remove_file token_file
+  if not keyring_disabled
+    mut k = open_keyring?
+    (k.delete (attrs server))?
+    Ok ()
+
+## Where Hearth's menu bar finds this person's calendar: the private JSON
+## feed address (`{"server", "json"}`, 0600). The feed token is the key, so
+## Hearth needs no sign-in of its own.
+pub def calendar_feed_file -> Path
+  config_dir.join "calendar-feed.json"
+
+## Signed in: make sure Hearth has a calendar feed address. Makes one only
+## when this person has none yet (a new one would stop an existing one that
+## a phone or calendar app may use). Runs on a worker thread.
+pub def hand_calendar_to_hearth server:String role:String -> ()
+  if role == "guest"
+    return ()
+  mut path = calendar_feed_file
+  mut saved: Option[json.Json] = (fs.read_text path).ok.and_then (fn (t) = (json.try_parse t).ok)
+  mut info = api.call "GET" "/api/calendar/feed" None None
+  if not info.ok
+    return ()
+  mut exists = info.data["exists"].as_bool ?? false
+  if exists and (saved.is_some_and (fn (s:json.Json) = s["server"].as_str == (Some server)))
+    return ()
+  if (exists and true)
+    return ()
+  mut made = api.call "POST" "/api/calendar/feed" None None
+  let Some(mut url) = made.data["json"].as_str.filter (fn (u:String) = made.ok and (not u.is_empty)) else
+    return ()
+  ts_val = Dict { "server": server, "json": url }
+  write_private path "$ts_val"
+
+pub def forget_calendar_feed -> ()
+  fs.remove_file calendar_feed_file
+
+pub def write_private path:Path text:String -> Result[(), String]
+  if let Some(mut dir) = Some (path.parent)
+    (fs.mkdir_p dir)?
+  mut tmp = path.with_extension "json.new"
+  mut opts = fs.OpenOptions.new
+  ((opts.write true).create true).truncate true
+  opts.mode 0o600
+  mut f = (opts.open tmp)?
+  (f.write_all text.bytes)?
+  (fs.rename tmp path)?
+  Ok ()

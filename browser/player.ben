@@ -1,4 +1,4 @@
-def sources ep:i32 side:bool -> ()
+pub def sources ep:i32 side:bool -> ()
   parent = if side then el "streams" else popup (lit "Streams")
   if side
     clear parent
@@ -27,7 +27,7 @@ def sources ep:i32 side:bool -> ()
   set_field state "side" (flag side)
   ask_sources state false
 
-def file_info meta:i32 info:i32 -> ()
+pub def file_info meta:i32 info:i32 -> ()
   if not yes (g meta "isConnected") or not yes (g info "width")
     return ()
   pic = cat (cat (g info "width") (lit "×")) (g info "height")
@@ -43,7 +43,7 @@ def file_info meta:i32 info:i32 -> ()
     details = line details (cat (fixed ((num (g info "bitrate")) / 1000000.0) 1) (lit " Mbit/s"))
   text meta (line (line details (bytes_label (g info "size"))) (g info "release"))
 
-def ask_sources state:i32 fresh:bool -> ()
+pub def ask_sources state:i32 fresh:bool -> ()
   mut url = g state "path"
   if fresh
     url = cat url (lit "&fresh=true")
@@ -54,10 +54,10 @@ def ask_sources state:i32 fresh:bool -> ()
   text (g state "note") (lit "Looking for streams…")
   get_json url "offers" req
 
-def valid_sources state:i32 -> bool
+pub def valid_sources state:i32 -> bool
   yes (g (g state "list") "isConnected") and (yes (g state "side") or yes (g (el "sheet") "open"))
 
-def offers state:i32 data:i32 -> ()
+pub def offers state:i32 data:i32 -> ()
   set_field state "data" data
   root = g state "list"
   clear root
@@ -110,7 +110,7 @@ def offers state:i32 data:i32 -> ()
   else
     later "sources" 1500 "poll" state
 
-def acquire_target ep:i32 -> i32
+pub def acquire_target ep:i32 -> i32
   r = target_for 0
   ids = list
   if yes ep
@@ -118,11 +118,11 @@ def acquire_target ep:i32 -> i32
   set_field r "episode_ids" ids
   r
 
-def stop_session info:i32 -> ()
+pub def stop_session info:i32 -> ()
   if yes (g info "session")
     fetch_json "DELETE" (cat (lit "/api/play/") (encode (g info "session"))) 0 "ignore" 0
 
-def report_progress ended:bool -> ()
+pub def report_progress ended:bool -> ()
   v = load "video"
   info = load "info"
   if not yes info or not yes (g v "readyState") or yes (load "ended")
@@ -135,13 +135,13 @@ def report_progress ended:bool -> ()
   fetch_json "POST" (lit "/api/progress") body "ignore" 0
   save "ended" (flag ended)
 
-def cancel_next -> ()
+pub def cancel_next -> ()
   later "upNext" (-1) "countdown" 0
   save "countdown" 0
   if yes (el "upNext")
     hide (el "upNext") true
 
-def countdown v:i32 secs:i32 -> ()
+pub def countdown v:i32 secs:i32 -> ()
   if secs <= 0
     play (load "nextRequest")
     return ()
@@ -150,7 +150,7 @@ def countdown v:i32 secs:i32 -> ()
   text (el "seconds") (cat (cat (lit "Up next in ") (intref secs)) (lit " s"))
   later "upNext" 1000 "countdown" v
 
-def timing v:i32 delta:f64 -> ()
+pub def timing v:i32 delta:f64 -> ()
   tracks = g v "textTracks"
   mut i:i32 = 0
   while i < size_of tracks
@@ -171,11 +171,11 @@ def timing v:i32 delta:f64 -> ()
       show_delay track
     i += 1
 
-def show_delay track:i32 -> ()
+pub def show_delay track:i32 -> ()
   sub_update
   text (el "subtitleDelay") (cat (fixed (num (g track "matineeDelay")) 1) (lit " s"))
 
-def stop -> ()
+pub def stop -> ()
   v = load "video"
   if yes v
     later "crop" (-1) "sampleCrop" 0
@@ -193,7 +193,7 @@ def stop -> ()
     later "progress" (-1) "progress" 0
     later "buffer" (-1) "buffer" 0
 
-def play req:i32 -> ()
+pub def play req:i32 -> ()
   stop
   sheet = popup (lit "Player")
   message (lit "Preparing playback…")
@@ -220,19 +220,19 @@ def play req:i32 -> ()
   save "playRequest" req
   fetch_json "POST" (lit "/api/play") req "play" video
 
-def subtitle_size v:i32 raw:f64 -> ()
+pub def subtitle_size v:i32 raw:f64 -> ()
   scale = if raw < 0.1 then 0.1 else if raw > 3.0 then 3.0 else raw
   local_set (lit "matinee.subtitleScale") (fixed scale 2)
   text (el "captionStyle") (cat (cat (lit "video::cue {font-size:") (fixed (scale * 3.5) 2)) (lit "vmin}"))
   set_field (el "subScale") "value" (realref scale)
   text (el "subSize") (cat (fixed (scale * 100.0) 0) (lit "%"))
 
-def adjust_size v:i32 bigger:bool -> ()
+pub def adjust_size v:i32 bigger:bool -> ()
   current = num (local_get (lit "matinee.subtitleScale"))
   step = if current > 0.5 or (current >= 0.5 and bigger) then 0.1 else 0.05
   subtitle_size v (if bigger then current + step else current - step)
 
-def subtitle_select v:i32 index:i32 -> ()
+pub def subtitle_select v:i32 index:i32 -> ()
   tracks = g v "textTracks"
   mut i:i32 = 0
   while i < size_of tracks
@@ -242,7 +242,7 @@ def subtitle_select v:i32 index:i32 -> ()
   show_delay (at tracks index)
   apply_height sub_track
 
-def begin_video info:i32 v:i32 -> ()
+pub def begin_video info:i32 v:i32 -> ()
   if not same v (load "video")
     stop_session info
     return ()
@@ -328,7 +328,7 @@ def begin_video info:i32 v:i32 -> ()
     play_media v
 
 ## Match PlayerView's desktop shortcuts except when a form control owns the key.
-def playback_key e:i32 -> bool
+pub def playback_key e:i32 -> bool
   v = load "video"
   if not yes v or yes (g e "ctrlKey") or yes (g e "altKey") or yes (g e "metaKey")
     return false

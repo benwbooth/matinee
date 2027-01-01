@@ -1,0 +1,732 @@
+## Auto-ported QML Component `DiscoverCard` from DiscoverCard.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import Theme
+import App
+import GLabel
+import GTip
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct CardButtonProps
+  pub primary: bool
+  pub tip: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_clicked: String
+
+pub def default_CardButton_props -> CardButtonProps
+  _outer_root = default_DiscoverCard_props
+  mut _def_p = CardButtonProps
+    primary: false
+    tip: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_clicked: ""
+  _def_p.primary = false
+  _def_p.tip = ""
+  _def_p
+
+pub def emit_clicked props:CardButtonProps -> String
+  if not props.on_clicked.is_empty
+    return props.on_clicked
+  "CardButton:clicked"
+
+pub def render_CardButton props_in:CardButtonProps -> ui.El
+  _outer_root = default_DiscoverCard_props
+  mut props = props_in
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp27 = GTip.default_GTip_props
+  _cp27.m = props.m
+  _cp27.visible = (props.hovered and (props.tip != ""))
+  _cp27.text = props.tip
+  _cel28 = GTip.render_GTip _cp27
+  mut _cp29 = GLabel.default_GLabel_props
+  _cp29.m = props.m
+  _cp29.id = "lbl"
+  _cp29.text = props.text
+  _cp29.color = (ui.rgb 255 255 255)
+  _cp29.horizontalAlignment = "AlignHCenter"
+  lbl = _cp29
+  mut _cel30 = GLabel.render_GLabel _cp29
+  if _cp29.visible
+    _cel30.id = "lbl"
+  mut _rkids31: Array[ui.El] = [ui.Rectangle radius=7 bg=(_qml_parse_color "${(if (props.primary) == true then ((if (props.hovered) == true then Theme.accentBright else Theme.accent)) else ((if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.24 * 255.0)) as i64)) else (ui.rgba 255 255 255 ((trunc_i32 (0.13 * 255.0)) as i64)))))}" ui.color_none) has_border=true border_width=1 border=(_qml_parse_color "${(if (props.primary) == true then Theme.accent else (ui.rgba 255 255 255 ((trunc_i32 (0.16 * 255.0)) as i64)))}" ui.color_none), _cel30, _cel28]
+  for _rk in props.children
+    _rkids31.push _rk
+  return (ui.Box id="cb" height=((trunc_i32 (((((24 * Theme.pt)) as f64)) + 0.5)) as i64) width=(lbl.implicitWidth + 16) children=_rkids31 action=props.action)
+
+pub def render -> ui.El
+  return (render_CardButton default_CardButton_props)
+
+pub struct DiscoverCardProps
+  pub item: Dict[String, String]
+  pub posterWidth: f64
+  pub hovered: bool
+  pub owner: bool
+  pub kid: bool
+  pub status: String
+  pub canAdd: bool
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_open: String
+  pub on_add: String
+  pub on_stream: String
+  pub on_watchlist: String
+
+pub def default_DiscoverCard_props -> DiscoverCardProps
+  mut _def_p = DiscoverCardProps
+    item: Dict {}
+    posterWidth: 0.0
+    hovered: false
+    owner: false
+    kid: false
+    status: ""
+    canAdd: false
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_open: ""
+    on_add: ""
+    on_stream: ""
+    on_watchlist: ""
+  _def_p.item = (Dict {})
+  _def_p.posterWidth = ((((trunc_i32 (((((150 * Theme.pt)) as f64)) + 0.5)) as i64)) as f64)
+  _def_p.hovered = _def_p.hovered
+  _def_p.owner = (App.role == "owner")
+  _def_p.kid = ((App.role == "kid") or (App.role == "guest"))
+  _def_p.status = (_qml_dict_get _def_p.item "status" "")
+  _def_p.canAdd = ((((_def_p.status == "") or (_def_p.status == "none"))) and (not _def_p.kid))
+  _def_p
+
+pub def emit_open props:DiscoverCardProps item:json.Json -> String
+  base = if (not props.on_open.is_empty) == true then props.on_open else "DiscoverCard:open"
+  "$base:${item}"
+
+pub def emit_add props:DiscoverCardProps item:json.Json -> String
+  base = if (not props.on_add.is_empty) == true then props.on_add else "DiscoverCard:add"
+  "$base:${item}"
+
+pub def emit_stream props:DiscoverCardProps item:json.Json -> String
+  base = if (not props.on_stream.is_empty) == true then props.on_stream else "DiscoverCard:stream"
+  "$base:${item}"
+
+pub def emit_watchlist props:DiscoverCardProps item:json.Json -> String
+  base = if (not props.on_watchlist.is_empty) == true then props.on_watchlist else "DiscoverCard:watchlist"
+  "$base:${item}"
+
+pub def on_DiscoverCard_ontapped_26 inout props:DiscoverCardProps -> ()
+  emit_open props props.item
+
+pub def on_DiscoverCard_CardButton_onclicked_144 inout props:DiscoverCardProps primary_in:bool=false tip_in:String="" -> ()
+  mut primary = primary_in
+  mut tip = tip_in
+  emit_add props props.item
+
+pub def on_DiscoverCard_CardButton_onclicked_145 inout props:DiscoverCardProps tip_in:String="" -> ()
+  mut tip = tip_in
+  emit_stream props props.item
+
+pub def on_DiscoverCard_CardButton_onclicked_146 inout props:DiscoverCardProps primary_in:bool=false tip_in:String="" -> ()
+  mut primary = primary_in
+  mut tip = tip_in
+  emit_open props props.item
+
+pub def on_DiscoverCard_CardButton_onclicked_147 inout props:DiscoverCardProps tip_in:String="" -> ()
+  mut tip = tip_in
+  emit_watchlist props props.item
+
+pub def render_DiscoverCard props_in:DiscoverCardProps -> ui.El
+  mut props = props_in
+  props.hovered = props.hovered
+  props.owner = (App.role == "owner")
+  props.kid = ((App.role == "kid") or (App.role == "guest"))
+  props.status = (_qml_dict_get props.item "status" "")
+  props.canAdd = ((((props.status == "") or (props.status == "none"))) and (not props.kid))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.visible = ((if (not "${App.img (_qml_dict_get props.item "poster" "") 300}".is_empty) == true then 1 else 0) != 1)
+  _cp0.anchors_fill = "parent"
+  _cp0.text = (_qml_dict_get props.item "name" "")
+  _cp0.wrapMode = true
+  _cp0.elide = "none"
+  _cp0.horizontalAlignment = "AlignHCenter"
+  _cp0.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel1 = GLabel.render_GLabel _cp0
+  if _cp0.visible
+    _cel1.anchors_fill = "parent"
+    _cel1.margin = 12
+  mut _cp2 = GLabel.default_GLabel_props
+  _cp2.m = props.m
+  _cp2.id = "kindText"
+  _cp2.anchors_center_in = "parent"
+  _cp2.text = (if (((_qml_dict_get props.item "kind" "") == "movie")) == true then "MOVIE" else "SERIES")
+  _cp2.color = (ui.rgb 255 255 255)
+  kindText = _cp2
+  mut _cel3 = GLabel.render_GLabel _cp2
+  if _cp2.visible
+    _cel3.id = "kindText"
+    _cel3.anchors_center_in = "parent"
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.anchors_center_in = "parent"
+  _cp4.text = (if (((props.status == "available") or (props.status == "partial"))) == true then "✓" else (if ((props.status == "blocked")) == true then "⊘" else "●"))
+  _cp4.color = (ui.rgb 255 255 255)
+  mut _cel5 = GLabel.render_GLabel _cp4
+  if _cp4.visible
+    _cel5.anchors_center_in = "parent"
+  mut _cp6 = GTip.default_GTip_props
+  _cp6.m = props.m
+  _cp6.visible = props.hovered
+  _cp6.text = (_qml_dict_get (Dict { "available": "In the library", "partial": "Partly in the library", "pending": "Asked for", "requested": "On its way", "blocked": "Blocked" }) props.status "")
+  _cel7 = GTip.render_GTip _cp6
+  mut _cp8 = GLabel.default_GLabel_props
+  _cp8.m = props.m
+  _cp8.id = "ratingText"
+  _cp8.anchors_center_in = "parent"
+  _cp8.text = (if ((not (_qml_dict_get props.item "rating" "").is_empty)) == true then "★ ${(_ben_fmt_float ((_qml_dict_get props.item "rating" "").parse[f64] ?? 0.0) 1)}" else "")
+  _cp8.color = (ui.rgb 255 210 122)
+  ratingText = _cp8
+  mut _cel9 = GLabel.render_GLabel _cp8
+  if _cp8.visible
+    _cel9.id = "ratingText"
+    _cel9.anchors_center_in = "parent"
+  mut _cp10 = GLabel.default_GLabel_props
+  _cp10.m = props.m
+  _cp10.id = "videoText"
+  _cp10.anchors_center_in = "parent"
+  _cp10.text = "ON VIDEO"
+  _cp10.color = (ui.rgb 255 255 255)
+  videoText = _cp10
+  mut _cel11 = GLabel.render_GLabel _cp10
+  if _cp10.visible
+    _cel11.id = "videoText"
+    _cel11.anchors_center_in = "parent"
+  mut _cp12 = GLabel.default_GLabel_props
+  _cp12.m = props.m
+  _cp12.width = props.width
+  _cp12.text = (([(if ((not (_qml_dict_get props.item "year" "").is_empty)) == true then (_qml_dict_get props.item "year" "") else ""), (if ((not (_qml_dict_get props.item "on_video" "").is_empty)) == true then ((if ((not (_qml_dict_get props.item "video_date" "").is_empty)) == true then "on video since ${(_qml_dict_get props.item "video_date" "")}" else "on video")) else "")].filter (fn (t:String) = t)).string.join " · ")
+  _cp12.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cp12.wrapMode = true
+  _cp12.visible = (props.text != "")
+  _cel13 = GLabel.render_GLabel _cp12
+  mut _cp14 = GLabel.default_GLabel_props
+  _cp14.m = props.m
+  _cp14.width = props.width
+  _cp14.text = (_qml_dict_get props.item "name" "")
+  _cp14.wrapMode = true
+  _cp14.elide = "right"
+  _cp14.maximumLineCount = 2
+  _cel15 = GLabel.render_GLabel _cp14
+  mut _cp16 = GLabel.default_GLabel_props
+  _cp16.m = props.m
+  _cp16.width = props.width
+  _cp16.text = (_qml_dict_get props.item "overview" "")
+  _cp16.color = (ui.rgba 255 255 255 ((trunc_i32 (0.78 * 255.0)) as i64))
+  _cp16.wrapMode = true
+  _cp16.elide = "right"
+  _cp16.maximumLineCount = 4
+  _cp16.visible = (props.text != "")
+  _cel17 = GLabel.render_GLabel _cp16
+  mut _cp18 = default_CardButton_props
+  _cp18.m = props.m
+  _cp18.visible = props.canAdd
+  _cp18.primary = true
+  mut primary = true
+  _cp18.text = (if (props.owner) == true then "＋ Add" else "Request")
+  _cp18.tip = (if (props.owner) == true then "Add it: Matinee watches for it and downloads it" else "Ask for it to be added")
+  mut tip = (if (props.owner) == true then "Add it: Matinee watches for it and downloads it" else "Ask for it to be added")
+  _cp18.action = "DiscoverCard:onclicked"
+  _cel19 = render_CardButton _cp18
+  mut _cp20 = default_CardButton_props
+  _cp20.m = props.m
+  _cp20.visible = (not props.kid)
+  _cp20.text = "▶ Stream"
+  _cp20.tip = "Stream it now: nothing is saved on the drive"
+  mut tip = "Stream it now: nothing is saved on the drive"
+  _cp20.action = "DiscoverCard:onclicked"
+  _cel21 = render_CardButton _cp20
+  mut _cp22 = default_CardButton_props
+  _cp22.m = props.m
+  _cp22.visible = props.kid
+  _cp22.primary = true
+  mut primary = true
+  _cp22.text = "Ask"
+  _cp22.tip = "A grown-up gets a message and can say yes"
+  mut tip = "A grown-up gets a message and can say yes"
+  _cp22.action = "DiscoverCard:onclicked"
+  _cel23 = render_CardButton _cp22
+  mut _cp24 = default_CardButton_props
+  _cp24.m = props.m
+  _cp24.text = (if ((not (_qml_dict_get props.item "on_watchlist" "").is_empty)) == true then "✓" else "☆")
+  _cp24.tip = (if ((not (_qml_dict_get props.item "on_watchlist" "").is_empty)) == true then "On your watchlist" else "Add to your watchlist")
+  mut tip = (if ((not (_qml_dict_get props.item "on_watchlist" "").is_empty)) == true then "On your watchlist" else "Add to your watchlist")
+  _cp24.action = "DiscoverCard:onclicked"
+  _cel25 = render_CardButton _cp24
+  mut _rkids26: Array[ui.El] = [ui.MouseArea id="hover", ui.MouseArea action="DiscoverCard:ontapped", ui.Rectangle id="frame" anchors_fill="parent" radius=10 bg=(_qml_parse_color "${Theme.card}" ui.color_none) clip=true z_index=(if (props.hovered) == true then 2 else 0) has_border=true border_width=(if (props.hovered) == true then 2 else 1) border=(if (props.hovered) == true then (ui.rgba 255 255 255 ((trunc_i32 (0.3 * 255.0)) as i64)) else (ui.rgba 255 255 255 ((trunc_i32 (0.07 * 255.0)) as i64))) children=[ui.Image id="img" anchors_fill="parent" margin=1 path="${App.img (_qml_dict_get props.item "poster" "") 300}" fill_mode="crop" opacity=(ui.animate_i64 "DiscoverCard_op_47" ((trunc_i32 ((((if ((props.status == 1)) == true then 1 else 0)) as f64) * 255.0)) as i64) 160), _cel1, ui.Rectangle pos_x=8 pos_y=8 height=18 width=(kindText.implicitWidth + 14) radius=9 bg=(if (((_qml_dict_get props.item "kind" "") == ui.color_none)) == true then (ui.rgba ((trunc_i32 (0.15 * 255.0)) as i64) ((trunc_i32 (0.39 * 255.0)) as i64) ((trunc_i32 (0.92 * 255.0)) as i64) ((trunc_i32 (0.95 * 255.0)) as i64)) else (ui.rgba ((trunc_i32 (0.49 * 255.0)) as i64) ((trunc_i32 (0.23 * 255.0)) as i64) ((trunc_i32 (0.93 * 255.0)) as i64) ((trunc_i32 (0.95 * 255.0)) as i64))) children=[_cel3], (if (((props.status != "") and (props.status != "none"))) == true then (ui.Rectangle anchor_right="parent.right" anchor_top="parent.top" margin=7 width=22 height=22 radius=11 bg=(_qml_parse_color "${(if (((props.status == ui.color_none) or (props.status == ui.color_none))) == true then Theme.good else (if ((props.status == ui.color_none)) == true then Theme.danger else Theme.blue))}" ui.color_none) children=[_cel5, _cel7, ui.MouseArea id="statusHover"]) else (ui.Box width=0 height=0)), (if (((not ((_qml_dict_get props.item "rating" "").is_empty)) and (not props.hovered))) == true then (ui.Rectangle anchor_right="parent.right" anchor_bottom="parent.bottom" margin=8 height=18 width=(ratingText.implicitWidth + 12) radius=9 bg=(ui.rgba 0 0 0 ((trunc_i32 (0.7 * 255.0)) as i64)) children=[_cel9]) else (ui.Box width=0 height=0)), (if (((not ((_qml_dict_get props.item "on_video" "").is_empty)) and (not props.hovered))) == true then (ui.Rectangle anchor_left="parent.left" anchor_bottom="parent.bottom" margin=8 height=18 width=(videoText.implicitWidth + 14) radius=9 bg=(ui.rgba ((trunc_i32 (0.05 * 255.0)) as i64) ((trunc_i32 (0.58 * 255.0)) as i64) ((trunc_i32 (0.53 * 255.0)) as i64) ((trunc_i32 (0.95 * 255.0)) as i64)) children=[_cel11]) else (ui.Box width=0 height=0)), (if ((props.opacity > 0.0)) == true then (ui.Rectangle anchors_fill="parent" opacity=(ui.animate_i64 "DiscoverCard_op_110" ((trunc_i32 ((((if (props.hovered) == true then 1 else 0)) as f64) * 255.0)) as i64) 160) bg=(ui.rgba ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.35 * 255.0)) as i64)) has_gradient=true bg_end=(ui.rgba ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.97 * 255.0)) as i64)) children=[ui.Column anchor_left="parent.left" anchor_right="parent.right" anchor_bottom="parent.bottom" margin=10 spacing=4 children=[_cel13, _cel15, _cel17, ui.Flow spacing=5 children=[_cel19, _cel21, _cel23, _cel25]]]) else (ui.Box width=0 height=0))]]
+  for _rk in props.children
+    _rkids26.push _rk
+  return (ui.Box id="dc" width=((trunc_i32 (props.posterWidth)) as i64) height=((trunc_i32 (((((props.posterWidth * 1.5)) as f64)) + 0.5)) as i64) children=_rkids26 action=props.action)
+
+pub def render -> ui.El
+  return (render_DiscoverCard default_DiscoverCard_props)

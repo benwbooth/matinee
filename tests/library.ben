@@ -1,0 +1,159 @@
+## Auto-ported from library.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import common
+import matinee_server.library
+from axum.extract import Query
+from axum.routing import get
+from axum import Json
+from axum import Router
+from axum.app_http import StatusCode
+from stdlib.net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## Library import and scan, against a fake Sonarr and Radarr and a temporary drive.
+@test
+pub def test_import_scan_and_browse -> ()
+  mut media = tempfile.tempdir.unwrap
+  mut tv = media.path.join "Media/TV/Some Show/Season 1"
+  mut movies = media.path.join "Media/Movies/A Film (2024)"
+  (fs.mkdir_p tv).unwrap
+  (fs.mkdir_p movies).unwrap
+  (fs.write_text (tv.join "Some Show - S01E01.mkv") [120]).unwrap
+  (fs.write_text (movies.join "A Film (2024).mkv") [121]).unwrap
+  call_res = get fn ()
+    Json [Dict { "id": 7, "title": "Some Show", "sortTitle": "some show", "year": 2020, "tvdbId": 111, "tmdbId": 222, "imdbId": "tt1", "overview": "A show.", "certification": "TV-14", "genres": ["Drama"], "network": "HBO", "path": "/data/Media/TV/Some Show", "monitored": true, "statistics": Dict { "episodeFileCount": 1 }, "ratings": Dict { "value": 8.5 }, "images": [Dict { "coverType": "poster", "remoteUrl": "https://artworks.thetvdb.com/p.jpg" }] }]
+  call_res_2 = get fn (pair:Query[Dict[String, String]])
+    assert_eq ((q.get "seriesId").map (fn (_s:String) = _s)) (Some "7")
+    Json [Dict { "id": 70, "seasonNumber": 1, "episodeNumber": 1, "title": "Pilot", "airDate": "2020-01-01", "episodeFileId": 700, "monitored": true }, Dict { "id": 71, "seasonNumber": 1, "episodeNumber": 2, "title": "Second", "airDate": "2020-01-08", "monitored": true }]
+  call_res_3 = get fn ()
+    Json [Dict { "id": 700, "path": "/data/Media/TV/Some Show/Season 1/Some Show - S01E01.mkv", "size": 1, "quality": Dict { "quality": Dict { "name": "WEBDL-1080p" } }, "mediaInfo": Dict { "resolution": "1920x1080", "videoCodec": "h264", "audioCodec": "EAC3", "audioChannels": 5.1 } }]
+  mut sonarr = ((Router.new.route "/api/v3/series" call_res).route "/api/v3/episode" call_res_2).route "/api/v3/episodefile" call_res_3
+  call_res_4 = get fn ()
+    Json [Dict { "id": 3, "title": "A Film", "sortTitle": "a film", "year": 2024, "tmdbId": 333, "path": "/data/Media/Movies/A Film (2024)", "certification": "PG-13", "genres": ["Comedy"], "hasFile": true, "movieFile": Dict { "path": "/data/Media/Movies/A Film (2024)/A Film (2024).mkv", "size": 1, "quality": Dict { "quality": Dict { "name": "Bluray-2160p" } }, "mediaInfo": Dict { "resolution": "3840x2160" } } }]
+  mut radarr = Router.new.route "/api/v3/movie" call_res_4
+  helper = fn (r:Router)
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  arg_val = do
+    mut r: Router = sonarr
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  arg_val_2 = do
+    mut r: Router = radarr
+    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    mut url = "http://${l.local_addr.unwrap}"
+    spawn (fn () = (axum.serve l r).unwrap)
+    url
+  mut (sonarr_url, radarr_url) = (arg_val, arg_val_2)
+  mut config = media.path.join "config.xml"
+  (fs.write_text config "<Config><ApiKey>k</ApiKey></Config>").unwrap
+  mut app = app
+  mut owner = setup_owner app
+  mut m = "${media.path.to_string_lossy}"
+  mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "library.sonarr_url": sonarr_url, "library.sonarr_config": config.to_string_lossy, "library.radarr_url": radarr_url, "library.radarr_config": config.to_string_lossy, "library.sportarr_url": "", "library.jellyfin_url": "", "library.path_map": ["/data => $m"], "library.roots": ["$m/Media/TV", "$m/Media/Movies"] }))
+  assert_eq s StatusCode.OK
+  mut summary = (matinee_server.library.r_import.run app.state).unwrap
+  assert (summary.starts_with "2 titles, 2 episodes, 2 files")
+  mut again = (matinee_server.library.r_import.run app.state).unwrap
+  assert (again.starts_with "2 titles, 2 episodes, 2 files")
+  (fs.write_text (tv.join "Some Show - S01E02.mkv") [122]).unwrap
+  (fs.mkdir_p (media.path.join "Media/TV/Stray")).unwrap
+  (fs.write_text (media.path.join "Media/TV/Stray/random.mkv") [114]).unwrap
+  (fs.remove_file (movies.join "A Film (2024).mkv")).unwrap
+  mut scanned = (matinee_server.library.scan.run app.state).unwrap
+  assert (scanned.contains "2 new, 1 gone, 0 matched now, 1 not matched to a title")
+  mut (_, page, _) = app.call "GET" "/api/library?kind=series" (Some owner) None
+  mut show = page["items"][0]
+  assert_eq show["title"] "Some Show"
+  assert_eq show["files"] 2
+  mut id = show["id"].as_i64.unwrap
+  mut (_, detail, _) = app.call "GET" "/api/titles/$id" (Some owner) None
+  assert_eq detail["episodes"][0]["file"]["resolution"] "1920x1080"
+  assert detail["episodes"][1]["file"].is_object
+  assert (detail["ids"].as_array.unwrap.any (fn (p) = (p[0] == "tvdb") and (p[1] == "111")))
+  mut (_, page, _) = app.call "GET" "/api/library?kind=movie&on_disk=true" (Some owner) None
+  assert_eq page["total"] 0
+  mut (_, unmatched, _) = app.call "GET" "/api/library/unmatched" (Some owner) None
+  assert (unmatched[0]["path"].as_str.unwrap.ends_with "Stray/random.mkv")
+  mut (_, genres, _) = app.call "GET" "/api/library/genres" (Some owner) None
+  assert_eq genres ["Comedy", "Drama"]
+  mut (_, kid_user, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "kid", "display_name": "Kid", "role": "kid", "password": "kidpassword" }))
+  mut kid_id = kid_user["id"].as_i64.unwrap
+  mut (_, _, kid) = app.call "POST" "/api/login" None (Some (Dict { "username": "kid", "password": "kidpassword" }))
+  mut kid = kid.unwrap
+  mut (s, page, _) = app.call "GET" "/api/library" (Some kid) None
+  assert_eq s StatusCode.OK
+  assert_eq page["total"] 2
+  assert (page["items"].as_array.unwrap.all (fn (c) = c["locked"] == true))
+  mut (_, home, _) = app.call "GET" "/api/library/home" (Some kid) None
+  assert_eq home []
+  mut rules = Dict { "max_age": 13, "show_locked": false }
+  mut (s, _, _) = app.call "PUT" "/api/family/$kid_id/rules" (Some owner) (Some rules)
+  assert_eq s StatusCode.OK
+  mut (_, page, _) = app.call "GET" "/api/library" (Some kid) None
+  mut names: Array[String] = page["items"].as_array.unwrap.map (fn (c) = c["title"].as_str.unwrap)
+  assert_eq names ["A Film"]
+  mut (s, _, _) = app.call "GET" "/api/titles/$id" (Some kid) None
+  assert_eq s StatusCode.NOT_FOUND
+  mut (s, req, _) = app.call "POST" "/api/requests" (Some kid) (Some (Dict { "title_id": id, "note": "please" }))
+  assert_eq s StatusCode.OK
+  assert_eq req["status"] "pending"
+  assert_eq req["for_kid"] true
+  mut (_, again, _) = app.call "POST" "/api/requests" (Some kid) (Some (Dict { "title_id": id }))
+  assert_eq again["id"] req["id"]
+  mut (_, pending, _) = app.call "GET" "/api/requests?scope=pending" (Some owner) None
+  assert_eq pending.as_array.unwrap.length 1
+  mut (s, _, _) = app.call "POST" "/api/requests/act/1/wrong-token/approve" None None
+  assert_eq s StatusCode.NOT_FOUND
+  mut rid = req["id"].as_i64.unwrap
+  mut (s, done, _) = app.call "POST" "/api/requests/$rid/approve" (Some owner) (Some (Dict {}))
+  assert_eq s StatusCode.OK
+  assert_eq done["status"] "available"
+  mut (_, page, _) = app.call "GET" "/api/library" (Some kid) None
+  assert_eq page["total"] 2
+  mut (_, grants, _) = app.call "GET" "/api/family/$kid_id/grants" (Some owner) None
+  assert_eq grants[0]["title"] "Some Show"
+  mut (s, _, _) = app.call "POST" "/api/requests/$rid/deny" (Some kid) (Some (Dict {}))
+  assert_eq s StatusCode.FORBIDDEN
+  app.call "PUT" "/api/family/$kid_id/rules" (Some owner) (Some (Dict { "max_age": 13, "weekly_requests": 1 }))
+  mut (s, _, _) = app.call "POST" "/api/requests" (Some kid) (Some (Dict { "kind": "movie", "name": "Another Film", "tmdb_id": 999 }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, block, _) = app.call "POST" "/api/blocklist" (Some owner) (Some (Dict { "title_id": id, "reason": "too scary" }))
+  assert_eq s StatusCode.OK
+  mut (_, page, _) = app.call "GET" "/api/library" (Some kid) None
+  assert_eq page["total"] 1
+  mut (s, _, _) = app.call "POST" "/api/requests" (Some owner) (Some (Dict { "title_id": id }))
+  assert_eq s StatusCode.BAD_REQUEST
+  formatted = block["id"]
+  app.call "DELETE" "/api/blocklist/$formatted" (Some owner) None
+  mut (_, page, _) = app.call "GET" "/api/library" (Some kid) None
+  assert_eq page["total"] 2
+  mut film = (page["items"].as_array.unwrap.find (fn (c) = c["title"] == "A Film")).unwrap["id"].as_i64.unwrap
+  mut (s, _, _) = app.call "POST" "/api/watchlist" (Some kid) (Some (Dict { "title_id": film }))
+  assert_eq s StatusCode.OK
+  mut (_, wl, _) = app.call "GET" "/api/watchlist" (Some kid) None
+  assert_eq wl[0]["name"] "A Film"
+  mut (s, issue, _) = app.call "POST" "/api/issues" (Some kid) (Some (Dict { "title_id": film, "kind": "audio", "description": "no sound" }))
+  assert_eq s StatusCode.OK
+  mut (_, badges, _) = app.call "GET" "/api/badges" (Some owner) None
+  assert_eq badges["open_issues"] 1
+  mut iid = issue["id"].as_i64.unwrap
+  mut (s, _, _) = app.call "POST" "/api/issues/$iid/resolve" (Some kid) None
+  assert_eq s StatusCode.FORBIDDEN
+  app.call "POST" "/api/issues/$iid/comments" (Some owner) (Some (Dict { "body": "fixed the file" }))
+  mut (_, done, _) = app.call "POST" "/api/issues/$iid/resolve" (Some owner) None
+  assert_eq done["status"] "resolved"
+  assert_eq done["comments"].as_array.unwrap.length 2
+  mut (_, q, _) = app.call "GET" "/api/requests/quota" (Some kid) None
+  assert_eq q["days"] 7
+  mut roots = Dict { "library.roots": ["/nonexistent/TV"] }
+  app.call "PATCH" "/api/settings" (Some owner) (Some roots)
+  assert (matinee_server.library.scan.run app.state).is_err
+  json.null_val
+
+test "import_scan_and_browse"
+  test_import_scan_and_browse

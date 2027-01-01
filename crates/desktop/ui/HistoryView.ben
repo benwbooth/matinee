@@ -1,0 +1,464 @@
+## Auto-ported QML Component `HistoryView` from HistoryView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import datetime
+import App
+import Async
+import Theme
+import GLabel
+import PushButton
+import GButton
+import KineticWheel
+import BusyDots
+import Sheet
+
+pub def _qml_dict_to_json d:Dict[String, String] -> json.Json
+  mut pairs: Array[(String, json.Json)] = []
+  for (k, v) in d
+    pairs.push (k, json.from_str v)
+  return json.from_entries pairs
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub struct HistoryViewProps
+  pub list: json.Json
+  pub me: json.Json
+  pub mayClear: bool
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_openTitle: String
+
+pub def default_HistoryView_props -> HistoryViewProps
+  mut _def_p = HistoryViewProps
+    list: json.null_val
+    me: json.null_val
+    mayClear: false
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_openTitle: ""
+  _def_p.list = json.null_val
+  _def_p.me = (if (App.m) == true then (json.parse "${(App.m.meJson or (not "{}".is_empty))}") else (_qml_dict_to_json (Dict {})))
+  _def_p.mayClear = ((App.role == "owner") or (App.role == "adult"))
+  _def_p
+
+pub def emit_openTitle props:HistoryViewProps id:i64 -> String
+  base = if (not props.on_openTitle.is_empty) == true then props.on_openTitle else "HistoryView:openTitle"
+  "$base:${id}"
+
+pub def reload inout props:HistoryViewProps -> ()
+  mut _qcb0 = fn (r)
+    props.list = (if (r.is_truthy) == true then r else json.empty_arr)
+    props.list
+  mut _qcb1 = fn (e)
+    props.list = json.empty_arr
+    props.list
+    Async.onError e
+  Async.get App.m "/api/me/history" _qcb0 _qcb1
+
+pub def dayOf inout props:HistoryViewProps iso:String="" -> String
+  d = (iso as i64)
+  now = (datetime.now_utc.timestamp_millis)
+  mut start = (fn (x) = (json.null_val as i64))
+  days = ((trunc_i32 (((((((() - ())) / 86400000)) as f64)) + 0.5)) as i64)
+  if (days == 0)
+    return "Today"
+  if (days == 1)
+    return "Yesterday"
+  if (days < 7)
+    return Qt.formatDate d "dddd"
+  return Qt.formatDate d (if ((d.getFullYear == now.getFullYear)) == true then "dddd, MMMM d" else "MMMM d, yyyy")
+
+pub def forget inout props:HistoryViewProps p:json.Json=json.null_val -> ()
+  mut _qcb0 = fn ()
+    props.list = (json.from_array (((props.list).items).filter (fn (x) = ((x.get "id") != (p.get "id")))))
+    props.list
+    App.toast "Removed ${((p.get "title").to_str)} from your history."
+  Async.send App.m "DELETE" "/api/me/history/${((p.get "id").to_str)}" "" _qcb0
+
+pub def clearAll inout props:HistoryViewProps -> ()
+  mut _qcb0 = fn ()
+    props.list = json.empty_arr
+    props.list
+    App.toast "History cleared."
+  Async.send App.m "DELETE" "/api/me/history" "" _qcb0
+
+pub def on_HistoryView_PushButton_onclicked_52 inout props:HistoryViewProps tip_in:String="" -> ()
+  mut tip = tip_in
+  ()
+
+pub def on_HistoryView_GButton_onclicked_119 inout props:HistoryViewProps modelData_in:json.Json=json.null_val index_in:i64=0 p_in:json.Json=json.null_val iconName_in:String="" tip_in:String="" -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut p = p_in
+  mut iconName = iconName_in
+  mut tip = tip_in
+  forget props p
+
+pub def on_HistoryView_onclicked_86 inout props:HistoryViewProps modelData_in:json.Json=json.null_val index_in:i64=0 p_in:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut p = p_in
+  if ((p.get "title_id").is_truthy)
+    emit_openTitle props (p.get "title_id")
+
+pub def on_HistoryView_PushButton_onclicked_139 inout props:HistoryViewProps -> ()
+  ()
+
+pub def on_HistoryView_PushButton_onclicked_140 inout props:HistoryViewProps -> ()
+  clearAll props
+  ()
+
+pub def on_HistoryView_onvisiblechanged_14 inout props:HistoryViewProps -> ()
+  if ((props.visible and App.m) and App.m.signedIn)
+    reload props
+
+pub def render_HistoryView props_in:HistoryViewProps -> ui.El
+  mut props = props_in
+  props.me = (if (App.m) == true then (json.parse "${(App.m.meJson or (not "{}".is_empty))}") else (_qml_dict_to_json (Dict {})))
+  props.mayClear = ((App.role == "owner") or (App.role == "adult"))
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.text = "History"
+  mut _cel1 = GLabel.render_GLabel _cp0
+  if _cp0.visible
+    _cel1.anchor_vcenter = "parent.verticalCenter"
+  mut _cp2 = GLabel.default_GLabel_props
+  _cp2.m = props.m
+  _cp2.text = (if ((((props.me.get "private").is_truthy) == true)) == true then "Incognito is on: nothing you watch now is added." else "What you watched, newest first.")
+  _cp2.color = (if ((((props.me.get "private").is_truthy) == true)) == true then (ui.rgb 255 179 189) else Theme.fgSecondary)
+  mut _cel3 = GLabel.render_GLabel _cp2
+  if _cp2.visible
+    _cel3.anchor_vcenter = "parent.verticalCenter"
+  mut _cp4 = PushButton.default_PushButton_props
+  _cp4.m = props.m
+  _cp4.y = 12
+  _cp4.visible = ((props.mayClear and ((props.list.to_str) != "")) and (props.list.length > 0))
+  _cp4.destructive = true
+  _cp4.text = "Clear History…"
+  _cp4.tip = "Remove everything here and empty Continue Watching (watched marks stay)"
+  _cp4.action = "HistoryView:onclicked"
+  mut _cel5 = PushButton.render_PushButton _cp4
+  if _cp4.visible
+    _cel5.anchor_right = "parent.right"
+    _cel5.margin_right = 24
+    _cel5.pos_y = 12
+  mut p = modelData
+  mut _cp6 = GLabel.default_GLabel_props
+  _cp6.m = props.m
+  _cp6.width = props.width
+  _cp6.text = (if ((p.get "title").is_truthy) == true then ((p.get "title").to_str) else "Something no longer in the library")
+  _cel7 = GLabel.render_GLabel _cp6
+  mut _cp8 = GLabel.default_GLabel_props
+  _cp8.m = props.m
+  _cp8.visible = (((p.get "episode").is_truthy))
+  _cp8.width = props.width
+  _cp8.text = (if ((p.get "episode").is_truthy) == true then ((p.get "episode").to_str) else "")
+  _cp8.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel9 = GLabel.render_GLabel _cp8
+  mut _cp10 = GLabel.default_GLabel_props
+  _cp10.m = props.m
+  _cp10.width = props.width
+  _cp10.text = ((((([Qt.formatTime ((p.get "last_seen") as i64) "h:mm AP", (p.get "device"), (if ((((p.get "position").to_i64) > 0)) == true then "up to ${((App.clock (p.get "position")).to_str)}" else "")].filter (fn (x) = x))).items).map (fn (_ji) = _ji.to_str)).string.join "  ·  ")
+  _cp10.color = (_qml_parse_color "${Theme.fgTertiary}" ui.color_none)
+  _cel11 = GLabel.render_GLabel _cp10
+  mut _cp12 = GButton.default_GButton_props
+  _cp12.m = props.m
+  _cp12.visible = (props.mayClear and ((props.hovered or props.hovered)))
+  _cp12.iconName = "edit-delete|user-trash"
+  _cp12.tip = "Remove from your history (and Continue Watching)"
+  _cp12.action = "HistoryView:onclicked"
+  mut _cel13 = GButton.render_GButton _cp12
+  if _cp12.visible
+    _cel13.anchor_right = "parent.right"
+    _cel13.margin_right = 8
+    _cel13.anchor_vcenter = "parent.verticalCenter"
+  mut _cp14 = KineticWheel.default_KineticWheel_props
+  _cp14.m = props.m
+  _cp14.anchors_fill = "view"
+  _cp14.flickable = ""
+  _cp14.notch = 120
+  mut _cel15 = KineticWheel.render_KineticWheel _cp14
+  if _cp14.visible
+    _cel15.anchors_fill = "view"
+  mut _cp16 = GLabel.default_GLabel_props
+  _cp16.m = props.m
+  _cp16.anchors_center_in = "parent"
+  _cp16.visible = (((props.list.to_str) != "") and (props.list.length == 0))
+  _cp16.text = "Nothing in your history."
+  _cp16.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel17 = GLabel.render_GLabel _cp16
+  if _cp16.visible
+    _cel17.anchors_center_in = "parent"
+  mut _cp18 = BusyDots.default_BusyDots_props
+  _cp18.m = props.m
+  _cp18.anchors_center_in = "parent"
+  _cp18.running = ((props.list.to_str) == "")
+  mut _cel19 = BusyDots.render_BusyDots _cp18
+  if _cp18.visible
+    _cel19.anchors_center_in = "parent"
+  mut _cp20 = Sheet.default_Sheet_props
+  _cp20.m = props.m
+  _cp20.id = "confirm"
+  _cp20.title = "Clear your history?"
+  _cp20.message = "Everything here goes, and Continue Watching is emptied. What you've marked as watched stays. This can't be undone."
+  mut _cp21 = PushButton.default_PushButton_props
+  _cp21.m = props.m
+  _cp21.text = "Cancel"
+  _cp21.action = "HistoryView:onclicked"
+  _cel22 = PushButton.render_PushButton _cp21
+  mut _cp23 = PushButton.default_PushButton_props
+  _cp23.m = props.m
+  _cp23.destructive = true
+  _cp23.text = "Clear History"
+  _cp23.action = "HistoryView:onclicked"
+  _cel24 = PushButton.render_PushButton _cp23
+  _cp20.buttons = [_cel22, _cel24]
+  confirm = _cp20
+  mut _cel25 = Sheet.render_Sheet _cp20
+  if _cp20.visible
+    _cel25.id = "confirm"
+  mut _rkids26: Array[ui.El] = [ui.Row id="bar" pos_x=24 pos_y=14 spacing=12 children=[_cel1, _cel3], _cel5, ui.ListView id="view" anchor_top="bar.bottom" margin_top=14 anchor_bottom="parent.bottom" width=props.width clip=true spacing=2 children=[ui.Box id="row" width=((if (props.width > 0) == true then props.width else 120) - 48) height=((trunc_i32 (((((76 * Theme.pt)) as f64)) + 0.5)) as i64) action="HistoryView:onclicked" children=[ui.Rectangle radius=10 bg=(_qml_parse_color "${(if (props.hovered) == true then Theme.hover else ui.color_none)}" ui.color_none), ui.Row anchor_vcenter="parent.verticalCenter" pos_x=8 spacing=14 children=[ui.Rectangle width=((trunc_i32 (((((44 * Theme.pt)) as f64)) + 0.5)) as i64) height=((trunc_i32 (((((64 * Theme.pt)) as f64)) + 0.5)) as i64) radius=6 bg=(_qml_parse_color "${Theme.card}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path=((App.img (p.get "poster") 120).to_str) fill_mode="crop"], ui.Column anchor_vcenter="parent.verticalCenter" width=((trunc_i32 (((((if (props.width > 0) == true then props.width else 120) as f64) - (((trunc_i32 (((((44 * Theme.pt)) as f64)) + 0.5)) as i64) as f64)) - 90.0))) as i64) spacing=3 children=[_cel7, _cel9, _cel11]], _cel13]], _cel15, _cel17, _cel19, _cel25]
+  for _rk in props.children
+    _rkids26.push _rk
+  return (ui.Box id="hv" action="HistoryView:onvisiblechanged" children=_rkids26)
+
+pub def render -> ui.El
+  return (render_HistoryView default_HistoryView_props)

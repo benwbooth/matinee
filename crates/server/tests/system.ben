@@ -1,0 +1,259 @@
+## Auto-ported from system.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import fs
+import sync
+import sqlx
+import axum
+import common
+import tower
+import matinee_server.backup
+import matinee_server.tasks
+import sqlite
+import matinee_server.health
+from axum import StatusCode
+
+## Settings, tags, history, tasks, backups and access tokens end to end.
+pub def kid_cookie app:App owner:String -> String
+  mut (_, kid, _) = app.call "POST" "/api/users" (Some owner) (Some (Dict { "username": "kid", "display_name": "Kid", "role": "kid", "password": "kidpassword" }))
+  assert kid["id"].is_number
+  mut (_, _, cookie) = app.call "POST" "/api/login" None (Some (Dict { "username": "kid", "password": "kidpassword" }))
+  cookie.unwrap
+
+@test
+pub def test_settings_validate_store_and_reset -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, list, _) = app.call "GET" "/api/settings" (Some owner) None
+  assert_eq s StatusCode.OK
+  mut keep = (list.as_array.unwrap.find (fn (x:json.Json) = x["key"] == "backup.keep")).unwrap
+  assert_eq keep["value"] 7
+  assert (keep["help"].as_str.unwrap.length > 10)
+  mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "backup.keep": 500 }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "nope": 1 }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, list, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "backup.keep": 3, "health.containers": "a\nb" }))
+  assert_eq s StatusCode.OK
+  helper = fn (key:String)
+    (list.as_array.unwrap.find (fn (x:json.Json) = x["key"] == key)).unwrap["value"]
+  arg_val = do
+    mut key: String = "backup.keep"
+    (list.as_array.unwrap.find (fn (x:json.Json) = x["key"] == key)).unwrap["value"]
+  assert_eq arg_val 3
+  arg_val_2 = do
+    mut key: String = "health.containers"
+    (list.as_array.unwrap.find (fn (x:json.Json) = x["key"] == key)).unwrap["value"]
+  assert_eq arg_val_2 ["a", "b"]
+  assert_eq (app.state.settings.number "backup.keep") 3
+  mut (_, list, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "backup.keep": "null" }))
+  assert_eq (list.as_array.unwrap.find (fn (x:json.Json) = x["key"] == "backup.keep")).unwrap["value"] 7
+  mut (_, history, _) = app.call "GET" "/api/history?kind=settings." (Some owner) None
+  assert (history["events"].as_array.unwrap.any (fn (e:json.Json) = e["message"].as_str.unwrap.contains "Backups to keep"))
+  mut kid = kid_cookie app owner
+  mut (s, _, _) = app.call "GET" "/api/settings" (Some kid) None
+  assert_eq s StatusCode.FORBIDDEN
+
+test "settings_validate_store_and_reset"
+  test_settings_validate_store_and_reset
+
+@test
+pub def test_tags_are_unique_and_owner_managed -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, tag, _) = app.call "POST" "/api/tags" (Some owner) (Some (Dict { "name": "keep", "color": "#f2a93b" }))
+  assert_eq s StatusCode.OK
+  mut (s, _, _) = app.call "POST" "/api/tags" (Some owner) (Some (Dict { "name": "KEEP" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut (s, _, _) = app.call "POST" "/api/tags" (Some owner) (Some (Dict { "name": "x", "color": "red" }))
+  assert_eq s StatusCode.BAD_REQUEST
+  mut id = tag["id"].as_i64.unwrap
+  mut (s, renamed, _) = app.call "PATCH" "/api/tags/$id" (Some owner) (Some (Dict { "name": "Keep forever" }))
+  assert_eq s StatusCode.OK
+  assert_eq renamed["name"] "Keep forever"
+  mut kid = kid_cookie app owner
+  mut (s, list, _) = app.call "GET" "/api/tags" (Some kid) None
+  assert_eq s StatusCode.OK
+  assert_eq list.as_array.unwrap.length 1
+  mut (s, _, _) = app.call "DELETE" "/api/tags/$id" (Some kid) None
+  assert_eq s StatusCode.FORBIDDEN
+  mut (s, _, _) = app.call "DELETE" "/api/tags/$id" (Some owner) None
+  assert_eq s StatusCode.NO_CONTENT
+
+test "tags_are_unique_and_owner_managed"
+  test_tags_are_unique_and_owner_managed
+
+@test
+pub def test_history_records_sign_ins_and_filters -> ()
+  mut app = app
+  mut owner = setup_owner app
+  app.call "POST" "/api/login" None (Some (Dict { "username": "ben", "password": "wrong" }))
+  app.call "POST" "/api/login" None (Some (Dict { "username": "ben", "password": "longpassword", "device": "Firefox on Linux" }))
+  mut (_, all, _) = app.call "GET" "/api/history" (Some owner) None
+  mut kinds: Array[String] = all["events"].as_array.unwrap.map (fn (e:json.Json) = e["kind"].as_str.unwrap)
+  assert_eq kinds ["user.login", "user.login_failed", "user.created"]
+  assert_eq all["events"][0]["user_name"] "Ben"
+  mut (_, warnings, _) = app.call "GET" "/api/history?level=warning" (Some owner) None
+  assert_eq warnings["events"].as_array.unwrap.length 1
+  mut (_, page, _) = app.call "GET" "/api/history?limit=1" (Some owner) None
+  assert_eq page["more"] true
+  mut before = page["events"][0]["id"].as_i64.unwrap
+  mut (_, next, _) = app.call "GET" "/api/history?limit=5&before=$before" (Some owner) None
+  assert_eq next["events"].as_array.unwrap.length 2
+  mut (_, found, _) = app.call "GET" "/api/history?q=Firefox" (Some owner) None
+  assert_eq found["events"].as_array.unwrap.length 1
+
+test "history_records_sign_ins_and_filters"
+  test_history_records_sign_ins_and_filters
+
+@test
+pub def test_access_tokens_act_as_their_account -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, made, _) = app.call "POST" "/api/me/tokens" (Some owner) (Some (Dict { "name": "Hearth" }))
+  assert_eq s StatusCode.OK
+  mut secret = made["secret"].as_str.unwrap
+  assert (secret.starts_with "mt_")
+  helper = fn (path:String)
+    mut app = app.app
+    mut secret = secret
+    mut path = path
+    mut req = (((axum.get path).r_header "authorization" "Bearer $secret").body axum.empty).unwrap
+    (app.oneshot req).unwrap.status
+  arg_val = do
+    mut path: String = "/api/me"
+    mut app = app.app
+    mut secret = secret
+    mut path = path
+    mut req = (((axum.get path).r_header "authorization" "Bearer $secret").body axum.empty).unwrap
+    (app.oneshot req).unwrap.status
+  assert_eq arg_val StatusCode.OK
+  arg_val_2 = do
+    mut path: String = "/api/health"
+    mut app = app.app
+    mut secret = secret
+    mut path = path
+    mut req = (((axum.get path).r_header "authorization" "Bearer $secret").body axum.empty).unwrap
+    (app.oneshot req).unwrap.status
+  assert_eq arg_val_2 StatusCode.OK
+  mut (_, list, _) = app.call "GET" "/api/me/tokens" (Some owner) None
+  assert_eq list[0]["name"] "Hearth"
+  assert (list[0].get "secret").is_none
+  mut id = made["token"]["id"].as_i64.unwrap
+  app.call "DELETE" "/api/me/tokens/$id" (Some owner) None
+  arg_val_3 = do
+    mut path: String = "/api/me"
+    mut app = app.app
+    mut secret = secret
+    mut path = path
+    mut req = (((axum.get path).r_header "authorization" "Bearer $secret").body axum.empty).unwrap
+    (app.oneshot req).unwrap.status
+  assert_eq arg_val_3 StatusCode.UNAUTHORIZED
+
+test "access_tokens_act_as_their_account"
+  test_access_tokens_act_as_their_account
+
+@test
+pub def test_backups_create_list_validate_and_prune -> ()
+  mut app = app
+  mut owner = setup_owner app
+  mut (s, made, _) = app.call "POST" "/api/backups" (Some owner) None
+  assert_eq s StatusCode.OK
+  assert_eq made["kind"] "manual"
+  assert (made["size_bytes"].as_u64.unwrap > 0)
+  app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "backup.keep": 1 }))
+  for _ in 0..3
+    (matinee_server.backup.scheduled app.state).unwrap
+  mut (_, list, _) = app.call "GET" "/api/backups" (Some owner) None
+  mut kinds: Array[String] = list.as_array.unwrap.map (fn (b:json.Json) = b["kind"].as_str.unwrap)
+  assert_eq (kinds.filter (fn (k:String) = k == "scheduled")).length 1
+  assert_eq (kinds.filter (fn (k:String) = k == "manual")).length 1
+  mut (s, _, _) = app.call "GET" "/api/backups/..%2Ft.db" (Some owner) None
+  assert_eq s StatusCode.NOT_FOUND
+  mut (s, _, _) = app.call "POST" "/api/backups/upload" (Some owner) (Some (Dict { "not": "sqlite" }))
+  assert_eq s StatusCode.BAD_REQUEST
+
+test "backups_create_list_validate_and_prune"
+  test_backups_create_list_validate_and_prune
+
+@test
+pub def test_restore_swaps_the_database_at_next_start -> ()
+  mut dir = fs.TempDir.new.unwrap
+  mut db = dir.path.join "matinee.db"
+  (fs.mkdir_p (dir.path.join "backups")).unwrap
+  (fs.write_bytes db [99, 117, 114, 114, 101, 110, 116]).unwrap
+  (fs.write_bytes (dir.path.join "backups/matinee-manual-20261130-101500.db") [111, 108, 100, 101, 114]).unwrap
+  (fs.write_text (dir.path.join "restore-pending") "matinee-manual-20261130-101500.db").unwrap
+  (matinee_server.backup.apply_pending_restore dir.path db).unwrap
+  assert_eq (fs.read_bytes db).unwrap [111, 108, 100, 101, 114]
+  assert (not (dir.path.join "restore-pending").exists)
+  mut kept = (fs.read_dir (dir.path.join "backups")).unwrap.flatten.filter (fn (e) = e.file_name.starts_with "matinee-before-restore-")
+  assert_eq kept.length 1
+  assert_eq (fs.read_bytes kept[0].path).unwrap [99, 117, 114, 114, 101, 110, 116]
+
+test "restore_swaps_the_database_at_next_start"
+  test_restore_swaps_the_database_at_next_start
+
+@test
+pub def test_tasks_list_run_and_record -> ()
+  mut app = app
+  mut owner = setup_owner app
+  (matinee_server.tasks.Scheduler.start app.state).unwrap
+  mut (s, tasks, _) = app.call "GET" "/api/tasks" (Some owner) None
+  assert_eq s StatusCode.OK
+  mut names: Array[String] = tasks.as_array.unwrap.map (fn (t:json.Json) = t["name"].as_str.unwrap)
+  assert_eq names ["health", "backup", "library_import", "library_scan", "speed", "space_guard", "indexer_definitions", "requests", "acquire_rss", "acquire_search", "acquire_queue", "title_refresh", "subtitles", "cleanup", "discover_warm", "stream_cleanup", "acquire_compare", "housekeeping"]
+  mut (s, _, _) = app.call "POST" "/api/tasks/housekeeping/run" (Some owner) None
+  assert_eq s StatusCode.ACCEPTED
+  mut (s, _, _) = app.call "POST" "/api/tasks/nope/run" (Some owner) None
+  assert_eq s StatusCode.NOT_FOUND
+  for _ in 0..100
+    mut (_, tasks, _) = app.call "GET" "/api/tasks" (Some owner) None
+    mut hk = (tasks.as_array.unwrap.find (fn (t:json.Json) = t["name"] == "housekeeping")).unwrap
+    if hk["last_result"] == "ok"
+      assert (hk["last_message"].as_str.unwrap.contains "Removed")
+      assert hk["next_run_at"].is_string
+      mut saved: String = ((sqlx.query_as "SELECT last_result FROM task_runs WHERE name = 'housekeeping'").fetch_one app.state.db).unwrap
+      assert_eq saved.0 "ok"
+      return ()
+    sync.sleep_ms 50
+  panic "housekeeping never finished"
+
+test "tasks_list_run_and_record"
+  test_tasks_list_run_and_record
+
+@test
+pub def test_health_reports_a_missing_media_drive_as_an_error -> ()
+  mut app = app
+  mut owner = setup_owner app
+  app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "health.media_path": "/nonexistent-media", "health.containers": [], "vpn.status_dir": "/nonexistent-pia", "vpn.proxy_url": "http://127.0.0.1:9" }))
+  (matinee_server.health.run app.state).unwrap
+  mut (s, report, _) = app.call "GET" "/api/health" (Some owner) None
+  assert_eq s StatusCode.OK
+  assert_eq report["level"] "error"
+  helper = fn (name:String)
+    (report["checks"].as_array.unwrap.find (fn (c:json.Json) = c["name"] == name)).unwrap
+  arg_val = do
+    mut name: String = "database"
+    (report["checks"].as_array.unwrap.find (fn (c:json.Json) = c["name"] == name)).unwrap
+  assert_eq arg_val["level"] "info"
+  arg_val_2 = do
+    mut name: String = "media_mount"
+    (report["checks"].as_array.unwrap.find (fn (c:json.Json) = c["name"] == name)).unwrap
+  assert_eq arg_val_2["level"] "error"
+  arg_val_3 = do
+    mut name: String = "vpn"
+    (report["checks"].as_array.unwrap.find (fn (c:json.Json) = c["name"] == name)).unwrap
+  assert_eq arg_val_3["level"] "error"
+  arg_val_4 = do
+    mut name: String = "vpn_proxy"
+    (report["checks"].as_array.unwrap.find (fn (c:json.Json) = c["name"] == name)).unwrap
+  assert_eq arg_val_4["level"] "error"
+  mut (_, summary, _) = app.call "GET" "/api/health/summary" None None
+  assert_eq summary["level"] "error"
+  assert (summary["problems"].as_array.unwrap.any (fn (p:json.Json) = p == "media_mount"))
+  assert (summary.get "checks").is_none
+  mut (_, history, _) = app.call "GET" "/api/history?kind=health." (Some owner) None
+  assert (history["events"].as_array.unwrap.length >= 3)
+
+test "health_reports_a_missing_media_drive_as_an_error"
+  test_health_reports_a_missing_media_drive_as_an_error

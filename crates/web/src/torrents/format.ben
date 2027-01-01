@@ -1,0 +1,178 @@
+## Auto-ported from format.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import json
+import js_sys
+import wasm_bindgen
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub type T = Map[String, json.Json]
+pub def f t:T k:String -> f64
+  ((t.get k).and_then (fn (_jv:json.Json) = _jv.as_f64)) ?? 0.0
+
+pub def i t:T k:String -> i64
+  call_res = (t.get k).and_then fn (v)
+    v.as_i64.or_else fn ()
+      v.as_f64.map (fn (x:f64) = (trunc_i32 x) as i64)
+  call_res ?? 0
+
+pub def s t:T k:String -> String
+  ((t.get k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
+
+pub def b t:T k:String -> bool
+  ((t.get k).and_then (fn (_jv:json.Json) = _jv.as_bool)) ?? false
+
+pub def bytes n:f64 -> String
+  if n < 0.0
+    return "∞"
+  mut units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+  mut v = n
+  mut u = 0
+  while (v >= 1024.0) and (u < (units.length - 1))
+    v /= 1024.0
+    u += 1
+  if u == 0
+    "${_ben_fmt_float v 0} B"
+  elif v >= 100.0
+    "${_ben_fmt_float v 0} ${units[u]}"
+  else
+    "${_ben_fmt_float v 1} ${units[u]}"
+
+pub def speed n:f64 -> String
+  if n <= 0.0
+    "—"
+  else
+    "${bytes n}/s"
+
+pub def limit n:f64 -> String
+  if n <= 0.0
+    "∞"
+  else
+    speed n
+
+pub def duration secs:i64 -> String
+  if (secs < 0) or (secs >= 8640000)
+    return "∞"
+  mut (d, h, m, s) = (secs / 86400, (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60)
+  if d > 0
+    "${d}d ${h}h"
+  elif h > 0
+    "${h}h ${m}m"
+  elif m > 0
+    "${m}m ${s}s"
+  else
+    "${s}s"
+
+pub def ratio r:f64 -> String
+  if (r < 0.0) or (r > 9999.0)
+    "∞"
+  else
+    "${_ben_fmt_float r 2}"
+
+pub def percent p:f64 -> String
+  if p >= 1.0
+    "100%"
+  else
+    "${_ben_fmt_float ((math_floor (p * 1000.0)) / 10.0) 1}%"
+
+## A Unix time as local date and time; "—" for unset ones.
+pub def date ts:i64 -> String
+  if ts <= 0
+    return "—"
+  mut d = js_sys.Date.new (wasm_bindgen.JsValue.from_f64 (((trunc_i64 ts) as f64) * 1000.0))
+  mut opts = js_sys.Object.new
+  for (mut k, mut v) in [("year", "numeric"), ("month", "short"), ("day", "numeric"), ("hour", "numeric"), ("minute", "2-digit")]
+    js_sys.Reflect.set opts k v
+  (d.to_locale_string "default" opts).as_string ?? ""
+
+## qBittorrent's state names as people say them, plus a style class.
+pub def state st:String -> (String, String)
+  match st
+    "downloading" ->
+      ("Downloading", "dl")
+    "forcedDL" ->
+      ("Downloading (forced)", "dl")
+    "metaDL" ->
+      ("Getting metadata", "dl")
+    "forcedMetaDL" ->
+      ("Getting metadata", "dl")
+    "stalledDL" ->
+      ("Stalled", "stalled")
+    "queuedDL" ->
+      ("Queued", "queued")
+    "pausedDL" ->
+      ("Stopped", "stopped")
+    "stoppedDL" ->
+      ("Stopped", "stopped")
+    "checkingDL" ->
+      ("Checking", "checking")
+    "checkingUP" ->
+      ("Checking", "checking")
+    "checkingResumeData" ->
+      ("Checking", "checking")
+    "allocating" ->
+      ("Allocating", "checking")
+    "moving" ->
+      ("Moving", "checking")
+    "uploading" ->
+      ("Seeding", "up")
+    "forcedUP" ->
+      ("Seeding (forced)", "up")
+    "stalledUP" ->
+      ("Seeding", "seed-idle")
+    "queuedUP" ->
+      ("Queued to seed", "queued")
+    "pausedUP" ->
+      ("Completed", "done")
+    "stoppedUP" ->
+      ("Completed", "done")
+    "error" ->
+      ("Error", "error")
+    "missingFiles" ->
+      ("Missing files", "error")
+    _ ->
+      ("Unknown", "queued")
+
+pub def is_downloading st:String -> bool
+  (st == "downloading") or (st == "forcedDL") or (st == "metaDL") or (st == "forcedMetaDL") or (st == "stalledDL") or (st == "queuedDL") or (st == "pausedDL") or (st == "stoppedDL") or (st == "checkingDL") or (st == "allocating")
+
+pub def is_stopped st:String -> bool
+  (st == "pausedDL") or (st == "stoppedDL") or (st == "pausedUP") or (st == "stoppedUP")
+
+pub def is_completed t:T -> bool
+  (f t "progress") >= 1.0
+
+pub def is_active t:T -> bool
+  ((f t "dlspeed") > 0.0) or ((f t "upspeed") > 0.0)
+
+## The tracker host of a URL ("tracker.example.org").
+pub def host url:String -> String
+  mut rest = ((url.split "://").nth 1) ?? url
+  mut host = (rest.split ["/", "?"]).next ?? rest
+  mut host = (host.rsplit "@").next ?? host
+  (host.split ":").next ?? host
+
+pub def tags t:T -> Array[String]
+  ((((s t "tags").split ",").map (fn (_s) = _s.trim)).filter (fn (x) = not x.is_empty)).map (fn (_s) = "$_s")

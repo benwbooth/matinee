@@ -18,7 +18,7 @@ from axum import Json
 from axum import Router
 from url import FormUrlEncoded, form_urlencoded
 
-def _ben_fmt_float val:f64 prec:i64 -> String
+pub def _ben_fmt_float val:f64 prec:i64 -> String
   mut neg = false
   mut v = val
   if v < 0.0
@@ -43,15 +43,15 @@ def _ben_fmt_float val:f64 prec:i64 -> String
   while fs.length < prec
     fs = "0$fs"
   "$sgn$w_out.$fs"
-const TMDB: String = "https://api.themoviedb.org/3"
-const TMDB_IMG: String = "https://image.tmdb.org/t/p"
-const CINEMETA: String = "https://v3-cinemeta.strem.io"
+pub const TMDB: String = "https://api.themoviedb.org/3"
+pub const TMDB_IMG: String = "https://image.tmdb.org/t/p"
+pub const CINEMETA: String = "https://v3-cinemeta.strem.io"
 @derive(Debug, Default, Json)
 pub struct Person
-  name: String
+  pub name: String
   ## The part they play, or their job.
-  role: String
-  image: Option[String]
+  pub role: String
+  pub image: Option[String]
 
 impl Person
   pub def default -> Person
@@ -64,11 +64,11 @@ impl Person
 @derive(Debug, Default, Json)
 pub struct Rating
   ## imdb, rotten_tomatoes, metacritic, tmdb
-  source: String
-  label: String
+  pub source: String
+  pub label: String
   ## "8.4/10", "94%", "81/100"
-  value: String
-  url: Option[String]
+  pub value: String
+  pub url: Option[String]
 
 impl Rating
   pub def default -> Rating
@@ -81,10 +81,10 @@ impl Rating
 
 @derive(Debug, Default, Json)
 pub struct Provider
-  name: String
-  logo: Option[String]
+  pub name: String
+  pub logo: Option[String]
   ## stream (subscription), free, ads, rent, buy
-  kind: String
+  pub kind: String
 
 impl Provider
   pub def default -> Provider
@@ -96,22 +96,22 @@ impl Provider
 
 @derive(Debug, Default, Json)
 pub struct About
-  cast: Array[Person]
+  pub cast: Array[Person]
   ## Directors (movies) or creators (shows).
-  makers: Array[Person]
-  writers: Array[String]
-  ratings: Array[Rating]
-  providers: Array[Provider]
+  pub makers: Array[Person]
+  pub writers: Array[String]
+  pub ratings: Array[Rating]
+  pub providers: Array[Provider]
   ## JustWatch's page for where to watch it (from TMDB).
-  providers_link: Option[String]
-  region: String
-  awards: String
-  country: String
+  pub providers_link: Option[String]
+  pub region: String
+  pub awards: String
+  pub country: String
   ## The show's network ("Netflix", "HBO") or the movie's studio.
-  network: String
-  trailer: Option[String]
+  pub network: String
+  pub trailer: Option[String]
   ## What would add more: "tmdb" (cast photos, where to watch), "omdb" (Rotten Tomatoes, Metacritic).
-  missing_keys: Array[String]
+  pub missing_keys: Array[String]
 
 impl About
   pub def default -> About
@@ -134,13 +134,13 @@ pub def routes -> Router[AppState]
   (Router.new.route "/api/titles/{id}/about" (get about)).route "/api/keys/check" (axum.post check_key)
 
 @derive(FromJson)
-struct KeyCheck
+pub struct KeyCheck
   ## tmdb or omdb
-  service: String
-  key: String
+  pub service: String
+  pub key: String
 
 ## Whether a TMDB or OMDb key works (the setup guides check before saving).
-def check_key _owner:Owner arg:Json[KeyCheck] -> AppResult[Json[String]]
+pub def check_key _owner:Owner arg:Json[KeyCheck] -> AppResult[Json[String]]
   mut k = arg.inner
   mut key = k.key.trim
   if key.is_empty
@@ -168,9 +168,9 @@ def check_key _owner:Owner arg:Json[KeyCheck] -> AppResult[Json[String]]
   else
     Err (app_error.bad "TMDB didn't accept that key. Copy the API Key from themoviedb.org › Settings › API (the short one).")
 
-static mut HTTP: Client = ((reqwest.Client.builder.user_agent indexers.USER_AGENT).timeout (10 * 1000)).build.expect "HTTP client"
-static mut CACHE: Mutex[Dict[String, (i64, json.Json)]] = Mutex.new (Dict {})
-def get_json url:String -> Option[json.Json]
+pub static mut HTTP: Client = ((reqwest.Client.builder.user_agent indexers.USER_AGENT).timeout (10 * 1000)).build.expect "HTTP client"
+pub static mut CACHE: Mutex[Dict[String, (i64, json.Json)]] = Mutex.new (Dict {})
+pub def get_json url:String -> Option[json.Json]
   if let Some((mut at, mut v)) = CACHE.with_lock (fn (guard) = guard.get url)
     if (os_monotonic_ms - at) < (86400 * 1000)
       return Some v
@@ -187,10 +187,10 @@ def get_json url:String -> Option[json.Json]
   c.insert url (os_monotonic_ms, v)
   Some v
 
-def s v:json.Json k:String -> String
+pub def s v:json.Json k:String -> String
   ((v.get_opt k).and_then (fn (_jv:json.Json) = _jv.as_str)) ?? ""
 
-def strings v:json.Json k:String -> Array[String]
+pub def strings v:json.Json k:String -> Array[String]
   match v.get_opt k
     Some(json.Json.Array(mut a)) ->
       a.filter_map fn (x)
@@ -210,7 +210,7 @@ pub def extract_watch_providers v:json.Json region:String -> (Option[String], Ar
           providers.push (Provider { name: name, kind: kind, logo: ((Some (s x "logo_path")).filter (fn (l:String) = not l.is_empty)).map (fn (l:String) = "$TMDB_IMG/w92$l") })
   (link, providers)
 
-def radarr_headshot p:json.Json -> Option[String]
+pub def radarr_headshot p:json.Json -> Option[String]
   if let Some(imgs_j) = p.get_opt "Images"
     if let Some(imgs) = imgs_j.as_array
       mut idx: i64 = 0
@@ -223,7 +223,7 @@ def radarr_headshot p:json.Json -> Option[String]
         idx += 1
   None
 
-def first_arr_str v:json.Json arr_key:String field_key:String -> Option[String]
+pub def first_arr_str v:json.Json arr_key:String field_key:String -> Option[String]
   if let Some(aj) = v.get_opt arr_key
     if let Some(arr) = aj.as_array
       if not arr.is_empty
@@ -232,7 +232,7 @@ def first_arr_str v:json.Json arr_key:String field_key:String -> Option[String]
           return Some val
   None
 
-def first_arr_i64 v:json.Json arr_key:String field_key:String -> Option[i64]
+pub def first_arr_i64 v:json.Json arr_key:String field_key:String -> Option[i64]
   if let Some(aj) = v.get_opt arr_key
     if let Some(arr) = aj.as_array
       if not arr.is_empty
@@ -240,7 +240,7 @@ def first_arr_i64 v:json.Json arr_key:String field_key:String -> Option[i64]
           return fv.as_i64
   None
 
-def about arg:State[AppState] _user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[About]]
+pub def about arg:State[AppState] _user:User arg_2:axum.AxumPath[i64] -> AppResult[Json[About]]
   mut state = arg.inner
   mut id = arg_2.inner
   opt_val = (((sqlx.query_scalar "SELECT kind FROM titles WHERE id = ?").bind id).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_text 0)))?
@@ -444,7 +444,7 @@ def about arg:State[AppState] _user:User arg_2:axum.AxumPath[i64] -> AppResult[J
   Ok (Json out)
 
 @test
-def test_extract_watch_providers_slash_key -> ()
+pub def test_extract_watch_providers_slash_key -> ()
   sample = "{\"id\":123,\"watch/providers\":{\"results\":{\"US\":{\"link\":\"https://www.themoviedb.org/movie/123/watch\",\"flatrate\":[{\"provider_name\":\"Netflix\",\"logo_path\":\"/nf.jpg\"}],\"rent\":[{\"provider_name\":\"Apple TV\",\"logo_path\":\"/atv.jpg\"},{\"provider_name\":\"Netflix\",\"logo_path\":\"/nf.jpg\"}]}}}}"
   v = (json.try_parse sample).unwrap
   (link, provs) = extract_watch_providers v "US"

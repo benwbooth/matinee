@@ -1,0 +1,570 @@
+## Auto-ported QML Component `HomeView` from HomeView.qml via ben-port v3 (QML -> BenUI).
+import ui
+import string
+import json
+import fs
+import App
+import Async
+import Theme
+import GLabel
+import PushButton
+import PosterRow
+import KineticWheel
+import BusyDots
+
+pub def _qml_hex_nibble b:i64 -> i64
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 65 and b <= 70
+    return b - 55
+  if b >= 97 and b <= 102
+    return b - 87
+  return -1
+
+pub def _qml_hex_byte s:String off:i64 -> i64
+  hi = _qml_hex_nibble (str_byte_at s off)
+  lo = _qml_hex_nibble (str_byte_at s (off + 1))
+  if hi < 0 or lo < 0
+    return -1
+  return (hi * 16) + lo
+
+pub def _qml_parse_color s:String fallback:ui.Color -> ui.Color
+  t = s.trim
+  if t.length < 4 or (str_byte_at t 0) != 35
+    return fallback
+  if t.length == 7
+    r = _qml_hex_byte t 1
+    g = _qml_hex_byte t 3
+    b = _qml_hex_byte t 5
+    if r >= 0 and g >= 0 and b >= 0
+      return ui.rgb r g b
+  if t.length == 9
+    a = _qml_hex_byte t 1
+    r = _qml_hex_byte t 3
+    g = _qml_hex_byte t 5
+    b = _qml_hex_byte t 7
+    if a >= 0 and r >= 0 and g >= 0 and b >= 0
+      return ui.rgba r g b a
+  if t.length == 4
+    rn = _qml_hex_nibble (str_byte_at t 1)
+    gn = _qml_hex_nibble (str_byte_at t 2)
+    bn = _qml_hex_nibble (str_byte_at t 3)
+    if rn >= 0 and gn >= 0 and bn >= 0
+      return ui.rgb (rn * 17) (gn * 17) (bn * 17)
+  return fallback
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut v = val
+  mut neg = false
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut iscale: i64 = 1
+  mut i: i64 = 0
+  while i < prec
+    scale = scale * 10.0
+    iscale = iscale * 10
+    i += 1
+  whole = (trunc_i32 v) as i64
+  rem = v - (whole as f64)
+  mut frac = (trunc_i32 ((rem * scale) + 0.5)) as i64
+  mut w_out = whole
+  if frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  return "$sgn$w_out.$fs"
+
+pub struct HomeViewProps
+  pub signedIn: bool
+  pub signingIn: bool
+  pub rows: json.Json
+  pub featured: json.Json
+  pub featuredWhy: String
+  pub loading: bool
+  pub error: String
+  pub m: json.Json
+  pub id: String
+  pub text: String
+  pub title: String
+  pub name: String
+  pub source: String
+  pub placeholderText: String
+  pub displayText: String
+  pub currentText: String
+  pub selectedText: String
+  pub iconUrl: String
+  pub macStyle: String
+  pub elide: String
+  pub font: String
+  pub visible: bool
+  pub shown: bool
+  pub enabled: bool
+  pub checked: bool
+  pub running: bool
+  pub highlighted: bool
+  pub monoIcon: bool
+  pub down: bool
+  pub pressed: bool
+  pub hovered: bool
+  pub containsMouse: bool
+  pub active: bool
+  pub moving: bool
+  pub atYEnd: bool
+  pub atYBeginning: bool
+  pub canToggle: bool
+  pub restored: bool
+  pub focus: bool
+  pub activeFocus: bool
+  pub interactive: bool
+  pub destructive: bool
+  pub clip: bool
+  pub wrapMode: bool
+  pub vertical: bool
+  pub horizontal: bool
+  pub dark: bool
+  pub echoMode: i64
+  pub currentIndex: i64
+  pub cursorPosition: i64
+  pub selectionStart: i64
+  pub selectionEnd: i64
+  pub count: i64
+  pub columns: i64
+  pub columnSpacing: i64
+  pub rowSpacing: i64
+  pub flags: i64
+  pub visibility: i64
+  pub x: i64
+  pub y: i64
+  pub position: f64
+  pub contentX: f64
+  pub contentY: f64
+  pub width: i64
+  pub height: i64
+  pub minimumWidth: i64
+  pub minimumHeight: i64
+  pub maximumWidth: i64
+  pub maximumHeight: i64
+  pub cellWidth: i64
+  pub cellHeight: i64
+  pub contentWidth: i64
+  pub contentHeight: i64
+  pub implicitWidth: i64
+  pub implicitHeight: i64
+  pub implicitContentWidth: i64
+  pub implicitContentHeight: i64
+  pub indicator_width: i64
+  pub spacing: i64
+  pub padding: i64
+  pub leftPadding: i64
+  pub rightPadding: i64
+  pub topPadding: i64
+  pub bottomPadding: i64
+  pub radius: i64
+  pub size: i64
+  pub z: i64
+  pub opacity: f64
+  pub color: ui.Color
+  pub accent: ui.Color
+  pub menu: json.Json
+  pub subMenu: json.Json
+  pub popup: json.Json
+  pub parent: json.Json
+  pub contentItem: json.Json
+  pub cursorRectangle: json.Json
+  pub childrenRect: json.Json
+  pub modelData: json.Json
+  pub fill_w: bool
+  pub fill_h: bool
+  pub anchors_fill: String
+  pub anchors_center_in: String
+  pub action: String
+  pub buttons: Array[ui.El]
+  pub body: Array[ui.El]
+  pub children: Array[ui.El]
+  pub on_open: String
+  pub on_play: String
+  pub on_signInWanted: String
+
+pub def default_HomeView_props -> HomeViewProps
+  mut _def_p = HomeViewProps
+    signedIn: false
+    signingIn: false
+    rows: json.null_val
+    featured: json.null_val
+    featuredWhy: ""
+    loading: false
+    error: ""
+    m: json.null_val
+    id: ""
+    text: ""
+    title: ""
+    name: ""
+    source: ""
+    placeholderText: ""
+    displayText: ""
+    currentText: ""
+    selectedText: ""
+    iconUrl: ""
+    macStyle: ""
+    elide: ""
+    font: ""
+    visible: true
+    shown: false
+    enabled: true
+    checked: false
+    running: false
+    highlighted: false
+    monoIcon: false
+    down: false
+    pressed: false
+    hovered: false
+    containsMouse: false
+    active: false
+    moving: false
+    atYEnd: false
+    atYBeginning: false
+    canToggle: false
+    restored: false
+    focus: false
+    activeFocus: false
+    interactive: true
+    destructive: false
+    clip: false
+    wrapMode: false
+    vertical: false
+    horizontal: false
+    dark: false
+    echoMode: 0
+    currentIndex: 0
+    cursorPosition: 0
+    selectionStart: 0
+    selectionEnd: 0
+    count: 0
+    columns: 0
+    columnSpacing: 0
+    rowSpacing: 0
+    flags: 0
+    visibility: 0
+    x: 0
+    y: 0
+    position: 0.0
+    contentX: 0.0
+    contentY: 0.0
+    width: 0
+    height: 0
+    minimumWidth: 0
+    minimumHeight: 0
+    maximumWidth: 16384
+    maximumHeight: 16384
+    cellWidth: 100
+    cellHeight: 100
+    contentWidth: 0
+    contentHeight: 0
+    implicitWidth: 0
+    implicitHeight: 0
+    implicitContentWidth: 0
+    implicitContentHeight: 0
+    indicator_width: 20
+    spacing: 0
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
+    radius: 0
+    size: 13
+    z: 0
+    opacity: 1.0
+    color: ui.color_none
+    accent: ui.color_none
+    menu: json.null_val
+    subMenu: json.null_val
+    popup: json.null_val
+    parent: json.null_val
+    contentItem: json.null_val
+    cursorRectangle: json.empty_obj
+    childrenRect: json.empty_obj
+    modelData: json.null_val
+    fill_w: false
+    fill_h: false
+    anchors_fill: ""
+    anchors_center_in: ""
+    action: ""
+    buttons: []
+    body: []
+    children: []
+    on_open: ""
+    on_play: ""
+    on_signInWanted: ""
+  _def_p.signedIn = true
+  _def_p.signingIn = false
+  _def_p.rows = json.empty_arr
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    for key in ["continue", "next", "recent"]
+      mut r = ((((_def_p.rows).items).find (fn (x) = (((x.get "key").to_str) == key))) ?? json.null_val)
+      mut it = (if ((r.is_truthy)) == true then (((((r.get "items")).items).find (fn (i) = (i.get "fanart"))) ?? json.null_val) else json.null_val)
+      if (it.is_truthy)
+        if not _qdn1
+          _qres0 = it
+          _qdn1 = true
+    for r in (_def_p.rows.items)
+      mut it = (((((r.get "items")).items).find (fn (i) = (i.get "fanart"))) ?? json.null_val)
+      if (it.is_truthy)
+        if not _qdn1
+          _qres0 = it
+          _qdn1 = true
+    if not _qdn1
+      _qres0 = ""
+      _qdn1 = true
+    _qres0
+  _def_p.featured = _qdo2
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (not (_def_p.featured.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    for r in (_def_p.rows.items)
+      if ((str_index_of ((r.get "items").to_str) (_def_p.featured.to_str)) >= 0)
+        if not _qdn1
+          _qres0 = (r.get "title")
+          _qdn1 = true
+    if not _qdn1
+      _qres0 = ""
+      _qdn1 = true
+    _qres0
+  _def_p.featuredWhy = "${_qdo2}"
+  _def_p.loading = false
+  _def_p.error = ""
+  _def_p
+
+pub def emit_open props:HomeViewProps item:json.Json -> String
+  base = if (not props.on_open.is_empty) == true then props.on_open else "HomeView:open"
+  "$base:${item}"
+
+pub def emit_play props:HomeViewProps item:json.Json -> String
+  base = if (not props.on_play.is_empty) == true then props.on_play else "HomeView:play"
+  "$base:${item}"
+
+pub def emit_signInWanted props:HomeViewProps -> String
+  if not props.on_signInWanted.is_empty
+    return props.on_signInWanted
+  "HomeView:signInWanted"
+
+pub def reload inout props:HomeViewProps quiet:String="" -> ()
+  App.followWatch
+  if (quiet != true)
+    props.loading = true
+    props.loading
+  mut _qcb0 = fn (r)
+    props.rows = (json.from_array (((((if (r.is_truthy) == true then r else json.empty_arr))).items).filter (fn (x) = (((x.get "items").is_truthy) and ((x.get "items").length != 0)))))
+    props.rows
+    props.loading = false
+    props.loading
+    props.error = ""
+    props.error
+    if (quiet != true)
+      ()
+  mut _qcb1 = fn (e)
+    props.loading = false
+    props.loading
+    props.error = (e.to_str)
+    props.error
+  Async.get App.m "/api/library/home" _qcb0 _qcb1
+
+pub def on_HomeView_onWatchRevChanged inout props:HomeViewProps -> ()
+  reload props "${true}"
+
+pub def on_HomeView_PushButton_onclicked_138 inout props:HomeViewProps item_in:json.Json=json.null_val primary_in:String="" tip_in:String="" -> ()
+  mut item = item_in
+  mut primary = primary_in
+  mut tip = tip_in
+  emit_play props (json.null_val.get "item")
+
+pub def on_HomeView_PushButton_onclicked_143 inout props:HomeViewProps item_in:json.Json=json.null_val tip_in:String="" -> ()
+  mut item = item_in
+  mut tip = tip_in
+  emit_open props (json.null_val.get "item")
+
+pub def on_HomeView_PosterRow_onopen_153 inout props:HomeViewProps modelData_in:json.Json=json.null_val index_in:i64=0 row_in:String="" i:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut row = row_in
+  emit_open props i
+
+pub def on_HomeView_PosterRow_onplay_154 inout props:HomeViewProps modelData_in:json.Json=json.null_val index_in:i64=0 row_in:String="" i:json.Json=json.null_val -> ()
+  mut modelData = modelData_in
+  mut index = index_in
+  mut row = row_in
+  emit_play props i
+
+pub def on_HomeView_PushButton_onclicked_173 inout props:HomeViewProps -> ()
+  reload props
+
+pub def on_HomeView_PushButton_onclicked_174 inout props:HomeViewProps primary_in:String="" -> ()
+  mut primary = primary_in
+  emit_signInWanted props
+
+pub def on_HomeView_onsignedinchanged_37 inout props:HomeViewProps -> ()
+  if props.signedIn
+    App.followWatch
+
+pub def on_HomeView_component_oncompleted_38 inout props:HomeViewProps -> ()
+  if ((props.signedIn and App.m) and App.m.signedIn)
+    App.followWatch
+
+pub def render_HomeView props_in:HomeViewProps -> ui.El
+  mut props = props_in
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    for key in ["continue", "next", "recent"]
+      mut r = ((((props.rows).items).find (fn (x) = (((x.get "key").to_str) == key))) ?? json.null_val)
+      mut it = (if ((r.is_truthy)) == true then (((((r.get "items")).items).find (fn (i) = (i.get "fanart"))) ?? json.null_val) else json.null_val)
+      if (it.is_truthy)
+        if not _qdn1
+          _qres0 = it
+          _qdn1 = true
+    for r in (props.rows.items)
+      mut it = (((((r.get "items")).items).find (fn (i) = (i.get "fanart"))) ?? json.null_val)
+      if (it.is_truthy)
+        if not _qdn1
+          _qres0 = it
+          _qdn1 = true
+    if not _qdn1
+      _qres0 = ""
+      _qdn1 = true
+    _qres0
+  props.featured = _qdo2
+  mut _qdo2 = do
+    mut _qres0: String = ""
+    mut _qdn1 = false
+    if (not (props.featured.is_truthy))
+      if not _qdn1
+        _qres0 = ""
+        _qdn1 = true
+    for r in (props.rows.items)
+      if ((str_index_of ((r.get "items").to_str) (props.featured.to_str)) >= 0)
+        if not _qdn1
+          _qres0 = (r.get "title")
+          _qdn1 = true
+    if not _qdn1
+      _qres0 = ""
+      _qdn1 = true
+    _qres0
+  props.featuredWhy = "${_qdo2}"
+  if not props.visible
+    return (ui.Box width=0 height=0)
+  mut modelData = json.null_val
+  mut index: i64 = 0
+  mut item = props.featured
+  mut _cp0 = GLabel.default_GLabel_props
+  _cp0.m = props.m
+  _cp0.text = props.featuredWhy
+  _cp0.color = (_qml_parse_color "${Theme.blue}" ui.color_none)
+  _cel1 = GLabel.render_GLabel _cp0
+  mut _cp2 = GLabel.default_GLabel_props
+  _cp2.m = props.m
+  _cp2.width = props.width
+  _cp2.text = ((if (((json.null_val.get "item").is_truthy)) == true then ((json.null_val.get "item").get "title") else json.null_val).to_str)
+  _cp2.wrapMode = true
+  _cp2.elide = "none"
+  _cp2.maximumLineCount = 2
+  _cel3 = GLabel.render_GLabel _cp2
+  mut _cp4 = GLabel.default_GLabel_props
+  _cp4.m = props.m
+  _cp4.width = props.width
+  _cp4.visible = (props.text != "")
+  _cp4.text = (if (((json.null_val.get "item").is_truthy)) == true then (((((([((json.null_val.get "item").get "subtitle"), ((json.null_val.get "item").get "year"), ((json.null_val.get "item").get "certification"), (if ((((json.null_val.get "item").get "rating").is_truthy)) == true then ("★ ${(_ben_fmt_float (((json.null_val.get "item").get "rating").to_f64) 1)}".parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))].filter (fn (x) = x))).items).map (fn (_ji) = _ji.to_str)).string.join "  ·  ").parse[f64] ?? 0.0) else ("".parse[f64] ?? 0.0))
+  _cp4.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  _cel5 = GLabel.render_GLabel _cp4
+  mut _cp6 = PushButton.default_PushButton_props
+  _cp6.m = props.m
+  _cp6.primary = true
+  _cp6.visible = ((((json.null_val.get "item").to_str) != "") and ((((json.null_val.get "item").get "playable").is_truthy) == true))
+  _cp6.text = "▶  ${((if ((((json.null_val.get "item").is_truthy) and (((json.null_val.get "item").get "position").is_truthy))) == true then "Resume" else "Play"))}"
+  _cp6.tip = "Play it now"
+  _cp6.action = "HomeView:onclicked"
+  _cel7 = PushButton.render_PushButton _cp6
+  mut _cp8 = PushButton.default_PushButton_props
+  _cp8.m = props.m
+  _cp8.text = "More Info"
+  _cp8.tip = "Its page: episodes, details, other ways to watch"
+  _cp8.action = "HomeView:onclicked"
+  _cel9 = PushButton.render_PushButton _cp8
+  mut _cp10 = PosterRow.default_PosterRow_props
+  _cp10.m = props.m
+  _cp10.width = (if (props.width > 0) == true then props.width else 120)
+  _cp10.row = modelData
+  _cp10.action = "HomeView:onopen"
+  _cp10.action = "HomeView:onplay"
+  _cel11 = PosterRow.render_PosterRow _cp10
+  mut _cp12 = KineticWheel.default_KineticWheel_props
+  _cp12.m = props.m
+  _cp12.flickable = ""
+  _cp12.notch = 120
+  _cel13 = KineticWheel.render_KineticWheel _cp12
+  mut _cp14 = GLabel.default_GLabel_props
+  _cp14.m = props.m
+  _cp14.text = (if ((not props.signedIn)) == true then "You're not signed in." else (if ((not props.error.is_empty)) == true then "Matinee couldn't load Home." else "Nothing here yet."))
+  mut _cel15 = GLabel.render_GLabel _cp14
+  if _cp14.visible
+    _cel15.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp16 = GLabel.default_GLabel_props
+  _cp16.m = props.m
+  _cp16.text = (if ((not props.signedIn)) == true then "Sign in to your Matinee server to see your library." else ((if (not props.error.is_empty) == true then props.error else "Titles show up here once the library has some.")))
+  _cp16.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel17 = GLabel.render_GLabel _cp16
+  if _cp16.visible
+    _cel17.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp18 = PushButton.default_PushButton_props
+  _cp18.m = props.m
+  _cp18.visible = (props.signedIn and (props.error != ""))
+  _cp18.text = "Try Again"
+  _cp18.action = "HomeView:onclicked"
+  mut _cel19 = PushButton.render_PushButton _cp18
+  if _cp18.visible
+    _cel19.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp20 = PushButton.default_PushButton_props
+  _cp20.m = props.m
+  _cp20.visible = (not props.signedIn)
+  _cp20.primary = true
+  _cp20.text = "Sign In…"
+  _cp20.action = "HomeView:onclicked"
+  mut _cel21 = PushButton.render_PushButton _cp20
+  if _cp20.visible
+    _cel21.anchor_hcenter = "parent.horizontalCenter"
+  mut _cp22 = BusyDots.default_BusyDots_props
+  _cp22.m = props.m
+  _cp22.anchors_center_in = "parent"
+  _cp22.running = (((props.loading or props.signingIn)) and (props.rows.length == 0))
+  mut _cel23 = BusyDots.render_BusyDots _cp22
+  if _cp22.visible
+    _cel23.anchors_center_in = "parent"
+  mut _cp24 = GLabel.default_GLabel_props
+  _cp24.m = props.m
+  _cp24.visible = (props.signingIn and (props.rows.length == 0))
+  _cp24.text = "Signing in…"
+  _cp24.color = (_qml_parse_color "${Theme.fgSecondary}" ui.color_none)
+  mut _cel25 = GLabel.render_GLabel _cp24
+  if _cp24.visible
+    _cel25.anchor_hcenter = "parent.horizontalCenter"
+    _cel25.anchor_vcenter = "parent.verticalCenter"
+    _cel25.anchor_vcenter_offset = 40
+  mut _rkids26: Array[ui.El] = [ui.ListView id="list" anchors_fill="parent" spacing=28 clip=true children=[(if (((item.to_str) != "")) == true then (ui.Box width=(if (props.width > 0) == true then props.width else 120) height=((trunc_i32 ((if ((item.is_truthy)) == true then ((((trunc_i32 (((if ((((if (props.width > 0) == true then props.width else 120) as f64) * 0.42) < 460.0) == true then (((if (props.width > 0) == true then props.width else 120) as f64) * 0.42) else 460.0)) + 0.5)) as i64) as f64) + 40.0) else 0.0))) as i64) children=[ui.Rectangle id="hero" pos_x=24 pos_y=16 width=(props.width - 48) height=(props.height - 40) radius=14 bg=(_qml_parse_color "${Theme.card}" ui.color_none) clip=true children=[ui.Image anchors_fill="parent" path=((if (((json.null_val.get "item").is_truthy)) == true then (App.img ((json.null_val.get "item").get "fanart") 1280) else json.null_val).to_str) fill_mode="crop" opacity=(ui.animate_i64 "HomeView_op_81" ((trunc_i32 ((((if ((status == 1)) == true then 1 else 0)) as f64) * 255.0)) as i64) 160), ui.Rectangle anchors_fill="parent" bg=(ui.rgba ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.96 * 255.0)) as i64)) has_gradient=true bg_end=(ui.rgba ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.05 * 255.0)) as i64)), ui.Rectangle anchors_fill="parent" bg=ui.color_none has_gradient=true bg_end=(ui.rgba ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.04 * 255.0)) as i64) ((trunc_i32 (0.06 * 255.0)) as i64) ((trunc_i32 (0.85 * 255.0)) as i64)), ui.Rectangle anchors_fill="parent" radius=14 bg=ui.color_none has_border=true border_width=1 border=(ui.rgba 255 255 255 ((trunc_i32 (0.08 * 255.0)) as i64)), ui.Column anchor_left="parent.left" margin_left=36 anchor_vcenter="parent.verticalCenter" width=((trunc_i32 ((if (((props.width as f64) * 0.5) < 560.0) == true then ((props.width as f64) * 0.5) else 560.0))) as i64) spacing=12 children=[_cel1, _cel3, _cel5, ui.Row spacing=10 children=[_cel7, _cel9]]]]) else (ui.Box width=0 height=0)), _cel11], _cel13, (if ((((not props.loading) and (not props.signingIn)) and (props.rows.length == 0))) == true then (ui.Column anchors_center_in="parent" spacing=12 children=[_cel15, _cel17, _cel19, _cel21]) else (ui.Box width=0 height=0)), _cel23, _cel25]
+  for _rk in props.children
+    _rkids26.push _rk
+  return (ui.Box id="home" action="HomeView:component_oncompleted" children=_rkids26)
+
+pub def render -> ui.El
+  return (render_HomeView default_HomeView_props)

@@ -1,0 +1,285 @@
+## Auto-ported QML Singleton `Theme` from Theme.qml via ben-port v3.
+import ui
+import string
+import json
+import env
+import fs
+import datetime
+
+pub def _qml_dict_get d:Dict[String, String] k:String def_v:String -> String
+  return (d.get k) ?? def_v
+
+pub def _qml_load_hearth_dict -> Dict[String, String]
+  mut out: Dict[String, String] = Dict {}
+  mut raw = env.get_env_or "CAIRN_HEARTH" ""
+  if raw.is_empty
+    raw = env.get_env_or "HEARTH_APPEARANCE" ""
+  if raw.is_empty
+    raw = env.get_env_or "HEARTH_THEME" ""
+  if raw.is_empty
+    hd = env.get_env_or "HOME" ""
+    cfg_d = env.get_env_or "XDG_CONFIG_HOME" "$hd/.config"
+    hp = "$cfg_d/hearth/settings.json"
+    if fs.path_exists hp
+      sr = fs.read_text hp
+      if sr.is_ok
+        raw = sr.value_or ""
+  if not raw.is_empty
+    mut j = json.parse raw
+    app_j = j.get "appearance"
+    if app_j.is_object
+      j = app_j
+    if j.is_object
+      for k in j.keys
+        v = j.get k
+        if not v.is_null
+          out[k] = v.to_str
+  return out
+
+pub def _qml_arr_concat_str a:Array[String] b:Array[String] -> Array[String]
+  mut out: Array[String] = []
+  for x in a
+    out.push x
+  for y in b
+    out.push y
+  return out
+
+pub def _qml_hex_digit n:i64 -> String
+  v = n & 15
+  if v < 10
+    return str_from_byte (48 + v)
+  return str_from_byte (87 + v)
+
+pub def _qml_hex_pair b:i64 -> String
+  v = if b < 0 then 0 else (if b > 255 then 255 else b)
+  return "${_qml_hex_digit (v >> 4)}${_qml_hex_digit (v & 15)}"
+
+pub def _qml_color_hex c:ui.Color -> String
+  return "#${_qml_hex_pair c.r}${_qml_hex_pair c.g}${_qml_hex_pair c.b}"
+
+pub struct ThemeState
+  pub mode: String
+  pub hearth: Dict[String, String]
+  pub wheelDebug: bool
+
+pub static mut _sg_mode: String = ""
+pub static mut _sg_set_mode: bool = false
+pub def set_mode v:String -> ()
+  _sg_mode = v
+  _sg_set_mode = true
+
+pub def mode -> String
+  if _sg_set_mode
+    return _sg_mode
+  _sg_mode = "auto"
+  _sg_set_mode = true
+  return _sg_mode
+
+pub static mut _sg_hearth: Dict[String, String] = Dict {}
+pub static mut _sg_set_hearth: bool = false
+pub def set_hearth v:Dict[String, String] -> ()
+  _sg_hearth = v
+  _sg_set_hearth = true
+
+pub def hearth -> Dict[String, String]
+  if _sg_set_hearth
+    return _sg_hearth
+  _sg_hearth = _qml_load_hearth_dict
+  _sg_set_hearth = true
+  return _sg_hearth
+
+pub static mut _sg_wheelDebug: bool = false
+pub static mut _sg_set_wheelDebug: bool = false
+pub def set_wheelDebug v:bool -> ()
+  _sg_wheelDebug = v
+  _sg_set_wheelDebug = true
+
+pub def wheelDebug -> bool
+  if _sg_set_wheelDebug
+    return _sg_wheelDebug
+  _sg_wheelDebug = false
+  _sg_set_wheelDebug = true
+  return _sg_wheelDebug
+
+pub def reduceMotion -> bool
+  return ((_qml_dict_get hearth "reduceMotion" "") == "true")
+
+pub def hearthDark -> bool
+  m = (_qml_dict_get hearth "mode" "dark")
+  if (m == "light")
+    return false
+  if (m == "auto")
+    h = 12
+    return ((h < 7) or (h >= 19))
+  return true
+
+pub def dark -> bool
+  return true
+
+pub def pt -> f64
+  return 1.125
+
+pub def accent -> ui.Color
+  return (ui.rgb 192 23 47)
+
+pub def accentBright -> ui.Color
+  return (ui.rgb 224 36 63)
+
+pub def blue -> ui.Color
+  return (ui.rgb 58 123 255)
+
+pub def accentText -> ui.Color
+  return (ui.rgb 255 255 255)
+
+pub def window -> ui.Color
+  return (ui.rgb 11 11 15)
+
+pub def content -> ui.Color
+  return (ui.rgb 11 11 15)
+
+pub def sidebar -> ui.Color
+  return (ui.rgb 16 16 22)
+
+pub def toolbar -> ui.Color
+  return (ui.rgb 13 13 18)
+
+pub def card -> ui.Color
+  return (ui.rgb 21 21 28)
+
+pub def glass -> ui.Color
+  return (ui.rgba ((trunc_i32 (0.085 * 255.0)) as i64) ((trunc_i32 (0.085 * 255.0)) as i64) ((trunc_i32 (0.11 * 255.0)) as i64) ((trunc_i32 (0.96 * 255.0)) as i64))
+
+pub def glassMenu -> ui.Color
+  return (ui.rgba ((trunc_i32 (0.075 * 255.0)) as i64) ((trunc_i32 (0.075 * 255.0)) as i64) ((trunc_i32 (0.10 * 255.0)) as i64) ((trunc_i32 (0.995 * 255.0)) as i64))
+
+pub def glassRim -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.10 * 255.0)) as i64))
+
+pub def glassEdge -> ui.Color
+  return (ui.rgba 0 0 0 ((trunc_i32 (0.7 * 255.0)) as i64))
+
+pub def fg -> ui.Color
+  return (ui.rgb 243 243 246)
+
+pub def fgSecondary -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.58 * 255.0)) as i64))
+
+pub def fgTertiary -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.34 * 255.0)) as i64))
+
+pub def fgDisabled -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.28 * 255.0)) as i64))
+
+pub def separator -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.07 * 255.0)) as i64))
+
+pub def hover -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.06 * 255.0)) as i64))
+
+pub def pressed -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.12 * 255.0)) as i64))
+
+pub def selectedInactive -> ui.Color
+  return (ui.rgba ((trunc_i32 (0.75 * 255.0)) as i64) ((trunc_i32 (0.09 * 255.0)) as i64) ((trunc_i32 (0.18 * 255.0)) as i64) ((trunc_i32 (0.22 * 255.0)) as i64))
+
+pub def rowAlt -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.03 * 255.0)) as i64))
+
+pub def field -> ui.Color
+  return (ui.rgba 255 255 255 ((trunc_i32 (0.07 * 255.0)) as i64))
+
+pub def danger -> ui.Color
+  return (ui.rgb 255 77 94)
+
+pub def good -> ui.Color
+  return (ui.rgb 47 191 113)
+
+pub def shadow -> ui.Color
+  return (ui.rgba 0 0 0 ((trunc_i32 (0.6 * 255.0)) as i64))
+
+pub def dropTarget -> ui.Color
+  return (ui.rgba (accent.r) (accent.g) (accent.b) ((trunc_i32 (0.25 * 255.0)) as i64))
+
+pub def families -> String
+  return "Inter|Noto Sans|JetBrains Mono|sans-serif|monospace"
+
+pub def family -> String
+  return (if (has "SF Pro") == true then "SF Pro" else (if (has "SF Pro Text") == true then "SF Pro Text" else (if (has "Inter") == true then "Inter" else (if (has "Inter Variable") == true then "Inter Variable" else (if (has "Noto Sans") == true then "Noto Sans" else "sans-serif")))))
+
+pub def fontScale -> f64
+  return (if (((str_index_of family "Inter") == 0)) == true then 0.962 else 1.0)
+
+pub def body -> f64
+  return ((((trunc_i32 (((((13.0 * pt) * fontScale) * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+
+pub def small -> f64
+  return ((((trunc_i32 (((((11.0 * pt) * fontScale) * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+
+pub def caption -> f64
+  return ((((trunc_i32 (((((10.0 * pt) * fontScale) * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+
+pub def title -> f64
+  return ((((trunc_i32 (((((15.0 * pt) * fontScale) * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+
+pub def large -> f64
+  return ((((trunc_i32 (((((20.0 * pt) * fontScale) * 10.0)) + 0.5)) as i64) as f64) / 10.0)
+
+pub def mono -> String
+  return (if (has "JetBrains Mono") == true then "JetBrains Mono" else (if (has "SF Mono") == true then "SF Mono" else "monospace"))
+
+pub def toolbarHeight -> i64
+  return ((trunc_i32 (((52.0 * pt)) + 0.5)) as i64)
+
+pub def controlHeight -> i64
+  return ((trunc_i32 (((28.0 * pt)) + 0.5)) as i64)
+
+pub def rowHeight -> i64
+  return ((trunc_i32 (((24.0 * pt)) + 0.5)) as i64)
+
+pub def sidebarRow -> i64
+  return ((trunc_i32 (((26.0 * pt)) + 0.5)) as i64)
+
+pub def radius -> i64
+  return ((trunc_i32 (((6.0 * pt)) + 0.5)) as i64)
+
+pub def glassRadius -> i64
+  return ((trunc_i32 (((12.0 * pt)) + 0.5)) as i64)
+
+pub def windowRadius -> i64
+  return ((trunc_i32 (((16.0 * pt)) + 0.5)) as i64)
+
+pub def menuRow -> i64
+  return ((trunc_i32 (((24.0 * pt)) + 0.5)) as i64)
+
+pub def menuPad -> i64
+  return ((trunc_i32 (((5.0 * pt)) + 0.5)) as i64)
+
+pub def spacing -> i64
+  return 8
+
+pub def tooltipDelay -> i64
+  return 800
+
+pub def fast -> i64
+  return 120
+
+pub def normal -> i64
+  return 180
+
+pub def success -> ui.Color
+  return good
+
+pub def glyph name:String="" -> String
+  if (name.is_empty)
+    return ""
+  mut ns = (name.string.split "|")
+  return ((_qml_arr_concat_str (ns.map (fn (n:String) = (if ((n.ends_with "-symbolic")) == true then n else "${n}-symbolic"))) ns).string.join "|")
+
+pub def iconUrl name:String="" tint:ui.Color=ui.color_none -> String
+  if (name.is_empty)
+    return ""
+  t = (if ((true and (tint.a > 0))) == true then "&tint=${((_qml_color_hex tint).replace "#" "")}" else "")
+  return "image://icon/${name}?r=${((if (dark) == true then "d" else "l"))}${t}"
+
+pub def has f:String="" -> bool
+  return ((str_index_of families f) >= 0)

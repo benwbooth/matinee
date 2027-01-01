@@ -1,0 +1,885 @@
+## Auto-ported from quality.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import web_sys
+import leptos
+import api
+import matinee_core
+from lib import ctx
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+@derive(Eq)
+pub enum View
+  Try
+  Profiles
+  Formats
+  Sizes
+  Rules
+  Naming
+
+impl View
+  pub def ALL -> Array[View] = [View.Try, View.Profiles, View.Formats, View.Sizes, View.Rules, View.Naming]
+  pub def label self -> String
+    match self
+      View.Try ->
+        "Try a release"
+      View.Profiles ->
+        "Profiles"
+      View.Formats ->
+        "Custom formats"
+      View.Sizes ->
+        "Sizes"
+      View.Rules ->
+        "Release rules"
+      View.Naming ->
+        "Naming"
+
+  pub def tip self -> String
+    match self
+      View.Try ->
+        "Paste a release name and see its quality, matching formats, score and whether it's wanted"
+      View.Profiles ->
+        "Which qualities are allowed, how formats score, and when upgrades stop"
+      View.Formats ->
+        "Named rules that add or take away points (resolution, source, cached, group ...)"
+      View.Sizes ->
+        "Smallest and largest size for each quality, per minute of running time"
+      View.Rules ->
+        "Words a release must contain or must not contain"
+      View.Naming ->
+        "Checks that Matinee would name every file in the library as it's named now"
+
+
+pub const KINDS: Array[(String, String)] = [("title", "Name matches (regex)"), ("group", "Release group (regex)"), ("resolution", "Resolution"), ("source", "Source"), ("modifier", "Modifier"), ("language", "Language"), ("size", "Size (GB)"), ("release_type", "Single, multi or pack"), ("cached", "On Premiumize"), ("library", "Already on disk"), ("flag", "Indexer flag"), ("kind", "Movie or show")]
+pub def kind_label k:String -> String
+  ((KINDS.find (fn (pair) = pair.0 == k)).map (fn (pair) = pair.1)) ?? "?"
+
+pub def score_text n:i64 -> String
+  mut s = "${if (n < 0) == true then -n else n}"
+  mut out = ""
+  for (mut i, mut c) in (_ben_utf8_chars s).enumerate
+    if (i > 0) and (((s.length - i) % 3) == 0)
+      out += ","
+    out += c
+  formatted = if (n < 0) == true then "−" else ""
+  "$formatted$out"
+
+pub def QualityTab -> ui.El
+  mut ctx = ctx
+  mut view = leptos.RwSignal.new View.Try
+  mut opt_val: Option[QualitySetup] = None
+  mut setup = leptos.RwSignal.new opt_val
+  helper = fn ()
+    task = fn ()
+      match api.quality_setup
+        Ok(mut s) ->
+          setup.set (Some s)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+  do
+    task_2 = fn ()
+      match api.quality_setup
+        Ok(mut s) ->
+          setup.set (Some s)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_2
+  mut reload = leptos.Callback.new fn (_)
+    do
+      task_3 = fn ()
+        match api.quality_setup
+          Ok(mut s) ->
+            setup.set (Some s)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_3
+  call_res = View.ALL.map fn (v)
+    _on_click13 = fn (_)
+      view.set v
+    ui.Button text="${v.label}" action="button:click"
+  call_res_2 = setup.get.map fn (s)
+    match view.get
+      View.Try -> (TryIt setup=s).into_any
+      View.Profiles -> (Profiles setup=s reload=reload).into_any
+      View.Formats -> (Formats setup=s reload=reload).into_any
+      View.Sizes -> (Sizes setup=s reload=reload).into_any
+      View.Rules -> (Rules setup=s reload=reload).into_any
+      View.Naming -> NamingView.into_any
+  ui.Column children=[ui.Label text="How Matinee chooses releases to download. It starts out exactly like the Any profiles in Sonarr and Radarr: resolution first, then whether Premiumize already has it, then the source.", ui.Column children=[ui.Label text="$call_res"], ui.Label text="$call_res_2"]
+
+pub def TryIt setup:QualitySetup -> ui.El
+  mut ctx = ctx
+  mut title = leptos.RwSignal.new ""
+  mut size_gb = leptos.RwSignal.new ""
+  mut kind = leptos.RwSignal.new "series"
+  mut runtime = leptos.RwSignal.new ""
+  mut cached = leptos.RwSignal.new false
+  mut opt_val: Option[i64] = None
+  mut profile = leptos.RwSignal.new opt_val
+  mut opt_val_2: Option[ReleaseDecision] = None
+  mut result = leptos.RwSignal.new opt_val_2
+  mut profiles = setup.profiles
+  helper = fn ()
+    mut updated = TryRelease.default
+    updated.title = title.get_untracked
+    parsed = (size_gb.get_untracked.replace "," ".").trim.parse[f64]
+    updated.size = trunc_u64 (trunc_i32 (((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0.0) * 1073741824.0))
+    updated.kind = kind.get_untracked
+    parsed_2 = runtime.get_untracked.trim.parse[i64]
+    updated.runtime = (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+    updated.cached = cached.get_untracked
+    updated.profile_id = profile.get_untracked
+    mut t = updated
+    task = fn ()
+      match api.try_release t
+        Ok(mut d) ->
+          result.set (Some d)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  _on_submit26 = fn (ev)
+    ev.prevent_default
+    do
+      mut updated_2 = TryRelease.default
+      updated_2.title = title.get_untracked
+      parsed_3 = (size_gb.get_untracked.replace "," ".").trim.parse[f64]
+      updated_2.size = trunc_u64 (trunc_i32 (((if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error") ?? 0.0) * 1073741824.0))
+      updated_2.kind = kind.get_untracked
+      parsed_4 = runtime.get_untracked.trim.parse[i64]
+      updated_2.runtime = (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error").ok
+      updated_2.cached = cached.get_untracked
+      updated_2.profile_id = profile.get_untracked
+      mut t = updated_2
+      task_2 = fn ()
+        match api.try_release t
+          Ok(mut d) ->
+            result.set (Some d)
+          Err(mut e) ->
+            ctx.r_fail e
+      spawn task_2
+      ()
+    ()
+  _on_input33 = fn (ev)
+    title.set (event_target_value ev)
+  _on_change34 = fn (ev)
+    kind.set (event_target_value ev)
+  _on_change35 = fn (ev)
+    parsed_5 = (event_target_value ev).parse[i64]
+    profile.set (if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error").ok
+  _on_input37 = fn (ev)
+    size_gb.set (event_target_value ev)
+  _on_input38 = fn (ev)
+    runtime.set (event_target_value ev)
+  _on_change39 = fn (ev)
+    cached.set (event_target_checked ev)
+  call_res = result.get.map fn (d)
+    formatted = if (d.group.is_empty) == true then "?" else d.group
+    formatted_2 = if (d.meets_cutoff) == true then " · good enough: no upgrade after this" else ""
+    helper_2 = fn ()
+      ui.Column children=[ui.Column children=(d.rejections.map (fn (r) = ui.Column children=[ui.Label text="$r"]))]
+    ui.Column children=[ui.Row children=[ui.Label text=(if (d.accepted) == true then "Wanted" else "Not wanted") bold=true, ui.Label text="${d.quality}", ui.Label text=(score_text d.score)], ui.Row children=[ui.Column children=(d.formats.map (fn (f) = ui.Label text="$f"))], ui.Label text="${d.source} · ${d.release_type} · group $formatted$formatted_2", ui.Column children=(if ((not d.rejections.is_empty)) == true then Some (ui.Column children=[ui.Column children=(d.rejections.map (fn (r) = ui.Column children=[ui.Label text="$r"]))]) else None)]
+  ui.Column children=[ui.Column children=[ui.Row children=[ui.Label text="Release name", ui.TextField text=title.get placeholder="Severance.S02E03.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX" action="input:input"], ui.Column children=[ui.Row children=[ui.Label text="For", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Profile", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="Size (GB, optional)", ui.TextField text=size_gb.get action="input:input"], ui.Row children=[ui.Label text="Minutes long (optional)", ui.TextField text=runtime.get action="input:input"]], ui.Row children=[ui.CheckBox checked=cached.get action="input:change", ui.Label text="Premiumize has it"], ui.Row children=[ui.Button text="Check" primary=true]], ui.Label text="$call_res"]
+
+pub def Profiles setup:QualitySetup reload:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[QualityProfile] = None
+  mut editing = leptos.RwSignal.new opt_val
+  mut formats = leptos.StoredValue.new setup.formats
+  mut profiles = setup.profiles
+  mut blank = do
+    mut s = setup
+    fn ()
+      mut updated = QualityProfile.default
+      updated.name = "New profile"
+      updated.kind = "any"
+      updated.upgrade_allowed = true
+      updated.cutoff = (s.qualities.last.map (fn (q) = q.name)) ?? ""
+      updated.min_upgrade_format_score = 1
+      updated.items = s.qualities.map (fn (q) = ProfileItem { name: q.name, qualities: [q.name], allowed: q.resolution >= 720 })
+      updated
+  _on_click47 = fn (_)
+    editing.set (Some blank)
+  call_res = profiles.map fn (p)
+    mut (p2, p3) = (p, p)
+    mut allowed: i64 = ((p.items.filter (fn (i) = i.allowed)).map (fn (i) = i.qualities.length)).sum
+    match_val = match p.kind
+      "series" -> "Shows"
+      "movie" -> "Movies"
+      _ -> "Shows and movies"
+    formatted = if (p.upgrade_allowed) == true then "upgrades on" else "no upgrades"
+    val = "$match_val · $allowed qualities allowed · $formatted · upgrades stop at ${p.cutoff} and score ${score_text p.cutoff_format_score}"
+    _on_click52 = fn (_)
+      editing.set (Some p2)
+    _on_click53 = fn (_)
+      mut c = p3
+      c.id = 0
+      c.name = "${c.name} (copy)"
+      c.kind = "any"
+      editing.set (Some c)
+      ()
+    _on_click54 = fn (_)
+      mut id = p.id
+      if (web_sys.window.and_then (fn (w) = (w.confirm_with_message "Remove the profile ${p.name}?").ok)) ?? false
+        task = fn ()
+          match api.delete_profile id
+            Ok(()) -> reload.run
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task
+        ()
+      else
+        ()
+    ui.Row children=[ui.Row children=[ui.Label text="${p.name}" bold=true, ui.Column children=[ui.Label text="$val"]], ui.Button text="Edit" action="button:click", ui.Button text="Clone" action="button:click", ui.Button text="Remove" action="button:click"]
+  call_res_2 = editing.get.map fn (p)
+    call_res_3 = leptos.Callback.new fn (saved:bool)
+      editing.set None
+      if (saved and true)
+        reload.run
+      else
+        ()
+    ProfileEditor profile=p formats=formats.get_value on_done=call_res_3
+  ui.Column children=[ui.Row children=[ui.Button text="Add profile" primary=true action="button:click"], ui.Column children=[ui.Label text="$call_res"], ui.Label text="$call_res_2"]
+
+pub def ProfileEditor profile:QualityProfile formats:Array[CustomFormat] on_done:Callback[bool] -> ui.El
+  mut ctx = ctx
+  mut p = leptos.RwSignal.new profile
+  helper = fn (v_in:String)
+    mut v = v_in
+    parsed = ((v.replace [",", " "] "").replace "−" "-").trim.parse[i64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error") ?? 0
+  helper_2 = fn (_)
+    mut prof = p.get_untracked
+    task = fn ()
+      match api.save_profile prof
+        Ok(()) ->
+          ctx.say "Saved" true
+          on_done.run true
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  mut save = helper_2
+  helper_3 = fn (i:i64, up:bool)
+    p.update fn (inout x)
+      mut j = if (up) == true then (i.checked_sub 1) else (if (((i + 1) < x.items.length)) == true then Some (i + 1) else None)
+      if let Some(mut j) = j
+        x.items.swap i j
+  helper_4 = fn (i:i64, q:String)
+    p.update fn (inout x)
+      x.items[i].qualities.retain (fn (n) = n != q)
+      mut allowed = x.items[i].allowed
+      x.items.insert (i + 1) (ProfileItem { name: q, qualities: [q], allowed: allowed })
+      if x.items[i].qualities.is_empty
+        x.items.remove i
+  helper_5 = fn (i:i64)
+    p.update fn (inout x)
+      if i == 0
+        return ()
+      mut item = x.items.remove i
+      mut above = x.items[i - 1]
+      if (above.qualities.length == 1) and (above.name == above.qualities[0])
+        above.name = "${above.name} group"
+      above.qualities.extend item.qualities
+  _on_click76 = fn (_) = on_done.run false
+  _on_click77 = fn (ev) = ev.stop_propagation
+  _on_input78 = fn (ev)
+    p.update fn (inout x)
+      x.name = event_target_value ev
+  _on_change79 = fn (ev)
+    p.update fn (inout x)
+      x.kind = event_target_value ev
+  _on_change80 = fn (ev)
+    p.update fn (inout x)
+      x.upgrade_allowed = event_target_checked ev
+  _on_change81 = fn (ev)
+    p.update fn (inout x)
+      x.cutoff = event_target_value ev
+  _on_change82 = fn (ev)
+    p.update fn (inout x)
+      arg_val = do
+        mut v: String = event_target_value ev
+        parsed_2 = ((v.replace [",", " "] "").replace "−" "-").trim.parse[i64]
+        (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error") ?? 0
+      x.cutoff_format_score = arg_val
+  _on_change87 = fn (ev)
+    p.update fn (inout x)
+      arg_val_2 = do
+        mut v: String = event_target_value ev
+        parsed_3 = ((v.replace [",", " "] "").replace "−" "-").trim.parse[i64]
+        (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error") ?? 0
+      x.min_format_score = arg_val_2
+  _on_change92 = fn (ev)
+    p.update fn (inout x)
+      arg_val_3 = do
+        mut v: String = event_target_value ev
+        parsed_4 = ((v.replace [",", " "] "").replace "−" "-").trim.parse[i64]
+        (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error") ?? 0
+      x.min_upgrade_format_score = arg_val_3
+  call_res = (p.with (fn (x) = x.items)).enumerate.map fn ((mut i, mut item))
+    mut group = item.qualities.length > 1
+    _on_change97 = fn (ev)
+      p.update fn (inout x)
+        x.items[i].allowed = event_target_checked ev
+    _on_click98 = fn (_)
+      do
+        mut i: i64 = i
+        mut up: bool = true
+        p.update fn (inout x)
+          mut j = if (up) == true then (i.checked_sub 1) else (if (((i + 1) < x.items.length)) == true then Some (i + 1) else None)
+          if let Some(mut j) = j
+            x.items.swap i j
+    _on_click102 = fn (_)
+      do
+        mut i: i64 = i
+        mut up: bool = false
+        p.update fn (inout x)
+          mut j = if (up) == true then (i.checked_sub 1) else (if (((i + 1) < x.items.length)) == true then Some (i + 1) else None)
+          if let Some(mut j) = j
+            x.items.swap i j
+    _on_click106 = fn (_)
+      do
+        mut i: i64 = i
+        p.update fn (inout x)
+          if i == 0
+            return ()
+          mut item = x.items.remove i
+          mut above = x.items[i - 1]
+          if (above.qualities.length == 1) and (above.name == above.qualities[0])
+            above.name = "${above.name} group"
+          above.qualities.extend item.qualities
+    helper_6 = fn ()
+      call_res_2 = item.qualities.map fn (q)
+        mut q2 = q
+        _on_click108 = fn (_)
+          do
+            mut i: i64 = i
+            mut q: String = q2
+            p.update fn (inout x)
+              x.items[i].qualities.retain (fn (n) = n != q)
+              mut allowed = x.items[i].allowed
+              x.items.insert (i + 1) (ProfileItem { name: q, qualities: [q], allowed: allowed })
+              if x.items[i].qualities.is_empty
+                x.items.remove i
+        ui.Button text=("$q" + " ×") action="button:click"
+      ui.Column children=[ui.Label text="$call_res_2"]
+    call_res_3 = item.qualities.map fn (q)
+      mut q2 = q
+      _on_click112 = fn (_)
+        do
+          mut i: i64 = i
+          mut q: String = q2
+          p.update fn (inout x)
+            x.items[i].qualities.retain (fn (n) = n != q)
+            mut allowed = x.items[i].allowed
+            x.items.insert (i + 1) (ProfileItem { name: q, qualities: [q], allowed: allowed })
+            if x.items[i].qualities.is_empty
+              x.items.remove i
+      ui.Button text=("$q" + " ×") action="button:click"
+    val = if (group) == true then Some (ui.Column children=[ui.Label text="$call_res_3"]) else None
+    ui.Column children=[ui.Row children=[ui.CheckBox checked=item.allowed action="input:change", ui.Label text="${item.name}"], ui.Button text="↑" action="button:click", ui.Button text="↓" action="button:click", ui.Button text="⤒" action="button:click", ui.Label text="$val"]
+  call_res_4 = formats.map fn (f:CustomFormat)
+    mut id = f.id
+    _on_change117 = fn (ev)
+      mut v = do
+        mut v: String = event_target_value ev
+        parsed_5 = ((v.replace [",", " "] "").replace "−" "-").trim.parse[i64]
+        (if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error") ?? 0
+      p.update fn (inout x)
+        x.scores.retain (fn (pair) = pair.0 != id)
+        if v != 0
+          x.scores.push (id, v)
+    call_res_5 = p.with fn (x)
+      ((x.scores.find (fn (pair) = pair.0 == id)).map (fn (pair) = pair.1)) ?? 0
+    ui.Row children=[ui.Label text="${f.name}", ui.TextField text=(score_text call_res_5) action="input:change"]
+  _on_click122 = fn (_) = on_done.run false
+  _on_click123 = save
+  ui.Column children=[ui.Column children=[ui.Label text="Profile: ${p.with (fn (x) = x.name)}" size=18 bold=true, ui.Column children=[ui.Row children=[ui.Label text="Name", ui.TextField text=(p.with (fn (x) = x.name)) action="input:input"], ui.Row children=[ui.Label text="Used for", ui.ComboBox action="select:change"]], ui.Row children=[ui.CheckBox checked=(p.with (fn (x) = x.upgrade_allowed)) action="input:change", ui.Label text="Upgrade to better releases after the first download"], ui.Column children=[ui.Row children=[ui.Label text="Upgrades stop at", ui.ComboBox action="select:change"], ui.Row children=[ui.Label text="…and score", ui.TextField text=(score_text (p.with (fn (x) = x.cutoff_format_score))) action="input:change"], ui.Row children=[ui.Label text="Lowest score taken", ui.TextField text=(score_text (p.with (fn (x) = x.min_format_score))) action="input:change"], ui.Row children=[ui.Label text="Upgrade needs at least", ui.TextField text=(score_text (p.with (fn (x) = x.min_upgrade_format_score))) action="input:change"]], ui.Label text="Qualities, best last" size=15 bold=true, ui.Label text="Ticked ones are allowed. Qualities in one group count as equal, and their custom-format score decides. Join a quality to the one above to make them equal, or take one out of a group.", ui.Column children=[ui.Label text="$call_res"], ui.Label text="Custom format scores" size=15 bold=true, ui.Label text="Points each matching format adds (or takes away). The release with the best quality rung, then the highest total, wins.", ui.Column children=[ui.Label text="$call_res_4"], ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Save" primary=true action="button:click"]]]
+
+pub def Formats setup:QualitySetup reload:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[CustomFormat] = None
+  mut editing = leptos.RwSignal.new opt_val
+  mut importing = leptos.RwSignal.new false
+  mut import_text = leptos.RwSignal.new ""
+  mut import_app = leptos.RwSignal.new "sonarr"
+  helper = fn (_)
+    mut text = import_text.get_untracked
+    mut app = import_app.get_untracked
+    let Ok(mut v) = json.try_parse text else
+      return ctx.say "That isn't valid JSON." false
+    task = fn ()
+      match api.import_formats app v
+        Ok(mut m) ->
+          ctx.say m true
+          importing.set false
+          import_text.set ""
+          reload.run
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task
+    ()
+  mut do_import = helper
+  _on_click129 = fn (_)
+    importing.set true
+  _on_click130 = fn (_)
+    mut updated = CustomFormat.default
+    updated.name = "New format"
+    mut updated_2 = FormatCondition.default
+    updated_2.kind = "title"
+    updated.conditions = [updated_2]
+    editing.set (Some updated)
+  call_res = setup.formats.map fn (f)
+    mut f2 = f
+    call_res_2 = f.conditions.map fn (c)
+      formatted = if (c.negate) == true then "not " else ""
+      formatted_2 = if (c.value.is_empty or ((c.kind == "title") and (c.value.length > 40))) == true then "" else " ${c.value}"
+      "$formatted${(kind_label c.kind).to_lower}$formatted_2"
+    mut summary = call_res_2.join ", "
+    mut summary_tip = summary
+    _on_click136 = fn (_)
+      editing.set (Some f2)
+    _on_click137 = fn (_)
+      mut id = f.id
+      if (web_sys.window.and_then (fn (w) = (w.confirm_with_message "Remove ${f.name}? Its scores go from every profile.").ok)) ?? false
+        task_2 = fn ()
+          match api.delete_format id
+            Ok(()) -> reload.run
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task_2
+        ()
+      else
+        ()
+    ui.Row children=[ui.Row children=[ui.Label text="${f.name}" bold=true, ui.Column children=[ui.Label text="$summary"]], ui.Button text="Edit" action="button:click", ui.Button text="Remove" action="button:click"]
+  helper_2 = fn ()
+    _on_click144 = fn (_)
+      importing.set false
+    _on_click145 = fn (ev) = ev.stop_propagation
+    _on_change146 = fn (ev)
+      import_app.set (event_target_value ev)
+    _on_input147 = fn (ev)
+      import_text.set (event_target_value ev)
+    _on_click148 = fn (_)
+      importing.set false
+    _on_click149 = do_import
+    ui.Column children=[ui.Column children=[ui.Label text="Import custom formats" size=18 bold=true, ui.Label text="Paste one format or a list, as Sonarr/Radarr export them (Settings › Custom Formats › Export) or from TRaSH's guides. A format with the same name is updated.", ui.Row children=[ui.Label text="From", ui.ComboBox action="select:change"], ui.TextArea text=import_text.get placeholder="{\"name\": \"...\", \"specifications\": [...]}" action="textarea:input", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Import" primary=true action="button:click"]]]
+  _on_click151 = fn (_)
+    importing.set false
+  _on_click152 = fn (ev) = ev.stop_propagation
+  _on_change153 = fn (ev)
+    import_app.set (event_target_value ev)
+  _on_input154 = fn (ev)
+    import_text.set (event_target_value ev)
+  _on_click155 = fn (_)
+    importing.set false
+  _on_click156 = do_import
+  val = if (importing.get) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="Import custom formats" size=18 bold=true, ui.Label text="Paste one format or a list, as Sonarr/Radarr export them (Settings › Custom Formats › Export) or from TRaSH's guides. A format with the same name is updated.", ui.Row children=[ui.Label text="From", ui.ComboBox action="select:change"], ui.TextArea text=import_text.get placeholder="{\"name\": \"...\", \"specifications\": [...]}" action="textarea:input", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Import" primary=true action="button:click"]]]) else None
+  call_res_3 = editing.get.map fn (f)
+    call_res_4 = leptos.Callback.new fn (saved:bool)
+      editing.set None
+      if (saved and true)
+        reload.run
+      else
+        ()
+    FormatEditor format=f on_done=call_res_4
+  ui.Column children=[ui.Row children=[ui.Button text="Import JSON" action="button:click", ui.Button text="Add format" primary=true action="button:click"], ui.Column children=[ui.Label text="$call_res"], ui.Label text="$val", ui.Label text="$call_res_3"]
+
+pub def FormatEditor format:CustomFormat on_done:Callback[bool] -> ui.El
+  mut ctx = ctx
+  mut f = leptos.RwSignal.new format
+  helper = fn (_)
+    mut fmt = f.get_untracked
+    task = fn ()
+      match api.save_format fmt
+        Ok(()) ->
+          ctx.say "Saved" true
+          on_done.run true
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  mut save = helper
+  helper_2 = fn (i:i64, kind:String) -> AnyView
+    helper_3 = fn (v:String)
+      f.update fn (inout x)
+        x.conditions[i].value = v
+    helper_4 = fn ()
+      f.with fn (x)
+        ((x.conditions.get i).map (fn (c) = c.value)) ?? ""
+    mut current = helper_4
+    helper_5 = fn (opts:Array[(String, String)])
+      _on_change168 = fn (ev)
+        do
+          mut v: String = event_target_value ev
+          f.update fn (inout x)
+            x.conditions[i].value = v
+      (ui.ComboBox action="select:change").into_any
+    match kind
+      "resolution" ->
+        do
+          mut opts: Array[(String, String)] = [("2160", "2160p (4K)"), ("1080", "1080p"), ("720", "720p"), ("576", "576p"), ("480", "480p")]
+          _on_change171 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "source" ->
+        do
+          mut opts: Array[(String, String)] = [("web", "WEB-DL"), ("webrip", "WEBRip"), ("bluray", "Blu-ray"), ("tv", "HDTV / TV"), ("dvd", "DVD"), ("cam", "CAM"), ("telesync", "Telesync"), ("telecine", "Telecine"), ("workprint", "Workprint"), ("unknown", "Unknown")]
+          _on_change174 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "modifier" ->
+        do
+          mut opts: Array[(String, String)] = [("remux", "Remux"), ("brdisk", "BR-DISK"), ("regional", "Regional"), ("screener", "Screener"), ("rawhd", "Raw HD")]
+          _on_change177 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "release_type" ->
+        do
+          mut opts: Array[(String, String)] = [("single", "One episode"), ("multi", "Several episodes"), ("pack", "Season pack")]
+          _on_change180 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "kind" ->
+        do
+          mut opts: Array[(String, String)] = [("series", "A show"), ("movie", "A movie")]
+          _on_change183 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "flag" ->
+        do
+          mut opts: Array[(String, String)] = [("freeleech", "Freeleech"), ("halfleech", "Half leech"), ("doubleupload", "Double upload"), ("internal", "Internal"), ("scene", "Scene")]
+          _on_change186 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.ComboBox action="select:change").into_any
+      "cached" ->
+        (ui.Label text="(no value)").into_any
+      "library" ->
+        (ui.Label text="(no value)").into_any
+      "size" ->
+        (ui.Label text=()).into_any
+      _ ->
+        _on_input189 = fn (ev)
+          do
+            mut v: String = event_target_value ev
+            f.update fn (inout x)
+              x.conditions[i].value = v
+        (ui.TextField text=current placeholder=(if (kind == "language") == true then "English" else "a regular expression") action="input:input").into_any
+  _on_click192 = fn (_) = on_done.run false
+  _on_click193 = fn (ev) = ev.stop_propagation
+  _on_input194 = fn (ev)
+    f.update fn (inout x)
+      x.name = event_target_value ev
+  _on_change195 = fn (ev)
+    f.update fn (inout x)
+      x.include_in_rename = event_target_checked ev
+  call_res = (f.with (fn (x) = x.conditions)).enumerate.map fn ((mut i, mut c))
+    mut kind = c.kind
+    _on_change196 = fn (ev)
+      f.update fn (inout x)
+        x.conditions[i].kind = event_target_value ev
+        x.conditions[i].value.clear
+    arg_val = do
+      mut i: i64 = i
+      mut kind: String = kind
+      helper_6 = fn (v:String)
+        f.update fn (inout x)
+          x.conditions[i].value = v
+      helper_7 = fn ()
+        f.with fn (x)
+          ((x.conditions.get i).map (fn (c) = c.value)) ?? ""
+      mut current = helper_7
+      helper_8 = fn (opts:Array[(String, String)])
+        _on_change199 = fn (ev)
+          do
+            mut v: String = event_target_value ev
+            f.update fn (inout x)
+              x.conditions[i].value = v
+        (ui.ComboBox action="select:change").into_any
+      match kind
+        "resolution" ->
+          do
+            mut opts: Array[(String, String)] = [("2160", "2160p (4K)"), ("1080", "1080p"), ("720", "720p"), ("576", "576p"), ("480", "480p")]
+            _on_change202 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "source" ->
+          do
+            mut opts: Array[(String, String)] = [("web", "WEB-DL"), ("webrip", "WEBRip"), ("bluray", "Blu-ray"), ("tv", "HDTV / TV"), ("dvd", "DVD"), ("cam", "CAM"), ("telesync", "Telesync"), ("telecine", "Telecine"), ("workprint", "Workprint"), ("unknown", "Unknown")]
+            _on_change205 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "modifier" ->
+          do
+            mut opts: Array[(String, String)] = [("remux", "Remux"), ("brdisk", "BR-DISK"), ("regional", "Regional"), ("screener", "Screener"), ("rawhd", "Raw HD")]
+            _on_change208 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "release_type" ->
+          do
+            mut opts: Array[(String, String)] = [("single", "One episode"), ("multi", "Several episodes"), ("pack", "Season pack")]
+            _on_change211 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "kind" ->
+          do
+            mut opts: Array[(String, String)] = [("series", "A show"), ("movie", "A movie")]
+            _on_change214 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "flag" ->
+          do
+            mut opts: Array[(String, String)] = [("freeleech", "Freeleech"), ("halfleech", "Half leech"), ("doubleupload", "Double upload"), ("internal", "Internal"), ("scene", "Scene")]
+            _on_change217 = fn (ev)
+              do
+                mut v: String = event_target_value ev
+                f.update fn (inout x)
+                  x.conditions[i].value = v
+            (ui.ComboBox action="select:change").into_any
+        "cached" ->
+          (ui.Label text="(no value)").into_any
+        "library" ->
+          (ui.Label text="(no value)").into_any
+        "size" ->
+          (ui.Label text=()).into_any
+        _ ->
+          _on_input220 = fn (ev)
+            do
+              mut v: String = event_target_value ev
+              f.update fn (inout x)
+                x.conditions[i].value = v
+          (ui.TextField text=current placeholder=(if (kind == "language") == true then "English" else "a regular expression") action="input:input").into_any
+    _on_change223 = fn (ev)
+      f.update fn (inout x)
+        x.conditions[i].negate = event_target_checked ev
+    _on_change224 = fn (ev)
+      f.update fn (inout x)
+        x.conditions[i].required = event_target_checked ev
+    _on_click225 = fn (_)
+      f.update fn (inout x)
+        x.conditions.remove i
+    ui.Column children=[ui.Row children=[ui.ComboBox action="select:change", ui.Label text="$arg_val"], ui.Row children=[ui.Row children=[ui.CheckBox checked=c.negate action="input:change", ui.Label text="Not"], ui.Row children=[ui.CheckBox checked=c.required action="input:change", ui.Label text="Required"], ui.Label text="", ui.Button text="Remove" action="button:click"]]
+  _on_click227 = fn (_)
+    f.update fn (inout x)
+      mut updated = FormatCondition.default
+      updated.kind = "title"
+      x.conditions.push updated
+  _on_click230 = fn (_) = on_done.run false
+  _on_click231 = save
+  ui.Column children=[ui.Column children=[ui.Label text="Custom format" size=18 bold=true, ui.Row children=[ui.Label text="Name", ui.TextField text=(f.with (fn (x) = x.name)) action="input:input"], ui.Row children=[ui.CheckBox checked=(f.with (fn (x) = x.include_in_rename)) action="input:change", ui.Label text="Put it in file names when renaming"], ui.Label text="Conditions" size=15 bold=true, ui.Label text="Conditions of the same kind: any one is enough, unless marked required. Conditions of different kinds must all match. \"Not\" turns a condition around.", ui.Column children=[ui.Label text="$call_res"], ui.Button text="Add condition" action="button:click", ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Save" primary=true action="button:click"]]]
+
+pub def Sizes setup:QualitySetup reload:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut list = leptos.RwSignal.new setup.qualities
+  helper = fn (_)
+    mut l = list.get_untracked
+    task = fn ()
+      match api.save_qualities l
+        Ok(()) ->
+          ctx.say "Saved" true
+          reload.run
+          ()
+        Err(e) -> ctx.r_fail e
+        _ -> panic "non-exhaustive match"
+    spawn task
+    ()
+  mut save = helper
+  helper_2 = fn (v_in:String)
+    mut v = v_in
+    parsed = (v.replace "," ".").trim.parse[f64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  call_res = list.get.enumerate.map fn ((mut i, mut q))
+    _on_change240 = fn (ev)
+      list.update fn (inout l)
+        arg_val = do
+          mut v: String = event_target_value ev
+          parsed_2 = (v.replace "," ".").trim.parse[f64]
+          (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+        l[i].min_mb_min = arg_val ?? 0.0
+    _on_change245 = fn (ev)
+      list.update fn (inout l)
+        arg_val_2 = do
+          mut v: String = event_target_value ev
+          parsed_3 = (v.replace "," ".").trim.parse[f64]
+          (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error").ok
+        l[i].preferred_mb_min = arg_val_2
+    _on_change250 = fn (ev)
+      list.update fn (inout l)
+        arg_val_3 = do
+          mut v: String = event_target_value ev
+          parsed_4 = (v.replace "," ".").trim.parse[f64]
+          (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error").ok
+        l[i].max_mb_min = arg_val_3
+    ui.Row children=[ui.Label text="${q.name}", ui.TextField text="${q.min_mb_min}" action="input:change", ui.TextField text=((q.preferred_mb_min.map (fn (v) = "$v")) ?? "") placeholder="–" action="input:change", ui.TextField text=((q.max_mb_min.map (fn (v) = "$v")) ?? "") placeholder="∞" action="input:change"]
+  _on_click256 = save
+  ui.Column children=[ui.Label text="Megabytes per minute of running time (a season pack: times its episodes). Too small usually means a fake or a sample; too big, a waste of space. 4K starts at 10 MB/min so normal HEVC 4K WEB releases pass.", ui.Column children=[ui.Row children=[ui.Label text="Quality", ui.Label text="Smallest", ui.Label text="Ideal", ui.Label text="Largest"], ui.Label text="$call_res"], ui.Row children=[ui.Button text="Save sizes" primary=true action="button:click"]]
+
+pub def Rules setup:QualitySetup reload:Callback[()] -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[ReleaseProfile] = None
+  mut editing = leptos.RwSignal.new opt_val
+  _on_click258 = fn (_)
+    mut updated = ReleaseProfile.default
+    updated.name = "New rule"
+    updated.enabled = true
+    editing.set (Some updated)
+  call_res = setup.release_profiles.map fn (p)
+    mut p2 = p
+    branch_val = do
+      if p.tags.is_empty
+        "· every title"
+      else
+        formatted = p.tags.join ", "
+        "· tags $formatted"
+    formatted_2 = if (p.required.is_empty) == true then "" else "must contain ${p.required.length} · "
+    formatted_3 = if (p.ignored.is_empty) == true then "" else "must not contain ${p.ignored.length} "
+    val = "$formatted_2$formatted_3$branch_val"
+    _on_click266 = fn (_)
+      editing.set (Some p2)
+    _on_click267 = fn (_)
+      mut id = p.id
+      if (web_sys.window.and_then (fn (w) = (w.confirm_with_message "Remove ${p.name}?").ok)) ?? false
+        task = fn ()
+          match api.delete_release_profile id
+            Ok(()) -> reload.run
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        spawn task
+        ()
+      else
+        ()
+    ui.Row children=[ui.Row children=[ui.Label text="${p.name}" bold=true, ui.Column children=[ui.Label text="$val"]], ui.Button text="Edit" action="button:click", ui.Button text="Remove" action="button:click"]
+  call_res_2 = editing.get.map fn (p)
+    mut rp = leptos.RwSignal.new p
+    helper = fn (s:String)
+      ((str_lines s).map (fn (l:String) = l.trim)).filter (fn (l:String) = not l.is_empty)
+    helper_2 = fn (_)
+      mut r = rp.get_untracked
+      task_2 = fn ()
+        match api.save_release_profile r
+          Ok(()) ->
+            editing.set None
+            reload.run
+            ()
+          Err(e) -> ctx.r_fail e
+          _ -> panic "non-exhaustive match"
+      spawn task_2
+      ()
+    mut save = helper_2
+    _on_click281 = fn (_)
+      editing.set None
+    _on_click282 = fn (ev) = ev.stop_propagation
+    _on_input283 = fn (ev)
+      rp.update fn (inout x)
+        x.name = event_target_value ev
+    _on_change284 = fn (ev)
+      rp.update fn (inout x)
+        x.enabled = event_target_checked ev
+    _on_change285 = fn (ev)
+      rp.update fn (inout x)
+        arg_val = do
+          mut s: String = event_target_value ev
+          ((str_lines s).map (fn (l:String) = l.trim)).filter (fn (l:String) = not l.is_empty)
+        x.required = arg_val
+    call_res_3 = rp.with fn (x)
+      do
+        mut v: Array[String] = x.required
+        v.join "\n"
+    _on_change290 = fn (ev)
+      rp.update fn (inout x)
+        arg_val_2 = do
+          mut s: String = event_target_value ev
+          ((str_lines s).map (fn (l:String) = l.trim)).filter (fn (l:String) = not l.is_empty)
+        x.ignored = arg_val_2
+    call_res_4 = rp.with fn (x)
+      do
+        mut v: Array[String] = x.ignored
+        v.join "\n"
+    _on_change295 = fn (ev)
+      rp.update fn (inout x)
+        x.tags = (((event_target_value ev).split ",").map (fn (t) = t.trim)).filter (fn (t) = not t.is_empty)
+    _on_click296 = fn (_)
+      editing.set None
+    _on_click297 = save
+    ui.Column children=[ui.Column children=[ui.Label text="Release rule" size=18 bold=true, ui.Row children=[ui.Label text="Name", ui.TextField text=(rp.with (fn (x) = x.name)) action="input:input"], ui.Row children=[ui.CheckBox checked=(rp.with (fn (x) = x.enabled)) action="input:change", ui.Label text="On"], ui.Row children=[ui.Label text="Must contain one of (one per line)", ui.TextArea text=call_res_3 action="textarea:change"], ui.Row children=[ui.Label text="Must not contain any of", ui.TextArea text=call_res_4 action="textarea:change"], ui.Label text="Plain words match anywhere, ignoring case. Write /pattern/ for a regular expression.", ui.Row children=[ui.Label text="Only for titles tagged (optional)", ui.TextField text=(rp.with (fn (x) = x.tags.join ", ")) placeholder="anime, kids" action="input:change"], ui.Row children=[ui.Button text="Cancel" action="button:click", ui.Button text="Save" primary=true action="button:click"]]]
+  ui.Column children=[ui.Row children=[ui.Button text="Add rule" primary=true action="button:click"], ui.Column children=[ui.Label text="$call_res"], ui.Label text="$call_res_2"]
+
+pub def NamingView -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[NamingCheck] = None
+  mut check = leptos.RwSignal.new opt_val
+  task = fn ()
+    match api.naming_check
+      Ok(mut c) ->
+        check.set (Some c)
+      Err(mut e) ->
+        ctx.r_fail e
+  spawn task
+  match_val = match check.get
+    None -> (ui.Label text="Checking\u{2026}").into_any
+    Some(mut c) ->
+      call_res = c.differences.map fn (pair)
+        mut is = pair.0
+        mut would = pair.1
+        val = (is.rsplit "/").next ?? ""
+        val_2 = (would.rsplit "/").next ?? ""
+        ui.Column children=[ui.Column children=[ui.Label text="Now: ", ui.Label text="$val"], ui.Column children=[ui.Label text="Matinee: ", ui.Label text="$val_2"]]
+      (ui.Column children=[ui.Column children=[ui.Label text="${c.same} of ${c.total} files would be named exactly as they are" bold=true, ui.Label text="The rest were usually named before a show's title changed, or brought in without renaming; Sonarr leaves those as they are too, and so does Matinee."], ui.Column children=[ui.Label text="$call_res"]]).into_any
+  ui.Column children=[ui.Label text="New files are named by the formats in System › Settings › Naming (they start as Sonarr's and Radarr's). Here every file already in the library is named again, to check nothing would come out different.", ui.Label text="$match_val"]

@@ -1,0 +1,925 @@
+## Auto-ported from family.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import ui
+import json
+import fs
+import js_sys
+import leptos
+import wasm_bindgen
+import api
+import gloo_net
+import matinee_core
+import lib
+from lib import ctx
+from library import img
+from gloo_net import Request
+from leptos import RwSignal, ReadSignal, WriteSignal, Signal, Memo, StoredValue, Effect, NodeRef, DomEvent, on_cleanup, set_timeout, set_interval_with_handle, window_event_listener, window_event_listener_untyped, provide_context, expect_context, use_context, event_target_value, event_target_checked, ev_click, ev_input, ev_change, ev_submit, ev_resize, ev_keydown, ev_focus, ev_blur, ev_toggle, ev_wheel, ev_ended, ev_timeupdate, ev_loadedmetadata, ev_canplay, ev_waiting, ev_seeking, ev_seeked, ev_volumechange, ev_ratechange, ev_error, into_any
+from leptos import spawn_local
+
+pub def push_support -> String
+  ""
+
+pub def push_enabled -> JsValue
+  wasm_bindgen.JsValue.NULL
+
+pub def enable_push key:String -> Result[JsValue, JsValue]
+  Err (wasm_bindgen.JsValue.NULL)
+
+pub def device_label -> String
+  ""
+
+pub const AGES: Array[(Option[i64], String)] = [(None, "Only what I approve"), (Some 0, "All ages (G, TV-Y, TV-G)"), (Some 7, "7+ (TV-Y7)"), (Some 10, "10+ (PG, TV-PG)"), (Some 13, "13+ (PG-13)"), (Some 16, "16+ (TV-14, 16)"), (Some 18, "Everything")]
+pub def FamilyPanel user_id:i64 role:Role name:String -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[FamilyRules] = None
+  mut rules = leptos.RwSignal.new opt_val
+  mut vec_val: Array[String] = []
+  mut genres = leptos.RwSignal.new vec_val
+  mut vec_val_2: Array[UserRow] = []
+  mut people = leptos.RwSignal.new vec_val_2
+  mut vec_val_3: Array[Grant] = []
+  mut grants = leptos.RwSignal.new vec_val_3
+  mut opt_val_2: Option[Array[PlayRecord]] = None
+  mut activity = leptos.RwSignal.new opt_val_2
+  mut kid = role == Role.Kid
+  helper = fn ()
+    task = fn ()
+      match api.family_rules user_id
+        Ok(mut r) ->
+          rules.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      if (kid and true)
+        if let Ok(mut r) = (Request.get "/api/library/genres").send
+          if let Ok(mut g) = (r.json).map (fn (_ja) = (_ja.items).map (fn (_ji) = _ji.str_or ""))
+            genres.set g
+        if let Ok(mut u) = api.users
+          people.set u
+        if let Ok(mut g) = api.grants user_id
+          grants.set g
+        if let Ok(mut a) = api.activity user_id
+          activity.set (Some a)
+          ()
+        else
+          ()
+      else
+        ()
+    spawn task
+    ()
+  do
+    task_2 = fn ()
+      match api.family_rules user_id
+        Ok(mut r) ->
+          rules.set (Some r)
+        Err(mut e) ->
+          ctx.r_fail e
+      if (kid and true)
+        if let Ok(mut r) = (Request.get "/api/library/genres").send
+          if let Ok(mut g) = (r.json).map (fn (_ja) = (_ja.items).map (fn (_ji) = _ji.str_or ""))
+            genres.set g
+        if let Ok(mut u) = api.users
+          people.set u
+        if let Ok(mut g) = api.grants user_id
+          grants.set g
+        if let Ok(mut a) = api.activity user_id
+          activity.set (Some a)
+          ()
+        else
+          ()
+      else
+        ()
+    spawn task_2
+    ()
+  helper_2 = fn ()
+    let Some(mut r) = rules.get_untracked else
+      return ()
+    task_3 = fn ()
+      match api.save_family_rules user_id r
+        Ok(mut r) ->
+          rules.set (Some r)
+          ctx.say "Saved." true
+          ()
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+    ()
+  mut save = helper_2
+  helper_3 = fn (f:fn (inout FamilyRules) -> ())
+    rules.update fn (inout r)
+      if let Some(mut r) = r
+        f r
+  helper_4 = fn (g:String, blocked:bool)
+    helper_5 = fn (r)
+      mut list = if (blocked) == true then r.blocked_genres else r.allowed_genres
+      if let Some(mut i) = list.position (fn (x) = x == g)
+        list.remove i
+        ()
+      else
+        list.push g
+        ()
+    do
+      mut f: fn (inout FamilyRules) -> () = helper_5
+      rules.update fn (inout r)
+        if let Some(mut r) = r
+          f r
+  helper_6 = fn (day:String, i:i64)
+    fn ()
+      call_res = rules.get.and_then fn (r)
+        (r.hours.get day).and_then (fn (w) = w.get i)
+      call_res ?? ui.El.default_val
+  helper_7 = fn (day:String, on:bool)
+    helper_8 = fn (r_in)
+      mut r = r_in
+      if (on and true)
+        r.hours.insert day [if (day == "weekday") == true then "07:00" else "08:00", if (day == "weekday") == true then "20:00" else "21:00"]
+        ()
+      else
+        r.hours.remove day
+        ()
+    do
+      mut f: fn (inout FamilyRules) -> () = helper_8
+      rules.update fn (inout r)
+        if let Some(mut r) = r
+          f r
+  helper_9 = fn (day:String, i:i64, v:String)
+    helper_10 = fn (r)
+      if let Some(mut w) = r.hours.get_mut day
+        if w.length == 2
+          w[i] = v
+          ()
+        else
+          ()
+      else
+        ()
+    do
+      mut f: fn (inout FamilyRules) -> () = helper_10
+      rules.update fn (inout r)
+        if let Some(mut r) = r
+          f r
+  call_res_2 = rules.get.map fn (r)
+    helper_11 = fn ()
+      _on_change44 = fn (ev)
+        mut v = event_target_value ev
+        helper_12 = fn (r_in)
+          mut r = r_in
+          parsed = v.parse[i64]
+          r.max_age = (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_12
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      _on_change49 = fn (ev)
+        mut c = event_target_checked ev
+        helper_13 = fn (r_in)
+          mut r = r_in
+          r.allow_unrated = c
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_13
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      _on_change53 = fn (ev)
+        mut c = event_target_checked ev
+        helper_14 = fn (r_in)
+          mut r = r_in
+          r.show_locked = c
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_14
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      call_res_3 = genres.get.map fn (g)
+        mut g2 = g
+        mut g3 = g
+        _on_click57 = fn (_)
+          do
+            mut g: String = g3
+            mut blocked: bool = true
+            helper_15 = fn (r)
+              mut list = if (blocked) == true then r.blocked_genres else r.allowed_genres
+              if let Some(mut i) = list.position (fn (x) = x == g)
+                list.remove i
+                ()
+              else
+                list.push g
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_15
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        ui.Button text="$g" action="button:click"
+      call_res_4 = genres.get.map fn (g)
+        mut g2 = g
+        mut g3 = g
+        _on_click64 = fn (_)
+          do
+            mut g: String = g3
+            mut blocked: bool = false
+            helper_16 = fn (r)
+              mut list = if (blocked) == true then r.blocked_genres else r.allowed_genres
+              if let Some(mut i) = list.position (fn (x) = x == g)
+                list.remove i
+                ()
+              else
+                list.push g
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_16
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        ui.Button text="$g" action="button:click"
+      _on_change71 = fn (ev)
+        mut v = event_target_value ev
+        helper_17 = fn (r_in)
+          mut r = r_in
+          parsed_2 = v.parse[i64]
+          r.inherit_from = (if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").ok
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_17
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      call_res_5 = [("weekday", "School days"), ("weekend", "Weekends")].map fn ((mut day, mut label))
+        _on_change76 = fn (ev)
+          do
+            mut day: String = day
+            mut on: bool = event_target_checked ev
+            helper_18 = fn (r_in)
+              mut r = r_in
+              if (on and true)
+                r.hours.insert day [if (day == "weekday") == true then "07:00" else "08:00", if (day == "weekday") == true then "20:00" else "21:00"]
+                ()
+              else
+                r.hours.remove day
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_18
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        helper_19 = fn ()
+          _on_change81 = fn (ev)
+            do
+              mut day: String = day
+              mut i: i64 = 0
+              mut v: String = event_target_value ev
+              helper_20 = fn (r)
+                if let Some(mut w) = r.hours.get_mut day
+                  if w.length == 2
+                    w[i] = v
+                    ()
+                  else
+                    ()
+                else
+                  ()
+              do
+                mut f: fn (inout FamilyRules) -> () = helper_20
+                rules.update fn (inout r)
+                  if let Some(mut r) = r
+                    f r
+          arg_val = do
+            mut day: String = day
+            mut i: i64 = 0
+            fn ()
+              call_res_6 = rules.get.and_then fn (r)
+                (r.hours.get day).and_then (fn (w) = w.get i)
+              call_res_6 ?? ui.El.default_val
+          _on_change89 = fn (ev)
+            do
+              mut day: String = day
+              mut i: i64 = 1
+              mut v: String = event_target_value ev
+              helper_21 = fn (r)
+                if let Some(mut w) = r.hours.get_mut day
+                  if w.length == 2
+                    w[i] = v
+                    ()
+                  else
+                    ()
+                else
+                  ()
+              do
+                mut f: fn (inout FamilyRules) -> () = helper_21
+                rules.update fn (inout r)
+                  if let Some(mut r) = r
+                    f r
+          arg_val_2 = do
+            mut day: String = day
+            mut i: i64 = 1
+            fn ()
+              call_res_7 = rules.get.and_then fn (r)
+                (r.hours.get day).and_then (fn (w) = w.get i)
+              call_res_7 ?? ui.El.default_val
+          ui.Column children=[ui.TextField text=arg_val action="input:change", ui.Label text="to", ui.TextField text=arg_val_2 action="input:change"]
+        _on_change98 = fn (ev)
+          do
+            mut day: String = day
+            mut i: i64 = 0
+            mut v: String = event_target_value ev
+            helper_22 = fn (r)
+              if let Some(mut w) = r.hours.get_mut day
+                if w.length == 2
+                  w[i] = v
+                  ()
+                else
+                  ()
+              else
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_22
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        arg_val_3 = do
+          mut day: String = day
+          mut i: i64 = 0
+          fn ()
+            call_res_8 = rules.get.and_then fn (r)
+              (r.hours.get day).and_then (fn (w) = w.get i)
+            call_res_8 ?? ui.El.default_val
+        _on_change106 = fn (ev)
+          do
+            mut day: String = day
+            mut i: i64 = 1
+            mut v: String = event_target_value ev
+            helper_23 = fn (r)
+              if let Some(mut w) = r.hours.get_mut day
+                if w.length == 2
+                  w[i] = v
+                  ()
+                else
+                  ()
+              else
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_23
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        arg_val_4 = do
+          mut day: String = day
+          mut i: i64 = 1
+          fn ()
+            call_res_9 = rules.get.and_then fn (r)
+              (r.hours.get day).and_then (fn (w) = w.get i)
+            call_res_9 ?? ui.El.default_val
+        val = if ((rules.get.is_some_and (fn (r) = r.hours.contains_key day))) == true then Some (ui.Column children=[ui.TextField text=arg_val_3 action="input:change", ui.Label text="to", ui.TextField text=arg_val_4 action="input:change"]) else None
+        val_2 = if ((not (rules.get.is_some_and (fn (r) = r.hours.contains_key day)))) == true then Some (ui.Label text="any time") else None
+        ui.Row children=[ui.Row children=[ui.CheckBox checked=(rules.get.is_some_and (fn (r) = r.hours.contains_key day)) action="input:change", ui.Label text="$label"], ui.Label text="$val", ui.Label text="$val_2"]
+      ui.Column children=[ui.Label text="What $name can watch without asking" size=15 bold=true, ui.ComboBox action="select:change", ui.Label text="Anything else needs a request you approve. Ratings from the US and Europe are put on one age scale.", ui.Row children=[ui.CheckBox checked=r.allow_unrated action="input:change", ui.Label text="Allow titles with no rating"], ui.Row children=[ui.CheckBox checked=r.show_locked action="input:change", ui.Label text="Show other titles locked, with a Request button (off: hide them)"], ui.Label text="Never these genres" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_3"], ui.Label text="Only these genres (none picked = any)" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_4"], ui.Label text="Also allowed" size=15 bold=true, ui.ComboBox action="select:change", ui.Label text="Viewing hours" size=15 bold=true, ui.Label text="$call_res_5"]
+    _on_change118 = fn (ev)
+      mut v = event_target_value ev
+      helper_24 = fn (r_in)
+        mut r = r_in
+        parsed_3 = v.parse[i64]
+        r.max_age = (if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_24
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_change123 = fn (ev)
+      mut c = event_target_checked ev
+      helper_25 = fn (r_in)
+        mut r = r_in
+        r.allow_unrated = c
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_25
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_change127 = fn (ev)
+      mut c = event_target_checked ev
+      helper_26 = fn (r_in)
+        mut r = r_in
+        r.show_locked = c
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_26
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    call_res_10 = genres.get.map fn (g)
+      mut g2 = g
+      mut g3 = g
+      _on_click131 = fn (_)
+        do
+          mut g: String = g3
+          mut blocked: bool = true
+          helper_27 = fn (r)
+            mut list = if (blocked) == true then r.blocked_genres else r.allowed_genres
+            if let Some(mut i) = list.position (fn (x) = x == g)
+              list.remove i
+              ()
+            else
+              list.push g
+              ()
+          do
+            mut f: fn (inout FamilyRules) -> () = helper_27
+            rules.update fn (inout r)
+              if let Some(mut r) = r
+                f r
+      ui.Button text="$g" action="button:click"
+    call_res_11 = genres.get.map fn (g)
+      mut g2 = g
+      mut g3 = g
+      _on_click138 = fn (_)
+        do
+          mut g: String = g3
+          mut blocked: bool = false
+          helper_28 = fn (r)
+            mut list = if (blocked) == true then r.blocked_genres else r.allowed_genres
+            if let Some(mut i) = list.position (fn (x) = x == g)
+              list.remove i
+              ()
+            else
+              list.push g
+              ()
+          do
+            mut f: fn (inout FamilyRules) -> () = helper_28
+            rules.update fn (inout r)
+              if let Some(mut r) = r
+                f r
+      ui.Button text="$g" action="button:click"
+    _on_change145 = fn (ev)
+      mut v = event_target_value ev
+      helper_29 = fn (r_in)
+        mut r = r_in
+        parsed_4 = v.parse[i64]
+        r.inherit_from = (if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_29
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    call_res_12 = [("weekday", "School days"), ("weekend", "Weekends")].map fn ((mut day, mut label))
+      _on_change150 = fn (ev)
+        do
+          mut day: String = day
+          mut on: bool = event_target_checked ev
+          helper_30 = fn (r_in)
+            mut r = r_in
+            if (on and true)
+              r.hours.insert day [if (day == "weekday") == true then "07:00" else "08:00", if (day == "weekday") == true then "20:00" else "21:00"]
+              ()
+            else
+              r.hours.remove day
+              ()
+          do
+            mut f: fn (inout FamilyRules) -> () = helper_30
+            rules.update fn (inout r)
+              if let Some(mut r) = r
+                f r
+      helper_31 = fn ()
+        _on_change155 = fn (ev)
+          do
+            mut day: String = day
+            mut i: i64 = 0
+            mut v: String = event_target_value ev
+            helper_32 = fn (r)
+              if let Some(mut w) = r.hours.get_mut day
+                if w.length == 2
+                  w[i] = v
+                  ()
+                else
+                  ()
+              else
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_32
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        arg_val_5 = do
+          mut day: String = day
+          mut i: i64 = 0
+          fn ()
+            call_res_13 = rules.get.and_then fn (r)
+              (r.hours.get day).and_then (fn (w) = w.get i)
+            call_res_13 ?? ui.El.default_val
+        _on_change163 = fn (ev)
+          do
+            mut day: String = day
+            mut i: i64 = 1
+            mut v: String = event_target_value ev
+            helper_33 = fn (r)
+              if let Some(mut w) = r.hours.get_mut day
+                if w.length == 2
+                  w[i] = v
+                  ()
+                else
+                  ()
+              else
+                ()
+            do
+              mut f: fn (inout FamilyRules) -> () = helper_33
+              rules.update fn (inout r)
+                if let Some(mut r) = r
+                  f r
+        arg_val_6 = do
+          mut day: String = day
+          mut i: i64 = 1
+          fn ()
+            call_res_14 = rules.get.and_then fn (r)
+              (r.hours.get day).and_then (fn (w) = w.get i)
+            call_res_14 ?? ui.El.default_val
+        ui.Column children=[ui.TextField text=arg_val_5 action="input:change", ui.Label text="to", ui.TextField text=arg_val_6 action="input:change"]
+      _on_change172 = fn (ev)
+        do
+          mut day: String = day
+          mut i: i64 = 0
+          mut v: String = event_target_value ev
+          helper_34 = fn (r)
+            if let Some(mut w) = r.hours.get_mut day
+              if w.length == 2
+                w[i] = v
+                ()
+              else
+                ()
+            else
+              ()
+          do
+            mut f: fn (inout FamilyRules) -> () = helper_34
+            rules.update fn (inout r)
+              if let Some(mut r) = r
+                f r
+      arg_val_7 = do
+        mut day: String = day
+        mut i: i64 = 0
+        fn ()
+          call_res_15 = rules.get.and_then fn (r)
+            (r.hours.get day).and_then (fn (w) = w.get i)
+          call_res_15 ?? ui.El.default_val
+      _on_change180 = fn (ev)
+        do
+          mut day: String = day
+          mut i: i64 = 1
+          mut v: String = event_target_value ev
+          helper_35 = fn (r)
+            if let Some(mut w) = r.hours.get_mut day
+              if w.length == 2
+                w[i] = v
+                ()
+              else
+                ()
+            else
+              ()
+          do
+            mut f: fn (inout FamilyRules) -> () = helper_35
+            rules.update fn (inout r)
+              if let Some(mut r) = r
+                f r
+      arg_val_8 = do
+        mut day: String = day
+        mut i: i64 = 1
+        fn ()
+          call_res_16 = rules.get.and_then fn (r)
+            (r.hours.get day).and_then (fn (w) = w.get i)
+          call_res_16 ?? ui.El.default_val
+      val_3 = if ((rules.get.is_some_and (fn (r) = r.hours.contains_key day))) == true then Some (ui.Column children=[ui.TextField text=arg_val_7 action="input:change", ui.Label text="to", ui.TextField text=arg_val_8 action="input:change"]) else None
+      val_4 = if ((not (rules.get.is_some_and (fn (r) = r.hours.contains_key day)))) == true then Some (ui.Label text="any time") else None
+      ui.Row children=[ui.Row children=[ui.CheckBox checked=(rules.get.is_some_and (fn (r) = r.hours.contains_key day)) action="input:change", ui.Label text="$label"], ui.Label text="$val_3", ui.Label text="$val_4"]
+    val_5 = if (kid) == true then Some (ui.Column children=[ui.Label text="What $name can watch without asking" size=15 bold=true, ui.ComboBox action="select:change", ui.Label text="Anything else needs a request you approve. Ratings from the US and Europe are put on one age scale.", ui.Row children=[ui.CheckBox checked=r.allow_unrated action="input:change", ui.Label text="Allow titles with no rating"], ui.Row children=[ui.CheckBox checked=r.show_locked action="input:change", ui.Label text="Show other titles locked, with a Request button (off: hide them)"], ui.Label text="Never these genres" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_10"], ui.Label text="Only these genres (none picked = any)" size=15 bold=true, ui.Column children=[ui.Label text="$call_res_11"], ui.Label text="Also allowed" size=15 bold=true, ui.ComboBox action="select:change", ui.Label text="Viewing hours" size=15 bold=true, ui.Label text="$call_res_12"]) else None
+    _on_input192 = fn (ev)
+      mut v = event_target_value ev
+      helper_36 = fn (r_in)
+        mut r = r_in
+        parsed_5 = v.parse[i64]
+        r.weekly_requests = (if (parsed_5.is_some) == true then Ok (parsed_5.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_36
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_input197 = fn (ev)
+      mut v = event_target_value ev
+      helper_37 = fn (r_in)
+        mut r = r_in
+        parsed_6 = v.parse[i64]
+        r.movie_limit = (if (parsed_6.is_some) == true then Ok (parsed_6.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_37
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_input202 = fn (ev)
+      mut v = event_target_value ev
+      helper_38 = fn (r_in)
+        mut r = r_in
+        parsed_7 = v.parse[i64]
+        r.season_limit = (if (parsed_7.is_some) == true then Ok (parsed_7.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_38
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_input207 = fn (ev)
+      mut v = event_target_value ev
+      helper_39 = fn (r_in)
+        mut r = r_in
+        parsed_8 = v.parse[i64]
+        r.quota_days = (if (parsed_8.is_some) == true then Ok (parsed_8.unwrap) else Err "parse error").ok
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_39
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    helper_40 = fn ()
+      _on_change212 = fn (ev)
+        mut c = event_target_checked ev
+        helper_41 = fn (r_in)
+          mut r = r_in
+          r.auto_approve = c
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_41
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      _on_change216 = fn (ev)
+        mut c = event_target_checked ev
+        helper_42 = fn (r_in)
+          mut r = r_in
+          r.can_approve = c
+        do
+          mut f: fn (inout FamilyRules) -> () = helper_42
+          rules.update fn (inout r)
+            if let Some(mut r) = r
+              f r
+        ()
+      ui.Column children=[ui.Row children=[ui.CheckBox checked=r.auto_approve action="input:change", ui.Label text="Their requests go through without waiting for me"], ui.Row children=[ui.CheckBox checked=r.can_approve action="input:change", ui.Label text="They can approve the kids' requests too"]]
+    _on_change221 = fn (ev)
+      mut c = event_target_checked ev
+      helper_43 = fn (r_in)
+        mut r = r_in
+        r.auto_approve = c
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_43
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    _on_change225 = fn (ev)
+      mut c = event_target_checked ev
+      helper_44 = fn (r_in)
+        mut r = r_in
+        r.can_approve = c
+      do
+        mut f: fn (inout FamilyRules) -> () = helper_44
+        rules.update fn (inout r)
+          if let Some(mut r) = r
+            f r
+      ()
+    val_6 = if ((role == Role.Adult)) == true then Some (ui.Column children=[ui.Row children=[ui.CheckBox checked=r.auto_approve action="input:change", ui.Label text="Their requests go through without waiting for me"], ui.Row children=[ui.CheckBox checked=r.can_approve action="input:change", ui.Label text="They can approve the kids' requests too"]]) else None
+    _on_click230 = fn (_) = save ()
+    ui.Column children=[ui.Label text="$val_5", ui.Label text="Requests per week" size=15 bold=true, ui.TextField text=((r.weekly_requests.map (fn (n) = "$n")) ?? "") placeholder="No limit" action="input:input", ui.Label text="Request limits" size=15 bold=true, ui.Row children=[ui.Row children=[ui.Label text="Movies", ui.TextField text=((r.movie_limit.map (fn (n) = "$n")) ?? "") placeholder="Default" action="input:input"], ui.Row children=[ui.Label text="Seasons", ui.TextField text=((r.season_limit.map (fn (n) = "$n")) ?? "") placeholder="Default" action="input:input"], ui.Row children=[ui.Label text="Every", ui.TextField text=((r.quota_days.map (fn (n) = "$n")) ?? "") placeholder="7" action="input:input", ui.Label text=" days"]], ui.Label text="Empty uses the defaults in Settings › Requests.", ui.Label text="$val_6", ui.Row children=[ui.Button text="Save rules" primary=true action="button:click"]]
+  helper_45 = fn ()
+    block_val = do
+      mut g = grants.get
+      if g.is_empty
+        (ui.Label text="Nothing yet.").into_any
+      else
+        call_res_17 = g.map fn (g)
+          mut id = g.id
+          val_7 = g.title
+          val_8 = g.season.map (fn (s) = " · season $s")
+          val_9 = if (g.user_id.is_none) == true then Some " · every kid" else None
+          val_10 = g.until.map (fn (u) = " · until ${lib.when u}")
+          _on_click236 = fn (_)
+            task_4 = fn ()
+              if (api.remove_grant id).is_ok
+                if let Ok(mut g) = api.grants user_id
+                  grants.set g
+                else
+                  ()
+              else
+                ()
+            spawn task_4
+          ui.Column children=[ui.Label text=("$val_7" + "$val_8" + "$val_9" + "$val_10"), ui.Button text="Remove" action="button:click"]
+        (ui.Column children=[ui.Label text="$call_res_17"]).into_any
+    match_val = match activity.get
+      None -> (ui.Label text="Loading\u{2026}").into_any
+      Some(mut a) if a.is_empty -> (ui.Label text="Nothing yet.").into_any
+      Some(mut a) ->
+        call_res_18 = (a.take 50).map fn (p)
+          val_11 = p.episode.map (fn (e) = ui.Label text=" · $e")
+          ui.Column children=[ui.Label text="${p.poster.map (fn (i) = ui.Image path=(img i 100))}", ui.Label text=("$val_11")]
+        (ui.Column children=[ui.Label text="$call_res_18"]).into_any
+    ui.Column children=[ui.Label text="Approved for them" size=15 bold=true, ui.Label text="$block_val", ui.Label text="What they watched" size=15 bold=true, ui.Label text="$match_val"]
+  block_val_2 = do
+    mut g = grants.get
+    if g.is_empty
+      (ui.Label text="Nothing yet.").into_any
+    else
+      call_res_19 = g.map fn (g)
+        mut id = g.id
+        val_12 = g.title
+        val_13 = g.season.map (fn (s) = " · season $s")
+        val_14 = if (g.user_id.is_none) == true then Some " · every kid" else None
+        val_15 = g.until.map (fn (u) = " · until ${lib.when u}")
+        _on_click252 = fn (_)
+          task_5 = fn ()
+            if (api.remove_grant id).is_ok
+              if let Ok(mut g) = api.grants user_id
+                grants.set g
+              else
+                ()
+            else
+              ()
+          spawn task_5
+        ui.Column children=[ui.Label text=("$val_12" + "$val_13" + "$val_14" + "$val_15"), ui.Button text="Remove" action="button:click"]
+      (ui.Column children=[ui.Label text="$call_res_19"]).into_any
+  match_val_2 = match activity.get
+    None -> (ui.Label text="Loading\u{2026}").into_any
+    Some(mut a) if a.is_empty -> (ui.Label text="Nothing yet.").into_any
+    Some(mut a) ->
+      call_res_20 = (a.take 50).map fn (p)
+        val_16 = p.episode.map (fn (e) = ui.Label text=" · $e")
+        ui.Column children=[ui.Label text="${p.poster.map (fn (i) = ui.Image path=(img i 100))}", ui.Label text=("$val_16")]
+      (ui.Column children=[ui.Label text="$call_res_20"]).into_any
+  val_17 = if (kid) == true then Some (ui.Column children=[ui.Label text="Approved for them" size=15 bold=true, ui.Label text="$block_val_2", ui.Label text="What they watched" size=15 bold=true, ui.Label text="$match_val_2"]) else None
+  ui.Column children=[ui.Label text="$call_res_2", ui.Label text="$val_17"]
+
+## Turn on notifications for this device (requests, answers, "ready to watch").
+pub def NotificationsCard -> ui.El
+  mut ctx = ctx
+  mut support = push_support
+  mut on = leptos.RwSignal.new false
+  task = fn ()
+    on.set (push_enabled.as_bool ?? false)
+    ()
+  spawn task
+  helper = fn (_)
+    task_2 = fn ()
+      mut key = match api.push_key
+        Ok(mut k) ->
+          k
+        Err(mut e) ->
+          return ctx.r_fail e
+      match enable_push key
+        Ok(mut sub) ->
+          match api.push_subscribe (with_label (sub.as_string ?? ""))
+            Ok(()) ->
+              on.set true
+              ctx.say "Notifications are on for this device." true
+              ()
+            Err(e) -> ctx.r_fail e
+            _ -> panic "non-exhaustive match"
+        Err(mut e) ->
+          call_res = e.as_string.or_else fn ()
+            (js_sys.Reflect.get e "message").ok.and_then (fn (m) = m.as_string)
+          ctx.say (call_res ?? "Couldn't turn notifications on.") false
+    spawn task_2
+    ()
+  mut enable = helper
+  helper_2 = fn (_)
+    task_3 = fn ()
+      match api.push_test
+        Ok(mut n) ->
+          ctx.say (if (n > 0) == true then "Sent to $n device(s)." else "No device got it: turn notifications on first.") (n > 0)
+        Err(mut e) ->
+          ctx.r_fail e
+    spawn task_3
+    ()
+  mut test = helper_2
+  match_val = match support
+    "ok" ->
+      _on_click278 = enable
+      _on_click279 = test
+      (ui.Row children=[ui.Button text=(if (on.get) == true then "On (turn on again)" else "Turn on") primary=true action="button:click", ui.Button text="Send a test" action="button:click"]).into_any
+    "install" -> (ui.Label text="On iPhone and iPad: tap Share › Add to Home Screen, open Matinee from there, then turn notifications on here.").into_any
+    "insecure" -> (ui.Label text="Notifications need the https:// address.").into_any
+    _ -> (ui.Label text="This browser can't show notifications.").into_any
+  ui.Column children=[ui.Label text="Notifications on this device" size=15 bold=true, ui.Label text=(if (ctx.is_kid) == true then "Get a message when a grown-up answers your request." else "Get requests on your phone with Approve and Deny buttons, and a message when something you asked for is ready."), NotifyPrefsEditor, ui.Label text="$match_val"]
+
+pub def with_label sub:String -> String
+  mut v: json.Json = (json.try_parse sub) ?? json.Json.Null
+  v["label"] = device_label
+  "$v"
+
+## Which events to be told about, and this person's devices.
+pub def NotifyPrefsEditor -> ui.El
+  mut ctx = ctx
+  mut opt_val: Option[Array[String]] = None
+  mut prefs = leptos.RwSignal.new opt_val
+  mut vec_val: Array[PushDevice] = []
+  mut devices = leptos.RwSignal.new vec_val
+  helper = fn ()
+    task = fn ()
+      if let Ok(mut p) = api.notify_prefs
+        prefs.set (Some p.events)
+      if let Ok(mut d) = api.push_devices
+        devices.set d
+        ()
+      else
+        ()
+    spawn task
+  do
+    task_2 = fn ()
+      if let Ok(mut p) = api.notify_prefs
+        prefs.set (Some p.events)
+      if let Ok(mut d) = api.push_devices
+        devices.set d
+        ()
+      else
+        ()
+    spawn task_2
+  helper_2 = fn (e:String)
+    mut list = prefs.get_untracked ?? ""
+    if let Some(mut i) = list.position (fn (x) = x == e)
+      list.remove i
+    else
+      list.push e
+    prefs.set (Some list)
+    task_3 = fn ()
+      if let Err(mut err) = api.save_notify_prefs (NotifyPrefs { events: list })
+        ctx.r_fail err
+        ()
+      else
+        ()
+    spawn task_3
+    ()
+  mut kid = ctx.is_kid
+  call_res = prefs.get.map fn (p)
+    call_res_2 = (NOTIFY_EVENTS.filter (fn (pair) = (not kid) or (((not (pair.0.contains "pending")) and (not (pair.0.contains "failed"))) and (pair.0 != "issue_created")))).map fn (pair)
+      mut k = pair.0
+      mut label = pair.1
+      mut on = p.contains "$k"
+      _on_change295 = fn (_)
+        do
+          mut e: String = k
+          mut list = prefs.get_untracked ?? ""
+          if let Some(mut i) = list.position (fn (x) = x == e)
+            list.remove i
+          else
+            list.push e
+          prefs.set (Some list)
+          task_4 = fn ()
+            if let Err(mut err) = api.save_notify_prefs (NotifyPrefs { events: list })
+              ctx.r_fail err
+              ()
+            else
+              ()
+          spawn task_4
+          ()
+      ui.Row children=[ui.CheckBox checked=on action="input:change", ui.Label text="$label"]
+    ui.Column children=[ui.Column children=[ui.Label text="What to be told about"], ui.Label text="$call_res_2"]
+  helper_3 = fn ()
+    val = "Devices getting notifications (${devices.get.length})"
+    call_res_3 = devices.get.map fn (d)
+      mut id = d.id
+      val_2 = d.label
+      _on_click304 = fn (_)
+        task_5 = fn ()
+          if (api.remove_push_device id).is_ok
+            do
+              task_6 = fn ()
+                if let Ok(mut p) = api.notify_prefs
+                  prefs.set (Some p.events)
+                if let Ok(mut d) = api.push_devices
+                  devices.set d
+                  ()
+                else
+                  ()
+              spawn task_6
+          else
+            ()
+        spawn task_5
+      ui.Column children=[ui.Label text=("$val_2"), ui.Button text="Remove" action="button:click"]
+    ui.Column children=[ui.Column children=[ui.Label text="$val"], ui.Column children=[ui.Label text="$call_res_3"]]
+  val_3 = "Devices getting notifications (${devices.get.length})"
+  call_res_4 = devices.get.map fn (d)
+    mut id = d.id
+    val_4 = d.label
+    _on_click314 = fn (_)
+      task_7 = fn ()
+        if (api.remove_push_device id).is_ok
+          do
+            task_8 = fn ()
+              if let Ok(mut p) = api.notify_prefs
+                prefs.set (Some p.events)
+              if let Ok(mut d) = api.push_devices
+                devices.set d
+                ()
+              else
+                ()
+            spawn task_8
+        else
+          ()
+      spawn task_7
+    ui.Column children=[ui.Label text=("$val_4"), ui.Button text="Remove" action="button:click"]
+  val_5 = if ((not devices.get.is_empty)) == true then Some (ui.Column children=[ui.Column children=[ui.Label text="$val_3"], ui.Column children=[ui.Label text="$call_res_4"]]) else None
+  ui.Column children=[ui.Label text="$call_res", ui.Label text="$val_5"]
