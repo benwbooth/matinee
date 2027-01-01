@@ -1,4 +1,6 @@
 ## Auto-ported from debrid.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import net
+import os
 import json
 import fs
 import env
@@ -86,20 +88,20 @@ pub def deleted arg:State[S] arg_2:Form[Dict[String, String]] -> Json[json.Json]
 @test
 pub def test_premiumize_download_end_to_end -> ()
   mut fake: S = Arc.default_val
-  mut listener = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+  listener = (net.TcpListener.bind "127.0.0.1:0").unwrap
   mut base = "http://${listener.local_addr.unwrap}"
   fake.get.base = base
   call_res = get fn ()
     "MZ!!"
   call_res_2 = get fn ()
     "nfo"
-  mut mock = (((((((((Router.new.route "/cache/check" (get cache)).route "/transfer/create" (post create)).route "/transfer/list" (get list)).route "/folder/list" (get folder)).route "/transfer/delete" (post deleted)).route "/folder/delete" (post deleted)).route "/dl/video" (get video)).route "/dl/exe" call_res).route "/dl/nfo" call_res_2).with_state fake
+  mock = (((((((((Router.new.route "/cache/check" (get cache)).route "/transfer/create" (post create)).route "/transfer/list" (get list)).route "/folder/list" (get folder)).route "/transfer/delete" (post deleted)).route "/folder/delete" (post deleted)).route "/dl/video" (get video)).route "/dl/exe" call_res).route "/dl/nfo" call_res_2).with_state fake
   spawn (fn () = (axum.serve listener mock).unwrap)
   env.set_var "MATINEE_PREMIUMIZE_URL" base
   env.set_var "MATINEE_DEBRID_TICK_MS" "100"
   mut app = app
   mut owner = setup_owner app
-  mut dir = tempfile.tempdir.unwrap
+  mut dir = fs.TempDir.new.unwrap
   mut (s, _, _) = app.call "PATCH" "/api/settings" (Some owner) (Some (Dict { "premiumize.api_key": "test-key", "downloads.debrid_dir": dir.path.to_string_lossy, "downloads.debrid_cleanup_minutes": 0, "qbit.url": "http://127.0.0.1:9" }))
   assert_eq s StatusCode.OK
   matinee_server.debrid.Debrid.start app.state
@@ -114,7 +116,7 @@ pub def test_premiumize_download_end_to_end -> ()
     last = (listing["items"].as_array.unwrap.find (fn (i) = i["source"] == "premiumize")) ?? json.null_val
     if (last["state"] == "Completed") and (not fake.get.deleted.is_empty)
       break
-    tokio.time.sleep 100
+    os.sleep_ms 100
   assert_eq last["state"] "Completed"
   mut base_dir = (dir.path.join "tv").join "Some.Show.S01E01"
   assert_eq (fs.read (base_dir.join "Some.Show.S01E01.mkv")).unwrap VIDEO

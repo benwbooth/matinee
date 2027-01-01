@@ -1,4 +1,5 @@
 ## Auto-ported from acquire.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import net
 import json
 import fs
 import path
@@ -38,7 +39,7 @@ pub def test_imports_like_sonarr_and_radarr -> ()
   mut app = app
   mut state = app.state
   (store.seed state).unwrap
-  mut root = tempfile.tempdir.unwrap
+  mut root = fs.TempDir.new.unwrap
   mut lib = root.path.join "Media/TV/Star Trek - Voyager"
   mut dl = root.path.join "Downloads"
   mut show = title state "series" "Star Trek: Voyager" 1995 lib
@@ -128,7 +129,7 @@ pub def test_sports_parts_like_sportarr -> ()
   mut app = app
   mut state = app.state
   (store.seed state).unwrap
-  mut root = tempfile.tempdir.unwrap
+  mut root = fs.TempDir.new.unwrap
   mut lib = root.path.join "Media/Sports/UFC"
   mut dl = root.path.join "Downloads"
   mut ufc = title state "sports" "UFC" 1993 lib
@@ -159,7 +160,7 @@ test "sports_parts_like_sportarr"
 
 @test
 pub def test_takes_over_from_radarr -> ()
-  mut media = tempfile.tempdir.unwrap
+  mut media = fs.TempDir.new.unwrap
   mut busy = sync.AtomicUsize.new 1
   mut b2 = busy
   call_res = get fn ()
@@ -171,8 +172,8 @@ pub def test_takes_over_from_radarr -> ()
     Json (Dict { "records": [Dict { "movieId": 3, "sourceTitle": "A.Film.2024.1080p.WEB-DL-BAD", "date": "2026-11-01T00:00:00Z", "message": "stalled" }] })
   call_res_4 = get fn ()
     Json (Dict { "records": [Dict { "eventType": "grabbed", "sourceTitle": "A.Film.2024.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "movieId": 3 }] })
-  mut radarr = (((Router.new.route "/api/v3/movie" call_res).route "/api/v3/queue" call_res_2).route "/api/v3/blocklist" call_res_3).route "/api/v3/history" call_res_4
-  mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+  radarr = (((Router.new.route "/api/v3/movie" call_res).route "/api/v3/queue" call_res_2).route "/api/v3/blocklist" call_res_3).route "/api/v3/history" call_res_4
+  l = (net.TcpListener.bind "127.0.0.1:0").unwrap
   mut url = "http://${l.local_addr.unwrap}"
   spawn (fn () = (axum.serve l radarr).unwrap)
   mut config = media.path.join "config.xml"
@@ -205,7 +206,7 @@ test "takes_over_from_radarr"
 
 @test
 pub def test_takes_over_from_sonarr -> ()
-  mut media = tempfile.tempdir.unwrap
+  mut media = fs.TempDir.new.unwrap
   mut busy = sync.AtomicUsize.new 1
   mut b2 = busy
   arg_val = do
@@ -241,6 +242,7 @@ pub def test_takes_over_from_sonarr -> ()
     Json (Dict { "records": [Dict { "eventType": "downloadFolderImported", "sourceTitle": "A.Show.S01E01.2160p.WEB-DL-GOOD", "date": "2026-11-02T00:00:00Z", "seriesId": 7, "episodeId": 70 }] })
   mut sonarr = ((((Router.new.route "/api/v3/series" call_res).route "/api/v3/episode" call_res_2).route "/api/v3/queue" call_res_3).route "/api/v3/blocklist" call_res_4).route "/api/v3/history" call_res_5
   call_res_6 = get fn (pair:AxPath[i64])
+    tvdb = pair.inner
     mut e = fn (id:i64, s:i64, n:i64, name:String, air:String) = Dict { "tvdbId": id, "seasonNumber": s, "episodeNumber": n, "title": name, "airDate": air }
     match_val = match tvdb
       777 ->
@@ -299,19 +301,19 @@ pub def test_takes_over_from_sonarr -> ()
     Json match_val
   mut skyhook = Router.new.route "/v1/tvdb/shows/en/{tvdb}" call_res_6
   helper = fn (r:Router)
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut sonarr_url = do
-    mut r: Router = sonarr
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = sonarr
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut skyhook_url = do
-    mut r: Router = skyhook
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = skyhook
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
@@ -362,7 +364,7 @@ test "takes_over_from_sonarr"
 
 @test
 pub def test_takes_over_from_sportarr -> ()
-  mut media = tempfile.tempdir.unwrap
+  mut media = fs.TempDir.new.unwrap
   arg_val = do
     mut id: i64 = 10
     mut n: i64 = 1
@@ -393,6 +395,7 @@ pub def test_takes_over_from_sportarr -> ()
     Json (Dict { "blocklist": [Dict { "eventId": 11, "title": "UFC.Fight.Night.290.1080p-BAD", "message": "qBittorrent error", "blockedAt": "2026-08-03T03:12:46Z" }] })
   mut sportarr = ((((((Router.new.route "/api/v3/series" call_res).route "/api/v3/episode" call_res_2).route "/api/v3/queue" call_res_3).route "/api/v3/history" call_res_4).route "/api/leagues" call_res_5).route "/api/events" call_res_6).route "/api/blocklist" call_res_7
   call_res_8 = get fn (pair:AxPath[(String, i64)])
+    (league, season) = pair.inner
     assert_eq league "lg-000079"
     mut e = fn (id:String, name:String, date:String) = Dict { "idEvent": id, "strEvent": name, "dateEvent": date, "strTimestamp": "${date}T22:00:00+00:00", "strSeason": "${date[:4]}" }
     branch_val = do
@@ -430,19 +433,19 @@ pub def test_takes_over_from_sportarr -> ()
     Json (Dict { "data": Dict { "schedule": branch_val } })
   mut hub = Router.new.route "/api/v2/json/schedule/league/{league}/{season}" call_res_8
   helper = fn (r:Router)
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut sportarr_url = do
-    mut r: Router = sportarr
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = sportarr
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut hub_url = do
-    mut r: Router = hub
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = hub
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
@@ -480,10 +483,11 @@ test "takes_over_from_sportarr"
 @test
 pub def test_espn_fills_in_sports_events -> ()
   mut y = (trunc_i64 (datetime.Datelike.year datetime.Utc.now)) + 1
-  mut round = AtomicU8.new 0
+  mut round = sync.AtomicUsize.new 0
   mut r2 = round
   call_res = get fn (pair:AxPath[(String, i64)])
     mut r = r2.load 0
+    (_, season) = pair.inner
     if r == 2
       return StatusCode.INTERNAL_SERVER_ERROR.into_response
     mut list = []
@@ -509,19 +513,19 @@ pub def test_espn_fills_in_sports_events -> ()
     Json (Dict { "events": list })
   mut espn = Router.new.route "/apis/site/v2/sports/mma/ufc/scoreboard" call_res_2
   helper = fn (r:Router)
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut hub_url = do
-    mut r: Router = hub
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = hub
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url
   mut espn_url = do
-    mut r: Router = espn
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    r: Router = espn
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     mut url = "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
     url

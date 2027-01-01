@@ -1,4 +1,6 @@
 ## Auto-ported from subtitles.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import net
+import os
 import json
 import fs
 import path
@@ -22,7 +24,7 @@ pub def set state:AppState pairs:Array[(String, json.Json)] -> ()
 
 ## A fake add-on: answers with whatever `offers` holds; serves the files.
 pub def addon offers:Mutex[Array[json.Json]] asked:Mutex[Array[String]] -> String
-  mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+  l = (net.TcpListener.bind "127.0.0.1:0").unwrap
   mut base = "http://${l.local_addr.unwrap}"
   call_res = get fn (pair:AxPath[(String, String, String)])
     mut (o, a) = (offers, asked)
@@ -30,7 +32,7 @@ pub def addon offers:Mutex[Array[json.Json]] asked:Mutex[Array[String]] -> Strin
     Json (Dict { "subtitles": o.get })
   call_res_2 = get fn (pair:AxPath[String])
     SRT
-  mut r = (Router.new.route "/subtitles/{kind}/{id}/{extra}" call_res).route "/file/{name}" call_res_2
+  r = (Router.new.route "/subtitles/{kind}/{id}/{extra}" call_res).route "/file/{name}" call_res_2
   spawn (fn () = (axum.serve l r).unwrap)
   base
 
@@ -38,7 +40,7 @@ pub def addon offers:Mutex[Array[json.Json]] asked:Mutex[Array[String]] -> Strin
 pub def test_finds_saves_upgrades_and_blacklists -> ()
   mut app = app
   mut state = app.state
-  mut root = tempfile.tempdir.unwrap
+  mut root = fs.TempDir.new.unwrap
   mut show = root.path.join "Show"
   (fs.mkdir_p show).unwrap
   mut video = show.join "Show - S01E02 - Second WEBDL-1080p.mkv"
@@ -95,7 +97,7 @@ pub def test_finds_saves_upgrades_and_blacklists -> ()
     mut n: i64 = ((sqlx.query_scalar "SELECT COUNT(*) FROM subtitle_files WHERE language = 'eng'").fetch_one state.db).unwrap
     if n == 1
       break
-    tokio.time.sleep 50
+    os.sleep_ms 50
   mut pid: String = ((sqlx.query_scalar "SELECT provider_id FROM subtitle_files WHERE language = 'eng'").fetch_one state.db).unwrap
   assert_eq pid "2"
   mut (s, v, _) = app.call "GET" "/api/subtitles/title/$t" (Some owner) None

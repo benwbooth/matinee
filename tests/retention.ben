@@ -1,4 +1,5 @@
 ## Auto-ported from retention.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import net
 import json
 import fs
 import path
@@ -145,7 +146,7 @@ test "rules_match_the_janitor"
   test_rules_match_the_janitor
 
 ## One clean-up pass at a time in the whole program, so these tests take turns.
-pub static TURN: Mutex[()] = tokio.sync.Mutex.const_new ()
+pub static TURN: Mutex[()] = Mutex.new ()
 @derive(Default)
 pub struct Fake
   pub deleted: Array[(String, String)]
@@ -183,7 +184,7 @@ pub def servers played:Array[String] torrents:json.Json fake:Mutex[Fake] -> (Str
   mut qb = ((Router.new.route "/api/v2/auth/login" call_res_6).route "/api/v2/torrents/info" call_res_7).route "/api/v2/torrents/delete" call_res_8
   mut urls = []
   for r in [jf, qb]
-    mut l = (tokio.net.TcpListener.bind "127.0.0.1:0").unwrap
+    l = (net.TcpListener.bind "127.0.0.1:0").unwrap
     urls.push "http://${l.local_addr.unwrap}"
     spawn (fn () = (axum.serve l r).unwrap)
   (urls.remove 0, urls.remove 0)
@@ -212,7 +213,7 @@ pub def test_deletes_watched_files_and_their_downloads -> ()
   mut _turn = TURN.get
   mut app = app
   mut state = app.state
-  mut media = tempfile.tempdir.unwrap
+  mut media = fs.TempDir.new.unwrap
   mut m = media.path
   (fs.write_text (m.join ".matinee-media") "").unwrap
   mut show = m.join "Media/TV/Show"
@@ -278,7 +279,7 @@ pub def test_fails_closed -> ()
   mut _turn = TURN.get
   mut app = app
   mut state = app.state
-  mut dir = tempfile.tempdir.unwrap
+  mut dir = fs.TempDir.new.unwrap
   set state [("health.media_path", dir.path.to_string_lossy), ("cleanup.legacy_dir", "/nonexistent")]
   mut e = (retention.run state).unwrap_err
   assert ("$e".contains "isn't mounted")
@@ -295,7 +296,7 @@ test "fails_closed"
 pub def test_reads_the_old_apps -> ()
   mut app = app
   mut state = app.state
-  mut root = tempfile.tempdir.unwrap
+  mut root = fs.TempDir.new.unwrap
   mut legacy = root.path.join "arr"
   (fs.mkdir_p (legacy.join "sonarr")).unwrap
   mut lib = root.path.join "Media/TV/Show/S01E01.mkv"
@@ -333,7 +334,7 @@ pub def test_reads_retired_jellyfins_database -> ()
   mut app = app
   mut state = app.state
   setup_owner app
-  mut root = tempfile.tempdir.unwrap
+  mut root = fs.TempDir.new.unwrap
   mut (a, b, c) = (root.path.join "Movies/A.mkv", root.path.join "Movies/B.mkv", root.path.join "Movies/C.mkv")
   mut titles = []
   for (mut i, mut p) in [a, b, c].enumerate

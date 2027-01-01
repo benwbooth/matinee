@@ -1,4 +1,6 @@
 ## Auto-ported from watch.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import sync
+import os
 import json
 import common
 from axum.app_http import StatusCode
@@ -6,7 +8,8 @@ from axum.app_http import StatusCode
 ## Resume points and watched marks: rewatches, marking by hand, and every
 ## device hearing of a change.
 pub def state app:App sql:String id:i64 -> (bool, i64, i64)
-  (((sqlx.query_as sql).bind id).fetch_one app.state.db).unwrap
+  row = (((sqlx.query_as sql).bind id).fetch_one app.state.db).unwrap
+  ((row.get_int 0) != 0, row.get_int 1, row.get_int 2)
 
 pub def continue_ids home:json.Json -> Array[i64]
   ((home.as_array.flatten.filter (fn (r) = r["key"] == "continue")).flat_map (fn (r) = r["items"].as_array ?? [])).map (fn (c) = c["id"].as_i64.unwrap)
@@ -15,7 +18,8 @@ pub def continue_ids home:json.Json -> Array[i64]
 pub def test_rewatch_keeps_watched_and_resumes -> ()
   mut app = app
   mut owner = setup_owner app
-  mut (movie, file) = ((sqlx.query_as "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', 'A Film', 'a film', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'radarr', 1);\n         INSERT INTO media_files (title_id, path, added_at) VALUES (last_insert_rowid(), '/nowhere/a.mkv', '2026-01-01T00:00:00Z') RETURNING title_id, id").fetch_one app.state.db).unwrap
+  movie = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', 'A Film', 'a film', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'radarr', 1) RETURNING id").fetch_one app.state.db).unwrap).get_int 0
+  file = ((((sqlx.query_scalar "INSERT INTO media_files (title_id, path, added_at) VALUES (?, '/nowhere/a.mkv', '2026-01-01T00:00:00Z') RETURNING id").bind movie).fetch_one app.state.db).unwrap).get_int 0
   mut q = "SELECT played, position, play_count FROM watch_state WHERE title_id = ?"
   arg_val = do
     mut pos: f64 = 950.0
@@ -47,35 +51,32 @@ test "rewatch_keeps_watched_and_resumes"
 pub def test_mark_seasons_shows_and_catch_up -> ()
   mut app = app
   mut owner = setup_owner app
-  mut show: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('series', 'A Show', 'a show', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'sonarr', 1) RETURNING id").fetch_one app.state.db).unwrap
+  mut show: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('series', 'A Show', 'a show', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'sonarr', 1) RETURNING id").fetch_one app.state.db).unwrap).get_int 0
   for (mut s, mut n) in [(0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2)]
     ((((((sqlx.query "INSERT INTO episodes (title_id, season, number, name, source_id) VALUES (?, ?, ?, 'ep', ?)").bind show).bind s).bind n).bind ((s * 100) + n)).execute app.state.db).unwrap
   helper = fn ()
-    mut v: Array[(i64, i64)] = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
-    v
-  helper_2 = fn (s:i64, n:i64)
-    mut db = app.state.db
-    ((((sqlx.query_scalar "SELECT id FROM episodes WHERE season = ? AND number = ?").bind s).bind n).fetch_one db).unwrap
+    rows = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
+    rows.map (fn (row) = (row.get_int 0, row.get_int 1))
   mut e = do
     mut s: i64 = 2
     mut n: i64 = 1
     mut db = app.state.db
-    ((((sqlx.query_scalar "SELECT id FROM episodes WHERE season = ? AND number = ?").bind s).bind n).fetch_one db).unwrap
+    (((((sqlx.query_scalar "SELECT id FROM episodes WHERE season = ? AND number = ?").bind s).bind n).fetch_one db).unwrap).get_int 0
   mut (s, _, _) = app.call "POST" "/api/watched" (Some owner) (Some (Dict { "episode_id": e, "played": true, "up_to": true }))
   assert_eq s StatusCode.NO_CONTENT
   arg_val = do
-    mut v: Array[(i64, i64)] = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
-    v
+    rows = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
+    rows.map (fn (row) = (row.get_int 0, row.get_int 1))
   assert_eq arg_val [(1, 1), (1, 2), (1, 3), (2, 1)]
   app.call "POST" "/api/watched" (Some owner) (Some (Dict { "title_id": show, "season": 1, "played": false }))
   arg_val_2 = do
-    mut v: Array[(i64, i64)] = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
-    v
+    rows = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
+    rows.map (fn (row) = (row.get_int 0, row.get_int 1))
   assert_eq arg_val_2 [(2, 1)]
   app.call "POST" "/api/watched" (Some owner) (Some (Dict { "title_id": show, "played": true }))
   arg_val_3 = do
-    mut v: Array[(i64, i64)] = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
-    v
+    rows = ((sqlx.query_as "SELECT e.season, e.number FROM watch_state w JOIN episodes e ON e.id = w.episode_id WHERE w.played = 1 ORDER BY e.season, e.number").fetch_all app.state.db).unwrap
+    rows.map (fn (row) = (row.get_int 0, row.get_int 1))
   assert_eq arg_val_3 [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2)]
   mut (_, d, _) = app.call "GET" "/api/titles/$show" (Some owner) None
   assert_eq d["card"]["watched"] 1.0
@@ -87,24 +88,31 @@ test "mark_seasons_shows_and_catch_up"
 
 @test
 pub def test_devices_hear_of_changes -> ()
-  mut app = app
-  mut owner = setup_owner app
-  mut movie: i64 = ((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', 'A Film', 'a film', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'radarr', 1) RETURNING id").fetch_one app.state.db).unwrap
-  mut (s, v, _) = app.call "GET" "/api/watch/changes" (Some owner) None
+  app = app
+  owner = setup_owner app
+  movie: i64 = (((sqlx.query_scalar "INSERT INTO titles (kind, title, sort_title, added_at, updated_at, source, source_id) VALUES ('movie', 'A Film', 'a film', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'radarr', 1) RETURNING id").fetch_one app.state.db).unwrap).get_int 0
+  (s, v, _) = app.call "GET" "/api/watch/changes" (Some owner) None
   assert_eq s StatusCode.OK
-  mut rev = v["rev"].as_u64.unwrap
-  mut path = "/api/watch/changes?since=$rev"
-  mut waiting = app.call "GET" path (Some owner) None
-  mut change = do
-    tokio.time.sleep 300
-    app.call "POST" "/api/watched" (Some owner) (Some (Dict { "title_id": movie, "played": true }))
-  mut started = os_monotonic_ms
-  unpacked = (tokio.time.timeout (5 * 1000) (tokio.join waiting change)).expect "woken"
-  mut s = (unpacked.0).0
-  mut v = (unpacked.0).1
+  rev = v["rev"].as_u64.unwrap
+  path = "/api/watch/changes?since=$rev"
+  done = sync.Notify.new
+  wait_for_revision = fn ()
+    response = app.call "GET" path (Some owner) None
+    done.notify_one
+    response
+  change = fn ()
+    os.sleep_ms 300
+    _ = app.call "POST" "/api/watched" (Some owner) (Some (Dict { "title_id": movie, "played": true }))
+    ()
+  started = os_monotonic_ms
+  waiting = spawn wait_for_revision
+  writer = spawn change
+  assert (done.notified_timeout 5000)
+  (status, response_body, _) = waiting.join
+  _ = writer.join
   assert ((os_monotonic_ms - started) >= 250)
-  assert_eq s StatusCode.OK
-  assert_ne v["rev"].as_u64.unwrap rev
+  assert_eq status StatusCode.OK
+  assert_ne response_body["rev"].as_u64.unwrap rev
 
 test "devices_hear_of_changes"
   test_devices_hear_of_changes

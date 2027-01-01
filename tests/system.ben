@@ -1,4 +1,5 @@
 ## Auto-ported from system.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import os
 import json
 import fs
 import common
@@ -133,7 +134,7 @@ pub def test_access_tokens_act_as_their_account -> ()
   assert_eq arg_val_2 StatusCode.OK
   mut (_, list, _) = app.call "GET" "/api/me/tokens" (Some owner) None
   assert_eq list[0]["name"] "Hearth"
-  assert (list[0].get "secret").is_none
+  assert (not (list[0].has "secret"))
   mut id = made["token"]["id"].as_i64.unwrap
   app.call "DELETE" "/api/me/tokens/$id" (Some owner) None
   arg_val_3 = do
@@ -173,7 +174,7 @@ test "backups_create_list_validate_and_prune"
 
 @test
 pub def test_restore_swaps_the_database_at_next_start -> ()
-  mut dir = tempfile.tempdir.unwrap
+  mut dir = fs.TempDir.new.unwrap
   mut db = dir.path.join "matinee.db"
   (fs.mkdir_p (dir.path.join "backups")).unwrap
   (fs.write_text db [99, 117, 114, 114, 101, 110, 116]).unwrap
@@ -211,7 +212,7 @@ pub def test_tasks_list_run_and_record -> ()
       mut saved: String = ((sqlx.query_as "SELECT last_result FROM task_runs WHERE name = 'housekeeping'").fetch_one app.state.db).unwrap
       assert_eq saved.0 "ok"
       return ()
-    tokio.time.sleep 50
+    os.sleep_ms 50
   panic "housekeeping never finished"
 
 test "tasks_list_run_and_record"
@@ -247,7 +248,7 @@ pub def test_health_reports_a_missing_media_drive_as_an_error -> ()
   mut (_, summary, _) = app.call "GET" "/api/health/summary" None None
   assert_eq summary["level"] "error"
   assert (summary["problems"].as_array.unwrap.any (fn (p) = p == "media_mount"))
-  assert (summary.get "checks").is_none
+  assert (not (summary.has "checks"))
   mut (_, history, _) = app.call "GET" "/api/history?kind=health." (Some owner) None
   assert (history["events"].as_array.unwrap.length >= 3)
 
