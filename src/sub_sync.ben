@@ -188,7 +188,7 @@ pub def _build_ffmpeg_headers auth_header:String -> String
     if t.ends_with "\r\n"
       return t
     return "${t}\r\n"
-  "Authorization: Bearer ${t}\r\nCookie: ${api.COOKIE}=${t}\r\n"
+  "Cookie: ${api.COOKIE}=${t}\r\n"
 
 pub def _merge_and_filter_spans raw:Array[(i64, i64)] merge_gap_ms:i64 min_len_ms:i64 -> Array[(i64, i64)]
   if raw.is_empty
@@ -499,12 +499,15 @@ pub def fetch_sub_text sub_url:String auth_token:String -> Result[String, String
     mut hdrs: Array[String] = []
     if not auth_token.is_empty
       srv = api.get_auth.server
-      if srv.is_empty or (u.starts_with srv)
-        hdrs.push "Authorization: Bearer ${auth_token}"
+      # Bearer selects API-token authentication before the session cookie.
+      if not srv.is_empty and (u.starts_with "${srv}/")
         hdrs.push "Cookie: ${api.COOKIE}=${auth_token}"
     mut opts = http_client.default_options 30000
     opts.connect_timeout_ms = 8000
-    resp = http_client.request_with_options "GET" u "" hdrs opts
+    opts.follow_redirects = hdrs.is_empty
+    mut resp = http_client.request_with_options "GET" u "" hdrs opts
+    if resp.status == 0 and ((resp.error.contains "Timeout") or (resp.error.contains "timed out"))
+      resp = http_client.request_with_options "GET" u "" hdrs opts
     if resp.status == 0 and (not resp.error.is_empty)
       return Err "Couldn't download subtitles: ${resp.error}"
     if resp.status < 200 or resp.status >= 300
@@ -667,6 +670,10 @@ pub def sync_stream video_url:String sub_url:String embedded_sub_idx:i64 audio_i
   Ok ((delta_ms as f64) / 1000.0)
 
 ## ── Unit Tests ───────────────────────────────────────────────────────────────
+
+test "subtitle sync uses cookie authentication for desktop sessions"
+  assert_eq (_build_ffmpeg_headers "session-value") "Cookie: matinee_session=session-value\r\n"
+  assert_eq (_build_ffmpeg_headers "") ""
 
 test "parse_sub_cues parses WebVTT and SRT"
   vtt = "WEBVTT\n\n00:01.500 --> 00:03.250 align:start\nHello there.\n\n01:02:03.400 --> 01:02:05.900\nGeneral Kenobi.\n"

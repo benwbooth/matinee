@@ -96,6 +96,12 @@ pub def token_user parts:Parts state:AppState -> AppResult[Option[User]]
     if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
   let Some(mut token) = call_res else
     return Ok None
+  # Older desktop sync workers duplicate the session cookie in Authorization.
+  # Let the normal session validator handle only that exact pair.
+  if not (token.starts_with TOKEN_PREFIX)
+    if let Some(cookie) = cookie_value parts SESSION_COOKIE
+      if token == cookie
+        return Ok None
   mut row: Option[(i64, i64, String, Option[String])] = (((sqlx.query_as "SELECT t.id, u.id, u.role, t.last_used FROM api_tokens t JOIN users u ON u.id = t.user_id\n         WHERE t.token_hash = ? AND u.disabled = 0").bind (hash_token token.trim)).fetch_optional_as state.db (fn (_row:sqlite.Row) = Ok (_row.get_int 0, _row.get_int 1, _row.get_text 2, _row.get_opt_text 3)))?
   mut (token_id, id, role, last_used) = (if (row.is_some) == true then Ok (row.unwrap) else Err AppError.Unauthorized)?
   mut now = datetime.Utc.now
